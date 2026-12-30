@@ -16,10 +16,22 @@ If Terminal then says `command not found: phyzome`, type `export PATH="$HOME/.lo
 
 Do not fetch it with a browser: macOS marks what a browser brings and stops programs with that mark that Apple has not looked at. `curl` leaves no mark.
 
+To put it into another folder, here `tools` in your home folder:
+
 ```sh
-curl -fsSL https://ADDRESS-OF-THE-DOWNLOAD/get.sh | sh -s -- ~/tools          # into another folder
-curl -fsSL https://ADDRESS-OF-THE-DOWNLOAD/get.sh | sh -s -- --replace-old    # where the older phyzome, 0.x, is: it stays beside it as phyzome-0.x
-sh ~/.local/share/phyzome/remove.sh                                           # takes it away again; your songs stay
+curl -fsSL https://ADDRESS-OF-THE-DOWNLOAD/get.sh | sh -s -- ~/tools
+```
+
+Where the older phyzome, 0.x, is, this puts the new one in its place and keeps the old one beside it as `phyzome-0.x`:
+
+```sh
+curl -fsSL https://ADDRESS-OF-THE-DOWNLOAD/get.sh | sh -s -- --replace-old
+```
+
+To take it away again; your songs stay:
+
+```sh
+sh ~/.local/share/phyzome/remove.sh
 ```
 
 ## A first song
@@ -59,13 +71,30 @@ Keep the single quotation marks around notes and changes. A note is `[beat, leng
 
 You need a Mac with an Apple chip and the compiler Blood, version 0.0.19 and no other: <https://github.com/anomalyco/blood>, under Releases. Its installer takes the version: `sh install.sh --version 0.0.19`. Nothing else is fetched.
 
+From the top of the repository. This makes the program, `build/phyzome`:
+
 ```sh
 cd core
-scripts/build.sh                 # build/phyzome
-scripts/test.sh                  # the tests of all packages
-scripts/test.sh -k undo          # only the tests with this word in their name; quick, while you work
-scripts/test.sh --program        # every example of the help and the guide, with the finished program; needs python3, node and cc
-command/pack.sh NEW_FOLDER       # a folder to hand over, with install.sh
+scripts/build.sh
+```
+
+The tests of all packages; with `-k` only those with a word in their name, which is quick while you work:
+
+```sh
+scripts/test.sh
+scripts/test.sh -k undo
+```
+
+Every example of the help and the guide, with the finished program; this needs python3, node and cc:
+
+```sh
+scripts/test.sh --program
+```
+
+A folder to hand over, with `install.sh`; NEW_FOLDER is a name of your choice:
+
+```sh
+command/pack.sh NEW_FOLDER
 ```
 
 `BLOOD=/path/to/blood` names the compiler if it is not in your PATH. The same source gives the same bytes when `build/` was empty before. How the source is laid out: [docs/HOW-IT-IS-BUILT.md](docs/HOW-IT-IS-BUILT.md).

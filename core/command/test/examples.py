@@ -302,6 +302,22 @@ else:
         if None in heard or heard[0] != heard[1]:
             bad.append(f"{sound['id']}: its file in the source is not the same as the ready sound")
 
+# Whoever pastes a line gets only the command: the shell of the Mac takes a # behind it for more words, not for a comment.
+top = os.path.dirname(os.path.normpath(source)) if source else here
+top = os.path.dirname(top) if os.path.basename(top) == "command" else top
+pages_seen = 0
+for where, inside, files in os.walk(top):
+    inside[:] = [d for d in inside if not d.startswith(".") and d != "build"]
+    for file in files:
+        if file.endswith(".md"):
+            pages_seen += 1
+            for kind, block in re.findall(r"^[ ]*```(\w*)[^\n]*\n(.*?)^[ ]*```", open(os.path.join(where, file), encoding="utf-8").read(), re.S | re.M):
+                for line in block.splitlines() if kind in ("", "sh", "bash", "zsh", "console") else []:
+                    if re.search(r"(^|\s)#", line):
+                        bad.append(f"{os.path.relpath(os.path.join(where, file), top)}: a comment where a command is copied: {line}")
+if not pages_seen:
+    bad.append("no page was looked at for comments behind commands")
+
 # Where the page of the source stands beside the program: does it say how many ready sounds there are?
 beside = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../README.md")
 if os.path.exists(beside):

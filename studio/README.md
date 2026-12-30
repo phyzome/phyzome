@@ -13,11 +13,23 @@ You need
 
 The first build fetches the language's package for windows, `ui`, from the same address; `package.lock` says which files, by their sums. After that no network is needed.
 
+From the top of the repository. This makes the program, `build/studio`:
+
 ```sh
-studio/scripts/build.sh            # build/studio, the program
-studio/scripts/make-app.sh FOLDER  # "PHYZOME Studio (own build).app" with the manual, signed for this Mac only
-studio/scripts/test.sh             # the tests
-studio/scripts/check.sh            # checks that work the finished program by a written hand, without a window
+studio/scripts/build.sh
+```
+
+This puts "PHYZOME Studio (own build).app" with the manual into FOLDER, signed for this Mac only:
+
+```sh
+studio/scripts/make-app.sh FOLDER
+```
+
+The tests, and then the checks that work the finished program by a written hand, without a window:
+
+```sh
+studio/scripts/test.sh
+studio/scripts/check.sh
 ```
 
 `BLOOD=/path/to/blood` names the compiler if it is not in your PATH. Everything that is made lies in `build/`, or in the folder `PHYZOME_BUILD` names. That folder has to lie on a Mac disk (APFS): on one formatted as exFAT the Mac puts files of its own beside the packages, and the compiler refuses them.
