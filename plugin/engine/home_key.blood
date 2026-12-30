@@ -1,0 +1,37 @@
+namespace one
+
+/// The key a drum was made at: every use of the key in its recipe says `key - 36`. Studio has the same rule in share_about.blood.
+pub fn home_key(sound: std.json.Value) -> Option<u64> {
+    let text = ""
+    for part in ["voice", "out"] { if sound.get_view(part) is .Some(x) { text.push(x.encode()) }; text.push(" ") }
+    let t: [u8] = text
+    // What has a pitch says `hz`.
+    for i in 1..t.len {
+        if t[i - 1] != 'h' || t[i] != 'z' || word_goes_on(t, i + 1, true) { continue }
+        // `hz2` and `a2hz` are names of blocks; `2hz` is a number and then the word.
+        let from = i - 1
+        while from > 0 && t[from - 1] >= '0' && t[from - 1] <= '9' { from = from - 1 }
+        if from == 0 || !in_a_name(t[from - 1]) { return .None }
+    }
+    let (i, home): (u64, Option<u64>) = (0u64, .None)
+    while i + 3 <= t.len {
+        if !(t[i] == 'k' && t[i + 1] == 'e' && t[i + 2] == 'y') || word_goes_on(t, i, false) || word_goes_on(t, i + 3, true) { i = i + 1; continue }
+        i = skip_blanks(t, i + 3)
+        if i >= t.len || t[i] != '-' { return .None }
+        i = skip_blanks(t, i + 1)
+        let (n, from) = (0u64, i)
+        while i < t.len && i < from + 4 && t[i] >= '0' && t[i] <= '9' { n = n * 10 + (t[i] - '0').to_u64(); i = i + 1 }
+        if i == from || n > 127 || word_goes_on(t, i, true) || i < t.len && t[i] == '.' { return .None }
+        if home is .Some(h) && h != n { return .None }
+        home = .Some(n)
+    }
+    home
+}
+priv fn skip_blanks(t: [u8], from: u64) -> u64 { let i = from; while i < t.len && t[i] == ' ' { i = i + 1 }; i }
+priv fn in_a_name(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' }
+/// Whether a word goes on at `at`, or before it.
+priv fn word_goes_on(t: [u8], at: u64, on: bool) -> bool {
+    if !on && at == 0 || on && at >= t.len { return false }
+    let c = if on { t[at] } else { t[at - 1] }
+    in_a_name(c) || c >= '0' && c <= '9'
+}

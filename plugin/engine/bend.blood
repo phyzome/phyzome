@@ -1,0 +1,34 @@
+namespace one
+
+// The wheel, for a program that plays a part by hand.
+// A bend that stands at 0 and stood there before leaves every number as it was, so a part nobody bends sounds the same to the bit.
+
+/// So many keys up or down from the next row on; over that row it slides there. `at_once`: it stands there already.
+pub fn bend(mut player: Player, part: u64, keys: f32, at_once: bool) {
+    if part >= player.parts.len() || !(keys >= -48.0 && keys <= 48.0) { return }
+    bends(mut player.parts[part], keys, at_once)
+    if part < player.others.len() { bends(mut player.others[part], keys, at_once) }
+}
+priv fn bends(mut q: Part, keys: f32, at_once: bool) {
+    q.bend1 = keys
+    if at_once { q.bend0 = keys; q.bent = keys != 0.0 }
+}
+
+/// Before the voices of a row: each note's key at both ends of it. A drum has no key to bend.
+fn bent_row(mut q: Part) {
+    if q.bend0 == 0.0 && q.bend1 == 0.0 && !q.bent { return }
+    for v in 0..PLACES {
+        if !q.notes[v].on { continue }
+        let (p, w) = (v / 2, v % 2)
+        // A line that slides has written its two ends for this row; every other note stands where it was told.
+        let slides = q.joined && v == q.lead && leads(q)
+        let (a, b): (f32, f32) = if slides { (q.pairs[p].key.lane(2 * w), q.pairs[p].key1.lane(2 * w)) } else { (q.notes[v].told.key, q.notes[v].told.key) }
+        let (from, to) = (a + q.bend0, b + q.bend1)
+        q.pairs[p].key = two_lanes(q.pairs[p].key, w, from)
+        q.pairs[p].key1 = two_lanes(q.pairs[p].key1, w, to)
+        q.pairs[p].hz = two_lanes(q.pairs[p].hz, w, hz_of(from))
+        q.pairs[p].hz1 = two_lanes(q.pairs[p].hz1, w, hz_of(to))
+    }
+    q.bent = q.bend0 != 0.0 || q.bend1 != 0.0
+    q.bend0 = q.bend1
+}

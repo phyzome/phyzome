@@ -1,0 +1,285 @@
+namespace one
+
+// The flower of a sound: its picture, as 188 whole numbers. The engine plays one note of it, held for almost two seconds, and eleven
+// moments of that note become eleven rings, the first in the middle. Whoever shows it only draws from the numbers, so it is the same picture everywhere,
+// and nothing is rounded anywhere but here.
+//
+//     numbers[0]             how much lies below the note, or below 130 Hz: heavy sounds have heavy rings. In hundredths
+//     numbers[1 + 17 * i]    ring i: how much of the moment lies above 1000 Hz, in thousandths. Over 400 it is red
+//     the 16 behind it       the wave of the note at that moment, eight overtones, each as two sides of its arrow, in parts of 127
+//
+// Petals are counted in the form that is SHARED (`SharedSound.preset`), never in the song's own: a window that shows the flower before sharing has to ask
+// for that form too. The two differ: sharing adds blocks at the end (`flower_added` leaves these out), and a shared effect that is opened in Studio has its
+// blocks called NAME_softer and so on (`chain.blood`), so in the song they would count.
+
+/// A flower that people know stays as it is: a better rule gets the next number.
+pub const FLOWER_RULE: u64 = 1
+pub const FLOWER_NUMBERS: u64 = 188
+priv const FLOWER_RINGS: u64 = 11
+priv const FLOWER_TONES: u64 = 8
+
+pub struct Flower { pub petals: u64, pub numbers: Vec<i64> }
+
+/// `preset`: a sound with its settings, as `preset_of` writes it. `key`: the note, see `flower_key`.
+pub fn flower_of(preset: std.json.Value, key: f64) -> Flower fails { Wrong } {
+    let heard: Vec<FlowerHeard> = []
+    for k in flower_keys(preset, key) { heard.push(flower_ear(flower_heard(preset, k)?, k)) }
+    Flower { petals: flower_petals(preset), numbers: flower_of_heard(heard) }
+}
+/// The notes that are heard for it: `key`, and of a kit then the other drums from low to high, until each ring has one. The rings go round them, each at
+/// that moment of its own length and as strong as the others.
+pub fn flower_keys(preset: std.json.Value, key: f64) -> Vec<f64> {
+    let keys = [key]
+    if preset.get_view("sound") is .Some(sound) { for pad in pads_of(sound) { if pad.to_f64() != key && keys.len() < FLOWER_RINGS { keys.push(pad.to_f64()) } } }
+    keys
+}
+/// Nothing was heard: there is no picture to show, only plain circles.
+pub fn flower_silent(f: Flower) -> bool { for n in f.numbers { if n != 0 { return false } }; true }
+/// The flower as JSON.
+pub fn flower_said(preset: std.json.Value) -> str fails { Wrong } {
+    let key = flower_key(preset)
+    let f = flower_of(preset, key)?
+    let t = "{\"flower\":$FLOWER_RULE,\"key\":$key,\"petals\":${f.petals},\"silent\":${flower_silent(f)},\"numbers\":["
+    for i in 0..f.numbers.len() { t.push("${if i > 0 { "," } else { "" }}${f.numbers[i]}") }
+    t.push("]}")
+    t
+}
+/// The preset in a file for others, or the file itself if it is a preset.
+pub fn flower_preset(file: std.json.Value) -> std.json.Value fails { Wrong } {
+    if file.get_view("phyzome").is_none() { return file.clone() }
+    if number_of(file, "", "phyzome")? != 1.0 { fail Wrong { at: "phyzome", why: "must be 1, the version of this form" } }
+    let .Some(preset) = file.get_view("sound") else { fail Wrong { at: "sound", why: "is missing" } }
+    preset.to_owned()
+}
+
+// ---------------------------------------------------------------- petals and the note
+
+// What counts as a source of sound, and so as a petal.
+priv const FLOWER_SOURCES: [str; 4] = ["sine", "saw", "pulse", "noise"]
+// Where there are fewer than three sources these count too.
+priv const FLOWER_FILTERS: [str; 4] = ["low", "band", "high", "mild"]
+/// Something to hear effects with: a plucked string of our own.
+pub const PLUCKED_STRING: str = "{\"title\":\"String\",\"rules\":2,\"knobs\":{\"k\":{\"low\":0,\"high\":1,\"start\":0.5}},\"main\":[\"k\"],\"voice\":[{\"as\":\"amp\",\"do\":\"fall\",\"time\":900},{\"as\":\"s\",\"do\":\"saw\"},{\"as\":\"soft\",\"do\":\"mild\",\"in\":\"s\",\"cutoff\":2600}],\"out\":\"soft * amp * vel * 0.25\",\"ends\":\"amp\"}"
+// The middle one of the notes with which Studio tries an effect from somebody else.
+priv const STRING_KEY: f64 = 55.0
+
+priv fn flower_blocks_on(preset: std.json.Value) -> u64 {
+    let .Some(sound) = preset.get_view("sound") else { return 0 }
+    let (n, off) = (0u64, c_names(preset, "off"))
+    let items = c_items(sound)
+    let end = items.len()
+    while end > 0 && flower_added(items[end - 1], sound) { end = end - 1 }
+    for i in 0..end { if !off.contains(c_text(items[i], "as")) && !off.contains(c_text(items[i], "piece")) { n = n + 1 } }
+    n
+}
+// Whether sharing put this block there, by `made_softer`, `with_guard`, `s_with_main` or Studio's `volume_in`: a lift with their name and nothing more in it. Such blocks
+// stand behind all others and hold the level; a shared effect has as many petals as it had before.
+priv fn flower_added(b: std.json.Value, sound: std.json.Value) -> bool {
+    let .Object { keys, .. } = b else { return false }
+    if keys.len() != 3 || c_text(b, "do") != "lift" { return false }
+    let .Some(db) = b.get_view("db") else { return false }
+    let name = c_text(b, "as")
+    match db.as_f64() {
+        .Some(x) => name == "track_volume" || x <= 0.0 && flower_named(name, "softer"),
+        .None => c_text(b, "db").starts_with("0 - ") && flower_named(name, "guard_lift") || flower_named(name, "louder") && flower_level(sound, c_text(b, "db")),
+    }
+}
+// The knob for how loud it is, as `s_with_main` gives it to an effect that has none.
+priv fn flower_level(sound: std.json.Value, knob: str) -> bool {
+    if !flower_named(knob, "level") { return false }
+    let .Some(knobs) = sound.get_view("knobs") else { return false }
+    let .Some(k) = knobs.get_view(knob) else { return false }
+    c_text(k, "name") == "Level" && flower_number(k, "low", -24.0) && flower_number(k, "high", 6.0)
+}
+priv fn flower_number(v: std.json.Value, at: str, n: f64) -> bool { if v.get_view(at) is .Some(x) { if x.as_f64() is .Some(y) { return y == n } }; false }
+// As `s_free` names: alone, or with a number from 2 to 99.
+priv fn flower_named(name: str, base: str) -> bool {
+    if name == base { return true }
+    for n in 2..100u64 { if name == "$base$n" { return true } }
+    false
+}
+
+/// How many petals: the sources of the voice; the drums of a kit; of effects two more than the blocks that are not switched off, without those sharing adds. 3 to 9.
+pub fn flower_petals(preset: std.json.Value) -> u64 {
+    let .Some(sound) = preset.get_view("sound") else { return 3 }
+    let n = 0u64
+    if sound.get_view("kit").is_some() {
+        n = pads_of(sound).len()
+    } else if sound.get_view("voice").is_some() {
+        n = flower_blocks(sound, true)
+        if n < 3 { n = n + flower_blocks(sound, false) }
+    } else {
+        n = flower_blocks_on(preset) + 2
+    }
+    std.num.min(std.num.max(n, 3), 9)
+}
+priv fn flower_blocks(sound: std.json.Value, sources: bool) -> u64 {
+    let n = 0u64
+    if sound.get_view("voice") is .Some(list) { if list is .List { items } { for i in 0..items.len() {
+        let kind = c_text(items[i], "do")
+        if sources { for x in FLOWER_SOURCES { if kind == x { n = n + 1 } } } else { for x in FLOWER_FILTERS { if kind == x { n = n + 1 } } }
+    } } }
+    n
+}
+/// The note that is played: the middle one of the example, of an even number the upper. Of a kit the drum that is struck first, or its lowest. Without an
+/// example the middle of the keys it names, else the key a drum was made at, else 60.
+pub fn flower_key(preset: std.json.Value) -> f64 {
+    let .Some(sound) = preset.get_view("sound") else { return 60.0 }
+    if !plays_notes(sound) { return STRING_KEY }
+    let keys: Vec<f64> = []
+    if preset.get_view("phrase") is .Some(phrase) { if phrase.get_view("notes") is .Some(notes) { if notes is .List { items } { for i in 0..items.len() {
+        if items[i] is .List { items: row } { if row.len() > 2 { if row[2].as_f64() is .Some(key) { keys.push(key) } } }
+    } } } }
+    let pads = pads_of(sound)
+    if !pads.is_empty() {
+        // Between two keys the nearer drum is struck. A note where there is no drum strikes none.
+        for key in keys { for pad in pads { if pad.to_f64() == key.round() { return pad.to_f64() } } }
+        return pads[0].to_f64()
+    }
+    if !keys.is_empty() { keys.sort(); return keys[keys.len() / 2] }
+    if flower_names_keys(preset) { return key_for(preset) }
+    match home_key(sound) { .Some(key) => key.to_f64(), .None => 60.0 }
+}
+// 0 to 120 stands in older files where nobody named keys: as good as none.
+priv fn flower_names_keys(preset: std.json.Value) -> bool {
+    let .Some(about) = preset.get_view("about") else { return false }
+    let .Some(keys) = about.get_view("keys") else { return false }
+    let .List { items } = keys else { return false }
+    items.len() == 2 && !(items[0].as_f64() == Option<f64>.Some(0.0) && items[1].as_f64() == Option<f64>.Some(120.0))
+}
+
+// ---------------------------------------------------------------- listening
+
+// These names stay: noise follows the name of its part, and with another the picture changes.
+priv fn flower_song(preset: std.json.Value, notes: str) -> std.json.Value fails { Wrong } {
+    fields(preset)?
+    let .Some(sound) = preset.get_view("sound") else { fail Wrong { at: "sound", why: "is missing" } }
+    let .Some(set) = preset.get_view("set") else { fail Wrong { at: "set", why: "is missing" } }
+    let own = sound_of_now(sound, "sound")?
+    let stands = "\"set\":${set.encode()}${off_of(preset)}"
+    let head = "{\"one\":1,\"title\":\"x\",\"bpm\":120,\"beats\":8,\"lines\":{\"note\":[$notes]},\"sounds\":{\"one\":$own"
+    if plays_notes(sound) { return s_parsed("$head},\"parts\":{\"hand\":{\"sound\":\"one\",\"line\":\"note\",$stands}}}")? }
+    if c_items(sound).is_empty() { fail Wrong { at: "sound", why: "has nothing in it" } }
+    s_parsed("$head,\"string\":$PLUCKED_STRING},\"parts\":{\"hand\":{\"sound\":\"string\",\"line\":\"note\",\"into\":\"through\"},\"through\":{\"sound\":\"one\",$stands}}}")?
+}
+/// Two seconds, left and right in one.
+pub fn flower_heard(preset: std.json.Value, key: f64) -> Vec<f32> fails { Wrong } {
+    if !(key >= 0.0 && key <= 127.0) { fail Wrong { at: "key", why: "is $key, outside 0 to 127" } }
+    let p = plan_of(flower_song(preset, "[0,3.8,$key,104]")?)?
+    let none = takes.Shelf.new()
+    let it = listened(p, none, [], 0, 96000, false)
+    none.end_empty()
+    let x: Vec<f32> = Vec.with_capacity(it.l.len())
+    for i in 0..it.l.len() { x.push(((even(it.l[i]) + even(it.r[i])) / 2.0).to_f32()) }
+    x
+}
+
+// ---------------------------------------------------------------- the numbers
+
+// Something that was played, how much of it counts, and its note.
+struct FlowerHeard { x: Vec<f32>, hz: f64, span: f64 }
+fn flower_ear(move x: Vec<f32>, key: f64) -> FlowerHeard {
+    // As long as it is heard: up to the last 5 ms with 3 % of the loudest. A short sound fills its flower too.
+    let level: Vec<f64> = []
+    let loud = 0.0f64
+    for i in 0..x.len() / HOP {
+        let sum = 0.0f64
+        for k in i * HOP..(i + 1) * HOP { sum = sum + even_sq(x[k]) }
+        level.push((sum / HOP.to_f64()).sqrt())
+        loud = std.f64.max(loud, level[i])
+    }
+    let end = std.num.max(level.len(), 1) - 1
+    while end > 0 && level[end] < loud * 0.03 { end = end - 1 }
+    let span = std.f64.max(0.12, std.f64.min(1.9, (end * HOP).to_f64() / 48000.0))
+    FlowerHeard { x: move x, hz: 440.0 * std.f64.exp2((key - 69.0) / 12.0), span }
+}
+// The note as a wave turning round, once for each of two to eight whole waves, and softly in and out.
+struct FlowerTone { c: Vec<f64>, s: Vec<f64>, soft: Vec<f64> }
+fn flower_tone(hz: f64) -> FlowerTone {
+    let long = (48000.0 / hz * std.f64.max(2.0, std.f64.min(8.0, (hz * 0.03).round()))).round().to_u64()
+    let (c, s, soft): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
+    for n in 0..long {
+        let u = 2.0 * std.f64.PI * hz / 48000.0 * n.to_f64()
+        c.push(std.f64.cos(u)); s.push(std.f64.sin(u))
+        soft.push(1.0 - std.f64.cos(2.0 * std.f64.PI * n.to_f64() / long.to_f64()))
+    }
+    FlowerTone { c: move c, s: move s, soft: move soft }
+}
+fn flower_numbers(x: Vec<f32>, key: f64) -> Vec<i64> { flower_of_heard([flower_ear(x.clone(), key)]) }
+// The rings take what was heard by turns. Where it is more than one thing each is as strong as the others.
+fn flower_of_heard(heard: Vec<FlowerHeard>) -> Vec<i64> {
+    let tones: Vec<FlowerTone> = []
+    for h in heard { tones.push(flower_tone(h.hz)) }
+    let (c, s, shape): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
+    for i in 0..WIDE { let u = 2.0 * std.f64.PI * i.to_f64() / WIDE.to_f64(); c.push(std.f64.cos(u)); s.push(std.f64.sin(u)); shape.push(0.5 - 0.5 * std.f64.cos(u)) }
+    let (a, b): (Vec<f64>, Vec<f64>) = (Vec.filled(WIDE, 0.0f64), Vec.filled(WIDE, 0.0f64))
+    // Of each ring its eight arrows, and how much of it lies high.
+    let (arrows, high): (Vec<f64>, Vec<f64>) = ([], [])
+    let (low, every, tops) = (0.0f64, 0.0f64, Vec.filled(heard.len(), 0.0f64))
+    for i in 0..FLOWER_RINGS {
+        let who = i % heard.len()
+        let (hz, span, long) = (heard[who].hz, heard[who].span, tones[who].soft.len())
+        let x: [f32] = heard[who].x[..]
+        let tone_c: [f64] = tones[who].c[..]
+        let tone_s: [f64] = tones[who].s[..]
+        let soft: [f64] = tones[who].soft[..]
+        let at = ((0.004 + (span - 0.004) * i.to_f64() / 10.0 * 0.97) * 48000.0).floor().to_u64()
+        let (re, im) = ([0.0f64; 8], [0.0f64; 8])
+        for n in 0..long {
+            if at + n >= x.len { break }
+            let v = even(x[at + n]) * soft[n]
+            let (u, w) = (tone_c[n], tone_s[n])
+            for h in 0..FLOWER_TONES {
+                re[h] = re[h] + v * u
+                im[h] = im[h] + v * w
+                let next = u * tone_c[n] - w * tone_s[n]
+                w = u * tone_s[n] + w * tone_c[n]
+                u = next
+            }
+        }
+        let edge = 0.0f64
+        for h in 0..FLOWER_TONES { let (p, q) = (re[h] / long.to_f64(), im[h] / long.to_f64()); arrows.push(p); arrows.push(q); edge = edge + p * p + q * q }
+        tops[who] = std.f64.max(tops[who], edge.sqrt())
+        let from = if at > WIDE / 4 { at - WIDE / 4 } else { 0 }
+        for k in 0..WIDE { a[k] = if from + k < x.len { even(x[from + k]) * shape[k] } else { 0.0 }; b[k] = 0.0 }
+        spectrum_of(mut a, mut b, c, s)
+        let all = flower_power(a, b, 20.0, 16000.0)
+        high.push(if all > 0.0 { (flower_power(a, b, 1000.0, 16000.0) / all).sqrt() } else { 0.0 })
+        let share = if heard.len() == 1 { 1.0 } else if all > 0.0 { 1.0 / all } else { 0.0 }
+        low = low + flower_power(a, b, 20.0, std.f64.max(130.0, hz * 0.75)) * share
+        every = every + all * share
+    }
+    let out: Vec<i64> = [flower_whole(if every > 0.0 { 100.0 * (low / every).sqrt() } else { 0.0 })]
+    for i in 0..FLOWER_RINGS {
+        out.push(flower_whole(1000.0 * high[i]))
+        let top = if tops[i % heard.len()] == 0.0 { 1.0 } else { tops[i % heard.len()] }
+        let (p, q) = (arrows[16 * i], arrows[16 * i + 1])
+        let first = (p * p + q * q).sqrt()
+        // The turn of the first overtone is taken out of all, out of the third three times. Where it is next to nothing its turn says nothing, and the
+        // smallest difference would turn the whole ring: there all stays as it is.
+        let (back_c, back_s): (f64, f64) = if first < 0.0001 * top { (1.0, 0.0) } else { (p / first, -q / first) }
+        let (u, w) = (1.0f64, 0.0f64)
+        for h in 0..FLOWER_TONES {
+            let next = u * back_c - w * back_s
+            w = u * back_s + w * back_c
+            u = next
+            let (x1, y1) = (arrows[16 * i + 2 * h], arrows[16 * i + 2 * h + 1])
+            out.push(flower_whole(127.0 * (x1 * u - y1 * w) / top))
+            out.push(flower_whole(127.0 * (x1 * w + y1 * u) / top))
+        }
+    }
+    out
+}
+// The power between two tones.
+priv fn flower_power(a: Vec<f64>, b: Vec<f64>, from: f64, to: f64) -> f64 {
+    let (k, sum) = (std.num.max((from * WIDE.to_f64() / 48000.0).round().to_u64(), 1), 0.0f64)
+    while k < WIDE / 2 && k.to_f64() < to * WIDE.to_f64() / 48000.0 { sum = sum + a[k] * a[k] + b[k] * b[k]; k = k + 1 }
+    sum
+}
+/// The nearest whole number, a half away from zero: 2.5 is 3 and -2.5 is -3. Written out, because languages differ here.
+fn flower_whole(x: f64) -> i64 {
+    let y = x.abs()
+    let n = y.floor()
+    if y - n >= 0.5 { n = n + 1.0 }
+    if x < 0.0 { (0.0 - n).to_i64() } else { n.to_i64() }
+}

@@ -1,0 +1,185 @@
+namespace one
+
+// Sounds as a file holds them. `out` over two blocks: the note and one eight times as high, both as long as the note.
+priv fn fl_sound(voice: str, out: str, more: str) -> str { "{\"title\":\"T\",\"rules\":2,\"knobs\":{\"k\":{\"low\":0,\"high\":1,\"start\":0.5}},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\",\"attack\":1,\"release\":5},$voice],\"out\":\"$out\",\"ends\":\"amp\"$more}" }
+priv fn fl_preset(sound: str, more: str) -> std.json.Value { std.json.Value.parse("{\"preset\":1,\"name\":\"t\",\"set\":{},\"sound\":$sound$more}") catch { _ => .Null } }
+priv const FL_TWO: str = "{\"as\":\"a\",\"do\":\"sine\"},{\"as\":\"b\",\"do\":\"sine\",\"times\":8}"
+priv fn fl_two(high: str) -> Flower fails { Wrong } { flower_of(fl_preset(fl_sound(FL_TWO, "(a + b * $high) * amp * 0.1", ""), ""), 60.0)? }
+priv fn fl_blocks(kinds: [str]) -> str {
+    let t = ""
+    for i in 0..kinds.len { t.push("${if i > 0 { "," } else { "" }}{\"as\":\"x$i\",\"do\":\"${kinds[i]}\"}") }
+    t
+}
+priv fn fl_voice(kinds: [str]) -> str { "{\"voice\":[${fl_blocks(kinds)}]}" }
+priv fn fl_notes(all: str) -> str { ",\"phrase\":{\"bpm\":120,\"beats\":8,\"notes\":$all}" }
+priv fn fl_file(preset: std.json.Value, version: str) -> std.json.Value { std.json.Value.parse("{\"phyzome\":$version,\"kind\":\"sound\",\"sound\":${preset.encode()}}") catch { _ => .Null } }
+priv fn fl_why(sound: str, more: str, key: f64) -> str { try { let _ = flower_of(fl_preset(sound, more), key)?; "" } catch { Wrong { at, why } => "$at $why" } }
+// How far two flowers are apart, and where: of numbers of one length.
+priv fn fl_apart(a: Flower, b: Flower) -> i64 { let m = 0i64; for i in 0..a.numbers.len() { m = std.num.max(m, (a.numbers[i] - b.numbers[i]).abs()) }; m }
+
+test "halves go away from zero, on both sides" {
+    for (x, n) in [(2.5f64, 3i64), (-2.5, -3), (0.5, 1), (-0.5, -1), (0.4999999, 0), (-0.4999999, 0), (126.5, 127), (-126.5, -127), (0.0, 0), (-3.0, -3)] {
+        std.test.assert_eq("$x", flower_whole(x), n)
+    }
+}
+
+test "a sine is one arrow that points the same way in every ring, whatever the key" {
+    for key in [0.0f64, 40.0, 60.0, 81.0] {
+        let f = flower_of(fl_preset(fl_sound("{\"as\":\"a\",\"do\":\"sine\"}", "a * amp * 0.1", ""), ""), key)?
+        std.test.assert_eq("many", f.numbers.len(), FLOWER_NUMBERS)
+        // The first ring begins in the attack, and the last ends behind the note.
+        for i in 1..10u64 {
+            let at = 1 + 17 * i
+            std.test.assert_eq("$key ring $i: ${f.numbers[at + 1]} ${f.numbers[at + 2]}", f.numbers[at + 1] >= 120 && f.numbers[at + 2] == 0, true)
+            for k in at + 3..at + 17 { std.test.assert_eq("$key ring $i, $k", f.numbers[k].abs() <= 2, true) }
+        }
+    }
+    // All of a low note lies below 130 Hz, nothing of a high one.
+    let sine = fl_preset(fl_sound("{\"as\":\"a\",\"do\":\"sine\"}", "a * amp * 0.1", ""), "")
+    assert flower_of(sine, 36.0)?.numbers[0] > 90 && flower_of(sine, 81.0)?.numbers[0] < 10
+}
+
+test "the share above 1000 Hz: what is made as 400 is 400 and what is made as 401 is 401" {
+    // Of two sines the upper one has so much of the whole: r / sqrt(1 + r r).
+    for (high, share) in [("0.436436", 400i64), ("0.437735", 401)] {
+        let f = fl_two(high)?
+        for i in 1..10u64 { std.test.assert_eq("$high ring $i", f.numbers[1 + 17 * i], share) }
+    }
+}
+
+test "silence is all zero and says so, a click has a flower, and noise too; twice the same" {
+    let still = flower_of(fl_preset(fl_sound("{\"as\":\"a\",\"do\":\"sine\"}", "a * amp * 0", ""), ""), 60.0)?
+    assert flower_silent(still) && still.numbers.len() == FLOWER_NUMBERS && still.petals == 3
+    for (voice, out) in [("{\"as\":\"f\",\"do\":\"fall\",\"time\":3},{\"as\":\"n\",\"do\":\"noise\"}", "n * f * amp * 0.1"), ("{\"as\":\"n\",\"do\":\"noise\"}", "n * amp * 0.1")] {
+        let preset = fl_preset(fl_sound(voice, out, ""), "")
+        let f = flower_of(preset, 60.0)?
+        assert !flower_silent(f)
+        for n in f.numbers { assert n >= -127 && n <= 1000 }
+        std.test.assert_eq("twice", f.numbers == flower_of(preset, 60.0)?.numbers, true)
+    }
+}
+
+test "nothing at all is silence, and samples that are no numbers count as nothing" {
+    let bad: Vec<f32> = Vec.filled(96000, std.f32.NAN)
+    for x in [Vec.new<f32>(), move bad] { let n = flower_numbers(x, 60.0); assert n.len() == FLOWER_NUMBERS; for v in n { assert v == 0 } }
+}
+
+test "a first overtone that is next to nothing turns nothing" {
+    // The third overtone alone, and a trace of the first that points another way each time.
+    let found: Vec<Vec<i64>> = []
+    for (trace, turn) in [(0.0f64, 0.0f64), (0.00001, 0.0), (0.00001, 2.0), (0.01, 0.0), (0.01, 2.0)] {
+        let x: Vec<f32> = Vec.with_capacity(96000)
+        // 200 Hz: whole waves of 240 frames.
+        for n in 0..96000u64 { let u = 2.0 * std.f64.PI * (n % 240).to_f64() / 240.0; x.push((0.3 * std.f64.cos(3.0 * u) + trace * std.f64.cos(u + turn)).to_f32()) }
+        found.push(flower_numbers(x, 69.0 + 12.0 * std.f64.log2(200.0 / 440.0)))
+    }
+    assert found[0] == found[1] && found[1] == found[2]
+    assert found[3] != found[4]
+}
+
+test "the knobs as they stand and what is switched off are in the flower" {
+    let sound = fl_sound(FL_TWO, "(a + b * k) * amp * 0.1", ",\"after\":[{\"as\":\"dull\",\"do\":\"cut\",\"to\":600}]")
+    let plain = flower_of(fl_preset(sound, ""), 60.0)?
+    let off = flower_of(fl_preset(sound, ",\"off\":[\"dull\"]"), 60.0)?
+    let set = flower_of(std.json.Value.parse("{\"preset\":1,\"name\":\"t\",\"set\":{\"k\":1},\"off\":[\"dull\"],\"sound\":$sound}")?, 60.0)?
+    assert fl_apart(plain, off) > 20 && fl_apart(off, set) > 20
+}
+
+test "petals: sources, then filters where there are few, the drums of a kit, two more than the blocks of an effect; 3 to 9" {
+    let kit = "{\"rules\":2,\"knobs\":{},\"kit\":{\"36\":{\"voice\":[${fl_blocks(["fall", "sine", "noise", "low"])}]},\"40\":{\"voice\":[${fl_blocks(["noise", "pulse"])}]}}}"
+    let many = "{\"kit\":{\"36\":{},\"37\":{},\"38\":{},\"39\":{},\"40\":{}}}"
+    let row = "{\"rules\":2,\"knobs\":{},\"after\":[{\"as\":\"a\",\"do\":\"push\"},{\"as\":\"b\",\"do\":\"tone\",\"piece\":\"p\"},{\"as\":\"c\",\"do\":\"room\",\"piece\":\"p\"},{\"as\":\"d\",\"do\":\"echo\"},{\"as\":\"e\",\"do\":\"lift\"}]}"
+    for (sound, more, n) in [(fl_voice(["gate", "sine", "saw", "pulse", "noise", "low"]), "", 4u64), (fl_voice(["gate", "sine"]), "", 3), (fl_voice(["pulse"]), "", 3), (fl_voice(["pulse", "noise", "low", "high"]), "", 4), (fl_voice(["sine", "saw", "noise", "low", "high"]), "", 3),
+        (fl_voice(["sine", "sine", "sine", "sine", "sine", "sine", "sine", "sine", "sine", "sine", "sine"]), "", 9), (kit.clone(), "", 3), (many.clone(), "", 5), (row.clone(), "", 7), (row.clone(), ",\"off\":[\"a\"]", 6), (row.clone(), ",\"off\":[\"p\"]", 5)] {
+        std.test.assert_eq("$sound $more", flower_petals(fl_preset(sound, more)), n)
+    }
+}
+
+test "the key: the middle of the example, the first drum of a kit, else what the file names, else what the recipe says" {
+    let plain = "{\"voice\":[${fl_blocks(["sine"])}]}"
+    let drum = "{\"voice\":[{\"as\":\"s\",\"do\":\"sine\",\"pitch\":\"45 + (key - 36)\"}]}"
+    let kit = "{\"kit\":{\"42\":{\"voice\":[]},\"38\":{\"voice\":[]}}}"
+    for (sound, more, key) in [(plain.clone(), fl_notes("[[0,1,70,90],[1,1,40,90],[2,1,50,90],[3,1,60,90]]"), 60.0f64), (plain.clone(), fl_notes("[[0,1,70,90],[1,1,40,90],[2,1,50,90]]"), 50.0), (kit.clone(), fl_notes("[[0,1,42,90],[1,1,38,90],[2,1,38,90]]"), 42.0), (kit.clone(), "", 38.0),
+        (plain.clone(), ",\"about\":{\"keys\":[28,55]}", 41.0), (drum.clone(), "", 36.0), (drum.clone(), ",\"about\":{\"keys\":[0,120]}", 36.0), (drum.clone(), ",\"about\":{\"keys\":[50,52]}", 51.0), (plain.clone(), "", 60.0), ("{\"after\":[]}", "", 55.0)] {
+        std.test.assert_eq("$sound $more", flower_key(fl_preset(sound, more)), key)
+    }
+}
+
+test "a kit and an effect have flowers, an effect is in its own, and what is no sound is refused in words" {
+    let kit = "{\"rules\":2,\"knobs\":{},\"kit\":{\"36\":{\"voice\":[{\"as\":\"amp\",\"do\":\"fall\",\"time\":300},{\"as\":\"s\",\"do\":\"sine\"}],\"out\":\"s * amp * 0.2\",\"ends\":\"amp\"}}}"
+    let struck = flower_of(fl_preset(kit, ""), 36.0)?
+    assert !flower_silent(struck) && struck.petals == 3
+    let effect = "{\"rules\":2,\"knobs\":{},\"after\":[{\"as\":\"dull\",\"do\":\"cut\",\"to\":300}]}"
+    let (dull, open) = (flower_of(fl_preset(effect, ""), 55.0)?, flower_of(fl_preset(effect, ",\"off\":[\"dull\"]"), 55.0)?)
+    assert !flower_silent(dull) && fl_apart(dull, open) > 5
+    assert fl_why("{\"rules\":2,\"knobs\":{},\"after\":[]}", "", 55.0).contains("nothing in it")
+    assert fl_why(kit, "", 128.0).contains("outside 0 to 127") && fl_why(kit, ",\"off\":[\"nobody\"]", 36.0) != "" && fl_why("3", "", 60.0) != ""
+}
+
+test "a file for others and the preset in it say the same; one of a later form is refused" {
+    let preset = fl_preset(fl_sound(FL_TWO, "(a + b) * amp * 0.1", ""), "")
+    let said = flower_said(preset)?
+    std.test.assert_eq("file", flower_said(flower_preset(fl_file(preset, "1"))?)?, said)
+    let v = std.json.Value.parse(said)?
+    assert number_of(v, "", "flower")? == 1.0 && number_of(v, "", "petals")? == 3.0 && number_of(v, "", "key")? == 60.0 && said.contains("\"silent\":false")
+    let later = try { let _ = flower_preset(fl_file(preset, "2"))?; "" } catch { Wrong { at, why } => "$at $why" }
+    assert later.contains("must be 1")
+}
+
+priv fn fl_drum(kind: str, out: str) -> str { "{\"voice\":[{\"as\":\"amp\",\"do\":\"fall\",\"time\":300},{\"as\":\"s\",\"do\":\"$kind\"}],\"out\":\"s * amp * $out\",\"ends\":\"amp\"}" }
+test "the rings go round the drums of a kit, first the one that is struck first, each as strong as the others; at most eleven are heard" {
+    let (low, high) = (fl_drum("sine", "0.2"), fl_drum("noise", "0.02"))
+    let kit = fl_preset("{\"rules\":2,\"knobs\":{},\"kit\":{\"36\":$low,\"42\":$high}}", "")
+    // The low drum has the even rings, the noise the odd ones, and quiet as it is it is drawn as strongly. Struck first it has the even ones.
+    for (first, one) in [(36.0f64, 0u64), (42.0, 1)] {
+        let f = flower_of(kit, first)?
+        for i in 0..10u64 { let share = f.numbers[1 + 17 * i]; std.test.assert_eq("$first ring $i: $share", if i % 2 == one { share < 100 } else { share > 600 }, true) }
+    }
+    assert flower_keys(kit, 42.0) == [42.0, 36.0]
+    let all: Vec<str> = []
+    for key in 30..44u64 { all.push("\"$key\":$low") }
+    std.test.assert_eq("eleven", flower_keys(fl_preset("{\"rules\":2,\"knobs\":{},\"kit\":{${std.text.join(all, ",")}}}", ""), 43.0) == [43.0, 30.0, 31.0, 32.0, 33.0, 34.0, 35.0, 36.0, 37.0, 38.0, 39.0], true)
+}
+
+test "an effect whose blocks are all switched off has three petals, and fewer would be no picture" {
+    let effect = fl_preset("{\"rules\":2,\"knobs\":{},\"after\":[{\"as\":\"dull\",\"do\":\"cut\",\"to\":300}]}", ",\"off\":[\"dull\"]")
+    std.test.assert_eq("petals", flower_of(effect, 55.0)?.petals, 3)
+}
+
+priv fn fl_shared(after: str) -> SharedSound { SharedSound { kind: "pedal", title: "T", preset: "{\"preset\":1,\"name\":\"t\",\"set\":{},\"sound\":{\"title\":\"T\",\"rules\":2,\"knobs\":{\"k\":{\"low\":0,\"high\":1,\"start\":0.5}},\"after\":[$after]}}", mark: "" } }
+priv fn fl_petals(it: SharedSound) -> u64 { flower_petals(std.json.Value.parse(it.preset) catch { _ => .Null }) }
+test "what sharing puts behind an effect is no petal; a block of somebody that only begins so, or stands elsewhere, is one" {
+    let row = "{\"as\":\"a\",\"do\":\"push\"},{\"as\":\"b\",\"do\":\"room\"}"
+    std.test.assert_eq("as it was made", fl_petals(fl_shared(row)), 4)
+    // As sharing itself writes them: softer, then two lifts of a guard, and once more when it is sent on.
+    let sums: Vec<str> = ["0 - 6 * min(1, max(0, (k - 0.5) / 0.5))", "0 - 3 * min(1, max(0, (0.5 - k) / 0.5))"]
+    let soft = made_softer(fl_shared(row), 3.0)?
+    std.test.assert_eq("softer", fl_petals(soft), 4)
+    let held = with_guard(soft, "guard", "Keeps it from getting too loud", sums.clone())?
+    std.test.assert_eq("softer, with a guard", fl_petals(held), 4)
+    let twice = with_guard(made_softer(held, 1.0)?, "guard", "Keeps it from getting too loud", sums)?
+    assert twice.preset.contains("softer2") && twice.preset.contains("guard_lift4")
+    std.test.assert_eq("sent on", fl_petals(twice), 4)
+    let volume = "{\"as\":\"track_volume\",\"do\":\"lift\",\"db\":-12}"
+    std.test.assert_eq("with the volume of its track", fl_petals(fl_shared("$row,{\"as\":\"softer\",\"do\":\"lift\",\"db\":-2},$volume")), 4)
+    // An effect without a knob gets one for how loud it is, and the lift that it turns.
+    let song = "{\"one\":1,\"title\":\"x\",\"bpm\":120,\"beats\":32,\"sounds\":{\"s\":{\"title\":\"T\",\"rules\":2,\"knobs\":{},\"after\":[{\"as\":\"a\",\"do\":\"lift\",\"db\":3},{\"as\":\"b\",\"do\":\"cut\",\"from\":90}]}},\"lines\":{\"low\":[[9,1,40,100]]},\"parts\":{\"t\":{\"sound\":\"s\"}}}"
+    let given = shared_sound(std.json.Value.parse(song)?, "t")?
+    assert given.preset.contains("\"louder\"") && given.preset.contains("\"level\"")
+    std.test.assert_eq("with a knob for how loud", fl_petals(given), 4)
+    std.test.assert_eq("that, softer and held", fl_petals(with_guard(made_softer(given, 2.0)?, "guard", "Keeps it", ["0 - 3 * min(1, max(0, (level - 0.5) / 0.5))"])?), 4)
+    let wide = given.preset.replace("\"high\":6", "\"high\":12")
+    std.test.assert_eq("a knob of somebody that is called so too", fl_petals(SharedSound { kind: "pedal", title: "T", preset: wide, mark: "" }), 5)
+    // Somebody's own: another name, another kind, more in it, or in front of something.
+    for own in ["{\"as\":\"softer_room\",\"do\":\"lift\",\"db\":-3}", "{\"as\":\"softer1\",\"do\":\"lift\",\"db\":-3}", "{\"as\":\"softer02\",\"do\":\"lift\",\"db\":-3}", "{\"as\":\"softer100\",\"do\":\"lift\",\"db\":-3}", "{\"as\":\"softer\",\"do\":\"mild\",\"cutoff\":900}", "{\"as\":\"softer\",\"do\":\"lift\",\"db\":3}", "{\"as\":\"softer\",\"do\":\"lift\",\"db\":\"k * 3\"}",
+        "{\"as\":\"softer\",\"do\":\"lift\",\"db\":-3,\"mix\":0.5}", "{\"as\":\"guard_lifted\",\"do\":\"lift\",\"db\":\"0 - k\"}", "{\"as\":\"guard\",\"do\":\"lift\",\"db\":\"0 - k\"}", "{\"as\":\"guard_lift\",\"do\":\"lift\",\"db\":-3}", "{\"as\":\"guard_lift\",\"do\":\"push\",\"amount\":\"k\"}", "{\"as\":\"louder\",\"do\":\"lift\",\"db\":\"k\"}", "{\"as\":\"louder\",\"do\":\"lift\",\"db\":\"level\"}", "{\"as\":\"louder\",\"do\":\"lift\",\"db\":3}", "{\"as\":\"track_volume2\",\"do\":\"lift\",\"db\":-3}", "{\"as\":\"softer\",\"do\":\"lift\",\"db\":-3,\"piece\":\"p\"}"] {
+        std.test.assert_eq(own, fl_petals(fl_shared("$row,$own")), 5)
+    }
+    std.test.assert_eq("in front of something", fl_petals(fl_shared("{\"as\":\"softer\",\"do\":\"lift\",\"db\":-3},$row")), 5)
+    std.test.assert_eq("nothing but what sharing adds", fl_petals(fl_shared("{\"as\":\"softer\",\"do\":\"lift\",\"db\":-3}")), 3)
+}
+
+test "a kit begins with the first note that strikes a drum of it, whole keys only; with none, its lowest" {
+    let kit = "{\"kit\":{\"42\":{\"voice\":[]},\"38\":{\"voice\":[]}}}"
+    for (notes, key) in [("[[0,1,50,90],[1,1,42,90]]", 42.0f64), ("[[0,1,42.4,90]]", 42.0), ("[[0,1,50,90]]", 38.0)] { std.test.assert_eq(notes, flower_key(fl_preset(kit, fl_notes(notes))), key) }
+}

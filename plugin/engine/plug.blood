@@ -1,0 +1,227 @@
+namespace plug
+
+// What the plugin calls. One box is one open sound: a song of one part without notes, played by hand, exactly as Studio puts a
+// ready or an opened sound into a song. A box may go from thread to thread (`box_new_shared`), but only one may hold it at a time:
+// the host's sound thread plays it, and whoever opened it lets it go after that thread is done with it.
+
+priv struct Box { song: std.json.Value, plan: one.Plan, player: one.Player, bend: f32 }
+
+// Texts go out as bytes. Gives the length, also when there was no room.
+priv fn give(text: str, mut out: [u8]) -> u32 {
+    let b: [u8] = text
+    if b.len <= out.len { for n in 0..b.len { out[n] = b[n] } }
+    b.len.to_u32()
+}
+// Bytes that came in, as text.
+priv fn text_of(b: [u8]) -> str fails { LiveError } { std.text.from_utf8(b.to_vec()) catch { _ => fail no("it is no PHYZOME sound") } }
+priv fn refused(why: str) -> str { "{\"why\":${std.json.encode(why)}}" }
+
+/// Beats of the song: as many as a song may have. A host that is further along goes round.
+const PLUG_BEATS: u64 = 4096
+
+// A bare sound, as the command line saves it, gets the file for others around it; so there is one way in and one set of limits.
+priv fn as_file(text: str) -> str fails { LiveError } {
+    let v = sound_form(text)?
+    if v.get_view("phyzome").is_some() { return pictures_out(v) }
+    if v.get_view("one").is_some() || v.get_view("parts").is_some() { fail no("this is a whole song. Save one sound from it first, in Studio or with phyzome save-sound") }
+    if v.get_view("version").is_some() && v.get_view("layers").is_some() { fail no("this is a whole song from an early PHYZOME") }
+    if v.get_view("preset").is_none() { fail no("it is no PHYZOME sound") }
+    let .Some(sound) = v.get_view("sound") else { fail no("the sound is missing") }
+    if !one.plays_notes(sound) { fail no("it holds only effects, and nothing that can be played by keys") }
+    "{\"phyzome\":1,\"kind\":\"sound\",\"theirs\":{\"title\":${std.json.encode(word_in(sound, "title"))}},\"licence\":\"CC0-1.0\",\"sound\":$text}"
+}
+// A file may bring the numbers of its picture along. They are a claim; the flower here is worked out from the sound.
+priv fn pictures_out(v: std.json.Value) -> str {
+    let out: Vec<str> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "image" { out.push("${std.json.encode(keys[i])}:${values[i].encode()}") } } }
+    "{${std.text.join(out, ",")}}"
+}
+priv fn can_be_played(v: std.json.Value) fails { LiveError } {
+    let kind = word_in(v, "kind")
+    if kind == "amp" || kind == "pedal" { fail no("this is ${if kind == "amp" { "an amp" } else { "a pedal" }} for a guitar or a bass. This plugin plays sounds with keys") }
+    if kind == "voice" { fail no("this is a chain of effects for a voice. This plugin plays sounds with keys") }
+}
+
+/// A file somebody made: held against Studio's limits and played once unheard, about a second. Gives {"title","maker","gain","preset"} or {"why"}.
+@export("plug_try")
+pub fn plug_try(text: [u8], mut out: [u8]) -> u32 {
+    try {
+        let t = text_of(text)?
+        if t.len() > SOUND_FILE_MOST { fail no("the file is too large for a sound") }
+        let file = as_file(t)?
+        can_be_played(sound_form(file)?)?
+        let it = open_sound(file)?
+        let word = std.json.Value.parse(it.word) catch { _ => fail no(DAMAGED) }
+        let .Some(preset) = word.get_view("it") else { fail no(DAMAGED) }
+        give("{\"title\":${std.json.encode(it.title)},\"maker\":${std.json.encode(it.maker)},\"gain\":${number_at(word, "gain") ?? 1.0},\"preset\":${std.json.encode(preset.encode())}}", mut out)
+    } catch { LiveError { why } => give(refused(why), mut out) }
+}
+
+// The places a preset has for its knobs, and over them those that were turned. What belongs to the track (`mix.width`) stays outside.
+priv fn set_with(preset: std.json.Value, turned: str) -> str fails { LiveError } {
+    let out: Vec<str> = []
+    let new = sound_form(turned)?
+    if preset.get_view("set") is .Some(set) { if set is .Object { keys, values } { for i in 0..keys.len() { if new.get_view(keys[i]).is_none() { out.push("${std.json.encode(keys[i])}:${values[i].encode()}") } } } }
+    if new is .Object { keys, values } { for i in 0..keys.len() { if !keys[i].starts_with("mix.") { out.push("${std.json.encode(keys[i])}:${values[i].encode()}") } } }
+    "{${std.text.join(out, ",")}}"
+}
+priv fn song_with(preset: std.json.Value, set: str, gain: f64, bpm: f64) -> std.json.Value fails { LiveError } {
+    let name = word_in(preset, "name")
+    let line = if name == "keys" { "hands" } else { "keys" }
+    let empty = std.json.Value.parse("{\"one\":1,\"title\":\"Sound\",\"bpm\":$bpm,\"beats\":$PLUG_BEATS,\"sounds\":{},\"lines\":{\"$line\":[]},\"parts\":{}}") catch { _ => fail no(DAMAGED) }
+    try {
+        let steps = one.taken(empty, preset, name, line)?
+        if set != "" {
+            steps.push("{\"set\":\"=parts.$name.set\",\"to\":${set_with(preset, set)?}}")
+            if sound_form(set)? is .Object { keys, values } { for i in 0..keys.len() { if keys[i].starts_with("mix.") { steps.push("{\"set\":\"parts.$name.${keys[i]}\",\"to\":${values[i].encode()}}") } } }
+        }
+        if gain != 1.0 { steps.push("{\"set\":\"parts.$name.mix.gain\",\"to\":$gain}") }
+        let (song, _) = one.changed_all(empty, steps[..])?
+        song
+    } catch { LiveError { why } => fail no(why), one.Wrong { at, why } => fail no("there is a mistake in it, at ${one.on_a_line(at)}") }
+}
+
+/// A sound ready to play, or 0. `preset`: as `plug_try` gave it or as a project kept it. `set`: the knobs that stand elsewhere than in it,
+/// {"tone":620,"mix.width":1.2}, or nothing. `out`: its knobs as `song_list` writes them, or {"why"}.
+@export("plug_open")
+pub fn plug_open(text: [u8], set: [u8], gain: f64, bpm: f64, mut out: [u8]) -> u64 {
+    try {
+        let t = text_of(text)?
+        let turned = text_of(set)?
+        if t.len() > SOUND_FILE_MOST || turned.len() > SOUND_FILE_MOST { fail no("the file is too large for a sound") }
+        let preset = sound_form(t)?
+        if turned.len() > 0 { let _ = sound_form(turned)? }
+        let .Some(sound) = preset.get_view("sound") else { fail no("the sound is missing") }
+        if !one.plays_notes(sound) { fail no("it holds nothing that can be played by keys") }
+        sound_size(preset, sound)?
+        let song = song_with(preset, turned, std.f64.min(std.f64.max(gain, 0.0), TRACK_MOST), bpm)?
+        let plan = one.plan_of(song) catch { one.Wrong { at, why } => fail no("there is a mistake in it, at ${one.on_a_line(at)}") }
+        let shelf = takes.Shelf.new()
+        let player = one.player_with(plan, shelf, true)
+        shelf.end_empty()
+        one.for_hands(mut player, plan)
+        let _ = give("${one.song_list(plan)}", mut out)
+        std.hot.box_new_shared<Box>(Box { song: move song, plan: move plan, player: move player, bend: 0.0 })
+    } catch { LiveError { why } => { let _ = give(refused(why), mut out); 0u64 } }
+}
+@export("plug_close")
+pub fn plug_close(handle: u64) -> bool {
+    std.hot.try_box_drop<Box>(handle)
+}
+
+/// The next frames, 48 kHz. Takes no memory.
+@export("plug_play")
+pub fn plug_play(handle: u64, mut left: [f32], mut right: [f32]) -> bool {
+    let .Some(b) = std.hot.try_box_take<Box>(handle) else { return false }
+    defer { std.hot.box_put<Box>(handle, move b) }
+    if left.len != right.len { return false }
+    let none = takes.Shelf.new()
+    one.fill_with(mut b.player, b.plan, none, mut left, mut right)
+    none.end_empty()
+    true
+}
+@export("plug_press")
+pub fn plug_press(handle: u64, key: f32, strength: f32) -> bool {
+    let .Some(b) = std.hot.try_box_take<Box>(handle) else { return false }
+    defer { std.hot.box_put<Box>(handle, move b) }
+    one.press(mut b.player, b.plan, 0u64, key, strength)
+}
+@export("plug_release")
+pub fn plug_release(handle: u64, key: f32) -> bool {
+    let .Some(b) = std.hot.try_box_take<Box>(handle) else { return false }
+    defer { std.hot.box_put<Box>(handle, move b) }
+    one.release(mut b.player, 0u64, key)
+    true
+}
+@export("plug_pedal")
+pub fn plug_pedal(handle: u64, down: bool) -> bool {
+    let .Some(b) = std.hot.try_box_take<Box>(handle) else { return false }
+    defer { std.hot.box_put<Box>(handle, move b) }
+    one.pedal(mut b.player, 0u64, down)
+    true
+}
+@export("plug_let_go")
+pub fn plug_let_go(handle: u64) -> bool {
+    let .Some(b) = std.hot.try_box_take<Box>(handle) else { return false }
+    defer { std.hot.box_put<Box>(handle, move b) }
+    one.let_go(mut b.player)
+    true
+}
+/// The wheel, in keys up or down. Heard from the next row on.
+@export("plug_bend")
+pub fn plug_bend(handle: u64, keys: f32) -> bool {
+    let .Some(b) = std.hot.try_box_take<Box>(handle) else { return false }
+    defer { std.hot.box_put<Box>(handle, move b) }
+    b.bend = keys
+    one.bend(mut b.player, 0u64, keys, false)
+    true
+}
+@export("plug_turn")
+pub fn plug_turn(handle: u64, knob: u32, value: f32) -> bool {
+    let .Some(b) = std.hot.try_box_take<Box>(handle) else { return false }
+    defer { std.hot.box_put<Box>(handle, move b) }
+    try { one.turn(mut b.player, b.plan, 0u64, knob.to_u64(), value)?; true } catch { one.Wrong { .. } => false }
+}
+/// The song stands or goes on: what moves with the beat follows it.
+@export("plug_stand")
+pub fn plug_stand(handle: u64, stands: bool) -> bool {
+    let .Some(b) = std.hot.try_box_take<Box>(handle) else { return false }
+    defer { std.hot.box_put<Box>(handle, move b) }
+    if stands { one.stand(mut b.player) } else { one.go(mut b.player, b.plan) }
+    true
+}
+@export("plug_seek")
+pub fn plug_seek(handle: u64, frame: u64) -> bool {
+    let .Some(b) = std.hot.try_box_take<Box>(handle) else { return false }
+    defer { std.hot.box_put<Box>(handle, move b) }
+    one.seek(mut b.player, b.plan, frame)
+    true
+}
+/// As if nothing had ever been played. Takes no memory.
+@export("plug_hush")
+pub fn plug_hush(handle: u64) -> bool {
+    let .Some(b) = std.hot.try_box_take<Box>(handle) else { return false }
+    defer { std.hot.box_put<Box>(handle, move b) }
+    one.let_go(mut b.player)
+    one.hush(mut b.player)
+    true
+}
+/// Another tempo. Notes, knobs and what rings go on as they are. This one takes memory and some time.
+@export("plug_tempo")
+pub fn plug_tempo(handle: u64, bpm: f64) -> bool {
+    let .Some(b) = std.hot.try_box_take<Box>(handle) else { return false }
+    defer { std.hot.box_put<Box>(handle, move b) }
+    try {
+        let change = std.json.Value.parse("{\"set\":\"bpm\",\"to\":$bpm}") catch { _ => return false }
+        let (song, _, plan) = one.changed(b.song, change)?
+        let fresh = one.player_bare(plan, true)
+        one.take_over(mut fresh, plan, mut b.player, b.plan)
+        b.song = move song
+        b.plan = move plan
+        b.player = move fresh
+        one.bend(mut b.player, 0u64, b.bend, true)
+        true
+    } catch { one.Wrong { .. } => false }
+}
+
+/// The flower of a sound with its knobs where `set` has them: 188 whole numbers behind how many petals. 0: there is none.
+@export("plug_flower")
+pub fn plug_flower(text: [u8], set: [u8], mut out: [f32]) -> u32 {
+    try {
+        let t = text_of(text)?
+        let turned = text_of(set)?
+        let preset = sound_form(t)?
+        let key = one.flower_key(preset)
+        if turned.len() > 0 { preset = with_field(preset, "set", set_with(preset, turned)?) }
+        let f = one.flower_of(preset, key)?
+        if out.len < 1 + f.numbers.len() { return 0u32 }
+        out[0] = f.petals.to_f32()
+        for i in 0..f.numbers.len() { out[1 + i] = f.numbers[i].to_f32() }
+        (1 + f.numbers.len()).to_u32()
+    } catch { LiveError { .. } => 0u32, one.Wrong { .. } => 0u32 }
+}
+/// The key a finger on the flower plays.
+@export("plug_key")
+pub fn plug_key(text: [u8]) -> f32 {
+    try { one.flower_key(sound_form(text_of(text)?)?).to_f32() } catch { LiveError { .. } => 60.0f32 }
+}
