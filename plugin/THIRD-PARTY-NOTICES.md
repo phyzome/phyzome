@@ -1,6 +1,6 @@
 # What the plugin has from others
 
-**In this source: the licence text in `vst3/licences.txt`, and no code.** No library is copied in, and no script here fetches one.
+**In this source: the licence text in `vst3/licences.txt` and a logo of Steinberg's, `pictures/vst-compatible.png`, and no code.** The logo is not under our licence; their guidelines say how it may be shown. No library is copied in, and no script here fetches one.
 
 **In both finished plugins: parts of the language the engine is written in.** Its compiler puts its runtime and the used parts of its standard library into `engine.dylib`.
 
@@ -11,6 +11,8 @@
 | Unicode data, copyright (c) 1991-2026 Unicode, Inc. | Unicode License V3 | `core/command/licences/unicode.txt` |
 
 **In the VST® 3 plugin only: headers of Steinberg's VST 3 SDK 3.8.1**, copyright (c) 2026, Steinberg Media Technologies GmbH, under the MIT licence. Its text is `vst3/licences.txt`. Of the kit, `pluginterfaces` goes into the plugin; `base` and `public.sdk` are used for Steinberg's validator in our tests and are not passed on.
+
+<img src="pictures/vst-compatible.png" width="170" alt="VST Compatible, Steinberg's logo">
 
 VST is a registered trademark of Steinberg Media Technologies GmbH.
 

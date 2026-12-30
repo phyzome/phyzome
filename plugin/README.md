@@ -2,9 +2,11 @@
 
 PHYZOME's sounds inside other music programs, without Studio: as an Audio Unit, and as a VST® 3 plugin. Each track gets one sound. It plays the 29 ready sounds and any sound file made with PHYZOME; the project keeps the whole sound.
 
-![The window with Sunrise pad, while it plays](pictures/sunrise-pad.png)
+<img src="pictures/vst-compatible.png" width="170" alt="VST Compatible, Steinberg's logo">
 
 VST is a registered trademark of Steinberg Media Technologies GmbH.
+
+![The window with Sunrise pad, while it plays](pictures/sunrise-pad.png)
 
 **Beta:** both forms pass our tests with hosts we wrote ourselves, and the VST3 passes Steinberg's validator. In everyday music programs they are hardly tried. If it does something odd in yours, please say so in an issue.
 
@@ -87,5 +89,7 @@ The kit is under the MIT licence; its text, `vst3/licences.txt`, lies in the plu
 - "for VST" and "compatible with VST" in plain letters are fine. No word plays such as "VSTi", and VST never inside our own logo or a company's name.
 - Every web page, manual, advertisement or video that names it shows Steinberg's "VST Compatible" logo near the word. A page's footer alone is not enough.
 - The first "VST" in a text has the ®, and the sentence at the top of this page goes along.
+
+`pictures/vst-compatible.png` is that logo, taken unchanged out of their guidelines. It is Steinberg's and not under our licence.
 
 What is from others: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
