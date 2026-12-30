@@ -2,11 +2,15 @@ namespace command
 
 // What was typed, taken apart by the table.
 
-struct Asked { of: Command, plain: Vec<str>, options: Vec<(str, str)> }
+/// `typed`: the word that stood there, which may be another name for the command.
+struct Asked { of: Command, typed: str, plain: Vec<str>, options: Vec<(str, str)> }
 fn Asked.option(a: Asked, name: str) -> Option<str> { for (n, v) in a.options { if n == name { return .Some(v.clone()) } }; .None }
 fn Asked.has(a: Asked, name: str) -> bool { a.option(name).is_some() }
 /// The word at this place, "" if there is none.
 fn Asked.word(a: Asked, i: u64) -> str { if i < a.plain.len() { a.plain[i].clone() } else { "" } }
+
+/// Whether somebody expects to hear something now.
+fn Asked.wants_to_hear(a: Asked) -> bool { a.typed == "play" || a.typed == "hear" }
 
 /// Whether --json was said. It may stand anywhere, and is known before anything else is, so that a refusal has that form too.
 fn wants_json(args: Vec<str>) -> bool { args.contains("--json") }
@@ -18,12 +22,12 @@ fn asked(args: Vec<str>) -> Asked fails { No } {
     if word == "" || word == "--help" || word == "-h" { word = "help" }
     if word == "--version" || word == "-V" || word == "-v" { word = "version" }
     let of = command_of(word) ?? { fail no(word, "is no command", "there are ${std.text.join(command_names(), ", ")}", if nearest(word, command_names()) is .Some(x) { "did you mean phyzome $x? phyzome help $x shows how it is used; phyzome help lists them all" } else { "take one of these; phyzome help shows what each does" }) }
-    let q = Asked { of: move of, plain: [], options: [] }
+    let q = Asked { of: move of, typed: word.clone(), plain: [], options: [] }
     let i = 0u64
     while i < rest.len() {
         let a = rest[i].clone()
         i = i + 1
-        if a == "--help" || a == "-h" { return Asked { of: command_of("help") ?? { fail no("help", "is not there", "", "") }, plain: [q.of.id.clone()], options: [] } }
+        if a == "--help" || a == "-h" { return Asked { of: command_of("help") ?? { fail no("help", "is not there", "", "") }, typed: "help", plain: [q.of.id.clone()], options: [] } }
         if !a.starts_with("--") || a.len() == 2 { q.plain.push(a); continue }
         let (name, value) = (a[2..a.len()].clone(), Option<str>.None)
         if cut_at(name, "=") is .Some((n, v)) { name = n; value = .Some(v) }
@@ -45,6 +49,7 @@ fn asked(args: Vec<str>) -> Asked fails { No } {
         if q.has(name) { fail no("--$name", "is there twice", "once", "say it once") }
         q.options.push((name, value ?? ""))
     }
+    if q.wants_to_hear() && q.plain.len() < q.of.least { fail no(word, "plays nothing aloud: phyzome writes a sound file, and its name is missing", "phyzome render SONG OUT.wav", "for example: phyzome render ${if q.plain.is_empty() { "night" } else { q.word(0) }} try.wav; then open try.wav with any player") }
     if q.plain.len() < q.of.least || q.plain.len() > q.of.most {
         fail no(q.of.id, if q.plain.len() < q.of.least { "needs more: something is missing" } else { "has too much behind it: \"${q.plain[q.of.most]}\"" }, "phyzome ${q.of.form}", "for example: phyzome ${q.of.example}")
     }
