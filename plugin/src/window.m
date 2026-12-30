@@ -107,8 +107,8 @@ static BOOL keep_file(NSString *text, NSString *path) { // a copy in the own fol
 #define HIGH 440
 #define SPLIT 356
 @implementation PhyzomeUnitView {
-  NSMutableArray<PhyzomeUnitKnob *> *knobs; NSView *area; NSButton *more, *open, *back_, *on_; NSTimer *clock; NSString *said, *title, *maker, *ready, *kind; BOOL bad, over, others, pressed;
-  UInt32 number, asked; double last, on; PhyzomeUnitEar *ear; Flower is, goal; BOOL flowers, moves, stale; dispatch_queue_t work; float key;
+  NSMutableArray<PhyzomeUnitKnob *> *knobs; NSView *area; NSButton *more, *open, *back_, *on_; NSTimer *clock; NSString *said, *title, *maker, *ready, *kind; BOOL bad, over, others; int pressed;
+  UInt32 number, asked; double last, on; PhyzomeUnitEar *ear; Flower is, goal; BOOL flowers, moves, stale; dispatch_queue_t work; float key; // pressed: the key the flower plays, or -1
 }
 - (BOOL)isFlipped { return YES; }
 - (BOOL)isOpaque { return YES; }
@@ -116,7 +116,7 @@ static BOOL keep_file(NSString *text, NSString *path) { // a copy in the own fol
 - (NSButton *)button:(NSString *)t at:(NSRect)r does:(SEL)s { NSButton *b = [PhyzomeUnitButton buttonWithTitle:t target:self action:s]; b.frame = r; b.bordered = NO; b.font = [NSFont systemFontOfSize:13]; [self addSubview:b]; return b; }
 - (instancetype)initWithPlug:(Plug *)plug {
   if (!(self = [super initWithFrame:NSMakeRect(0, 0, WIDE, HIGH)])) return nil;
-  p = plug_hold(plug); ear = [PhyzomeUnitEar new]; knobs = [NSMutableArray array]; said = @""; work = dispatch_queue_create("phyzome window", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+  p = plug_hold(plug); ear = [PhyzomeUnitEar new]; knobs = [NSMutableArray array]; said = @""; pressed = -1; work = dispatch_queue_create("phyzome window", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
   self.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
   area = [[PhyzomeUnitArea alloc] initWithFrame:NSMakeRect(SPLIT, 20, WIDE - SPLIT - 20, 300)]; [self addSubview:area];
   back_ = [self button:@"‹" at:NSMakeRect(WIDE - 104, 22, 38, 28) does:@selector(before:)]; on_ = [self button:@"›" at:NSMakeRect(WIDE - 58, 22, 38, 28) does:@selector(after:)]; back_.accessibilityLabel = @"Sound before"; on_.accessibilityLabel = @"Next sound";
@@ -174,12 +174,12 @@ static BOOL keep_file(NSString *text, NSString *path) { // a copy in the own fol
   if (on > 0 || was > 0 || grows) [self setNeedsDisplayInRect:NSMakeRect(0, 70, SPLIT, HIGH - 70)];
 }
 - (NSPoint)middle { return NSMakePoint(SPLIT / 2, 232); }
-- (void)up { if (pressed) play_queue(p, (Event){0, UP, (int)key, 0}); pressed = NO; }
+- (void)up { if (pressed >= 0) play_queue(p, (Event){0, UP, pressed, 0}); pressed = -1; } // the one that was pressed: the host may have brought another sound with another key since
 - (BOOL)title:(NSPoint)q { return NSPointInRect(q, NSMakeRect(SPLIT, 16, WIDE - SPLIT - 112, 46)); }
 - (void)mouseDown:(NSEvent *)e {
   NSPoint q = [self convertPoint:e.locationInWindow fromView:nil], c = self.middle;
   if ([self title:q]) { [self unfold]; return; }
-  if (hypot(q.x - c.x, q.y - c.y) < 156 && atomic_load(&p->ready)) { pressed = YES; key = fmaxf(0, fminf(127, roundf(key))); play_queue(p, (Event){0, DOWN, (int)key, 100}); } // the flower plays its own note
+  if (hypot(q.x - c.x, q.y - c.y) < 156 && atomic_load(&p->ready)) { [self up]; pressed = (int)fmaxf(0, fminf(127, roundf(key))); play_queue(p, (Event){0, DOWN, pressed, 100}); } // the flower plays its own note
 }
 - (void)mouseUp:(NSEvent *)e { [self up]; }
 - (void)resetCursorRects { [self addCursorRect:NSMakeRect(SPLIT, 16, WIDE - SPLIT - 112, 46) cursor:NSCursor.pointingHandCursor]; NSPoint c = self.middle; [self addCursorRect:NSMakeRect(c.x - 150, c.y - 150, 300, 300) cursor:NSCursor.pointingHandCursor]; }
@@ -193,6 +193,9 @@ static BOOL keep_file(NSString *text, NSString *path) { // a copy in the own fol
     NSString *under = said.length ? said : maker.length ? [@"by " stringByAppendingString:maker] : kind; [under drawWithRect:NSMakeRect(SPLIT + 7, 53, WIDE - SPLIT - 27, 32) options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine attributes:({ NSMutableDictionary *t = type(12, NSFontWeightRegular, said.length && bad ? red() : soft(), NSTextAlignmentLeft).mutableCopy; NSMutableParagraphStyle *s = [t[NSParagraphStyleAttributeName] mutableCopy]; s.lineBreakMode = NSLineBreakByWordWrapping; t[NSParagraphStyleAttributeName] = s; t; }) context:nil];
   }
   if (r.origin.y + r.size.height > HIGH - 40) [@"Press the flower to hear it" drawInRect:NSMakeRect(0, HIGH - 34, SPLIT, 16) withAttributes:type(11.5, NSFontWeightRegular, soft(), NSTextAlignmentCenter)];
+#ifdef FOOT
+  if (r.origin.y + r.size.height > HIGH - 16) [FOOT drawInRect:NSMakeRect(SPLIT + 7, HIGH - 16, WIDE - SPLIT - 27, 13) withAttributes:type(8.5, NSFontWeightRegular, soft(), NSTextAlignmentLeft)];
+#endif
   if (over) { [red() set]; NSBezierPath *b = [NSBezierPath bezierPathWithRect:NSInsetRect(self.bounds, 3, 3)]; b.lineWidth = 5; [b stroke]; }
 }
 // The sign of PHYZOME: twelve petals, a face, two eyes, a mouth.

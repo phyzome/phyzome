@@ -42,13 +42,18 @@ NSDictionary *phyzome_try(NSString *text) {
 
 // The number a host knows a knob by comes from its id alone (FNV-1a). So "tone" is the same knob in every sound, and one that is not there is nobody.
 static UInt32 param_of(const char *id) { UInt32 h = 2166136261u; for (; *id; id++) h = (h ^ (uint8_t)*id) * 16777619u; return h & 0x7fffffff; }
-static void put(char *to, size_t n, id s) { const char *t = [words(s) UTF8String]; strlcpy(to, t ? t : "", n); }
+void text_into(char *to, size_t n, const char *t) {
+  size_t c = strlen(t = t ? t : ""); if (c >= n) { c = n - 1; while (c && ((uint8_t)t[c] & 0xc0) == 0x80) c--; } // not inside a letter
+  memcpy(to, t, c); to[c] = 0;
+}
+static void put(char *to, size_t n, id s) { text_into(to, n, [words(s) UTF8String]); }
+static char *kept_text(NSString *s) { const char *t = s.UTF8String; return strdup(t ? t : ""); } // half a letter, which a project's file can hold, has no text
 
 Sound *sound_open(NSDictionary *what, double bpm, NSString **why) {
   NSString *preset = words(what[@"preset"]); NSDictionary *at = a(NSDictionary.class, what[@"knobs"]); NSString *no = @"it cannot be played";
   if (!preset || !preset.UTF8String) { if (why) *why = no; return NULL; }
   NSMutableDictionary *turned = [NSMutableDictionary dictionary];
-  for (NSString *k in at) if (words(k) && a(NSNumber.class, at[k]) && isfinite([at[k] doubleValue])) turned[k] = at[k];
+  for (NSString *k in at) if (words(k).UTF8String && a(NSNumber.class, at[k]) && isfinite([at[k] doubleValue])) turned[k] = at[k];
   double gain = fmax(0, fmin(number(what[@"gain"], 1), 1.995262)); size_t size = 1 << 18; uint8_t *out = calloc(1, size); const char *t = preset.UTF8String;
   uint64_t h = 0; NSDictionary *list = nil;
   // A knob a later version of the sound no longer has, or with other ends, must not keep a project from opening: then once more with the sound's own places.
@@ -62,7 +67,7 @@ Sound *sound_open(NSDictionary *what, double bpm, NSString **why) {
   if (!h) { if (why) *why = words(list[@"why"]) ?: no; return NULL; }
   Sound *s = calloc(1, sizeof *s); s->engine = h; s->gain = gain; s->bpm = bpm; s->preset = strdup(t);
   NSDictionary *part = a(NSArray.class, list[@"parts"]) ? [list[@"parts"] firstObject] : nil, *sound = a(NSDictionary.class, part[@"sound"]); NSArray *ks = a(NSArray.class, sound[@"knobs"]);
-  s->title = strdup([words(what[@"title"]) ?: words(sound[@"title"]) ?: @"Sound" UTF8String]); s->maker = strdup([words(what[@"maker"]) ?: @"" UTF8String]); s->ready = strdup([words(what[@"ready"]) ?: @"" UTF8String]);
+  s->title = kept_text(words(what[@"title"]) ?: words(sound[@"title"]) ?: @"Sound"); s->maker = kept_text(words(what[@"maker"])); s->ready = kept_text(words(what[@"ready"]));
   NSDictionary *own = a(NSDictionary.class, [a(NSDictionary.class, read_json([preset dataUsingEncoding:NSUTF8StringEncoding])) objectForKey:@"set"]);
   // The few first, in the sound's own order, then the rest; so a host lists them as the window does.
   for (int round = 0; round < 2; round++) for (NSUInteger i = 0; i < ks.count; i++) {

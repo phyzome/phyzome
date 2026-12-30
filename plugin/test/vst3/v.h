@@ -2,7 +2,7 @@
 #import <Cocoa/Cocoa.h>
 #include <stdbool.h>
 typedef struct { void *v; double rate, beat, bpm; bool plays; double at; uint32_t slice; bool hop, wide, flushes, silent; double worst, sum; int slices; double cycle_from, cycle_to; int e; } VHost;
-typedef struct { uint32_t id; float low, high, start; char name[52]; int flags; } VPar;
+typedef struct { uint32_t id; float low, high, start; char name[128]; int flags; } VPar;
 typedef struct { int begins, performs, ends, restarts, flags, dirty; bool order; } VTold;
 #ifdef __cplusplus
 extern "C" {

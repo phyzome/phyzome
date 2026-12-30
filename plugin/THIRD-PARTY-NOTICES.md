@@ -1,6 +1,8 @@
 # What the plugin has from others
 
-**In this source: the licence text in `vst3/licences.txt` and a logo of Steinberg's, `pictures/vst-compatible.png`, and no code.** The logo is not under our licence; their guidelines say how it may be shown. No library is copied in, and no script here fetches one.
+**In this source: the licence text in `vst3/licences.txt`, and no code.** No library is copied in, and no script here fetches one.
+
+Beside it a logo of Steinberg's, `pictures/vst-compatible.png`. It is not under our licence; their guidelines say how it may be shown.
 
 **In both finished plugins: parts of the language the engine is written in.** Its compiler puts its runtime and the used parts of its standard library into `engine.dylib`.
 

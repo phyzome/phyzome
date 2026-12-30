@@ -64,6 +64,7 @@ NSArray<NSDictionary *> *phyzome_ready(void);                    // {id, title, 
 NSDictionary *phyzome_try(NSString *text);                       // a file from anybody: {title, maker, gain, preset} or {why}. Takes a second or two
 Sound *sound_open(NSDictionary *what, double bpm, NSString **why); // what: {title, maker, gain, preset, ready, knobs}
 void sound_close(Sound *s);
+void text_into(char *to, size_t n, const char *t);               // as much of it as fits, cut between two letters; NULL is nothing
 Knob *sound_knob(Sound *s, AudioUnitParameterID param);
 NSString *sound_turned(Sound *s, bool track);                    // the knobs that were moved, as the engine takes them
 NSDictionary *sound_kept(Sound *s);                              // all of it, for a project

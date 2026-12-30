@@ -9,6 +9,7 @@
 #define PhyzomeUnitEar Phyzome3Ear
 #define PhyzomeUnitWindow Phyzome3Window
 #define AUEventListenerNotify phyzome_tells
+#define FOOT @"VST® is a registered trademark of Steinberg Media Technologies GmbH." // their rules ask for it wherever a product shows the name; the Audio Unit has no such line
 #ifdef __cplusplus
 extern "C"
 #endif

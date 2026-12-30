@@ -1,11 +1,11 @@
 #!/bin/zsh
 # The tests of the plugin, against the command line and against itself.
-#   plugin/scripts/test.sh [unit|vst3]      after plugin/scripts/build.sh and core/scripts/build.sh; without a word both, and both against each other
+#   plugin/scripts/test.sh [unit|vst3]      after plugin/scripts/build.sh and core/scripts/build.sh; without a word both, and both against each other; without Steinberg's kit the Audio Unit alone, and it says so
 # They load the plugin into programs of their own, draw its window without a screen, open no sound card, install nothing, and write only into build/test.
 # With VST3_SDK the VST3 is also put through Steinberg's own validator, which is built from the kit the first time.
 set -eu
 source "${0:A:h}/common.sh"
-what=(${1:-unit vst3}); what=(${=what}); [[ ${what[1]} == (unit|vst3) ]] || { print -u2 "plugin/scripts/test.sh [unit|vst3]"; exit 2 }
+which_ones test "$@"
 for one in $what; do [[ -d ${(P)one} ]] || { print -u2 "plugin/scripts/build.sh first"; exit 1 }; done
 (( ${what[(Ie)vst3]} == 0 )) || look_at_kit
 phyzome=${PHYZOME:-$plugin/../core/build/phyzome}; [[ -x $phyzome ]] || { print -u2 "core/scripts/build.sh first, or name the command line with PHYZOME=/path/to/phyzome"; exit 1 }
@@ -34,4 +34,4 @@ if (( ${what[(Ie)vst3]} )); then
     "$work/validator" -e "$vst3" > "$work/validator.txt" 2>&1 || bad=1
     grep -E "^Result:" "$work/validator.txt" || bad=1
 fi
-(( bad == 0 )) && print "all good" || { print "something is wrong, see above"; exit 1 }
+(( bad == 0 )) && print "all good${left_out:+, as far as it was tried. $left_out}" || { print "something is wrong, see above"; exit 1 }

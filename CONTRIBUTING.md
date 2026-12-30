@@ -19,13 +19,13 @@ plugin/scripts/build.sh && plugin/scripts/test.sh
 sdk/scripts/build-wasm.sh && node sdk/check/examples.mjs
 ```
 
-The plugin and the web SDK need something more than the compiler; their READMEs say what. A change to the engine changes both: when `sdk/phyzome.wasm` no longer comes out the same, say so, and leave the new file to us.
+The plugin and the web SDK need something more than the compiler; their READMEs say what. Without Steinberg's kit `plugin/scripts/build.sh` and `test.sh` take the Audio Unit alone, and say so. A change to the engine changes both: when `sdk/phyzome.wasm` no longer comes out the same, say so, and leave the new file to us.
 
 If something fails and you do not know why, send it all the same and say so.
 
 - `core/command/src/made_*.blood` are made from `core/command/pages`, `core/command/ways.json` and `sounds`. Change those, then run `node core/command/tools/make-tables.mjs` (Node 20.11 or newer).
 - A song that exists must go on sounding the same. A block with another curve is a new block, or a new number in `core/one/src/rules.blood`.
-- What runs while sound is made takes no memory and reads no file.
+- What runs while sound is made takes no memory and reads no file. The plugin still breaks this in one place, when the music program changes the tempo: [plugin/README.md](plugin/README.md#known-and-to-be-done).
 - Nothing in `core` may need something of `studio`, `plugin` or `sdk`.
 - The plugin's ids and the numbers of its knobs never change: projects of others find it by them.
 - What `sdk` puts on a page keeps the rules in [sdk/HOW-IT-IS-BUILT.md](sdk/HOW-IT-IS-BUILT.md); the first is never more than three flashes a second.

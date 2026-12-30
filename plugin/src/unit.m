@@ -72,10 +72,10 @@ static OSStatus get(void *self, AudioUnitPropertyID id, AudioUnitScope scope, Au
     case kAudioUnitProperty_ParameterList: os_unfair_lock_lock(&p->table); for (UInt32 i = 0; i < n / 4; i++) ((AudioUnitParameterID *)d)[i] = i < (UInt32)p->shown->knobs ? p->shown->knob[i].param : 0; os_unfair_lock_unlock(&p->table); break;
     case kAudioUnitProperty_ParameterInfo: {
       AudioUnitParameterInfo *i = d; memset(i, 0, sizeof *i); char name[64] = "", unit[16] = ""; bool logs = false;
-      os_unfair_lock_lock(&p->table); Knob *k = sound_knob(p->shown, e); if (k) { strlcpy(name, k->name, 64); strlcpy(unit, k->unit, 16); logs = k->logs; i->minValue = k->low; i->maxValue = k->high; i->defaultValue = k->start; } os_unfair_lock_unlock(&p->table);
+      os_unfair_lock_lock(&p->table); Knob *k = sound_knob(p->shown, e); if (k) { text_into(name, 64, k->name); text_into(unit, 16, k->unit); logs = k->logs; i->minValue = k->low; i->maxValue = k->high; i->defaultValue = k->start; } os_unfair_lock_unlock(&p->table);
       if (!k) return kAudioUnitErr_InvalidParameter;
-      strlcpy(i->name, name, sizeof i->name); i->cfNameString = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8); i->unit = unit_of(unit);
-      i->flags = kAudioUnitParameterFlag_IsReadable | kAudioUnitParameterFlag_IsWritable | kAudioUnitParameterFlag_HasCFNameString | kAudioUnitParameterFlag_CFNameRelease | (logs ? kAudioUnitParameterFlag_DisplayLogarithmic : 0); break; }
+      text_into(i->name, sizeof i->name, name); i->cfNameString = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8); i->unit = unit_of(unit);
+      i->flags = kAudioUnitParameterFlag_IsReadable | kAudioUnitParameterFlag_IsWritable | (i->cfNameString ? kAudioUnitParameterFlag_HasCFNameString | kAudioUnitParameterFlag_CFNameRelease : 0) | (logs ? kAudioUnitParameterFlag_DisplayLogarithmic : 0); break; }
     case kAudioUnitProperty_Latency: *(Float64 *)d = p->rate == 48000 ? 0 : ceil(TAPS / 2 * p->rate / 48000) / p->rate; break;
     case kAudioUnitProperty_TailTime: *(Float64 *)d = 10; break;
     case kAudioUnitProperty_MaximumFramesPerSlice: *(UInt32 *)d = p->most; break;
@@ -187,6 +187,7 @@ static OSStatus render(void *self, AudioUnitRenderActionFlags *f, const AudioTim
   if (bus) return p->last = kAudioUnitErr_InvalidElement;
   if (n > p->most) return p->last = kAudioUnitErr_TooManyFramesToProcess;
   if (!io || io->mNumberBuffers != 2) return p->last = kAudioUnitErr_FormatNotSupported;
+  for (int c = 0; c < 2; c++) if (io->mBuffers[c].mData && io->mBuffers[c].mDataByteSize < n * 4) return p->last = kAudio_ParamError; // nothing is written past its end
   AudioUnitRenderActionFlags pre = (f ? *f : 0) | kAudioUnitRenderAction_PreRender, post = (f ? *f : 0) | kAudioUnitRenderAction_PostRender; Tell tell[16];
   // Whoever else takes this lock holds it for a moment only, and gives way (it lends its holder this thread's place).
   os_unfair_lock_lock(&p->play); int tells = p->tells; memcpy(tell, p->tell, sizeof tell); os_unfair_lock_unlock(&p->play);

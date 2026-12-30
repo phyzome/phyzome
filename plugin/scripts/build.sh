@@ -1,11 +1,11 @@
 #!/bin/zsh
 # Builds the plugin: build/PHYZOME.component, the Audio Unit, and build/PHYZOME.vst3. Installs nothing and fetches nothing.
-#   plugin/scripts/build.sh [unit|vst3]      without a word both
+#   plugin/scripts/build.sh [unit|vst3]      without a word both; without Steinberg's kit the Audio Unit alone, and it says so
 # The VST3 needs Steinberg's kit: VST3_SDK names its folder. Without it this says how to get it.
 # BLOOD names the compiler (version 0.0.19) if it is not in your PATH; PHYZOME_BUILD another folder than build/, not on an exFAT disk.
 set -eu
 source "${0:A:h}/common.sh"
-what=(${1:-unit vst3}); what=(${=what}); [[ ${what[1]} == (unit|vst3) ]] || { print -u2 "plugin/scripts/build.sh [unit|vst3]"; exit 2 }
+which_ones build "$@"
 (( ${what[(Ie)vst3]} == 0 )) || look_at_kit
 # The engine, one for both.
 [[ ! -e $build/engine ]] || rm -r "$build/engine"
@@ -25,8 +25,12 @@ for one in $what; do
     clang++ -mmacosx-version-min=15.0 ${=SAN:-} -bundle "$o"/*.o -o "$to/Contents/MacOS/PHYZOME" $frames
     [[ -n ${SAN:-} ]] || strip -x "$to/Contents/MacOS/PHYZOME"
     cp $one/Info.plist "$to/Contents/"; cp "$build/engine.dylib" "$to/Contents/Frameworks/"; cp "$build/engine/ready.json" "$to/Contents/Resources/"
-    mkdir "$to/Contents/Resources/Licences"; cp ../LICENSE ../NOTICE ../TRADEMARKS.md THIRD-PARTY-NOTICES.md ../core/command/licences/* "$to/Contents/Resources/Licences/"
+    texts=$to/Contents/Resources/Licences; mkdir "$texts"; cp ../LICENSE ../NOTICE ../TRADEMARKS.md ../core/command/licences/* "$texts/"
+    # Steinberg's logo goes with the notices of the VST3. The Audio Unit has nothing of theirs, so its notices do not show it.
+    if [[ $one == vst3 ]]; then cp THIRD-PARTY-NOTICES.md "$texts/"; mkdir "$texts/pictures"; cp pictures/vst-compatible.png "$texts/pictures/"
+    else grep -v vst-compatible.png THIRD-PARTY-NOTICES.md > "$texts/THIRD-PARTY-NOTICES.md"; fi
     # Signed for this Mac only. For others it needs a Developer ID and Apple's stamp.
     codesign -s - --force "$to/Contents/Frameworks/engine.dylib" 2> /dev/null; codesign -s - --force "$to" 2> /dev/null; codesign --verify --strict --deep "$to"; plutil -lint -s "$to/Contents/Info.plist"
     print "$to is ready"
 done
+[[ -z $left_out ]] || print "$left_out"

@@ -91,7 +91,7 @@ class Unit final : public Vst::IComponent, public Vst::IAudioProcessor, public V
     int32 PLUGIN_API getParameterCount() override { Plug *p = u.p; if (!p) return 0; os_unfair_lock_lock(&p->table); int n = p->shown->knobs; os_unfair_lock_unlock(&p->table); return n + OWN; }
     tresult PLUGIN_API getParameterInfo(int32 i, Vst::ParameterInfo &o) override {
       Plug *p = u.p; if (!p || i < 0) return kInvalidArgument;
-      os_unfair_lock_lock(&p->table); int n = p->shown->knobs; Vst::ParamID id = 0; char name[64], says[16]; double start = 0; if (i < n) { const Knob *k = &p->shown->knob[i]; id = k->param; strlcpy(name, k->name, 64); strlcpy(says, k->unit, 16); start = norm_of(k, k->start); } os_unfair_lock_unlock(&p->table);
+      os_unfair_lock_lock(&p->table); int n = p->shown->knobs; Vst::ParamID id = 0; char name[64], says[16]; double start = 0; if (i < n) { const Knob *k = &p->shown->knob[i]; id = k->param; text_into(name, 64, k->name); text_into(says, 16, k->unit); start = norm_of(k, k->start); } os_unfair_lock_unlock(&p->table);
       if (i >= n + OWN) return kInvalidArgument;
       memset(&o, 0, sizeof o); o.unitId = Vst::kRootUnitId;
       if (i >= n) { int h = i - n; o.id = h + 1; for (int c = 0; (o.title[c] = HAND[h].name[c]); c++) {} o.defaultNormalizedValue = HAND[h].start; o.stepCount = o.id == WHEEL ? 0 : 1; o.flags = Vst::ParameterInfo::kNoFlags; return kResultOk; }

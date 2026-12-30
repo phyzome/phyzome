@@ -4,6 +4,15 @@ source ../core/scripts/compiler.sh
 unit=$build/PHYZOME.component vst3=$build/PHYZOME.vst3
 # The commits of Steinberg's VST 3 SDK 3.8.1 (build 84), the only ones this is built and tried with: the kit, base, pluginterfaces, public.sdk.
 KIT_IS=(3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96 fcf9da0bd27a16f7f03773a3a39822f28f5c8477 4f547e8e102b47de4a8b8aaf343c73b700786372 586dc5e6c8012c3e4b01c79389375cbe96bdb1da)
+# Which forms: the one named, or both. Nobody named one and there is no kit: then the Audio Unit, and $left_out says what is missing.
+which_ones() {
+    local script=$1; shift; what=(unit vst3) left_out=""
+    case "${1:-}" in
+        unit|vst3) what=($1);;
+        "") [[ -n ${VST3_SDK:-} ]] || { what=(unit); left_out="The VST3 is left out: it needs Steinberg's kit, and VST3_SDK does not name it. plugin/scripts/build.sh vst3 says how to get it." };;
+        *) print -u2 "plugin/scripts/$script.sh [unit|vst3]"; exit 2;;
+    esac
+}
 look_at_kit() {
     local kit=${VST3_SDK:-} f
     if [[ -z $kit || ! -f $kit/pluginterfaces/base/funknown.h ]]; then

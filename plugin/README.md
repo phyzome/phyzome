@@ -54,7 +54,7 @@ After `core/scripts/build.sh`, which makes the command line the plugin is compar
 plugin/scripts/test.sh
 ```
 
-With `unit` or `vst3` behind it only that form. The tests open no sound card and no music program, and install nothing.
+With `unit` or `vst3` behind it only that form; without the kit the Audio Unit alone, and it says so. The tests open no sound card and no music program, and install nothing.
 
 ## How it is made
 
@@ -70,6 +70,11 @@ With `unit` or `vst3` behind it only that form. The tests open no sound card and
 | `engine/lay.py` | puts the engine's source together: [core](../core/README.md), the files above, and Studio's check for a stranger's file, taken from `studio/app/src` word for word |
 
 The engine works in rows of 16 frames at 48 kHz. What a key, a knob or the song does counts from the next row, counted from the start, so the size of the host's slices changes nothing. At other rates a filter lies between, 0.7 ms, which the host is told. Nothing leaves louder than -0.2 dB.
+
+## Known, and to be done
+
+- When the music program changes the tempo, the engine reads its sound anew on the sound thread and takes memory there: 0.2 to 0.5 ms, once 2.4. A song with one tempo never does it.
+- An automation point that falls on the very moment another sound is brought may be missed.
 
 ## What never changes
 
@@ -88,7 +93,7 @@ The kit is under the MIT licence; its text, `vst3/licences.txt`, lies in the plu
 
 - "for VST" and "compatible with VST" in plain letters are fine. No word plays such as "VSTi", and VST never inside our own logo or a company's name.
 - Every web page, manual, advertisement or video that names it shows Steinberg's "VST Compatible" logo near the word. A page's footer alone is not enough.
-- The first "VST" in a text has the ®, and the sentence at the top of this page goes along.
+- The first "VST" in a text has the ®, and the sentence at the top of this page goes along. In the window of the VST3 it stands at the foot, small; the Audio Unit's window has nothing of theirs.
 
 `pictures/vst-compatible.png` is that logo, taken unchanged out of their guidelines. It is Steinberg's and not under our licence.
 
