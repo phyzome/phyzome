@@ -1,6 +1,7 @@
 #!/bin/zsh
 # Lays phyzome ready to be handed over: a new folder with the program, install.sh, the page for agents and all licence texts, the same as one
-# archive with its sum, and get.sh, which fetches and installs it. See command/lay.sh.
+# archive with its sum, and `install`, which fetches and installs it. See command/lay.sh.
+# ADDRESS is where it will lie on the web, phyzome.com when left out.
 #   [ADDRESS=...] command/pack.sh NEW_FOLDER          after scripts/build.sh
 set -eu
 root=${0:A:h:h}; program=${PHYZOME_BUILD:-$root/build}/phyzome

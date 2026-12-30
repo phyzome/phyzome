@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Fetching, installing, bringing up to date and removing, with what command/pack.sh made. Everything happens in EMPTY_FOLDER; no setting of
-the Mac is touched, and nothing is fetched from anywhere but this disk.
+the Mac is touched, and nothing is fetched from anywhere but this Mac: a small server on 127.0.0.1
+stands in for the address on the web.
 
   python3 -I command/test/install.py PACKED_FOLDER EMPTY_FOLDER
 """
-import glob, hashlib, os, shutil, subprocess, sys
+import functools, glob, hashlib, http.server, os, re, shutil, subprocess, sys, threading
 
 laid, room = (os.path.realpath(p) for p in sys.argv[1:3])
 packed = [p for p in glob.glob(laid + "/phyzome-*-macos-arm64") if os.path.isdir(p)][0]
@@ -127,27 +128,45 @@ def with_old(name, text=OLD):
 
 at = with_old("had the old one")
 code, said = sh(script, at)
-need(code == 1 and "0.7.1" in said and "--replace-old" in said and files(at) == {"bin/phyzome": hashlib.sha256(OLD).hexdigest()}, "the old one is named and left", said)
-code, said = sh(script, "--replace-old", at)
 there = files(at)
-need(code == 0 and there["bin/phyzome-0.7.1"] == hashlib.sha256(OLD).hexdigest() and there["bin/phyzome"] == files(packed)["phyzome"] and "skill targets" in said, "both are there", said)
-need(sh(script, at)[0] == 0 and files(at) == there, "an update after it needs no word, and keeps it")
+need(code == 0 and there["bin/phyzome-0.7.1"] == hashlib.sha256(OLD).hexdigest() and there["bin/phyzome"] == files(packed)["phyzome"] and "taken the place" in said and at + "/bin/phyzome-0.7.1" in said and "songs were not touched" in said and "does not read songs of the old one" in said and "AI agent still reads" not in said, "the new one takes the place of the old one, which stays beside it", said)
+code, said = sh(script, at)
+need(code == 0 and files(at) == there and "taken the place" not in said, "an update after it keeps it, and says nothing of it", said)
 code, said = sh(at + "/share/phyzome/remove.sh")
 need(code == 0 and list(files(at)) == ["bin/phyzome-0.7.1"] and at + "/bin/phyzome-0.7.1" in said, "removing leaves the old one and says where", said)
 at = with_old("its place is taken")
 open(at + "/bin/phyzome-0.7.1", "w").write("something else")
 before = files(at)
-need(sh(script, "--replace-old", at)[0] == 1 and files(at) == before, "never over a name that is taken")
+need(sh(script, at)[0] == 1 and files(at) == before, "never over a name that is taken")
 at = with_old("done half way")
 os.link(at + "/bin/phyzome", at + "/bin/phyzome-0.7.1")
-need(sh(script, "--replace-old", at)[0] == 0 and files(at) == there, "broken off after the second name: it goes on")
+need(sh(script, at)[0] == 0 and files(at) == there, "broken off after the second name: it goes on")
 ran = room + "/it ran"
 touch = 'fclose(fopen("%s", "w"));' % ran
 for name, text in (("somebody else's", built("unknown", "something else", touch)), ("a script that speaks of it", f"#!/bin/sh\n# PHYZOME is a headless music instrument\ntouch '{ran}'\necho '{ANSWER}'\n")):
     at = with_old(name, text)
     before = files(at)
-    need(sh(script, "--replace-old", at)[0] == 1 and files(at) == before and not os.path.exists(ran), name + ": not started and not moved")
-need(sh(script, "--replace-old", room + "/had none")[0] == 0, "the word does no harm where there is no old one")
+    need(sh(script, at)[0] == 1 and files(at) == before and not os.path.exists(ran), name + ": not started and not moved")
+at = room + "/a link to the old one"
+os.makedirs(at + "/bin")
+os.symlink(room + "/stand-in", at + "/bin/phyzome")
+need(sh(script, at)[0] == 1 and os.readlink(at + "/bin/phyzome") == room + "/stand-in" and os.listdir(at + "/bin") == ["phyzome"], "a link to the old one is left alone")
+
+# The page about the old program that it gave to agents: named with the one command that puts the new page there, and never changed.
+home = room + "/home with pages"
+MARK = "<!-- phyzome-skill: written by PHYZOME (phyzome skill install, or its installer) and replaced on upgrade. -->"
+for where, words in ((".claude", f"old\n{MARK}\n"), (".agents", "old\n<!-- phyzome-installer: 1 -->\n"), (".config/opencode", "a page of one's own about phyzome-skill:\n")):
+    os.makedirs(f"{home}/{where}/skills/phyzome")
+    open(f"{home}/{where}/skills/phyzome/SKILL.md", "w").write(words)
+before = files(home)
+at = with_old("with pages for agents")
+code, said = sh(script, at, HOME=home)
+told = re.findall(r"to put the new page there: (cp .*)", said)
+need(code == 0 and files(home) == before and len(told) == 2 and "opencode" not in said, "two pages of the old program are named, one's own is not, and none is changed", said)
+for line in told: subprocess.run(["/bin/sh", "-c", line], check=True)
+new_page = files(packed)["SKILL.md"]
+need([files(home)[f"{w}/skills/phyzome/SKILL.md"] == new_page for w in (".claude", ".agents", ".config/opencode")] == [True, True, False], "the command that was named puts the new page there")
+need("AI agent still reads" not in sh(script, at, HOME=home)[1], "and then it is not said again")
 # Another one is found first by its name.
 front = with_old("in front")
 code, said = sh(script, room + "/behind", PATH=f"{front}/bin:{room}/behind/bin:/usr/bin:/bin")
@@ -218,31 +237,53 @@ subprocess.run(["/usr/bin/xattr", "-w", "com.apple.quarantine", "0081;00000000;T
 code, said = sh(marked + "/install.sh", room + "/from a browser")
 need(code == 1 and "downloaded by a browser" in said and not os.path.exists(room + "/from a browser"), "with the mark of a browser", said)
 
-# Fetched by the install line, from a folder on this disk in place of an address.
-sums = subprocess.run(["/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=laid, capture_output=True, text=True)
-need(sums.returncode == 0 and sums.stdout.count(": OK") == 2, "the sums are right", sums.stdout + sums.stderr)
-web = room + "/web"
-os.makedirs(web)
-archive = glob.glob(laid + "/*.tar.gz")[0]
-shutil.copy(archive, web)
-text = open(laid + "/get.sh").read()
-address = [x for x in text.split("\n") if x.startswith("    from=")][0].split()[0][5:]
-get = text.replace(address, "file://" + web.replace(" ", "%20"))
-code, said = sh("-s", stdin=get)
+# Fetched by the install line. What lies in `web` is served as it will lie on the web; only the address in it is another.
+site = room + "/site"
+shutil.copytree(laid + "/web", site)
+number = os.path.basename(packed).split("-")[1]
+need(set(files(site)) == {"install", f"releases/{number}/{os.path.basename(packed)}.tar.gz", f"releases/{number}/SHA256SUMS"}, "just these files for the web", str(set(files(site))))
+release = f"{site}/releases/{number}"
+sums = subprocess.run(["/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=release, capture_output=True, text=True)
+need(sums.returncode == 0 and sums.stdout.count(": OK") == 1, "the sum is right", sums.stdout + sums.stderr)
+asked = []
+
+
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *words): asked.append(self.path)
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=site))
+threading.Thread(target=server.serve_forever, daemon=True).start()
+here_ = f"http://127.0.0.1:{server.server_port}"
+text = open(site + "/install").read()
+address = re.search(r"^    from=(\S+)/releases/" + re.escape(number) + " ", text, re.M)[1]
+need(address.startswith("https://") and "@" not in re.sub(r"\$@", "", text), "the address is written in, and nothing is left open", address)
+get = text.replace(address, here_)
+open(site + "/install", "w").write(get)
+line = f"curl -fsSL {here_}/install | sh"
+code, said = sh("-c", line)
 need(code == 0 and files(room + "/home/.local")["bin/phyzome"] == files(packed)["phyzome"], "the install line, into ~/.local", said)
-code, said = sh("-s", "--", room + "/fetched here", stdin=get, TMPDIR=room)
+need(asked == ["/install", f"/releases/{number}/{os.path.basename(packed)}.tar.gz"], "two files are fetched and nothing else", str(asked))
+code, said = sh("-c", line + " -s -- '" + room + "/fetched here'", TMPDIR=room)
 need(code == 0 and os.path.exists(room + "/fetched here/bin/phyzome") and not glob.glob(room + "/phyzome.*"), "the install line, into a folder, and nothing of the download stays", said)
+old_home = with_old("home of before/.local")
+code, said = sh("-c", line, HOME=os.path.dirname(old_home))
+need(code == 0 and files(old_home)["bin/phyzome-0.7.1"] == hashlib.sha256(OLD).hexdigest() and files(old_home)["bin/phyzome"] == files(packed)["phyzome"] and "taken the place" in said, "the plain line where the old one is", said)
+for word in ("0.7.6", "--replace-old"):
+    code, said = sh("-c", f"{line} -s -- {word}")
+    need(code == 1 and said.startswith("no: ") and "nothing was installed" in said and not os.path.exists(f"{room}/{word}"), f"the install line with {word}", said)
 need(sh("-s", stdin=get, HOME="")[0] == 1, "the install line without a home says so")
 for cut in (len(get) // 3, len(get) - 12):
     before = files(room + "/home/.local")
     sh("-s", stdin=get[:cut])
     need(files(room + "/home/.local") == before, "a script that arrives in part does nothing")
+archive = glob.glob(release + "/*.tar.gz")[0]
 data = open(archive, "rb").read()
 for name, bad in (("in part", data[:-1000]), ("changed", data[:5000] + bytes([data[5000] ^ 1]) + data[5001:])):
-    open(web + "/" + os.path.basename(archive), "wb").write(bad)
+    open(archive, "wb").write(bad)
     code, said = sh("-s", "--", room + "/never", stdin=get)
     need(code == 1 and "not what was published" in said and not os.path.exists(room + "/never"), f"an archive that arrives {name}", said)
-os.remove(web + "/" + os.path.basename(archive))
+os.remove(archive)
 code, said = sh("-s", "--", room + "/never", stdin=get)
 need(code == 1 and "could not be fetched" in said and not os.path.exists(room + "/never"), "an archive that is not there", said)
 print(f"{tried} things tried, {len(wrong)} wrong")

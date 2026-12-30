@@ -7,7 +7,7 @@ This folder holds the engine of PHYZOME and its command line. The engine, `one`,
 On a Mac with an Apple chip and macOS 15 or newer, type this into Terminal:
 
 ```sh
-curl -fsSL https://ADDRESS-OF-THE-DOWNLOAD/get.sh | sh
+curl -fsSL https://phyzome.com/install | sh
 ```
 
 It fetches the program, checks that it is the one that was published, and puts it into `.local` in your home folder: `bin/phyzome` and `share/phyzome`, nothing else. No password is asked for and no setting of the Mac is changed.
@@ -19,14 +19,10 @@ Do not fetch it with a browser: macOS marks what a browser brings and stops prog
 To put it into another folder, here `tools` in your home folder:
 
 ```sh
-curl -fsSL https://ADDRESS-OF-THE-DOWNLOAD/get.sh | sh -s -- ~/tools
+curl -fsSL https://phyzome.com/install | sh -s -- ~/tools
 ```
 
-Where the older phyzome, 0.x, is, this puts the new one in its place and keeps the old one beside it as `phyzome-0.x`:
-
-```sh
-curl -fsSL https://ADDRESS-OF-THE-DOWNLOAD/get.sh | sh -s -- --replace-old
-```
+If the older phyzome, 0.x, is there, the new one takes its place. The old one stays beside it as `phyzome-0.x`, for its own songs: the new one does not read them.
 
 To take it away again; your songs stay:
 

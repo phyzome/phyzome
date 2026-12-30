@@ -2,7 +2,7 @@
 # Puts phyzome into a folder you name, brings it up to date there, or takes it away again. Nothing is written anywhere else, no setting of the
 # Mac is changed, and no song is touched.
 #   sh install.sh FOLDER            FOLDER/bin/phyzome and FOLDER/share/phyzome
-#   sh install.sh --replace-old FOLDER   where the PHYZOME command line 0.x is: that one stays beside it as FOLDER/bin/phyzome-0.x
+# Where the PHYZOME command line 0.x is, the new one takes its place, and the old one stays beside it as FOLDER/bin/phyzome-0.x.
 #   sh install.sh --remove FOLDER   the same as FOLDER/share/phyzome/remove.sh
 set -eu
 # Also where nobody has said where the tools of the Mac are.
@@ -10,11 +10,10 @@ PATH=${PATH:+$PATH:}/usr/bin:/bin
 say() { printf '%s\n' "$*"; }
 no() { printf 'no: %s\n' "$*" >&2; exit 1; }
 sum() { /usr/bin/shasum -a 256 "$1" | /usr/bin/cut -d ' ' -f 1; }
-remove=false replace=false to=
+remove=false to=
 for word in "$@"; do
     case $word in
         --remove) remove=true ;;
-        --replace-old) replace=true ;;
         -*) no "$word is no folder" ;;
         *) [ -n "$word" ] && [ -z "$to" ] || no "say one folder: sh install.sh FOLDER, or sh install.sh --remove FOLDER"
            case $word in /*) to=$word ;; *) to=$PWD/$word ;; esac ;;
@@ -64,7 +63,6 @@ before=
 if ! ours bin/phyzome; then before=$(old "$to/bin/phyzome"); fi
 if [ -n "$before" ]; then
     beside=$to/bin/phyzome-$before
-    $replace || no "$to/bin/phyzome is the PHYZOME command line from before, $before. This one is a new program: other commands, and it does not read songs of the old one. Nothing was written. To have both, the old one as phyzome-$before, say it again with --replace-old: sh install.sh --replace-old FOLDER, or curl ... | sh -s -- --replace-old. Or take another folder"
     if [ -e "$beside" ] || [ -L "$beside" ]; then
         [ -f "$beside" ] && [ ! -L "$beside" ] && /usr/bin/cmp -s "$to/bin/phyzome" "$beside" || no "$beside is there already and is another file, so the old phyzome has no place to stay; nothing was written. Give that file another name, or take another folder"
     fi
@@ -108,8 +106,16 @@ mv -f "$to/bin/$part" "$to/bin/phyzome"
 mv -f "$own/$part.f" "$list"
 if [ $was = old ]; then say "ok: phyzome in $to is brought up to date: $now"; else say "ok: $now is in $to/bin"; fi
 if [ -n "$before" ]; then
-    say "the phyzome from before, $before, is now $beside; it reads your old songs, and the new one does not"
-    say "it may have given your AI agent a skill file, which speaks about the old program: '$beside' skill targets shows where one lies. Nothing there was touched"
+    say "the new phyzome has taken the place of the one from before, $before, which is still there: $beside"
+    say "your songs were not touched. The new one does not read songs of the old one; for those call the old one by that name"
+fi
+# The program before gave agents a page about itself, with a line that says so. It would teach them commands this one does not have.
+if [ -n "${HOME:-}" ]; then
+    for page in .claude .agents .config/opencode; do
+        page=$HOME/$page/skills/phyzome/SKILL.md
+        [ -f "$page" ] && [ ! -L "$page" ] && LC_ALL=C /usr/bin/grep -Eq '^<!-- phyzome-(skill|installer):' "$page" 2> /dev/null || continue
+        say "an AI agent still reads the page of the old phyzome, $page. It was left as it is; to put the new page there: cp '$own/SKILL.md' '$page'"
+    done
 fi
 say "try: $to/bin/phyzome help"
 found=$(command -v phyzome 2> /dev/null) || found=

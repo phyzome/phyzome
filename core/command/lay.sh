@@ -1,10 +1,12 @@
 #!/bin/sh
 # Lays a built phyzome ready to be handed over, in a new folder:
 #   phyzome-NUMBER-macos-arm64/          the program, install.sh, SKILL.md for agents, all licence texts
-#   phyzome-NUMBER-macos-arm64.tar.gz    the same as one file; the same program gives the same bytes
-#   get.sh                               what the install line fetches: it knows the sum of that file
-#   SHA256SUMS                           shasum -a 256 -c SHA256SUMS
-#   ADDRESS=https://... command/lay.sh PROGRAM NEW_FOLDER     ADDRESS: the folder on the web where these files will lie
+#   web/                                 just what goes onto the web, each file at its own path below ADDRESS:
+#     install                            what the install line fetches, made of get.sh: it knows the sum of the file below
+#     releases/NUMBER/phyzome-NUMBER-macos-arm64.tar.gz    the folder above as one file; the same program gives the same bytes
+#     releases/NUMBER/SHA256SUMS         shasum -a 256 -c SHA256SUMS
+#   What once lay at releases/NUMBER is never changed: another program gets another number. So an old `install` and a new one both find their file.
+#   ADDRESS=https://... command/lay.sh PROGRAM NEW_FOLDER     ADDRESS: https://phyzome.com when left out
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 [ $# -eq 2 ] && [ -f "$1" ] || { echo "command/lay.sh PROGRAM NEW_FOLDER" >&2; exit 1; }
@@ -18,8 +20,9 @@ for t in $texts; do [ -f "$texts_in/$t" ] || { echo "$texts_in/$t is missing; no
 mkdir "$2"; out=$(cd "$2" && pwd)
 number=$("$1" --version | sed -n 's/^number: //p')
 [ -n "$number" ] || { echo "$1 does not say its number" >&2; exit 1; }
-name=phyzome-$number-macos-arm64 in=$out/$name
-mkdir "$in"
+name=phyzome-$number-macos-arm64 in=$out/$name address=${ADDRESS:-https://phyzome.com}
+files=$out/web/releases/$number
+mkdir -p "$in" "$files"
 cat "$1" > "$in/phyzome"; chmod 755 "$in/phyzome"
 cmp "$1" "$in/phyzome"
 cp "$root/command/install.sh" "$in/install.sh"; chmod 755 "$in/install.sh"
@@ -34,8 +37,9 @@ chmod 644 "$in/SKILL.md" "$in/LICENCES.txt"
 # No names of whoever packs it, no time, nothing macOS hangs onto files.
 find "$in" -exec touch -h -t 202601010000 {} +
 (cd "$out" && COPYFILE_DISABLE=1 TZ=UTC tar --no-xattrs --no-mac-metadata --no-acls --no-fflags --format ustar --uid 0 --gid 0 --uname root --gname wheel -n -cf - \
-    "$name" "$name/LICENCES.txt"$inside "$name/SKILL.md" "$name/install.sh" "$name/phyzome" | gzip -9 -n > "$name.tar.gz")
-sum=$(shasum -a 256 "$out/$name.tar.gz" | cut -d ' ' -f 1)
-sed -e "s|@ADDRESS@|${ADDRESS:-https://ADDRESS}|" -e "s|@NAME@|$name|" -e "s|@SUM@|$sum|" "$root/command/get.sh" > "$out/get.sh"
-(cd "$out" && shasum -a 256 "$name.tar.gz" get.sh > SHA256SUMS)
-echo "$out is ready: $name.tar.gz, get.sh and SHA256SUMS; to try it: sh '$in/install.sh' FOLDER"
+    "$name" "$name/LICENCES.txt"$inside "$name/SKILL.md" "$name/install.sh" "$name/phyzome" | gzip -9 -n > "$files/$name.tar.gz")
+sum=$(shasum -a 256 "$files/$name.tar.gz" | cut -d ' ' -f 1)
+sed -e "s|@ADDRESS@|$address|" -e "s|@FILES@|$address/releases/$number|" -e "s|@NAME@|$name|" -e "s|@SUM@|$sum|" "$root/command/get.sh" > "$out/web/install"
+(cd "$files" && shasum -a 256 "$name.tar.gz" > SHA256SUMS)
+chmod 644 "$out/web/install" "$files"/*
+echo "$out is ready; what goes onto the web is in $out/web; to try it: sh '$in/install.sh' FOLDER"
