@@ -1,0 +1,141 @@
+namespace one
+
+// `doubles`, a voice as if sung twice more, in the engine: in a part and in a group.
+priv const TWICE: str = "{\"as\":\"twice\",\"do\":\"doubles\",\"add\":0.6,\"low\":60}"
+priv const TWICE_MORE: str = "{\"as\":\"again\",\"do\":\"doubles\",\"add\":1,\"low\":400}"
+
+test "doubles: blocks of any size give the same samples, while their knobs are drawn" {
+    let v = after(sung("{\"as\":\"twice\",\"do\":\"doubles\",\"add\":\"resonance\",\"low\":\"60 + 700 * drive\"},{\"as\":\"hall\",\"do\":\"room\",\"add\":0.2,\"time\":0.3}")?, [TAMED, TAMED_TOO])?
+    let p = plan(v)?
+    let a = player_new(p, false)
+    let x = play(mut a, p, 100000, 256)
+    assert(loudest_of(x) > 0.05)
+    for block in [1u64, 7, 97, 1000] { let b = player_new(p, false); std.test.assert_eq("$block", x == play(mut b, p, 100000, block), true) }
+    for (what, to) in [("add", "0"), ("low", "1000")] {
+        std.test.assert_eq(what, far(x, heard(plan(after(v, ["{\"set\":\"sounds.growl.after.twice.$what\",\"to\":$to}"])?)?, 256)) > 0.003, true)
+    }
+}
+
+test "in the engine they give what the package gives by itself, one and two in a row" {
+    let flat = "{\"set\":\"parts.bass.mix\",\"to\":{}}"
+    let dry = heard(plan(after(sung("")?, [flat.clone()])?)?, 256)
+    let count = dry.len() / 2
+    let none = Vec.filled(count, 0.0f32)
+    let (l, r) = (none.clone(), none.clone())
+    for n in 0..count { l[n] = dry[2 * n]; r[n] = dry[2 * n + 1] }
+    for (items, add, low) in [("$TWICE", 0.6f32, 60.0f32), ("$TWICE,$TWICE_MORE", 1.0f32, 400.0f32)] {
+        // The second goes on with what the first gave.
+        let s = doubles.new()
+        doubles.play(mut s, Vec.filled(count, add), Vec.filled(count, low), mut l, mut r)
+        let x = heard(plan(after(sung(items)?, [flat.clone()])?)?, 256)
+        assert(loudest_of(x) > 0.05)
+        let most = 0.0f32
+        for n in 0..count { most = std.f32.max(most, std.f32.max((x[2 * n] - l[n]).abs(), (x[2 * n + 1] - r[n]).abs())) }
+        std.test.assert_eq("$items: $most", most < 0.0001, true)
+    }
+}
+
+test "doubles that come, go, change or stand beside an unrelated change make no click" {
+    let plain = after(bare_song()?, ["{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp * level\"}"])?
+    let one_ = "{\"add\":\"sounds.growl.after\",\"item\":$TWICE}"
+    let with_it = after(plain, [one_.clone()])?
+    let jumps = after(plain, ["{\"set\":\"sounds.growl.after\",\"to\":[{\"as\":\"less\",\"do\":\"lift\",\"db\":-50},$TWICE]}"])?
+    for (first, text) in [
+        (plain.clone(), one_), (with_it.clone(), "{\"drop\":\"sounds.growl.after.twice\"}"),
+        (with_it.clone(), "{\"set\":\"sounds.growl.after.twice.add\",\"to\":0}"), (with_it.clone(), "{\"set\":\"sounds.growl.after.twice.low\",\"to\":900}"), (with_it.clone(), "{\"set\":\"title\",\"to\":\"x\"}"),
+        (jumps.clone(), "{\"drop\":\"sounds.growl.after.less\"}"),
+    ] {
+        let p = plan(first)?
+        let calm = player_new(p, false)
+        let own = step(play(mut calm, p, 30000, 256))
+        let (_, _, q) = changed(first, change(text))?
+        let after_ = player_new(q, false)
+        let its = step(play(mut after_, q, 30000, 256))
+        let a = player_new(p, false)
+        let out = play(mut a, p, 9999, 256)
+        let b = player_bare(q, false)
+        take_over(mut b, q, mut a, p)
+        for x in play(mut b, q, 20001, 256) { out.push(x) }
+        std.test.assert_eq("$text: ${step(out)}, own $own and $its", step(out) < 1.5 * std.f32.max(own, its) + 0.005, true)
+    }
+}
+
+test "two of them each have their own memory through changes beside them" {
+    let both = "$TWICE,$TWICE_MORE"
+    let calm = sung_whole(both)?
+    let now = over_a_change(sung(both)?, "{\"set\":\"title\",\"to\":\"x\"}")?
+    std.test.assert_eq("title, furthest ${far(now, calm[0..now.len()])}", now == calm[0..now.len()].to_vec(), true)
+    // A line that changes later on: every effect of the part is taken over by copying.
+    let line = over_a_change(sung(both)?, "{\"add\":\"low\",\"note\":[3.9,0.05,45,110]}")?
+    std.test.assert_eq("line, furthest ${far(line, calm[0..line.len()])}", far(line, calm[0..line.len()]) < 0.0001, true)
+    // The second goes: the first is soon as if it had always been alone.
+    let x = over_a_change(sung(both)?, "{\"drop\":\"sounds.growl.after.again\"}")?
+    let alone = sung_whole(TWICE)?
+    let off = far(x[2 * 42000..x.len()], alone[2 * 42000..x.len()])
+    std.test.assert_eq("without the second, furthest $off", off < 0.0001, true)
+}
+
+test "doubles take no memory while they play, come to rest, and begin anew when hushed, also after a pause" {
+    let p = plan(after(sung(TWICE)?, ["{\"set\":\"lines.low\",\"to\":[[0,0.3,45,110],[2,0.3,45,110]]}"])?)?
+    let a = player_new(p, false)
+    let (l, r) = ([0.0f32; 256], [0.0f32; 256])
+    let took = std.perf.heap_allocs()
+    for _ in 0..100u64 { l = [0.0; 256]; r = [0.0; 256]; fill(mut a, p, mut l[0..256], mut r[0..256]) }
+    std.test.assert_eq("memory", std.perf.heap_allocs() - took, 0u64)
+    stand(mut a)
+    assert(rings(mut a, p) < 200000)
+    let _ = play(mut a, p, 24000, 256)
+    assert(doubles.rests(a.parts[0].doubles[0]) && a.parts[0].rests)
+    // Started again when nothing sounds any more: every time the same, as if just opened.
+    seek(mut a, p, 0)
+    go(mut a, p)
+    let opened = player_new(p, false)
+    stand(mut opened)
+    seek(mut opened, p, 0)
+    go(mut opened, p)
+    let (again, first) = (play(mut a, p, 60000, 256), play(mut opened, p, 60000, 256))
+    assert(loudest_of(first) > 0.05)
+    std.test.assert_eq("started again, furthest ${far(again, first)}", again == first, true)
+    // Hushed in full sound, and in the pause, when nothing is heard of them any more.
+    for from in [5005u64, 40000] { for to in [0u64, 24000] {
+        let b = player_new(p, false)
+        let _ = play(mut b, p, from, 256)
+        std.test.assert_eq("at rest at $from", doubles.rests(b.parts[0].doubles[0]), from == 40000)
+        hush(mut b)
+        seek(mut b, p, to)
+        arrive(mut b, p)
+        let c = player_new(p, false)
+        seek(mut c, p, to)
+        let (now, new) = (play(mut b, p, 40000, 256), play(mut c, p, 40000, 256))
+        std.test.assert_eq("from $from to $to, furthest ${far(now, new)}", now == new, true)
+    } }
+}
+
+test "a jump while only the doubles still ring lets them ring out" {
+    let short_one = "{\"set\":\"lines.low\",\"to\":[[0,0.3,45,110],[3,0.3,45,110]]}"
+    let (p, q) = (plan(after(sung(TWICE)?, [short_one.clone()])?)?, plan(after(sung("")?, [short_one])?)?)
+    let (a, dry) = (player_new(p, false), player_new(q, false))
+    let found = false
+    for _ in 0..600u64 {
+        let (x, y) = (play(mut a, p, 64, 64), play(mut dry, q, 64, 64))
+        if a.frame < 8000 || loudest_of(y) > 0.0 || loudest_of(x) < 0.02 { continue }
+        found = true
+        break
+    }
+    assert(found)
+    // To a place where the song is silent: what is heard now are the doubles alone.
+    seek(mut a, p, 48000)
+    let x = play(mut a, p, 480, 64)
+    std.test.assert_eq("${loudest_of(x)}", loudest_of(x) > 0.01, true)
+}
+
+test "doubles in a group; in a voice or beyond their ends they are refused" {
+    let p = plan(grouped(["{\"set\":\"sounds.glue.after\",\"to\":[{\"as\":\"twice\",\"do\":\"doubles\",\"add\":\"dirt\"}]}", "{\"set\":\"both.drawn.dirt\",\"to\":[[0,0.1],[3,1]]}"])?)?
+    let a = player_new(p, false)
+    let x = play(mut a, p, 90000, 256)
+    let b = player_new(p, false)
+    assert(loudest_of(x) > 0.05 && x == play(mut b, p, 90000, 97))
+    for item in ["{\"add\":\"sounds.growl.voice\",\"item\":{\"as\":\"g\",\"do\":\"doubles\"}}", "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"g\",\"do\":\"doubles\",\"add\":2}}", "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"g\",\"do\":\"doubles\",\"low\":5}}", "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"g\",\"do\":\"doubles\",\"low\":1001}}", "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"g\",\"do\":\"doubles\",\"hears\":\"dry\"}}"] {
+        std.test.assert_eq(item, refused(item) != "taken", true)
+    }
+}

@@ -1,0 +1,140 @@
+namespace app_ui
+
+// What an open effect does with the sound right now: the last seconds of what goes in and what comes out, and the last
+// waves. The program fills it (effect_sight.blood in app) from an engine of its own that plays the same part in silence
+// beside the window; the thread that is heard does nothing for it.
+
+/// One step is 800 frames, a sixtieth of a second; so many are kept.
+pub const SIGHT_FRAMES: u64 = 800
+pub const SIGHT_STEPS: u64 = 512
+pub const SIGHT_WAVE: u64 = 4096
+pub const SIGHT_TONES: u64 = 40
+
+/// The loudest that went in and came out in one step, and up to two numbers of the effect: what they are stands in the
+/// engine's table (`tells_of`).
+@derive(Copy)
+pub struct SeenStep { pub i: f32, pub o: f32, pub a: f32, pub b: f32 }
+
+/// `steps[at]` is now; `clean`: what would come out if nothing were bent.
+pub struct Sight {
+    pub part: str, pub id: str, pub steps: Vec<SeenStep>, pub at: u64, pub known: u64, pub count: u64,
+    /// The frame of the song that comes after the last step.
+    pub frame: u64,
+    pub wave_in: Vec<f32>, pub wave_out: Vec<f32>, pub clean: Vec<f32>,
+    pub tones_in: [f32; 40], pub tones_out: [f32; 40],
+}
+pub fn no_sight() -> Sight { Sight { part: "", id: "", steps: [], at: 0u64, known: 0u64, count: 0u64, frame: 0u64, wave_in: [], wave_out: [], clean: [], tones_in: [-120.0; 40], tones_out: [-120.0; 40] } }
+
+/// Another effect is looked at: it begins empty.
+pub fn StudioState.sight_begins(mut s: StudioState, part: str, id: str) {
+    let none = SeenStep { i: 0.0, o: 0.0, a: 0.0, b: 0.0 }
+    s.sight = Sight { part: part.clone(), id: id.clone(), steps: Vec.filled(SIGHT_STEPS, none), at: 0u64, known: 0u64, count: 0u64, frame: 0u64, wave_in: Vec.filled(SIGHT_WAVE, 0.0f32), wave_out: Vec.filled(SIGHT_WAVE, 0.0f32), clean: Vec.filled(SIGHT_WAVE, 0.0f32), tones_in: [-120.0; 40], tones_out: [-120.0; 40] }
+}
+pub fn StudioState.sight_ends(mut s: StudioState) { if s.sight.id != "" { s.sight = no_sight() } }
+
+pub fn StudioState.sight_step(mut s: StudioState, step: SeenStep) {
+    if s.sight.steps.is_empty() { return }
+    s.sight.at = (s.sight.at + 1u64) % SIGHT_STEPS
+    s.sight.steps[s.sight.at] = step
+    s.sight.count = s.sight.count + 1u64
+    s.sight.known = std.num.min(SIGHT_STEPS, s.sight.known + 1u64)
+}
+
+/// The newest 800 of the 1024 frames of a sheet, behind what is there.
+pub fn sight_wave(mut to: Vec<f32>, from: Vec<f32>) {
+    let (n, m) = (to.len(), from.len())
+    if n < SIGHT_FRAMES || m < SIGHT_FRAMES { return }
+    for k in SIGHT_FRAMES..n { to[k - SIGHT_FRAMES] = to[k] }
+    for k in 0..SIGHT_FRAMES { to[n - SIGHT_FRAMES + k] = from[m - SIGHT_FRAMES + k] }
+}
+
+/// How strong each stretch of pitch is in the last waves, in dB of a sine at its peak. It falls slowly, like an eye.
+pub fn StudioState.sight_tones(mut s: StudioState) {
+    if s.sight.wave_in.is_empty() { return }
+    tones_heard(s.sight.wave_in, mut s.sight.tones_in)
+    tones_heard(s.sight.wave_out, mut s.sight.tones_out)
+}
+fn tones_heard(x: Vec<f32>, mut out: [f32; 40]) {
+    let n = SIGHT_WAVE
+    let re: Vec<f32> = Vec.with_capacity(n)
+    let im: Vec<f32> = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        let (j, k, from) = (0u64, i, 1u64)
+        while from < n { j = j * 2u64 + k % 2u64; k = k / 2u64; from = from * 2u64 }
+        re.push(x[j] * (0.5 - 0.5 * std.f32.cos(6.2831855 * j.to_f32() / n.to_f32())))
+    }
+    let half = 1u64
+    while half < n {
+        let (cr, ci) = (std.f64.cos(3.141592653589793 / half.to_f64()), -std.f64.sin(3.141592653589793 / half.to_f64()))
+        let (wr, wi) = (1.0f64, 0.0f64)
+        for k in 0..half {
+            let (a, b) = (wr.to_f32(), wi.to_f32())
+            let i = k
+            while i < n {
+                let j = i + half
+                let (p, q) = (re[j] * a - im[j] * b, re[j] * b + im[j] * a)
+                re[j] = re[i] - p
+                im[j] = im[i] - q
+                re[i] = re[i] + p
+                im[i] = im[i] + q
+                i = i + 2u64 * half
+            }
+            let next = wr * cr - wi * ci
+            wi = wr * ci + wi * cr
+            wr = next
+        }
+        half = half * 2u64
+    }
+    for t in 0..SIGHT_TONES {
+        let bin = n.to_f32() / 48000.0
+        let (a, b) = (visuals.freq_at_norm(t.to_f32() / 40.0) * bin, visuals.freq_at_norm((t + 1u64).to_f32() / 40.0) * bin)
+        let top: f32 = 0.0
+        for k in (a + 0.5).floor().to_u64()..std.num.min(n / 2u64, std.num.max((b + 0.5).floor().to_u64(), (a + 0.5).floor().to_u64() + 1u64)) { top = std.f32.max(top, re[k] * re[k] + im[k] * im[k]) }
+        out[t] = std.f32.max(10.0 * std.f32.log10(top * 16.0 / (n.to_f32() * n.to_f32()) + 1.0e-12), out[t] - 1.5)
+    }
+}
+
+/// The step so many before the newest. None: nothing was seen then.
+pub fn Sight.back(q: Sight, n: u64) -> Option<SeenStep> { if n >= q.known { .None } else { .Some(q.steps[(q.at + SIGHT_STEPS - n) % SIGHT_STEPS]) } }
+/// The loudest of the last three steps.
+pub fn Sight.now(q: Sight) -> SeenStep {
+    let out = q.back(0u64) ?? SeenStep { i: 0.0, o: 0.0, a: 0.0, b: 0.0 }
+    for n in 1..3u64 { if q.back(n) is .Some(x) { out.i = std.f32.max(out.i, x.i); out.o = std.f32.max(out.o, x.o) } }
+    out
+}
+
+/// What an effect is drawn as. None: it has no such picture.
+@derive(Copy, Eq)
+pub enum SightKind { None, Gate, Comp, Wah, Boost, Drive, Tremolo, Echo, Amp, Tones, Chorus, Crush, Tuning }
+
+fn made_with(e: live.EffectInfo, what: str) -> bool { for b in e.blocks { if b.does == what { return true } }; false }
+pub fn sight_kind(e: live.EffectInfo) -> SightKind {
+    if e.blocks.is_empty() || e.piece == "voice" { return .None }
+    if made_with(e, "speaker") { return .Amp }
+    if made_with(e, "worn_echo") { return .Echo }
+    if made_with(e, "push") { return .Drive }
+    if made_with(e, "squeeze") || made_with(e, "press") { return .Comp }
+    if made_with(e, "touch") { return .Wah }
+    if made_with(e, "hush") { return .Gate }
+    if made_with(e, "tremble") { return if e.piece == "" { .None } else { .Tremolo } }
+    if made_with(e, "chorus") { return .Chorus }
+    if made_with(e, "crush") { return .Crush }
+    if made_with(e, "retune") { return .Tuning }
+    if made_with(e, "tone") { return if made_with(e, "lift") { .Boost } else { .Tones } }
+    if made_with(e, "lift") && e.blocks.len() == 1u64 { .Boost } else { .None }
+}
+
+/// The page that is open and heard and whose picture follows a sound of its own, for the engine beside the window.
+pub fn StudioState.sight_wants(s: StudioState) -> Option<NotePage> {
+    let part = selected_index(s)
+    if !s.instrument_open || s.calm || part >= s.song.parts.len() || part >= 32u64 { return .None }
+    let p = s.song.parts[part]
+    let pages = s.note_pages()
+    for name in [s.active_stage.clone(), s.second_stage.clone()] {
+        if effect_on(p, name) is .Some(i) { if sight_kind(p.effects[i]) != .None && s.part_off[part] & (1u32 << i.to_u32()) == 0u32 { return .Some(NotePage { part, effect: .Some(i), own: p.effects[i].id.clone(), tab: name.clone() }) } }
+    }
+    for page in move pages { if page.effect is .Some(i) { if s.part_off[part] & (1u32 << i.to_u32()) != 0u32 { continue } }; return .Some(page) }
+    .None
+}
+/// Where a hand holds a knob that the song does not say yet.
+pub fn StudioState.held_knob(s: StudioState, part: u64, slot: u64) -> Option<f32> { if has_edit(s, part, slot) { .Some(s.part_edit[part * SLOT_COUNT + slot]) } else { .None } }

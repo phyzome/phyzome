@@ -1,0 +1,255 @@
+namespace app_ui
+
+// Two sounds in one picture. The focused sound (underlined name) is always
+// `selected_part` with `active_stage`; the other one is `second_part` with
+// `second_part_stage`. So every knob, key and stage works on the focused sound
+// exactly as when it is open alone. `focus_right` says on which side it stands.
+
+pub fn StudioState.other_part(s: StudioState) -> Option<u64> {
+    if s.second_part is .Some(o) && o < s.song.parts.len() && o != selected_index(s) { .Some(o) } else { .None }
+}
+
+// Left and right part with their stages, as shown.
+priv fn pair_left_right(s: StudioState, other: u64) -> (u64, str, u64, str) {
+    let sel = selected_index(s)
+    if s.focus_right { (other, s.second_part_stage.clone(), sel, s.active_stage.clone()) }
+    else { (sel, s.active_stage.clone(), other, s.second_part_stage.clone()) }
+}
+
+priv fn close_pair(mut s: StudioState) {
+    s.second_part = .None
+    s.second_part_stage = "Main"
+    s.focus_right = false
+}
+
+/// Opens a second sound beside the selected one; false when there is no such part.
+pub fn StudioState.open_beside_part(mut s: StudioState, index: u64) -> bool {
+    if index >= s.song.parts.len() || index == selected_index(s) { return false }
+    cancel_all_inst_drags(mut s)
+    let had_pair = s.other_part().is_some()
+    s.second_part = .Some(index)
+    s.second_part_stage = "Main"
+    if !had_pair {
+        s.active_stage = "Main"
+        s.focus_right = false
+    }
+    s.second_stage = ""
+    s.beside_picking = false
+    if s.notes.open { s.close_notes() }
+    s.picked_knob = 0u64
+    hold_axis(mut s)
+    true
+}
+
+/// Moves the underline to the other sound.
+pub fn StudioState.swap_focus(mut s: StudioState) {
+    let Some(o) = s.other_part() else { return }
+    cancel_all_inst_drags(mut s)
+    let was = selected_index(s)
+    let was_stage = s.active_stage.clone()
+    s.active_stage = s.second_part_stage.clone()
+    s.second_part_stage = was_stage
+    s.second_part = .Some(was)
+    s.focus_right = !s.focus_right
+    switch_part(mut s, o)
+}
+
+priv fn focus_side(mut s: StudioState, side: u8) {
+    if s.other_part().is_none() { return }
+    if (side == 1u8) != s.focus_right { s.swap_focus() }
+}
+
+priv fn close_sound(mut s: StudioState, side: u8) {
+    if s.other_part().is_none() { return }
+    if (side == 1u8) == s.focus_right { s.swap_focus() }
+    cancel_all_inst_drags(mut s)
+    close_pair(mut s)
+    s.beside_picking = false
+    s.picked_knob = 0u64
+}
+
+// Steps the focused sound to the next part that is not the other open one.
+priv fn step_focused_part(mut s: StudioState, up: bool) {
+    let n = s.song.parts.len()
+    let sel = selected_index(s)
+    let Some(o) = s.other_part() else {
+        if up { select_part(mut s, sel + 1u64) } else if sel > 0u64 { select_part(mut s, sel - 1u64) }
+        return
+    }
+    let j = sel
+    if up {
+        j = j + 1u64
+        if j == o { j = j + 1u64 }
+        if j >= n { return }
+    } else {
+        if j == 0u64 { return }
+        j = j - 1u64
+        if j == o {
+            if j == 0u64 { return }
+            j = j - 1u64
+        }
+    }
+    cancel_all_inst_drags(mut s)
+    let side = canon_stage_name(s.active_stage)
+    s.active_stage = "Main"
+    switch_part(mut s, j)
+    if s.has_side(side) { s.active_stage = side }
+}
+
+// Which side a shown knob or small value belongs to, and its place on that side.
+priv fn pair_place(s: StudioState, other: u64, shown: u64, small: bool) -> (u8, u64) {
+    let (l, l_stage, _, _) = pair_left_right(s, other)
+    let left = two_sound_side_controls(s.song.parts[l], l_stage)
+    let n = if small { left.small_vals.len() } else { left.knobs.len() }
+    if shown < n { (0u8, shown) } else { (1u8, shown - n) }
+}
+
+// A press on a control moves the underline to its sound first; the rest of the
+// drag then belongs to it. None when the drag it belonged to is over.
+priv fn pair_claim(mut s: StudioState, shown: u64, small: bool, pressed: bool) -> Option<u64> {
+    let Some(o) = s.other_part() else { return .Some(shown) }
+    let (side, place) = pair_place(s, o, shown, small)
+    if (side == 1u8) != s.focus_right {
+        if !pressed { return .None }
+        s.swap_focus()
+    }
+    .Some(place)
+}
+
+// ---------------------------------------------------------------- drawing
+
+/// The picked one opens the menu of all tracks, as the name of a single sound does; a click on the other picks it.
+priv fn draw_pair_name(s: StudioState, mut v: ui.View<StudioMsg>, key: str, id: str, side: u8, room: f32, th: ui.tokens.Theme) {
+    let focused = (side == 1u8) == s.focus_right
+    v.col(key, ui.Box { w: .Hug, h: .Fixed(46.0), gap: 0.0 }) { mut v =>
+        if focused {
+            name_key(mut v, "all_parts", id, room, false, th, StudioMsg.OpenMenu { what: .Tracks })
+            let bar = v.style(ui.Style { bg: .Some(b3_ink(th)), radius: 2.0, corners: .Rounded, blocks_input: false })
+            v.rect("bar", ui.Box { style: bar, w: .Fill, h: .Fixed(3.0) })
+        } else {
+            other_name_key(mut v, "name", id, room, th, StudioMsg.InstFocusSound { side })
+        }
+    }
+}
+
+priv fn draw_pair_header(s: StudioState, other: u64, mut v: ui.View<StudioMsg>, content_w: f32, th: ui.tokens.Theme) {
+    let (l, _, r, _) = pair_left_right(s, other)
+    let sel = selected_index(s)
+    let n = s.song.parts.len()
+    let first = sel == 0u64 || (sel == 1u64 && other == 0u64)
+    let last = sel + 1u64 >= n || (sel + 2u64 == n && other + 1u64 == n)
+    // What the names have between them, the signs taken off.
+    let room = ((content_w - 480.0) * 0.5).clamp(60.0, 420.0)
+    v.row("part_header", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 12.0, align: .Center }) { mut v =>
+        draw_pair_name(s, mut v, "left_name", live.track_read(s.song.parts[l]), 0u8, room, th)
+        bare_key(mut v, "close_left", "Close ${live.track_read(s.song.parts[l])}", .Close, 28.0, 28.0, false, th, StudioMsg.InstCloseSound { side: 0u8 })
+        v.rect("sp1", ui.Box { w: .Fixed(8.0), h: .Fixed(1.0) })
+        draw_pair_name(s, mut v, "right_name", live.track_read(s.song.parts[r]), 1u8, room, th)
+        bare_key(mut v, "close_right", "Close ${live.track_read(s.song.parts[r])}", .Close, 28.0, 28.0, false, th, StudioMsg.InstCloseSound { side: 1u8 })
+        v.rect("sp2", ui.Box { w: .Fixed(8.0), h: .Fixed(1.0) })
+        bare_key(mut v, "prev_part", "Previous track", .Back, 32.0, 32.0, first, th, StudioMsg.SelectPrev)
+        bare_key(mut v, "next_part", "Next track", .Next, 32.0, 32.0, last, th, StudioMsg.SelectNext)
+        word_key(mut v, "beside_btn", "Beside", .Plus, if s.beside_picking { .Pale } else { .Clear }, 0.0, 32.0, 14.0, th, StudioMsg.InstToggleBeside)
+    }
+}
+
+priv fn pair_label(mut v: ui.View<StudioMsg>, key: str, text: str, x: f32, y: f32, w: f32, size: f32, face: u8, align: ui.TextAlign, rgb: u32) {
+    let wrap = v.style(ui.Style { pad: ui.Insets { left: std.f32.max(0.0, x), top: std.f32.max(0.0, y), right: 0.0, bottom: 0.0 } })
+    v.col(key, ui.Box { style: wrap, w: .Fill, h: .Fill }) { mut v =>
+        let st = v.style(ui.Style { font: ui.Font.aligned(size, face, align), color: .Some(ui.Color.from_rgb(rgb, 1.0)) })
+        v.text_box("lbl", text, .Fixed(w), .Fixed(size + 5.0), st)
+    }
+}
+
+priv fn pair_bar_beat(beat: f64) -> str {
+    let whole = (std.f64.max(0.0, beat) + 1.0e-6).floor()
+    let bar = (whole / 4.0).floor().to_u64()
+    let in_bar = whole.to_u64() - bar * 4u64
+    "bar ${bar + 1u64}, beat ${in_bar + 1u64}"
+}
+
+// The notes of the two over two bars.
+priv fn draw_pair_notes(s: StudioState, other: u64, mut v: ui.View<StudioMsg>, w: f32, h: f32, th: ui.tokens.Theme) {
+    let (l, _, r, _) = pair_left_right(s, other)
+    let start = (std.f64.max(0.0, s.head_beat) / 8.0).floor() * 8.0
+    let hdr_h: f32 = 44.0
+    let plot_h = std.f32.max(80.0, h - hdr_h)
+    let x0: f32 = 30.0
+    let pw = std.f32.max(120.0, w - 60.0)
+    let y1 = plot_h - 36.0
+    let half = (y1 - 10.0) * 0.5
+    v.col("pair_notes", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 0.0 }) { mut v =>
+        draw_oled_header(mut v, "${live.track_read(s.song.parts[l])} and ${live.track_read(s.song.parts[r])}", "two bars from ${pair_bar_beat(start)}", hdr_h, .None, th)
+        v.stack("plot", ui.Box { w: .Fixed(w), h: .Fixed(plot_h) }) { mut v =>
+            let clear = v.style(ui.Style { clip_children: true })
+            v.canvas_styled("canvas", ui.Size { w, h: plot_h }, clear) { mut c, _t =>
+                let grid = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(screen_grid(th), 1.0), caps: ui.CAP_ROUND }
+                for g in 0..9u64 {
+                    let gx = x0 + g.to_f32() / 8.0 * pw
+                    c.line(ui.canvas.Pt.new(gx, 10.0), ui.canvas.Pt.new(gx, y1), grid)
+                }
+                for side in 0..2u64 {
+                    let pi = if side == 0u64 { l } else { r }
+                    let top = 10.0 + half * side.to_f32()
+                    let lo = s.song.parts[pi].key_min
+                    let hi = s.song.parts[pi].key_max
+                    let range = std.f32.max(1.0, (hi - lo).to_f32())
+                    let st = ui.canvas.StrokeStyle { width: 6.0, ink: ui.Color.from_rgb(if side == 0u64 { screen_second(th) } else { screen_ink(th) }, 1.0), caps: ui.CAP_ROUND }
+                    let drawn: u64 = 0u64
+                    for n in s.song.parts[pi].notes {
+                        let a = n.beat.to_f64() - start
+                        let b = a + n.len.to_f64()
+                        if b <= 0.0 || a >= 8.0 || drawn >= 110u64 { continue }
+                        let ax = x0 + (std.f64.max(0.0, a) / 8.0).to_f32() * pw + 3.0
+                        let bx = std.f32.max(ax, x0 + (std.f64.min(8.0, b) / 8.0).to_f32() * pw - 4.0)
+                        let y = top + half - 12.0 - (n.key - lo).to_f32() / range * (half - 34.0)
+                        c.line(ui.canvas.Pt.new(ax, y), ui.canvas.Pt.new(bx, y), st)
+                        drawn = drawn + 1u64
+                    }
+                }
+                let hx = x0 + ((s.head_beat - start) / 8.0).clamp(0.0, 1.0).to_f32() * pw
+                c.line(ui.canvas.Pt.new(hx, 10.0), ui.canvas.Pt.new(hx, y1), ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(now_red(th), 1.0), caps: ui.CAP_ROUND })
+            }
+            pair_label(mut v, "l", live.track_read(s.song.parts[l]), x0 + 8.0, 10.0, 200.0, 13.0, ui.FACE_BOLD, .Left, screen_second(th))
+            pair_label(mut v, "r", live.track_read(s.song.parts[r]), x0 + 8.0, 10.0 + half, 200.0, 13.0, ui.FACE_BOLD, .Left, screen_ink(th))
+        }
+    }
+}
+
+priv fn draw_pair_picture(s: StudioState, other: u64, mut v: ui.View<StudioMsg>, w: f32, h: f32, th: ui.tokens.Theme) {
+    let dark = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(screen(th), 1.0)), border_w: 1.5, border: .Some(b3_btn_border(th)), radius: 8.0, corners: .Rounded, clip_children: true })
+    v.stack("pair_picture", ui.Box { style: dark, w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        draw_pair_notes(s, other, mut v, w, h, th)
+    }
+}
+
+priv fn draw_pair_controls(s: StudioState, other: u64, mut v: ui.View<StudioMsg>, content_w: f32, name_h: f32, knob_row_h: f32, small_gap: f32, th: ui.tokens.Theme) {
+    let (l, l_stage, r, r_stage) = pair_left_right(s, other)
+    let cs = two_sound_controls_for_parts(s.song.parts[l], l_stage, s.song.parts[r], r_stage)
+    let half_w = (content_w - 1.0) * 0.5
+    let right_w = content_w - half_w - 1.0
+    let small = s.pair_has_small()
+    let all_h = name_h + knob_row_h + if small { small_gap + 26.0 } else { 0.0f32 }
+    let div_st = v.style(ui.Style { bg: .Some(b3_divider(th)) })
+    let name_st = v.style(ui.Style { font: ui.Font.aligned(14.0, ui.FACE_BOLD, .Left), color: .Some(b3_ink(th)) })
+    let lk = cs.left.knobs.len()
+    let ls = cs.left.small_vals.len()
+    v.row("pair_ctrls", ui.Box { w: .Fixed(content_w), h: .Fixed(all_h), gap: 0.0, align: .Start }) { mut v =>
+        v.col("left_side", ui.Box { w: .Fixed(half_w), h: .Fixed(all_h), gap: 0.0 }) { mut v =>
+            v.text_box("name", live.track_read(s.song.parts[l]), .Fixed(half_w), .Fixed(name_h), name_st)
+            draw_inst_knobs_row_offset(s, s.song.parts[l], cs.left.knobs, 0u64, true, mut v, half_w, knob_row_h, th)
+            v.rect("g", ui.Box { w: .Fixed(1.0), h: .Fixed(small_gap) })
+            if small { draw_inst_small_vals_row_offset(s, s.song.parts[l], lk, cs.left.small_vals, 0u64, mut v, half_w, th) }
+        }
+        v.rect("divider", ui.Box { style: div_st, w: .Fixed(1.0), h: .Fixed(all_h) })
+        v.col("right_side", ui.Box { w: .Fixed(right_w), h: .Fixed(all_h), gap: 0.0 }) { mut v =>
+            v.row("name_row", ui.Box { w: .Fixed(right_w), h: .Fixed(name_h) }) { mut v =>
+                v.rect("in", ui.Box { w: .Fixed(18.0), h: .Fixed(1.0) })
+                v.text_box("name", live.track_read(s.song.parts[r]), .Fixed(right_w - 18.0), .Fixed(name_h), name_st)
+            }
+            draw_inst_knobs_row_offset(s, s.song.parts[r], cs.right.knobs, lk, true, mut v, right_w, knob_row_h, th)
+            v.rect("g", ui.Box { w: .Fixed(1.0), h: .Fixed(small_gap) })
+            if small { draw_inst_small_vals_row_offset(s, s.song.parts[r], cs.right.knobs.len(), cs.right.small_vals, ls, mut v, right_w, th) }
+        }
+    }
+}

@@ -1,0 +1,39 @@
+namespace one
+
+// Clip moved behind a tape was 3.6 times as steep as the tone, since it drove what was still on its way.
+test "a drive moved past any other card, also twice within 4 ms, makes no much rougher step than the tone has" {
+    let (text, tried) = ("", 0u64)
+    let all: Vec<(str, f32, Plan, Plan)> = []
+    for (kind, amounts) in [("clip", ["0.3", "0.6", "1"]), ("fold", ["0.2", "0.4", "0.6"]), ("color", ["0.3", "0.6", "1"])] { for amount in amounts {
+        for other in ["\"do\":\"worn_tape\"", "\"do\":\"cut\",\"to\":400", "\"do\":\"crush\",\"amount\":0.4", "\"do\":\"lift\",\"db\":-12", "\"do\":\"push\",\"amount\":0.3", "\"do\":\"room\""] {
+            let v = h_after(h_song(), ["{\"set\":\"sounds.mine.after\",\"to\":[{\"as\":\"drives\",\"do\":\"$kind\",\"amount\":$amount},{\"as\":\"other_a\",$other}]}"])?
+            let w = h_after(v, card_moved(v, "mine", "drives", "")?)?
+            let (p, q) = (plan_of(v)?, plan_of(w)?)
+            // A room that rang from the loud sound now goes through the drive: that is what this order sounds like.
+            all.push(("$kind $amount ${other[6..other.len]}", if other.contains("room") { 1.8f32 } else { 1.3 }, move p, move q))
+        }
+    } }
+    let shelf = h_tone()
+    for i in 0..all.len() {
+        let (name, most, p, q) = all[i]
+        for (a, b, way) in [(p.clone(), q.clone(), "behind"), (q.clone(), p.clone(), "before")] { for wait in [0u64, 48, 96, 144] {
+            let old = player_with(a, shelf, false)
+            let x = hear(mut old, a, shelf, 40016, 16)
+            let new = player_bare(b, false)
+            take_over_with(mut new, b, shelf, mut old, a, shelf)
+            if wait > 0 {
+                // Back again before it is there, and once more.
+                for y in hear(mut new, b, shelf, wait, 16) { x.push(y) }
+                let back = player_bare(a, false)
+                take_over_with(mut back, a, shelf, mut new, b, shelf)
+                for y in hear(mut back, a, shelf, 40000, 16) { x.push(y) }
+            } else { for y in hear(mut new, b, shelf, 40000, 16) { x.push(y) } }
+            let (was, step, now) = (h_step(x, 30000, 40000), h_step(x, 40000, 50000), h_step(x, 60000, 79000))
+            tried = tried + 1
+            // Undone within 4 ms, faster than a hand is, 1.6 were found.
+            if step > (if wait > 0 { std.f32.max(most, 1.7) } else { most }) * std.f32.max(was, now) + 0.004 { text = "$text $name $way $wait: ${step / std.f32.max(was, now)};" }
+        } }
+    }
+    off(move shelf)
+    std.test.assert_eq("$tried tried:$text", text == "" && tried == 432, true)
+}

@@ -1,0 +1,69 @@
+namespace one
+
+const LAID: str = r#"{
+  "one": 1,
+  "title": "A \"b\"\n{[,",
+  "bpm": 96,
+  "sections": {
+    "drop": [5,8]
+  },
+  "sounds": {
+    "low": {
+      "knobs": {
+        "tone": {"low":90,"high":4500,"ends":["dark","bright"]}
+      },
+      "main": ["tone"],
+      "voice": [
+        {"as":"a","do":"saw"},
+        {
+          "as": "b",
+          "do": "draw",
+          "points": [
+            [0,1],
+            [1,0]
+          ]
+        }
+      ],
+      "after": []
+    }
+  },
+  "lines": {
+    "low_notes": [
+      [0,1.5,40,100],
+      [2,1,43,90,"la"]
+    ]
+  },
+  "parts": {
+    "low": {
+      "sound": "low",
+      "set": {
+        "tone": 900
+      },
+      "drawn": {
+        "tone": [
+          [0,300],
+          [16,2000,"smooth"]
+        ]
+      }
+    }
+  }
+}
+"#
+
+test "a song is written one thing a line, and always the same" {
+    let v = std.json.Value.parse(LAID) catch { _ => { assert false; return } }
+    std.test.assert_eq("laid", song_text(v), LAID)
+    // From one long line it comes out the same, and nothing of it is lost.
+    let line = v.encode()
+    let again = std.json.Value.parse(line) catch { _ => { assert false; return } }
+    std.test.assert_eq("from one line", song_text(again), LAID)
+    std.test.assert_eq("and back", again.encode(), line)
+    std.test.assert_eq("empty", song_text(std.json.Value.parse("{}") catch { _ => { assert false; return } }), "{}\n")
+}
+test "a changed note and a changed knob are one line each" {
+    let v = std.json.Value.parse(LAID.replace("[0,1.5,40,100]", "[0,1.5,41,100]").replace("900", "1234.5678")) catch { _ => { assert false; return } }
+    let (a, b): (Vec<str>, Vec<str>) = (LAID.split("\n"), song_text(v).split("\n"))
+    let other = 0u64
+    for i in 0..a.len() { if a[i] != b[i] { other = other + 1 } }
+    assert a.len() == b.len() && other == 2
+}

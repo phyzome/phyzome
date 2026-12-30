@@ -1,0 +1,251 @@
+namespace one
+
+// A kit: one part with a small sound for each drum. In a sound it stands in place of `voice`:
+//
+//     "kit": { "36": { "title": "Low kick", "voice": [...], "out": "...", "ends": "amp", "after": [...] },
+//              "42": { ..., "cuts": [46] } }
+//
+// The number is the key. The knobs stand above and are the same ones for every drum; `after` above is for all drums
+// together. `cuts`: a stroke on this drum ends what those others still play.
+//
+// Inside, each drum is a part of its own with its own notes and effects, held by the part of the kit. They are played
+// one after the other and their sum is what a voice would have given. So a kit sounds as its drums would in parts of
+// their own.
+
+/// One drum of a kit, as it is written.
+pub struct Drum { pub key: u64, pub sound: Sound,
+    /// Which others it cuts, by their places in the kit.
+    pub cuts: Vec<u64> }
+/// At most so many: each has notes and effects of its own.
+pub const DRUMS: u64 = 24
+
+/// Reads the drums. `knobs` are those of the whole kit.
+fn drums_of(v: std.json.Value, at: str, knobs: Vec<Knob>, made_for: Option<f64>) -> Vec<Drum> fails { Wrong } {
+    let .Object { keys, values } = v else { fail Wrong { at: at.clone(), why: "must be written as { \"36\": { } }, a drum for each key" } }
+    if keys.len() == 0 || keys.len() > DRUMS { fail Wrong { at: at.clone(), why: "must hold 1 to $DRUMS drums" } }
+    let all: Vec<Drum> = []
+    for i in 0..keys.len() {
+        let here = "$at.${keys[i]}"
+        let key = drum_key(keys[i], here)?
+        for d in all { if d.key == key { fail Wrong { at: here.clone(), why: "is there twice" } } }
+        only(values[i], here, ["title", "voice", "out", "ends", "after", "cuts"])?
+        let mark = 14695981039346656037u64
+        for k in knobs { stir(mut mark, k.id); stir(mut mark, " ") }
+        let sound = voiced(values[i], here, knobs.clone(), [], [], .None, mark, [], [], made_for)?
+        if sound.ends == sound.steps.len() { fail Wrong { at: "$here.ends", why: "is missing: it says when a stroke is over" } }
+        for step in sound.after {
+            if late_of(step.kind) > 0 { fail Wrong { at: "$here.after.${step.id}", why: "comes out late, and one drum cannot have such an effect; the kit as a whole can" } }
+            if step.kind == .Ceiling { fail Wrong { at: "$here.after.${step.id}", why: "is a ceiling for the whole song; only the Master can have one" } }
+        }
+        all.push(Drum { key: key, sound: move sound, cuts: [] })
+    }
+    for i in 0..keys.len() { if values[i].get_view("cuts") is .Some(given) {
+        let here = "$at.${keys[i]}.cuts"
+        let .List { items } = given else { fail Wrong { at: here.clone(), why: "must be a list of keys, such as [46]" } }
+        for n in 0..items.len() {
+            let key = number(items[n], "$here.$n")?
+            let which = all.len()
+            for k in 0..all.len() { if all[k].key.to_f64() == key { which = k } }
+            if which == all.len() { fail Wrong { at: "$here.$n", why: "is $key, and there is no drum on that key" } }
+            if which == i { fail Wrong { at: "$here.$n", why: "is the drum itself" } }
+            if !all[i].cuts.contains(which) { all[i].cuts.push(which) }
+        }
+    } }
+    all
+}
+priv fn drum_key(name: str, at: str) -> u64 fails { Wrong } {
+    let b: [u8] = name
+    let key = 0u64
+    let good = b.len > 0 && b.len < 4 && !(b.len > 1 && b[0] == 48)
+    // Not one digit more is read: a long row of them is no number that fits.
+    if good { for x in b { if x < 48 || x > 57 { good = false } else { key = key * 10 + (x - 48).to_u64() } } }
+    if !good || key > 127 { fail Wrong { at: at.clone(), why: "must be a key, 0 to 127" } }
+    key
+}
+/// Which drum a key strikes.
+fn drum_at(s: Sound, key: f32) -> Option<u64> {
+    for k in 0..s.kit.len() { if s.kit[k].key.to_f32() == key.round() { return .Some(k) } }
+    .None
+}
+/// Whether a sound, as it is written, plays notes: it has a voice, or drums.
+pub fn plays_notes(sound: std.json.Value) -> bool { sound.get_view("voice").is_some() || sound.get_view("kit").is_some() }
+
+/// The parts of the drums, from that of the kit.
+fn drum_plans(s: Sound, id: str, seed: u64, hits: Vec<Hit>, places: Vec<f32>, knobs: Vec<Knob>, all_lanes: Vec<Lane>) -> Vec<PartPlan> {
+    let own = s.knobs.len()
+    let out: Vec<PartPlan> = []
+    for k in 0..s.kit.len() {
+        let drum = s.kit[k]
+        // From the last hit back: when the next stroke that cuts this drum comes, and the one before that on another frame.
+        // One on the very same frame cuts nothing: both sound, until the next.
+        let (first, second) = (HELD_ON, HELD_ON)
+        let mine: Vec<Hit> = []
+        let n = hits.len()
+        while n > 0 {
+            n = n - 1
+            let hit = hits[n]
+            let .Some(which) = drum_at(s, hit.key) else { continue }
+            if which == k {
+                hit.stop = std.num.min(hit.stop, if first > hit.start { first } else { second })
+                mine.push(hit)
+            } else if s.kit[which].cuts.contains(k) && hit.start != first { second = first; first = hit.start }
+        }
+        mine.reverse()
+        let (at, moves): (Vec<f32>, Vec<Lane>) = (places.clone(), [])
+        for m in own..knobs.len() { at[m] = knob_place(knobs[m], knobs[m].start) }
+        for l in all_lanes { if l.knob < own { moves.push(l.clone()) } }
+        out.push(PartPlan { id: "$id.${drum.key}", sound: 0, places: move at, hits: move mine, stops: [], lanes: move moves, print: 0, seed: drum_seed(seed, drum.key), knobs: knobs.clone(),
+            group: false, into: .None, duck: .None, is_key: false, mute: false, always: false, early: 0, holds: 0, lead: 0, reach: 0, asks: 0, recorded: false, pieces: [], even: 1.0, drums: [] })
+    }
+    out
+}
+// Its noise is that of a part called after the kit and the key.
+priv fn drum_seed(seed: u64, key: u64) -> u64 { let x = seed; stir(mut x, "$key"); x }
+
+// ---- while it plays
+
+// Whether a drum still says something, or begins to in this row.
+fn drums_sound(q: Part) -> bool {
+    for d in q.drums { if !d.quiet || d.late > 0 || d.fade > 0 { return true }; for n in d.notes { if n.on { return true } } }
+    false
+}
+// One row of all drums, both sides into `d`.
+@inline(never)
+fn kit_row(mut q: Part, part: PartPlan, s: Sound, shelf: takes.Shelf, frame: u64, count: u64, moves: bool, mut d: Desk) {
+    // A drum gives way to nobody by itself.
+    let gives = d.gives
+    d.gives = false
+    // The song's own notes are cut short already. Those of a hand end in this row.
+    while moves && q.next < part.hits.len() && part.hits[q.next].start < frame + count {
+        if drum_at(s, part.hits[q.next].key) is .Some(k) { for c in s.kit[k].cuts { drum_shuts(mut q.drums[c], true) } }
+        q.next = q.next + 1
+    }
+    let (l, r): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+    for k in 0..q.drums.len() {
+        part_fill(mut q.drums[k], part.drums[k], s.kit[k].sound, shelf, frame, moves, mut d, mut l[0..count], mut r[0..count])
+        q.hits = q.hits + q.drums[k].hits
+        q.missed = q.missed + q.drums[k].missed
+        q.cut = q.cut + q.drums[k].cut
+        q.drums[k].hits = 0
+        q.drums[k].missed = 0
+        q.drums[k].cut = 0
+    }
+    d.left = l
+    d.right = r
+    d.gives = gives
+}
+// All that a drum plays ends now, or only what a hand plays.
+priv fn drum_shuts(mut q: Part, hands: bool) {
+    q.wakes = 0
+    q.look = true
+    for v in 0..PLACES { let n = q.notes[v]; if n.on && !n.leaves && n.gate > n.age && (n.hand || !hands) { end_note(mut q, v) } }
+}
+fn drum_down(mut q: Part, s: Sound, part: PartPlan, bpm: f64, key: f32, strength: f32, at: u64, frame: u64) -> bool {
+    let .Some(k) = drum_at(s, key) else { return false }
+    q.wakes = 0
+    q.look = true
+    for c in s.kit[k].cuts { drum_shuts(mut q.drums[c], false) }
+    pressed(mut q.drums[k], s.kit[k].sound, part.drums[k], bpm, key, strength, at, frame)
+}
+
+/// The knobs of the drums stand and go where those of the kit do.
+fn drums_turn(mut q: Part, s: Sound) {
+    for k in 0..q.drums.len() {
+        q.drums[k].wakes = 0
+        q.drums[k].look = true
+        q.drums[k].settled = false
+        q.drums[k].calm = false
+        for n in 0..s.knobs.len() {
+            q.drums[k].now[n] = q.now[n]
+            q.drums[k].goal[n] = q.goal[n]
+            q.drums[k].from[n] = q.from[n]
+            q.drums[k].left[n] = q.left[n]
+            q.drums[k].still[n] = q.still[n]
+        }
+    }
+}
+
+// ---- a changed song
+
+/// Where the drums are in their notes and lines, as `take_over` finds it for every part.
+fn drums_catch_up(mut q: Part, part: PartPlan, heard: u64, heard_bpm: f64, drawn_to: u64) {
+    for k in 0..q.drums.len() {
+        let next = 0u64
+        while next < part.drums[k].hits.len() && frame_of(part.drums[k].hits[next].beat, heard_bpm) < heard { next = next + 1 }
+        q.drums[k].next = next
+        for l in 0..part.drums[k].lanes.len() {
+            let points = part.drums[k].lanes[l].points
+            while q.drums[k].spot[l] + 1 < points.len() && points[q.drums[k].spot[l] + 1].frame <= drawn_to { q.drums[k].spot[l] = q.drums[k].spot[l] + 1 }
+        }
+    }
+}
+/// A drum on the same key goes over into its new form: its notes go on in it, at their age, and its effects ring on.
+/// The kit as a whole comes in within 4 ms, while the old one plays its last.
+fn drums_over(mut q: Part, part: PartPlan, s: Sound, bpm: f64, here: u64, old: Part, was: Sound, was_bpm: f64, mut d: Desk) {
+    for k in 0..q.drums.len() { for j in 0..old.drums.len() {
+        if s.kit[k].key == was.kit[j].key { drum_over(mut q.drums[k], part.drums[k], s.kit[k].sound, bpm, here, q.place, old.drums[j], was.kit[j].sound, was_bpm, mut d) }
+    } }
+}
+priv fn drum_over(mut q: Part, part: PartPlan, s: Sound, bpm: f64, here: u64, place: Vec<f32>, old: Part, was: Sound, was_bpm: f64, mut d: Desk) {
+    q.loud = old.loud
+    q.pedal = old.pedal
+    q.late = std.num.min(old.late, q.next)
+    q.quiet = false
+    if was.mark == s.mark {
+        q.slides = EASE
+        q.joins = true
+        for n in 0..s.knobs.len() { q.place[n] = place[n] }
+        for v in 0..PLACES / 2 {
+            q.pairs[v] = old.pairs[v]
+            q.pairs[v].goes = false
+        }
+        for v in 0..PLACES {
+            q.notes[v] = old.notes[v]
+            q.notes[v].gate = gate_over(old.notes[v], was_bpm, bpm)
+            tell(mut q.pairs[v / 2], q.notes[v], v % 2)
+        }
+        q.top = PLACES
+    } else {
+        row_here(mut q, part, s, here)
+        for v in 0..PLACES {
+            let n = old.notes[v]
+            if !n.on || n.leaves { continue }
+            n.gate = gate_over(n, was_bpm, bpm)
+            note_at(mut q, s, v, n, part.seed)
+            comes_held(mut q, s, v, mut d)
+            voice_over(mut q, s, v, old, was)
+        }
+    }
+    effects_over(mut q, s.after, old, was.after, true)
+}
+/// Before the old kit plays its last 4 ms: each drum writes down what its effects hear.
+fn drums_tell(mut old: Part) {
+    for k in 0..old.drums.len() {
+        for b in 0..old.drums[k].before.len() { if old.drums[k].opens[b] == 0 { for n in 0..2 * EASE { old.drums[k].before[b][n] = 0.0 } } }
+        old.drums[k].tells = true
+        old.drums[k].told = 0
+    }
+}
+/// And after them: what was lent goes to the new one.
+fn drums_back(mut q: Part, s: Sound, mut old: Part, was: Sound) {
+    for k in 0..q.drums.len() { for j in 0..old.drums.len() {
+        if s.kit[k].key != was.kit[j].key { continue }
+        effects_back(mut q.drums[k], s.kit[k].sound.after, mut old.drums[j], was.kit[j].sound.after)
+        if q.drums[k].opens.len() > 0 && q.fade == EASE { hearings_over(mut q.drums[k], s.kit[k].sound.after, mut old.drums[j], was.kit[j].sound.after) }
+    } }
+}
+/// How much a row of them costs, beside `row_work`.
+fn drums_work(q: Part, s: Sound) -> u64 {
+    let sum = 0u64
+    for k in 0..q.drums.len() { sum = sum + row_work(q.drums[k], s.kit[k].sound) }
+    sum
+}
+/// The lines of a part, and of its drums, begin at another place.
+fn lines_begin(mut q: Part) {
+    for l in 0..q.spot.len() { q.spot[l] = 0 }
+    q.joins = true
+    q.slides = EASE
+    q.settled = false
+    q.calm = false
+    for k in 0..q.drums.len() { lines_begin(mut q.drums[k]) }
+}

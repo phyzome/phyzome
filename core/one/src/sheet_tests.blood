@@ -1,0 +1,230 @@
+namespace one
+
+// One of each effect that has a sheet, and one before and behind it.
+priv fn sh_card(kind: str) -> str {
+    let more = if kind == "retune" { ",\"to\":57.4" } else if kind == "push" || kind == "color" || kind == "crush" || kind == "fold" || kind == "clip" { ",\"amount\":0.4" } else if kind == "tamer" { ",\"over\":-60" } else if kind == "opening" { ",\"usual\":-30" } else if kind == "hush" { ",\"below\":-50" } else if kind == "lift" { ",\"db\":6" } else if kind == "press" { ",\"over\":-30,\"ratio\":4" } else if kind == "bell_eq" { ",\"hz\":300,\"db\":6" } else { "" }
+    "{\"as\":\"it\",\"do\":\"$kind\"$more}"
+}
+priv const SH_KINDS: [str; 21] = ["chorus", "worn_tape", "worn_echo", "doubles", "retune", "opening", "touch", "press", "squeeze", "tamer", "hush", "lift", "color", "clip", "fold", "crush", "push", "cut", "bell_eq", "room", "echo"]
+priv const SH_FRONT: str = "{\"as\":\"front\",\"do\":\"lift\",\"db\":0}"
+priv const SH_LAST: str = "{\"as\":\"last\",\"do\":\"push\",\"amount\":0}"
+priv fn sh_plan(row: str, group: bool) -> Plan fails { Wrong } { plan_of(if group { c2_late(THIRD_NO, "[[0,1]]", row) } else { c2_late(row, "[[0,1]]", "") })? }
+priv fn sh_part(group: bool) -> str { if group { "g" } else { "lead" } }
+priv fn sh_look(mut a: Player, p: Plan, n: u64) -> Seen { let none: [f32; 0] = []; look(mut a, p, n, mut none[..]) }
+// How far the last frames of a sheet are from what is heard `ahead` frames later, and from silence.
+priv fn sh_far(wave: Vec<f32>, heard: Vec<f32>, end: u64, ahead: u64) -> (f32, f32) {
+    let (far, most) = (0.0f32, 0.0f32)
+    for k in 0..WAVE {
+        let n = end - WAVE + k + ahead
+        far = std.f32.max(far, (wave[k] - 0.5 * (heard[2 * n] + heard[2 * n + 1])).abs())
+        most = std.f32.max(most, wave[k].abs())
+    }
+    (far, most)
+}
+
+test "a sheet shows of the last effect what is heard, as many frames before as it says, and its numbers lie between their ends" {
+    let text = ""
+    for group in [false, true] { for kind in SH_KINDS {
+        let p = sh_plan("$SH_FRONT,${sh_card(kind)}", group)?
+        let .Some(eye) = eye_of(p, sh_part(group), "it", "it") else { text = "$text no $kind;"; continue }
+        let shelf = h_tone_of(220.0)
+        let a = player_with(p, shelf, false)
+        let there = watch(mut a, p, 3, eye)
+        let wave: Vec<f32> = Vec.filled(WAVE, 9.0f32)
+        let x = hear(mut a, p, shelf, 24000, 16)
+        let s = look(mut a, p, 3, mut wave[..])
+        for y in hear(mut a, p, shelf, 4000, 16) { x.push(y) }
+        off(move shelf)
+        let (far, most) = sh_far(wave, x, 24000, s.ahead)
+        if !there || !s.there || far > 0.00001 || most < 0.01 { text = "$text $kind ${if group { "group" } else { "part" }}: $far off, $most loud, ahead ${s.ahead};" }
+        if s.most_in < 0.15 || s.most_in > 0.25 || s.most_out < 0.01 { text = "$text $kind: in ${s.most_in} out ${s.most_out};" }
+        let names = tells_of(kind)
+        for k in 0..4u64 {
+            if k >= names.len() { if s.tells[k] != 0.0 { text = "$text $kind tells more;" }; continue }
+            if !(s.tells[k] >= names[k].low && s.tells[k] <= names[k].high) { text = "$text $kind ${names[k].name}: ${s.tells[k]};" }
+        }
+    } }
+    std.test.assert_eq(text, text == "", true)
+}
+
+test "the numbers of a sheet are what the effect does" {
+    let text = ""
+    for kind in ["press", "squeeze", "tamer", "retune", "hush", "touch", "opening", "doubles", "duck"] {
+        // The band a tamer listens to.
+        let hz = if kind == "tamer" { 8000.0 } else { 220.0 }
+        let p = sh_plan("$SH_FRONT,${sh_card(if kind == "duck" { "lift" } else { kind })}", false)?
+        let shelf = h_tone_of(hz)
+        let a = player_with(p, shelf, false)
+        if kind == "duck" {
+            a.parts[0].down.gain = 0.5
+            let _ = watch(mut a, p, 0, Eye { part: 0, first: DIP, last: DIP })
+            let s = sh_look(mut a, p, 0)
+            off(move shelf)
+            if (s.tells[0] - 6.0206).abs() > 0.001 || !s.there { text = "$text dip ${s.tells[0]};" }
+            continue
+        }
+        if eye_of(p, "lead", "it", "it") is .Some(eye) { let _ = watch(mut a, p, 0, eye) }
+        let _ = hear(mut a, p, shelf, 40000, 16)
+        let _ = sh_look(mut a, p, 0)
+        let _ = hear(mut a, p, shelf, 4000, 16)
+        let s = sh_look(mut a, p, 0)
+        off(move shelf)
+        let less = 20.0 * std.f64.log10((s.most_in / s.most_out).to_f64()).to_f32()
+        if (kind == "press" || kind == "squeeze" || kind == "tamer") && ((s.tells[0] - less).abs() > 0.6 || less < 2.0) { text = "$text $kind says ${s.tells[0]} and takes $less;" }
+        // The tone is key 57; it is to go to 57.4.
+        if kind == "retune" && ((s.tells[0] - 57.0).abs() > 0.05 || (s.tells[1] - 0.4).abs() > 0.05) { text = "$text retune ${s.tells[0]} ${s.tells[1]};" }
+        // The gate's level sinks by up to 1 dB from one top of the tone to the next.
+        if kind == "hush" && (s.tells[0] > -13.9 || s.tells[0] < -15.1 || s.tells[1] < 0.99) { text = "$text hush ${s.tells[0]} ${s.tells[1]};" }
+        if (kind == "touch" || kind == "opening") && s.tells[0] < 100.0 { text = "$text $kind ${s.tells[0]};" }
+        if kind == "doubles" && (s.tells[0] == s.tells[2] || s.tells[0] < 5.0 || s.tells[1] == 0.0) { text = "$text doubles ${s.tells[0]} ${s.tells[1]} ${s.tells[2]};" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+
+test "nobody hears whether sheets are open: none, eight, opened and closed on the way, over a change and a jump" {
+    let text = ""
+    for group in [false, true] {
+        let p = sh_plan("$SH_FRONT,${sh_card("press")},${sh_card("retune").replace("\"it\"", "\"re\"")},${sh_card("echo").replace("\"it\"", "\"ec\"")},$SH_LAST", group)?
+        let q = sh_plan("$SH_FRONT,${sh_card("retune").replace("\"it\"", "\"re\"")},${sh_card("press")},$SH_LAST", group)?
+        let first: Vec<f32> = []
+        for open in [false, true] {
+            let shelf = h_tone_of(220.0)
+            let a = player_with(p, shelf, false)
+            let names = ["front", "it", "re", "ec", "last"]
+            if open { for n in 0..SHEETS { if eye_of(p, sh_part(group), names[n % 5], names[n % 5]) is .Some(eye) { if !watch(mut a, p, n, eye) { text = "$text not opened;" } } } }
+            let x = hear(mut a, p, shelf, 12000, 16)
+            if open { unwatch(mut a, 2); let _ = sh_look(mut a, p, 1) }
+            for y in hear(mut a, p, shelf, 3000, 64) { x.push(y) }
+            let b = player_ready(q, false)
+            take_over_with(mut b, q, shelf, mut a, p, shelf)
+            // What goes away is not looked at any more: a group that is gone plays on in the new player.
+            for part in a.parts { if part.eyes != 0 { text = "$text still looked at;" } }
+            for y in hear(mut b, q, shelf, 6000, 64) { x.push(y) }
+            seek(mut b, q, 60000)
+            for y in hear(mut b, q, shelf, 9000, 48) { x.push(y) }
+            if !open { first = move x; off(move shelf); continue }
+            for n in 0..x.len() { if x[n].to_bits() != first[n].to_bits() { text = "$text ${group}: frame ${n / 2};"; break } }
+            // Found again by its name at another place; and what has gone says so.
+            let wave: Vec<f32> = Vec.filled(WAVE, 0.0f32)
+            let (it, ec, closed) = (look(mut b, q, 1, mut wave[..]), sh_look(mut b, q, 3), sh_look(mut b, q, 2))
+            if !it.there || it.tells[0] < 2.0 || ec.there || closed.there { text = "$text after the change: ${it.there} ${it.tells[0]} ${ec.there} ${closed.there};" }
+            off(move shelf)
+        }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+
+test "a sheet of a part that rests shows silence, a ninth is refused, and one in a strip shows what comes out" {
+    let text = ""
+    let p = sh_plan("$SH_FRONT,${sh_card("press")}", false)?
+    let .Some(eye) = eye_of(p, "lead", "front", "it") else { std.test.assert_eq("no eye", true, false); return }
+    let shelf = h_tone_of(220.0)
+    let a = player_with(p, shelf, false)
+    if watch(mut a, p, SHEETS, eye) { text = "$text a ninth;" }
+    if eye_of(p, "lead", "it", "front").is_some() || eye_of(p, "nobody", "it", "it").is_some() || eye_of(p, "lead", "duck", "duck").is_some() { text = "$text found what is not there;" }
+    let _ = watch(mut a, p, 0, eye)
+    let _ = hear(mut a, p, shelf, 8000, 16)
+    stand(mut a)
+    let _ = hear(mut a, p, shelf, 96000, 16)
+    let wave: Vec<f32> = Vec.filled(WAVE, 9.0f32)
+    let first = look(mut a, p, 0, mut wave[..])
+    let again = sh_look(mut a, p, 0)
+    // It fell asleep with something still in the wave.
+    for k in 0..WAVE { a.desk.sheets[0].wave[k] = 0.5 }
+    let _ = hear(mut a, p, shelf, 512, 16)
+    let half: Vec<f32> = Vec.filled(WAVE, 9.0f32)
+    let _ = look(mut a, p, 0, mut half[..])
+    if half[511] != 0.5 || half[512] != 0.0 || half[1023] != 0.0 { text = "$text asleep ${half[511]} ${half[512]} ${half[1023]};" }
+    off(move shelf)
+    for v in wave { if v != 0.0 { text = "$text not silent;"; break } }
+    if first.most_out < 0.01 || first.tells[0] != 0.0 { text = "$text ${first.most_out} ${first.tells[0]};" }
+    if again.most_out != 0.0 { text = "$text the peak stays;" }
+    let s = strip_of(h_json("{\"bpm\":120,\"sound\":{\"title\":\"S\",\"knobs\":{},\"after\":[$SH_FRONT,${sh_card("press")}]}}"))?
+    let .Some(there) = strip_eye(s, "it", "it") else { std.test.assert_eq("no eye in the strip", true, false); return }
+    let _ = strip_watch(mut s, 0, there)
+    let all: Vec<f32> = []
+    for k in 0..200u64 {
+        let (x, l, r): ([f32; 16], [f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16], [0.0; 16])
+        for n in 0..16u64 { x[n] = 0.2 * std.f32.sin(0.05 * (k * 16 + n).to_f32()) }
+        strip_row(mut s, x, .None, mut l, mut r)
+        for n in 0..16u64 { all.push(l[n]); all.push(r[n]) }
+    }
+    let seen = strip_look(mut s, 0, mut wave[..])
+    let (far, most) = sh_far(wave, all, 3200, 0)
+    if !seen.there || far != 0.0 || most < 0.01 || seen.ahead != 0 { text = "$text strip $far $most;" }
+    std.test.assert_eq(text, text == "", true)
+}
+
+// The first frame of each side at which a click that went in at `from` comes out once more, alone, as loud as its neighbours say.
+priv fn sh_click(x: Vec<f32>, side: u64, from: u64, wait: u64) -> f64 {
+    let (sum, at, most) = (0.0f64, 0.0f64, 0.0f32)
+    for n in from + wait..from + 20000 { most = std.f32.max(most, x[2 * n + side].abs()) }
+    for n in from + wait..from + 20000 { let v = x[2 * n + side].abs(); if v > 0.2 * most { sum = sum + v.to_f64(); at = at + v.to_f64() * (n - from).to_f64() } }
+    at / sum / 48.0
+}
+test "a click says when chorus and tape echo give it out: left, right, and with the sway" {
+    let text = ""
+    for card in ["{\"as\":\"it\",\"do\":\"chorus\",\"add\":1}", "{\"as\":\"it\",\"do\":\"worn_echo\",\"add\":1,\"seconds\":0.1,\"again\":0,\"dark\":12000,\"wobble\":1}"] {
+        let s = strip_of(h_json("{\"bpm\":120,\"sound\":{\"title\":\"S\",\"knobs\":{},\"after\":[$card]}}"))?
+        let .Some(eye) = strip_eye(s, "it", "it") else { text = "$text no eye;"; continue }
+        let _ = strip_watch(mut s, 0, eye)
+        let (all, tells): (Vec<f32>, Vec<[f32; 4]>) = ([], [])
+        for k in 0..3500u64 {
+            let (x, l, r): ([f32; 16], [f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16], [0.0; 16])
+            if k == 0 || k == 1500 { x[0] = 0.01 }
+            strip_row(mut s, x, .None, mut l, mut r)
+            for n in 0..16u64 { all.push(l[n]); all.push(r[n]) }
+            let seen = { let none: [f32; 0] = []; strip_look(mut s, 0, mut none[..]) }
+            tells.push(seen.tells)
+        }
+        let (a, b) = (sh_click(all, 0, 24000, 100), sh_click(all, 1, 24000, 100))
+        // As it stood when the click came out.
+        let (p, q) = (tells[1500 + (a * 3.0).to_u64()], tells[1500 + (b * 3.0).to_u64()])
+        if card.contains("chorus") { if (a - p[0].to_f64()).abs() > 0.05 || (b - q[1].to_f64()).abs() > 0.05 || (a - b).abs() < 0.2 { text = "$text chorus $a $b says ${p[0]} ${q[1]};" } }
+        // Its two filters hold a click back by some frames more.
+        else if (a - p[0].to_f64()).abs() > 0.3 || p[1] < 0.6 { text = "$text tape echo $a says ${p[0]}, ${p[1]} of it the sway;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a sheet over several effects, louder on the right, with a mix, and after one and two jumps" {
+    let text = ""
+    for group in [false, true] { for jumps in [0u64, 1, 2] {
+        let p = sh_plan("{\"as\":\"first\",\"do\":\"lift\",\"db\":0},{\"as\":\"mid\",\"do\":\"lift\",\"db\":-12},{\"as\":\"it\",\"do\":\"press\",\"over\":-60,\"ratio\":4,\"mix\":0.5},$V_TUNES", group)?
+        let .Some(eye) = eye_of(p, sh_part(group), "first", "it") else { text = "$text no eye;"; continue }
+        let .Some(one_) = eye_of(p, sh_part(group), "it", "it") else { continue }
+        let shelf = h_tone_of(220.0)
+        let a = player_with(p, shelf, false)
+        let _ = watch(mut a, p, 0, eye)
+        let _ = watch(mut a, p, 1, one_)
+        let x = hear(mut a, p, shelf, 12000, 16)
+        for j in 0..jumps { seek(mut a, p, 60000 - 20000 * j); for y in hear(mut a, p, shelf, 9008, 16) { x.push(y) } }
+        let _ = sh_look(mut a, p, 0)
+        let _ = sh_look(mut a, p, 1)
+        for y in hear(mut a, p, shelf, 4000, 16) { x.push(y) }
+        let wave: Vec<f32> = Vec.filled(WAVE, 0.0f32)
+        let (s, one) = (look(mut a, p, 0, mut wave[..]), sh_look(mut a, p, 1))
+        let end = x.len() / 2
+        for y in hear(mut a, p, shelf, 4000, 16) { x.push(y) }
+        off(move shelf)
+        let (far, most) = sh_far(wave, x, end, s.ahead)
+        if far > 0.00001 || most < 0.005 { text = "$text ${if group { "group" } else { "part" }} $jumps jumps: $far off, $most loud;" }
+        if (s.most_in - 0.2).abs() > 0.01 || (one.most_in - 0.05024).abs() > 0.003 { text = "$text in ${s.most_in} ${one.most_in};" }
+        let less = 20.0 * std.f64.log10((one.most_in / one.most_out).to_f64()).to_f32()
+        if (one.tells[0] - less).abs() > 0.3 || less < 3.0 || less > 6.1 { text = "$text mixed says ${one.tells[0]} and takes $less;" }
+        let bits = 0u64
+        for part in a.others { bits = bits | part.eyes }
+        if bits != 0 { text = "$text old eyes;" }
+    } }
+    // Only the right side: straight into the sheet.
+    let p = sh_plan(SH_FRONT, false)?
+    let a = player_new(p, false)
+    let .Some(eye) = eye_of(p, "lead", "front", "front") else { std.test.assert_eq("no eye", true, false); return }
+    let _ = watch(mut a, p, 5, eye)
+    a.desk.left = [0.1; 16]
+    a.desk.right = [-0.7; 16]
+    sheets_in(32, 0, 16, mut a.desk)
+    sheets_out(32, 0, 16, mut a.desk)
+    let s = sh_look(mut a, p, 5)
+    if s.most_in != 0.7 || s.most_out != 0.7 { text = "$text right ${s.most_in} ${s.most_out};" }
+    std.test.assert_eq(text, text == "", true)
+}

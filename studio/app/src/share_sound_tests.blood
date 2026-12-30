@@ -1,0 +1,195 @@
+namespace app
+
+priv fn sh_file(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError } { sound_file("studio/tests/studio/sounds/$name.phyzome")? }
+// The sound without the volume of its track, which was turned down when it was opened.
+priv fn sh_bare(t: str) -> str { let v = std.json.Value.parse(t) catch { _ => return "?" }; let .Some(p) = v.get_view("sound") else { return "?" }; word_at(volume_out(p).0, ["sound"]) }
+priv fn sh_sound(t: str) -> str {
+    let v = std.json.Value.parse(t) catch { _ => return "" }
+    if v.get_view("sound") is .Some(s) { if s.get_view("sound") is .Some(x) { return x.encode() } }
+    ""
+}
+priv fn sh_word(text: str, path: [str]) -> str fails { std.Malformed } { name_at(std.json.Value.parse(text) catch { _ => fail std.Malformed { at: 0u64 } }, path) }
+
+test "every track of the great song gives a file that Studio opens, or says why it has none" {
+    provide { std.sys.Host } {
+        let json = in_rules_of_now(read_song_file("studio/tests/studio/new-song.json")?)?
+        let info = read_song(json)?
+        let (sounds, effects, none) = (0u64, 0u64, 0u64)
+        for p in info.parts {
+            let (text, _) = try { share_text(json, "nowhere.json", p.id, "Mine $sounds")? } catch { live.LiveError { why } => {
+                std.test.assert_eq("${p.id}: $why", why.contains("plays all the time") || why.contains("no effects"), true)
+                none = none + 1
+                continue
+            } }
+            let b = opens_beside(text)
+            let .Some(it) = b.opened else { std.test.assert_eq("${p.id} opens", false, true); return }
+            std.test.assert_eq("${p.id}: ${it.kind} ${it.word[0..std.num.min(120u64, it.word.len())]}", it.kind != "" && it.title.starts_with("Mine ") && it.maker == "", true)
+            assert !text.contains("\"look\"") && !text.contains("\"about\"") && !text.contains("\"page\"") && !text.contains("\"maker\"") && !text.contains("nowhere") && !text.contains("\"/")
+            if it.kind == "sound" { sounds = sounds + 1; assert text.contains("\"phrase\"") } else { effects = effects + 1; assert !text.contains("\"phrase\"") }
+        }
+        std.test.assert_eq("$sounds $effects $none", sounds > 20 && effects > 0 && none >= 2, true)
+    }
+}
+
+test "a sound from somebody else keeps its maker and the page it came from, also in a copy of the song" {
+    provide { std.sys.Host } {
+        let path = saved_as("share-sound", new_song("x"))?
+        defer away(path)
+        defer away(origins_file(path))
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        let came = sh_file("Night moths")?
+        for (file, part) in [("Night moths", "night_moths"), ("Swarm", "swarm")] {
+            let .Some(it) = opens_beside(sh_file(file)?).opened else { assert false; return }
+            sound_comes_from(mut d.app, it, path)
+            let _ = drain_pending_commits(mut sess, mut d.app)
+            let (text, _) = share_text(sess.history.current_json(), path, part, "")?
+            std.test.assert_eq("$file: ${text[0..std.num.min(400u64, text.len())]}", sh_word(text, ["theirs", "maker"])? == "June" && sh_word(text, ["theirs", "title"])? == file, true)
+            assert opens_beside(text).opened is .Some(v) && v.maker == "June"
+        }
+        // It has a page of its own, or says itself what it was made from.
+        let (text, _) = share_text(sess.history.current_json(), path, "night_moths", "Mine")?
+        let page = sh_word(came, ["page"])?.split("?")[0].clone()
+        let from = sh_word(text, ["from"])?
+        std.test.assert_eq("$from, page $page", from == (if page != "" { page } else { sh_word(came, ["from"])? }), true)
+        assert sh_word(text, ["page"])? == "" && sh_word(text, ["theirs", "title"])? == "Mine" && sh_word(text, ["sound", "sound", "title"])? == "Mine"
+    }
+}
+
+test "a file of its own, never over another that nobody was asked about, and in words why there is none" {
+    provide { std.sys.Host } {
+        let json = in_rules_of_now(read_song_file("studio/tests/studio/new-song.json")?)?
+        let path = saved_as("share-place", "x")?
+        let file = "$path.phyzome"
+        defer away(path)
+        defer away(file)
+        let said = share_to(json, path, "kick", path)
+        // This kick is far too loud at the ends of its knobs, so it goes out with a guard, and the line says that.
+        std.test.assert_eq(said, said, said_of("Saved ", file_name(file), " for sharing, softer where its knobs get too loud"))
+        let first = std.sys.Fs.read_text(file)?
+        assert opens_beside(first).opened is .Some(v) && v.kind == "sound"
+        // The ending was put there by Studio: the Mac could not ask.
+        assert share_to(json, path, "bell", path).starts_with("Not saved: there is a file")
+        assert std.sys.Fs.read_text(file)? == first
+        // With the ending the Mac has asked.
+        assert share_to(json, path, "bell", file).starts_with("Saved") && std.sys.Fs.read_text(file)? != first
+        assert share_to(json, path, "bell", "/nowhere at all/x.phyzome").starts_with("Not saved: ")
+        assert share_to(json, path, "riser", "$path.b.phyzome").contains("plays all the time")
+        assert !std.sys.Fs.exists("$path.b.phyzome")?
+    }
+}
+
+test "a track called Anna demo: the sound's own title is suggested, and nothing of the name is in the file" {
+    provide { std.sys.Host } {
+        for (id, title) in [("kick", "Kick"), ("bell", "Bell")] {
+            let song = read_value(read_song_file("studio/tests/studio/new-song.json")?)
+            let out = NewEdit { json: "", changes: [], part: "", also: "" }
+            name_changes(song, id, "Anna demo", mut out)?
+            let (next, _) = one.changed_all(song, out.changes[..]) catch { one.Wrong { why, .. } => fail live.LiveError { why: why.clone() } }
+            let json = next.encode()
+            assert typed_in(next, "anna_demo") == "Anna demo"
+            std.test.assert_eq("suggested", share_title(shared_now(json, "anna_demo")?), title)
+            let (text, _) = share_text(json, "nowhere.json", "anna_demo", "")?
+            assert text.contains("\"title\":\"$title\"") && !text.contains("Anna") && !text.contains("anna")
+        }
+        let chain = one.SharedSound { kind: "pedal", title: "Recording, as it is", preset: "", mark: "" }
+        assert share_title(chain) == "Pedal"
+    }
+}
+
+test "names: what a person types becomes a title that may stand in the file, and an ending in capitals counts" {
+    assert title_of("My bass / 2") == "My bass 2" && title_of("  ") == "" && title_of("a@b\\c") == "a b c"
+    let long = ""
+    for _ in 0..60u64 { long.push("\u{e9}") }
+    assert title_of(long).len() == 80
+    assert title_of("Bass \u{1f600}\u{4e2d}\u{2192} 2") == "Bass  2" || title_of("Bass \u{1f600}\u{4e2d}\u{2192} 2") == "Bass 2"
+    assert title_of("\u{1f600}") == "" && track_name("Warm B\u{e4}ss 2") == "warm_b_ss_2" && track_name("Title") == "title_sound"
+    let line = said_of("Not saved: there is a file ", "${long}${long}.phyzome", " already")
+    assert line.len() <= NOTICE_MOST && line.ends_with("... already") && said_of("Saved ", "a", " for sharing") == "Saved a for sharing"
+    assert is_sound_file("a/B.PHYZOME") && is_sound_file("b.phyzome") && !is_sound_file("b.json") && !is_sound_file(".phyzome")
+    assert page_is_whole("/sounds/s0123456789a/3") && !page_is_whole("https://x/sounds/s0123456789a/3") && !page_is_whole("/sounds/s0123456789a") && !page_is_whole("/sounds/s0123456789a/03")
+}
+
+test "every block the engine knows has its price here, or is left out of files on purpose" {
+    let count = 0u64
+    for b in one.blocks() {
+        let out = false
+        for (k, _) in NOT_IN_FILES { if k == b.name { out = true } }
+        std.test.assert_eq("${b.name}: priced, or left out with a reason, and not both", block_is_priced(b.name, b.after) != out, true)
+        count = count + 1
+    }
+    assert count > 40
+}
+
+test "a sound that does not say what it plays gets a few strikes, coming and going" {
+    provide { std.sys.Host } {
+        let whole = sh_file("Swarm")?
+        let v = std.json.Value.parse(whole)?
+        let .Some(sound) = v.get_view("sound") else { assert false; return }
+        let .Some(phrase) = sound.get_view("phrase") else { assert false; return }
+        let short = v.encode().replace(",\"phrase\":${phrase.encode()}", "")
+        let squeezed = short.replace("\"after\":[", "\"after\":[{\"as\":\"held\",\"do\":\"squeeze\"},")
+        assert !short.contains("\"phrase\"") && squeezed != short
+        let path = saved_as("share-strikes", new_song("x"))?
+        defer away(path)
+        defer away(origins_file(path))
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        for text in [short, squeezed] {
+            let .Some(it) = opens_beside(text).opened else { assert false; return }
+            std.test.assert_eq("${it.word[0..std.num.min(100u64, it.word.len())]}", it.kind, "sound")
+            sound_comes_from(mut d.app, it, path)
+            let _ = drain_pending_commits(mut sess, mut d.app)
+            let info = sess.current_info
+            let (again, _) = share_text(sess.history.current_json(), path, info.parts[info.parts.len() - 1].id, "")?
+            let key = one.key_for(sound)
+            std.test.assert_eq("strikes of $key: $again", again.contains("\"notes\":[[0,0.5,${key.to_u64()},100],"), true)
+            assert opens_beside(again).opened is .Some(w) && w.kind == "sound"
+        }
+    }
+}
+
+test "in the window the file is made beside it, and the line says how that went" {
+    provide { std.sys.Host } {
+        let json = in_rules_of_now(read_song_file("studio/tests/studio/new-song.json")?)?
+        let path = saved_as("share-beside", json)?
+        let file = "$path.phyzome"
+        defer away(path)
+        defer away(file)
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        let jobs = std.sync.Channel.new<EvenJob>(1u64)
+        let back = std.sync.Channel.new<EvenBack>(1u64)
+        defer std.sync.Channel.release(move jobs)
+        defer std.sync.Channel.release(move back)
+        let (desk, busy) = (ShareDesk { part: "bell", name: "Bell", says: "", to: file.clone() }, false)
+        desk.saves(mut d.app, sess, jobs, mut busy, false)
+        assert busy && desk.to == "" && d.app.notice_text == "Trying bell before saving: this can take 20 seconds or more" && app_ui.must_be_read(d.app.notice_text)
+        // The helper itself, here without a thread: one job, and then no more.
+        std.sync.Channel.close(jobs)
+        evens_are_made(jobs, back)
+        let b = back.recv()?
+        std.test.assert_eq("saved", b.saved, "Saved ${file_name(file)} for sharing")
+        assert opens_beside(std.sys.Fs.read_text(file)?).opened is .Some(v) && v.kind == "sound"
+    }
+}
+
+test "too loud only at the ends of its knobs: as it was saved it stays, a guard holds the ends, and there is one" {
+    provide { std.sys.Host } {
+        let json = in_rules_of_now(read_song_file("studio/tests/studio/new-song.json")?)?
+        let (text, soft) = share_text(json, "nowhere.json", "kick", "Deep")?
+        assert soft == 0.0 && text.contains(GUARD_TITLE) && text.contains("\"name\":\"deep\"")
+        // Sent on: from a new song it goes out with the same guard, and no other.
+        let path = saved_as("share-guard", new_song("x"))?
+        defer away(path)
+        defer away(origins_file(path))
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        let .Some(it) = opens_beside(text).opened else { assert false; return }
+        sound_comes_from(mut d.app, it, path)
+        let _ = drain_pending_commits(mut sess, mut d.app)
+        assert sess.current_info.parts[sess.current_info.parts.len() - 1].id == "deep"
+        let (again, _) = share_text(sess.history.current_json(), path, "deep", "Deep")?
+        std.test.assert_eq("the same sound", sh_bare(again), sh_bare(text))
+    }
+}

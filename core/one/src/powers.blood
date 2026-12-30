@@ -1,0 +1,38 @@
+namespace one
+
+// Rows of powers of two, eight at a time, for knobs that move by octaves.
+
+@inline(always)
+priv fn all8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always)
+priv fn joined8(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> {
+    a * b + c
+}
+@inline(always)
+priv fn step8(a: simd<f32, 8>, b: simd<f32, 8>, c: f32) -> simd<f32, 8> { joined8(a, b, all8(c)) }
+@inline(always) @overflow(wrap)
+priv fn quick_exp2(x: simd<f32, 8>) -> simd<f32, 8> {
+    let v = std.simd.f32x8.max(all8(-125.0), std.simd.f32x8.min(all8(126.0), x))
+    let z = v + all8(12582912.0)
+    let f = v - (z - all8(12582912.0))
+    let p = step8(f, step8(f, step8(f, step8(f, step8(f, all8(0.00134072451), 0.00967187599), 0.055503084), 0.240222346), 0.693147215), 1.0)
+    let whole = std.simd.f32x8.to_array(z)
+    let scale = whole
+    for n in 0..8u64 {
+        scale[n] = std.f32.from_bits((std.f32.to_bits(whole[n]) - 0x4b400000u32 + 127u32) << 23u32)
+    }
+    p * std.simd.f32x8.from_array(scale)
+}
+fn exp2_row(mut x: [f32]) {
+    let n = 0u64
+    while n + 8 <= x.len {
+        std.simd.f32x8.store_slice(quick_exp2(std.simd.f32x8.load_slice(x, n)), mut x, n)
+        n = n + 8
+    }
+    if n < x.len {
+        let some: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for k in n..x.len { some[k - n] = x[k] }
+        let done = std.simd.f32x8.to_array(quick_exp2(std.simd.f32x8.from_array(some)))
+        for k in n..x.len { x[k] = done[k - n] }
+    }
+}

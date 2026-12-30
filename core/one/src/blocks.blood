@@ -1,0 +1,504 @@
+namespace one
+
+// The building blocks a sound is made of. Two notes with two sides each are
+// worked out together, as four lanes: left and right of one, left and right of
+// the other. What moves slowly is worked out every 16 frames and goes straight
+// on in between; a wave, a filter and a drive are worked out for each frame.
+// The engine and a program made for one sound call the same functions, so both
+// give the same samples.
+pub const ROW: u64 = 16
+pub const RATE: f32 = 48000.0
+
+@derive(Copy, Eq)
+pub enum Kind { Gate, Fall, Sine, Saw, Pulse, Swing, Noise, Low, Band, High, Drive, Warm, WornTape, Value, Mild, Room, Echo, Space, Center, Cut, BellEq, Press, Color, Crush, Fold, Clip, Ceiling, Chorus, Tamer, Opening, Doubles, Retune, Push, Tone, Lift, Touch, Tremble, Hush, WornEcho, Speaker, Highs, Lows, Squeeze }
+
+/// These move slowly: one number at each end of a row.
+pub fn is_slow(kind: Kind) -> bool { kind == .Gate || kind == .Fall || kind == .Swing || kind == .Value }
+/// The effects of `shapes.blood`.
+pub fn is_shape(kind: Kind) -> bool { kind == .Cut || kind == .Center || kind == .BellEq || kind == .Press || kind == .Color || kind == .Crush || kind == .Fold || kind == .Clip || kind == .Ceiling }
+/// The pedals of `amps/`: one state and one way in for all of them.
+pub fn pedal_of(kind: Kind) -> Option<amps.Pedal> {
+    match kind { .Tone => .Some(.Tone), .Lift => .Some(.Lift), .Touch => .Some(.Touch), .Tremble => .Some(.Tremble), .Hush => .Some(.Hush), .WornEcho => .Some(.WornEcho), .Speaker => .Some(.Speaker), .Highs => .Some(.Highs), .Lows => .Some(.Lows), .Squeeze => .Some(.Squeeze), _ => .None }
+}
+/// Which list of a part an effect's memory stands in: kinds that share one count on together.
+pub fn same_list(a: Kind, b: Kind) -> bool { a == b || (is_shape(a) && is_shape(b)) || (pedal_of(a).is_some() && pedal_of(b).is_some()) }
+/// Effects that add to what came in, and may hear something earlier.
+pub fn is_added(kind: Kind) -> bool { kind == .Room || kind == .Echo || kind == .Space || kind == .Chorus }
+/// Effects that listen to another place of the chain, if `hears` says so.
+pub fn listens(kind: Kind) -> bool { is_added(kind) || only_listens(kind) }
+/// Of these, those whose sound itself comes from the block before: they take their decision from what they hear, or,
+/// as `lows`, bring back a part of it that was taken out in between.
+/// Where such a card is moved, it goes on hearing the same (chain.blood).
+fn only_listens(kind: Kind) -> bool { kind == .Opening || kind == .Hush || kind == .Lows }
+/// Which inputs are sound, one number a frame. The others steer.
+pub fn is_sound(kind: Kind, input: u64) -> bool { ((kind == .Low || kind == .Band || kind == .High || kind == .Drive || kind == .Warm || kind == .Mild) && input == 0) || (kind == .Sine && input == 3) }
+
+/// What a block is called, what goes into it, between which ends, and what it
+/// takes if nothing is said. `words` and `state` are what it remembers. An input without a default has to be given.
+/// What a sum gives beyond the ends is held there, so no description can
+/// break the sound.
+pub struct Block { pub name: str, kind: Kind, pub inputs: Vec<Input>, words: u64, state: u64, pub after: bool,
+    /// `hears` may stand in it; and it only listens there, to decide something.
+    pub listens: bool, pub only_listens: bool,
+    /// Only the Master may have it, once and as its last: a list for a part leaves it out.
+    pub of_master: bool }
+pub struct Input { pub name: str, pub default: Option<f32>, pub low: f32, pub high: f32 }
+
+priv fn block(name: str, kind: Kind, words: u64, state: u64, after: bool, inputs: [(str, Option<f32>, f32, f32)]) -> Block {
+    let list: Vec<Input> = []
+    for i in inputs { list.push(Input { name: i.0.clone(), default: i.1, low: i.2, high: i.3 }) }
+    Block { name: name.clone(), kind: kind, inputs: move list, words: words, state: state, after: after, listens: listens(kind), only_listens: only_listens(kind), of_master: kind == .Ceiling }
+}
+
+/// The one table of blocks. `pitch` counts in keys, `detune` in cents, times
+/// in milliseconds, `shift` in radians, `start` in turns.
+pub fn blocks() -> Vec<Block> {
+    let pitch = ("pitch", Option<f32>.Some(NOTE), -300.0f32, 300.0f32)
+    let times = ("times", Option<f32>.Some(1.0), 0.0f32, 64.0f32)
+    let detune = ("detune", Option<f32>.Some(0.0), -2400.0f32, 2400.0f32)
+    let start = ("start", Option<f32>.Some(0.0), -100000.0f32, 100000.0f32)
+    let input = ("in", Option<f32>.None, -100.0f32, 100.0f32)
+    let cutoff = ("cutoff", Option<f32>.None, 20.0f32, 16000.0f32)
+    let resonance = ("resonance", Option<f32>.Some(0.0), 0.0f32, 1.0f32);
+    let all = [
+        block("gate", .Gate, 0, 0, false, [("attack", .Some(1.0), 0.01, 60000.0), ("release", .Some(10.0), 0.01, 60000.0), ("hold", .Some(3600000.0), 0.0, 3600000.0), ("decay", .Some(250.0), 0.01, 60000.0), ("sustain", .Some(1.0), 0.0, 1.0)]),
+        block("fall", .Fall, 0, 0, false, [("time", .None, 0.1, 60000.0)]),
+        block("value", .Value, 0, 0, false, [("in", .None, -1000000.0, 1000000.0)]),
+        block("sine", .Sine, 1, 0, false, [pitch.clone(), times.clone(), detune.clone(), ("shift", .Some(0.0), -1000.0, 1000.0), start.clone()]),
+        block("saw", .Saw, 1, 0, false, [pitch.clone(), times.clone(), detune.clone(), start.clone()]),
+        block("pulse", .Pulse, 1, 0, false, [pitch.clone(), times.clone(), detune.clone(), ("width", .Some(0.5), 0.05, 0.95), ("second", .Some(1.0), 0.0, 1.0), start.clone()]),
+        block("swing", .Swing, 0, 1, false, [("hz", .None, 0.0, 200.0), start.clone()]),
+        block("noise", .Noise, 1, 0, false, []),
+        block("low", .Low, 0, 2, false, [input.clone(), cutoff.clone(), resonance.clone()]),
+        block("band", .Band, 0, 2, false, [input.clone(), cutoff.clone(), resonance.clone()]),
+        block("high", .High, 0, 2, false, [input.clone(), cutoff.clone(), resonance.clone()]),
+        block("mild", .Mild, 0, 1, false, [input.clone(), ("cutoff", .None, 5.0, 16000.0)]),
+        block("drive", .Drive, 0, 5, false, [input.clone(), ("amount", .None, 0.0, 1.0)]),
+        block("warm", .Warm, 0, 0, false, [input.clone(), ("amount", .None, 0.0, 1.0)]),
+        block("worn_tape", .WornTape, 0, 0, true, [("wobble", .Some(0.4), 0.0, 1.0), ("rate", .Some(0.8), 0.0, 20.0), ("drive", .Some(0.3), 0.0, 1.0), ("mix", .Some(1.0), 0.0, 1.0)]),
+        block("echo", .Echo, 0, 0, true, [("add", .Some(0.3), 0.0, 1.0), ("beats", .Some(0.75), 0.01, 8.0), ("again", .Some(0.35), 0.0, 0.95), ("cutoff", .Some(4000.0), 200.0, 16000.0), ("cross", .Some(0.0), 0.0, 1.0), ("low", .Some(20.0), 20.0, 16000.0), ("high", .Some(20000.0), 20.0, 20000.0)]),
+        block("space", .Space, 0, 0, true, [("add", .Some(0.15), 0.0, 1.0)]),
+        block("chorus", .Chorus, 0, 0, true, [("add", .Some(0.25), 0.0, 1.0)]),
+        block("cut", .Cut, 0, 0, true, [("from", .Some(20.0), 20.0, 16000.0), ("to", .Some(20000.0), 20.0, 20000.0)]),
+        block("center", .Center, 0, 0, true, [("below", .None, 20.0, 2000.0)]),
+        block("bell_eq", .BellEq, 0, 0, true, [("hz", .None, 20.0, 16000.0), ("db", .None, -24.0, 24.0), ("q", .Some(0.7), 0.1, 12.0)]),
+        block("press", .Press, 0, 0, true, [("mix", .Some(1.0), 0.0, 1.0), ("over", .Some(-18.0), -80.0, 0.0), ("ratio", .Some(4.0), 1.0, 40.0), ("attack", .Some(10.0), 0.1, 500.0), ("release", .Some(100.0), 1.0, 5000.0), ("up", .Some(0.0), 0.0, 36.0)]),
+        block("color", .Color, 0, 0, true, [("amount", .None, 0.0, 1.0)]),
+        block("crush", .Crush, 0, 0, true, [("amount", .None, 0.0, 1.0)]),
+        block("fold", .Fold, 0, 0, true, [("amount", .None, 0.0, 1.0)]),
+        block("clip", .Clip, 0, 0, true, [("amount", .None, 0.0, 1.0)]),
+        block("ceiling", .Ceiling, 0, 0, true, [("top", .Some(-1.3), -24.0, 0.0), ("release", .Some(100.0), 5.0, 1000.0)]),
+        block("tamer", .Tamer, 0, 0, true, [("over", .None, -100.0, 0.0), ("amount", .Some(0.5), 0.0, 1.0)]),
+        block("push", .Push, 0, 0, true, [("amount", .None, 0.0, 1.0), ("hardness", .Some(0.2), 0.0, 1.0), ("lean", .Some(0.2), 0.0, 1.0), ("give", .Some(0.0), 0.0, 1.0), ("mix", .Some(1.0), 0.0, 1.0)]),
+        block("opening", .Opening, 0, 0, true, [("usual", .None, -100.0, 0.0), ("soft", .Some(900.0), 20.0, 16000.0), ("hard", .Some(9000.0), 20.0, 16000.0), ("peak", .Some(0.25), 0.0, 1.0)]),
+        block("doubles", .Doubles, 0, 0, true, [("add", .Some(0.45), 0.0, 1.0), ("low", .Some(200.0), 20.0, 1000.0)]),
+        block("retune", .Retune, 0, 0, true, [("to", .None, 0.0, 127.0), ("amount", .Some(1.0), 0.0, 1.0)]),
+        block("tone", .Tone, 0, 0, true, [("low", .Some(0.0), -15.0, 15.0), ("middle", .Some(0.0), -15.0, 15.0), ("high", .Some(0.0), -15.0, 15.0), ("at", .Some(650.0), 200.0, 3000.0)]),
+        block("highs", .Highs, 0, 0, true, [("hz", .None, 40.0, 4000.0)]),
+        block("lows", .Lows, 0, 0, true, [("hz", .None, 40.0, 4000.0), ("add", .Some(1.0), 0.0, 2.0)]),
+        block("squeeze", .Squeeze, 0, 0, true, [("over", .Some(-24.0), -60.0, 0.0), ("ratio", .Some(3.0), 1.0, 20.0), ("attack", .Some(10.0), 0.1, 200.0), ("release", .Some(150.0), 5.0, 2000.0), ("knee", .Some(8.0), 0.0, 24.0), ("up", .Some(0.0), 0.0, 30.0), ("mix", .Some(1.0), 0.0, 1.0)]),
+        block("lift", .Lift, 0, 0, true, [("db", .None, -60.0, 24.0)]),
+        block("touch", .Touch, 0, 0, true, [("low", .Some(350.0), 80.0, 4000.0), ("high", .Some(2200.0), 80.0, 8000.0), ("sense", .Some(0.5), 0.0, 1.0), ("peak", .Some(0.5), 0.0, 1.0), ("mix", .Some(1.0), 0.0, 1.0)]),
+        block("tremble", .Tremble, 0, 0, true, [("hz", .Some(5.0), 0.0, 20.0), ("depth", .Some(0.5), 0.0, 1.0), ("square", .Some(0.0), 0.0, 1.0)]),
+        block("hush", .Hush, 0, 0, true, [("below", .None, -90.0, -10.0), ("by", .Some(90.0), 0.0, 90.0), ("release", .Some(120.0), 5.0, 2000.0)]),
+        block("worn_echo", .WornEcho, 0, 0, true, [("add", .Some(0.3), 0.0, 1.0), ("seconds", .Some(0.35), 0.02, 2.5), ("again", .Some(0.35), 0.0, 0.95), ("dark", .Some(3500.0), 500.0, 12000.0), ("drive", .Some(0.3), 0.0, 1.0), ("wobble", .Some(0.3), 0.0, 1.0)]),
+        block("speaker", .Speaker, 0, 0, true, [("from", .Some(80.0), 30.0, 400.0), ("to", .Some(5000.0), 1000.0, 16000.0), ("body", .Some(3.0), -12.0, 12.0), ("bite", .Some(4.0), -12.0, 12.0), ("middle", .Some(-3.0), -12.0, 12.0)]),
+        block("room", .Room, 0, 0, true, [("add", .Some(0.2), 0.0, 1.0), ("time", .Some(1.5), 0.1, 12.0), ("damp", .Some(0.5), 0.0, 1.0), ("low", .Some(20.0), 20.0, 16000.0), ("high", .Some(20000.0), 20.0, 20000.0)]),
+    ]
+    all
+}
+
+/// Held between its ends. What is no number at all becomes silence, or the
+/// end nearest to it.
+@inline(always)
+pub fn bounded(x: f32, low: f32, high: f32) -> f32 {
+    let y = if x == x { x } else { 0.0 }
+    std.f32.min(std.f32.max(y, low), high)
+}
+@inline(always)
+pub fn held(x: simd<f32, 4>, low: f32, high: f32) -> simd<f32, 4> { std.simd.f32x4.clamp(fine(x), low, high) }
+/// What is no usable number becomes 0. What a filter or a drive remembers goes
+/// through here after each row, so that one bad sample does not stay.
+@inline(always)
+pub fn fine(x: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(std.simd.f32x4.abs(x) <= lanes.k4(1000000000000000000000000000000.0), x, lanes.k4(0.0)) }
+
+/// Whether something slow is 0 through a whole row.
+@inline(always)
+pub fn is_none(a: simd<f32, 4>, b: simd<f32, 4>) -> bool { std.simd.f32x4.reduce_max(std.simd.f32x4.max(std.simd.f32x4.abs(a), std.simd.f32x4.abs(b))) == 0.0 }
+
+/// A pitch that stands for the note's.
+pub const NOTE: f32 = -1000.0
+
+@inline(always)
+priv fn smooth(x: simd<f32, 4>) -> simd<f32, 4> {
+    let u = std.simd.f32x4.clamp(x, 0.0, 1.0)
+    u * u * (lanes.k4(3.0) - lanes.k4(2.0) * u)
+}
+
+// ---- slow blocks
+
+/// Opens over `attack`, sinks to `sustain` over `decay` and closes over
+/// `release` once the note is let go, or after `hold` if that comes first. Let
+/// go while it sinks, it closes from where it is.
+@inline(always)
+pub fn gate_at(age: simd<f32, 4>, ends: simd<f32, 4>, attack: simd<f32, 4>, release: simd<f32, 4>, hold: simd<f32, 4>, decay: simd<f32, 4>, sustain: simd<f32, 4>) -> simd<f32, 4> {
+    let gate = std.simd.f32x4.min(ends, hold * lanes.k4(48.0))
+    let open = std.simd.f32x4.min(age, gate)
+    let rise = smooth(open / (attack * lanes.k4(48.0)))
+    let sinks = lanes.k4(1.0) - (lanes.k4(1.0) - sustain) * smooth((open - attack * lanes.k4(48.0)) / (decay * lanes.k4(48.0)))
+    rise * sinks * smooth(lanes.k4(1.0) - (age - gate) / (release * lanes.k4(48.0)))
+}
+/// Above 0 as long as the note lasts.
+@inline(always)
+pub fn gate_lasts(age: simd<f32, 4>, ends: simd<f32, 4>, release: simd<f32, 4>, hold: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.min(ends, hold * lanes.k4(48.0)) + release * lanes.k4(48.0) - age }
+
+/// The gate of a joined line, which may open again while it closes: how far it
+/// has opened stands in `s[at]`, how far it has closed in the next.
+@inline(always)
+pub fn gate_stands(s: [simd<f32, 4>], at: u64) -> simd<f32, 4> { smooth(s[at]) * smooth(lanes.k4(1.0) - s[at + 1]) }
+/// Sets it to where it stands at this age, for a note that comes in in its middle.
+pub fn gate_there(mut s: [simd<f32, 4>], at: u64, age: simd<f32, 4>, ends: simd<f32, 4>, attack: simd<f32, 4>, release: simd<f32, 4>) {
+    s[at] = std.simd.f32x4.clamp(std.simd.f32x4.min(age, ends) / (attack * lanes.k4(48.0)), 0.0, 1.0)
+    s[at + 1] = std.simd.f32x4.clamp((age - ends) / (release * lanes.k4(48.0)), 0.0, 1.0)
+}
+/// `count` frames on. `ends` is far away while a key is held. Opened again, it
+/// goes back up from where it is.
+@inline(always)
+pub fn gate_goes(mut s: [simd<f32, 4>], at: u64, age: simd<f32, 4>, ends: simd<f32, 4>, count: f32, attack: simd<f32, 4>, release: simd<f32, 4>, hold: simd<f32, 4>) -> simd<f32, 4> {
+    let open = std.simd.f32x4.clamp(std.simd.f32x4.min(ends, hold * lanes.k4(48.0)) - age, 0.0, count)
+    let up = open / (attack * lanes.k4(48.0))
+    s[at] = std.simd.f32x4.min(s[at] + up, lanes.k4(1.0))
+    s[at + 1] = std.simd.f32x4.min(std.simd.f32x4.max(s[at + 1] - up, lanes.k4(0.0)) + (lanes.k4(count) - open) / (release * lanes.k4(48.0)), lanes.k4(1.0))
+    gate_stands(s, at)
+}
+/// Above 0 as long as the note lasts; `far` is its age at the end of the row.
+@inline(always)
+pub fn gate_left(s: [simd<f32, 4>], at: u64, far: simd<f32, 4>, ends: simd<f32, 4>, hold: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.max(std.simd.f32x4.min(ends, hold * lanes.k4(48.0)) - far, lanes.k4(1.0) - s[at + 1])
+}
+
+/// Falls to a third in `time`, again and again. Over at a millionth.
+@inline(always)
+pub fn fall_at(age: simd<f32, 4>, time: simd<f32, 4>) -> simd<f32, 4> { lanes.exp2_d4_4(age / (time * lanes.k4(-33.271065))) }
+@inline(always)
+pub fn fall_lasts(age: simd<f32, 4>, time: simd<f32, 4>) -> simd<f32, 4> { lanes.k4(14.0) - age / (time * lanes.k4(48.0)) }
+
+/// A slow sine: where it is at the start of a row, and at its end, `count` frames on.
+@inline(always)
+pub fn swing_from(mut phase: simd<f32, 4>, age: simd<f32, 4>, start: simd<f32, 4>) -> simd<f32, 4> {
+    phase = std.simd.f32x4.select(age < lanes.k4(0.5), start - lanes.floor4(start), phase)
+    lanes.sin7_4(phase)
+}
+@inline(always)
+pub fn swing_to(mut phase: simd<f32, 4>, hz0: simd<f32, 4>, hz1: simd<f32, 4>, count: f32) -> simd<f32, 4> {
+    let next = phase + (hz0 + hz1) * lanes.k4(0.5 * count / RATE)
+    phase = next - lanes.floor4(next)
+    lanes.sin7_4(phase)
+}
+
+// ---- waves
+
+/// How far a wave turns in a frame, and what rounding its edges needs.
+@derive(Copy)
+///
+/// `high`: one of them turns so fast that its saw is read from the table; `shelf`
+/// says where in it. `whole`: all of them.
+pub struct Turn { inc: simd<u32, 4>, by: simd<f32, 4>, over: simd<f32, 4>, late: simd<f32, 4>, high: bool, whole: bool, shelf: [u64; 4] }
+
+// ---- high saws
+// Rounded corners are enough for a low saw. Of a high one they leave tones
+// between its own, 40 dB under it, and take off its top. From 800 Hz on a saw is
+// read from a table of its own sines, one for each octave, as in PHYZOME 0.7.
+priv const HIGH: f32 = 800.0 / 48000.0
+priv const SHELVES: u64 = 5
+priv const SHELF: u64 = 2049
+/// The table: 640 to 1280 Hz first, each with all sines below 24 kHz.
+pub fn saws_new() -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(SHELVES * SHELF)
+    for l in 0..SHELVES {
+        let most = 18u64 >> l
+        for n in 0..SHELF {
+            let sum = 0.0
+            for k in 1..most + 1 { sum = sum + std.f64.sin(6.283185307179586 * ((k * n) % 2048).to_f64() / 2048.0) / k.to_f64() }
+            v.push((-0.6366197723675814 * sum).to_f32())
+        }
+    }
+    v
+}
+@inline(always)
+priv fn shelf_of(by: f32) -> u64 {
+    if by < 1280.0 / RATE { 0 } else if by < 2560.0 / RATE { SHELF } else if by < 5120.0 / RATE { 2 * SHELF } else if by < 10240.0 / RATE { 3 * SHELF } else { 4 * SHELF }
+}
+/// `high` is `t.high`, or false where that is known for the whole row: then nothing
+/// is asked in each frame. `low` where a note is not high, else what the table says.
+@inline(always)
+priv fn clean(saws: [f32], p: simd<f32, 4>, t: Turn, low: simd<f32, 4>) -> simd<f32, 4> {
+    assert saws.len >= SHELVES * SHELF
+    let at = (p * lanes.k4(2048.0)).to_array()
+    let (a, b, part) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4])
+    for i in 0..4u64 {
+        let whole = at[i].to_u32()
+        part[i] = at[i] - whole.to_f32()
+        let k = std.num.min(t.shelf[i], (SHELVES - 1) * SHELF) + (whole & 2047u32).to_u64()
+        a[i] = saws[k]
+        b[i] = saws[k + 1]
+    }
+    let (x, y) = (std.simd.f32x4.from_array(a), std.simd.f32x4.from_array(b))
+    std.simd.f32x4.select(t.by > lanes.k4(HIGH), x + (y - x) * std.simd.f32x4.from_array(part), low)
+}
+
+// The library's own are called from outside, six times a frame, and a call
+// puts every register away.
+@inline(always)
+priv fn as_number(v: simd<u32, 4>) -> simd<f32, 4> {
+    // Halved and with a sign: the other kind does not compile for every target.
+    let x = v.to_array()
+    std.simd.f32x4.from_array([(x[0] >> 1u32).to_i32().to_f32(), (x[1] >> 1u32).to_i32().to_f32(), (x[2] >> 1u32).to_i32().to_f32(), (x[3] >> 1u32).to_i32().to_f32()])
+}
+@inline(always)
+priv fn as_whole(v: simd<f32, 4>) -> simd<u32, 4> {
+    let x = v.to_array()
+    std.simd.u32x4.from_array([x[0].to_u32(), x[1].to_u32(), x[2].to_u32(), x[3].to_u32()])
+}
+@inline(always)
+@overflow(wrap)
+priv fn onward(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> { a + b }
+
+/// Keys, with `detune` cents down on the left and up on the right, times `times`.
+@inline(always)
+pub fn turn_of(pitch: simd<f32, 4>, times: simd<f32, 4>, detune: simd<f32, 4>) -> Turn {
+    let key = pitch + detune * std.simd.f32x4.from_array([-0.01, 0.01, -0.01, 0.01]) - lanes.k4(69.0)
+    let by = std.simd.f32x4.clamp(lanes.exp2_d4_4(key * lanes.k4(0.083333336)) * times * lanes.k4(0.009166667), 0.00000001, 0.33)
+    turn_again(by, lanes.k4(1.0) / by)
+}
+@inline(always)
+pub fn turn_again(by: simd<f32, 4>, over: simd<f32, 4>) -> Turn {
+    let high = std.simd.f32x4.reduce_max(by) > HIGH
+    let shelf = [0u64; 4]
+    if high { for i in 0..4u64 { shelf[i] = shelf_of(by.to_array()[i]) } }
+    Turn { inc: as_whole(by * lanes.k4(4294967296.0)), by: by, over: over, late: lanes.k4(1.0) - by, high: high, whole: std.simd.f32x4.reduce_min(by) > HIGH, shelf: shelf }
+}
+/// A wave begins at `start`, in turns, with its note.
+@inline(always)
+pub fn begun(phase: simd<u32, 4>, age: simd<f32, 4>, start: simd<f32, 4>) -> simd<u32, 4> {
+    if std.simd.f32x4.reduce_min(age) >= 0.5 { return phase }
+    let x = start - lanes.floor4(start)
+    let fresh = as_whole(std.simd.f32x4.min(x, lanes.k4(0.9999999)) * lanes.k4(4294967296.0))
+    let p = phase.to_array()
+    for n in 0..4u64 { if age.to_array()[n] < 0.5 { p[n] = fresh.to_array()[n] } }
+    std.simd.u32x4.from_array(p)
+}
+@inline(always)
+priv fn moved(mut phase: simd<u32, 4>, t: Turn) -> simd<f32, 4> {
+    phase = onward(phase, t.inc)
+    place_of(phase)
+}
+@inline(always)
+pub fn place_of(phase: simd<u32, 4>) -> simd<f32, 4> { as_number(phase) * lanes.k4(4.656612873077393e-10) }
+/// `shift` in turns.
+@inline(always)
+pub fn sine_on(mut phase: simd<u32, 4>, t: Turn, shift: simd<f32, 4>) -> simd<f32, 4> { sine_at(moved(mut phase, t), shift) }
+@inline(always)
+pub fn saw_on(mut phase: simd<u32, 4>, t: Turn, saws: [f32], high: bool) -> simd<f32, 4> { saw_at(moved(mut phase, t), t, saws, high) }
+@inline(always)
+pub fn pulse_on(mut phase: simd<u32, 4>, t: Turn, width: simd<f32, 4>, second: simd<f32, 4>, saws: [f32], high: bool) -> simd<f32, 4> { pulse_at(moved(mut phase, t), t, width, second, saws, high) }
+@inline(always)
+pub fn sine_at(p: simd<f32, 4>, shift: simd<f32, 4>) -> simd<f32, 4> { lanes.sin7_4(p + shift) }
+@inline(always)
+pub fn saw_at(p: simd<f32, 4>, t: Turn, saws: [f32], high: bool) -> simd<f32, 4> {
+    if !high { return lanes.blep_4(p, t.by, t.over, t.late) }
+    clean(saws, p, t, if t.whole { p } else { lanes.blep_4(p, t.by, t.over, t.late) })
+}
+@inline(always)
+pub fn pulse_at(p: simd<f32, 4>, t: Turn, width: simd<f32, 4>, second: simd<f32, 4>, saws: [f32], high: bool) -> simd<f32, 4> {
+    let q = p + width
+    let other = std.simd.f32x4.select(q >= lanes.k4(1.0), q - lanes.k4(1.0), q)
+    lanes.k4(0.65) * (saw_at(p, t, saws, high) - second * saw_at(other, t, saws, high))
+}
+
+/// Where the noise in slot `at` of a note begins, in the part of that `seed`.
+@overflow(wrap)
+pub fn noise_from(chance: f32, at: u64, seed: u64) -> u32 {
+    let x = ((chance * 8388608.0).to_u32() ^ (at.to_u32() * 2654435u32) ^ (seed >> 40u64).to_u32()) * 1103515245u32 + 12345u32;
+    (x ^ (x >> 13u32)) & 0x7fffffu32
+}
+/// White noise, the same on both sides.
+@inline(always)
+@overflow(wrap)
+pub fn noise_on(mut state: simd<u32, 4>) -> simd<f32, 4> {
+    let a = (state.lane(0) * 1664525u32 + 1013904223u32) & 0x7fffffu32
+    let b = (state.lane(2) * 1664525u32 + 1013904223u32) & 0x7fffffu32
+    state = std.simd.u32x4.from_array([a, a, b, b])
+    let (x, y) = ((a >> 3u32).to_f32() / 524288.0 - 1.0, (b >> 3u32).to_f32() / 524288.0 - 1.0)
+    std.simd.f32x4.from_array([x, x, y, y])
+}
+
+// ---- filter and drive. What steers them goes straight from one end to the other.
+
+@derive(Copy)
+pub struct Bend { g: simd<f32, 4>, all: simd<f32, 4>, loss: simd<f32, 4>, dg: simd<f32, 4>, dall: simd<f32, 4>, dloss: simd<f32, 4> }
+
+/// Cutoff in Hz and resonance 0 to 1, at both ends, into what a filter needs.
+@inline(always)
+pub fn bend_of(cut0: simd<f32, 4>, cut1: simd<f32, 4>, res0: simd<f32, 4>, res1: simd<f32, 4>, part: simd<f32, 4>) -> Bend {
+    let one = lanes.k4(1.0)
+    let g0 = lanes.fast_tan_4(cut0 * lanes.k4(0.00006544985))
+    let g1 = lanes.fast_tan_4(cut1 * lanes.k4(0.00006544985))
+    let l0 = lanes.k4(1.6) - lanes.k4(1.35) * res0
+    let l1 = lanes.k4(1.6) - lanes.k4(1.35) * res1
+    let a0 = one / (one + g0 * (g0 + l0))
+    let a1 = one / (one + g1 * (g1 + l1))
+    Bend { g: g0, all: a0, loss: l0, dg: (g1 - g0) * part, dall: (a1 - a0) * part, dloss: (l1 - l0) * part }
+}
+@inline(always)
+pub fn filter_on(kind: Kind, mut band: simd<f32, 4>, mut low: simd<f32, 4>, mut c: Bend, x: simd<f32, 4>) -> simd<f32, 4> {
+    let two = lanes.k4(2.0)
+    let v = lanes.fma4(c.g, x - low, band) * c.all
+    let under = lanes.fma4(c.g, v, low)
+    band = lanes.fma4(two, v, -band)
+    low = lanes.fma4(two, under, -low)
+    let out = if kind == .Low { under } else if kind == .Band { c.loss * v } else { x - c.loss * v - under }
+    c.g = c.g + c.dg
+    c.all = c.all + c.dall
+    if kind != .Low { c.loss = c.loss + c.dloss }
+    out
+}
+
+/// How far a gentle filter follows in a frame, at one end of a row.
+@inline(always)
+pub fn pace_of(cut: simd<f32, 4>) -> simd<f32, 4> { lanes.k4(1.0) - lanes.exp2_d4_4(cut * lanes.k4(-0.00018884458)) }
+/// Takes 6 dB an octave from above the cutoff. What it takes away, `in` less
+/// this, is the same for what lies below.
+@inline(always)
+pub fn mild_on(mut low: simd<f32, 4>, pace: simd<f32, 4>, x: simd<f32, 4>) -> simd<f32, 4> {
+    low = lanes.fma4(low, lanes.k4(1.0) - pace, pace * x)
+    low
+}
+
+@derive(Copy)
+pub struct Push { a: simd<f32, 4>, b: simd<f32, 4>, da: simd<f32, 4>, db: simd<f32, 4> }
+@inline(always)
+pub fn push_of(much0: simd<f32, 4>, much1: simd<f32, 4>, part: simd<f32, 4>) -> Push {
+    let a0 = lanes.fma4(much0, lanes.k4(0.46), lanes.k4(1.0))
+    let b0 = lanes.k4(1.48) * much0 * much0
+    Push { a: a0, b: b0, da: lanes.k4(0.46) * (much1 - much0) * part, db: (lanes.k4(1.48) * much1 * much1 - b0) * part }
+}
+/// The curve of `drive` worked out once a frame, `n` frames into the row: it keeps
+/// the very top, which `drive` takes a little from, and costs less.
+@inline(always)
+pub fn warm_at(c: Push, n: simd<f32, 4>, x: simd<f32, 4>) -> simd<f32, 4> { lanes.warm_4(x, lanes.fma4(c.da, n, c.a), lanes.fma4(c.db, n, c.b)) }
+/// Louder and rounder. Worked out twice a frame, so that what it adds above
+/// hearing does not fall back into the sound.
+@inline(always)
+pub fn drive_on(mut last: simd<f32, 4>, mut a1: simd<f32, 4>, mut b1: simd<f32, 4>, mut b2: simd<f32, 4>, mut b3: simd<f32, 4>, mut c: Push, x: simd<f32, 4>) -> simd<f32, 4> {
+    let a = lanes.warm_4((last + x) * lanes.k4(0.5), c.a, c.b)
+    let b = lanes.warm_4(x, c.a, c.b)
+    let out = lanes.halfband4(b, a1, b1, b2, b3)
+    last = x
+    a1 = a
+    b3 = b2
+    b2 = b1
+    b1 = b
+    c.a = c.a + c.da
+    c.b = c.b + c.db
+    out
+}
+
+// ---- One note, four frames at a time. For a sound that is the same on both
+// sides; it gives the same samples as the pair above, frame by frame.
+
+/// The number of note `w` of a pair, in all four places.
+@inline(always)
+pub fn one_of(x: simd<f32, 4>, w: u64) -> simd<f32, 4> { lanes.k4(if w == 0 { x.lane(0) } else { x.lane(2) }) }
+@inline(always)
+pub fn one_turn(t: Turn, w: u64) -> Turn {
+    Turn { inc: std.simd.u32x4.splat(if w == 0 { t.inc.lane(0) } else { t.inc.lane(2) }), by: one_of(t.by, w), over: one_of(t.over, w), late: one_of(t.late, w), high: t.high, whole: t.whole, shelf: [t.shelf[2 * w]; 4] }
+}
+/// Where the wave is in the first four frames; then `leap` for the next four.
+@inline(always)
+@overflow(wrap)
+pub fn four_from(phase: simd<u32, 4>, t: Turn, w: u64) -> simd<u32, 4> {
+    let p = if w == 0 { phase.lane(0) } else { phase.lane(2) }
+    let by = t.inc.lane(0)
+    std.simd.u32x4.from_array([p + by, p + 2u32 * by, p + 3u32 * by, p + 4u32 * by])
+}
+@inline(always)
+@overflow(wrap)
+pub fn leap(phase: simd<u32, 4>, t: Turn) -> simd<u32, 4> { phase + t.inc * std.simd.u32x4.splat(4u32) }
+/// Where a wave stands after a row.
+@inline(always)
+@overflow(wrap)
+pub fn passed(phase: simd<u32, 4>, t: Turn, count: u64) -> simd<u32, 4> { phase + t.inc * std.simd.u32x4.splat(count.to_u32()) }
+
+@inline(always)
+@overflow(wrap)
+pub fn noise_four_from(state: simd<u32, 4>, w: u64) -> simd<u32, 4> {
+    let a = (if w == 0 { state.lane(0) } else { state.lane(2) } * 1664525u32 + 1013904223u32) & 0x7fffffu32
+    let b = (a * 1664525u32 + 1013904223u32) & 0x7fffffu32
+    let c = (b * 1664525u32 + 1013904223u32) & 0x7fffffu32
+    std.simd.u32x4.from_array([a, b, c, (c * 1664525u32 + 1013904223u32) & 0x7fffffu32])
+}
+/// Four steps of the noise at once.
+@inline(always)
+@overflow(wrap)
+pub fn noise_leap(x: simd<u32, 4>) -> simd<u32, 4> { (x * std.simd.u32x4.splat(7989137u32) + std.simd.u32x4.splat(7951156u32)) & std.simd.u32x4.splat(0x7fffffu32) }
+@inline(always)
+pub fn noise_at(x: simd<u32, 4>) -> simd<f32, 4> {
+    let a = x.to_array()
+    std.simd.f32x4.from_array([(a[0] >> 3u32).to_i32().to_f32(), (a[1] >> 3u32).to_i32().to_f32(), (a[2] >> 3u32).to_i32().to_f32(), (a[3] >> 3u32).to_i32().to_f32()]) * lanes.k4(1.0 / 524288.0) - lanes.k4(1.0)
+}
+/// What note `w` keeps: the place the last frame of the row had.
+@inline(always)
+pub fn noise_kept(state: simd<u32, 4>, w: u64, last: simd<u32, 4>, count: u64) -> simd<u32, 4> {
+    let x = last.to_array()[(count - 1) % 4]
+    if w == 0 { std.simd.u32x4.from_array([x, x, state.lane(2), state.lane(3)]) } else { std.simd.u32x4.from_array([state.lane(0), state.lane(1), x, x]) }
+}
+@inline(always)
+pub fn kept_of(state: simd<f32, 4>, w: u64, last: simd<f32, 4>, at: u64) -> simd<f32, 4> {
+    let x = last.to_array()[at % 4]
+    if w == 0 { std.simd.f32x4.from_array([x, x, state.lane(2), state.lane(3)]) } else { std.simd.f32x4.from_array([state.lane(0), state.lane(1), x, x]) }
+}
+
+// What remembers takes the frames one after the other.
+@inline(always)
+pub fn mild_four(mut low: simd<f32, 4>, pace: simd<f32, 4>, x: simd<f32, 4>) -> simd<f32, 4> {
+    let y = pace * x
+    let keep = lanes.k4(1.0) - pace
+    let a = lanes.fma4(low, lanes.k4(keep.lane(0)), lanes.k4(y.lane(0)))
+    let b = lanes.fma4(a, lanes.k4(keep.lane(1)), lanes.k4(y.lane(1)))
+    let c = lanes.fma4(b, lanes.k4(keep.lane(2)), lanes.k4(y.lane(2)))
+    low = lanes.fma4(c, lanes.k4(keep.lane(3)), lanes.k4(y.lane(3)))
+    std.simd.f32x4.from_array([a.lane(0), b.lane(0), c.lane(0), low.lane(0)])
+}
+@inline(always)
+pub fn one_bend(c: Bend, w: u64) -> Bend { Bend { g: one_of(c.g, w), all: one_of(c.all, w), loss: one_of(c.loss, w), dg: one_of(c.dg, w), dall: one_of(c.dall, w), dloss: one_of(c.dloss, w) } }
+@inline(always)
+pub fn filter_four(kind: Kind, mut band: simd<f32, 4>, mut low: simd<f32, 4>, mut c: Bend, x: simd<f32, 4>, some: u64) -> simd<f32, 4> {
+    let out: [f32; 4] = [0.0; 4]
+    let from = x.to_array()
+    for j in 0..some { out[j] = filter_on(kind, mut band, mut low, mut c, lanes.k4(from[j])).lane(0) }
+    std.simd.f32x4.from_array(out)
+}
+@inline(always)
+pub fn one_push(c: Push, w: u64) -> Push { Push { a: one_of(c.a, w), b: one_of(c.b, w), da: one_of(c.da, w), db: one_of(c.db, w) } }
+@inline(always)
+pub fn drive_four(mut last: simd<f32, 4>, mut a1: simd<f32, 4>, mut b1: simd<f32, 4>, mut b2: simd<f32, 4>, mut b3: simd<f32, 4>, mut c: Push, x: simd<f32, 4>, some: u64) -> simd<f32, 4> {
+    let out: [f32; 4] = [0.0; 4]
+    let from = x.to_array()
+    for j in 0..some { out[j] = drive_on(mut last, mut a1, mut b1, mut b2, mut b3, mut c, lanes.k4(from[j])).lane(0) }
+    std.simd.f32x4.from_array(out)
+}
+/// Add four frames of note `w` to the pairs' mix.
+@inline(always)
+pub fn mix_four(x: simd<f32, 4>, w: u64, mut mix: [simd<f32, 4>], n: u64, some: u64) {
+    let mine = if w == 0 { std.simd.f32x4.from_array([1.0, 1.0, 0.0, 0.0]) } else { std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0]) }
+    if some == 4 {
+        mix[n] = lanes.fma4(lanes.k4(x.lane(0)), mine, mix[n])
+        mix[n + 1] = lanes.fma4(lanes.k4(x.lane(1)), mine, mix[n + 1])
+        mix[n + 2] = lanes.fma4(lanes.k4(x.lane(2)), mine, mix[n + 2])
+        mix[n + 3] = lanes.fma4(lanes.k4(x.lane(3)), mine, mix[n + 3])
+        return
+    }
+    let from = x.to_array()
+    for j in 0..some { mix[n + j] = lanes.fma4(lanes.k4(from[j]), mine, mix[n + j]) }
+}

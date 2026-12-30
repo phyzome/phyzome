@@ -1,0 +1,779 @@
+namespace player
+
+// The side of the sound card: the song, played by `one/`. `pz_fill_one` is called by the card's own thread, or by the window
+// when no device is open: one way, not two. Nothing here takes memory.
+
+/// A song goes silent and comes back in 10 ms.
+const FADE: u64 = 480
+/// Song and keys together never go above this, 6 dB below what the sound card
+/// takes. A song that stays below is played as it is, sample for sample.
+const CEILING: f32 = 2.0
+/// The most that leaves for the card, 3 dB below what it takes: song and keys at the ceiling, and the loudest click.
+const ALL_MOST: f32 = CEILING * OUT + BAR_CLICK
+
+/// Where the song stands and how it goes on, for the metronome.
+@derive(Copy)
+struct Road { frame: u64, per: f64, end: u64, loops: bool, loop_from: u64, loop_to: u64 }
+
+/// LEAVE and COME: this sound card is left for another one, and the song goes on
+/// there from the frame where it was heard last. COUNT: so many beats of clicks while the song stands, then it plays.
+const LEAVE: u64 = 17
+const COME: u64 = 18
+const COUNT: u64 = 19
+/// Behind the notes: whether the sound has left; how many frames were asked for in all, in three parts
+/// of 16 bits; and the beats of a count-in that are still to come.
+const LEFT: u64 = PICTURE
+const FILLED: u64 = PICTURE + 1
+const COUNTS: u64 = PICTURE + 4
+/// How many frames were no sound at all, the last 16 bits.
+const BROKE: u64 = PICTURE + 5
+/// The whole song before the keys and before anything holds it: how loud each side is now, the highest sample since it
+/// was forgotten, and the first frame above full level since then, in two halves; the first is NOT when there is none.
+const SUM: u64 = PICTURE + 6
+/// The frame of `filled` with which the song began after its count-in, in three parts of 16 bits; NOT: it has not.
+const SANG: u64 = PICTURE + 11
+const PICTURE_ONE: u64 = PICTURE + 14
+/// Forgets the highest sample.
+const FORGET: u64 = 20
+const LOUDER: u64 = 21
+/// So much louder than the song at the most; and what comes out of it stays 2 dB below what the card takes, a click under full.
+const LOUDER_MOST: f32 = 3.1622776
+const LOUDER_TOP: f32 = 0.79 / OUT
+/// Silence behind the fade before a sound card is stopped: what it has taken already has gone out by then, 43 ms.
+const DRAINS: u64 = 2048
+
+/// What the sound thread owns. Linear, as its recordings are counted: only `side_ends` lets it go, never the sound thread.
+linear struct OneSide {
+    plan: one.Plan,
+    song: one.Player,
+    shelf: takes.Shelf,
+    /// Where each part begins in what `one.ask` tells.
+    rows: Vec<u64>,
+    told: Vec<f32>,
+    left: Vec<f32>,
+    right: Vec<f32>,
+    // The whole song, 0 when paused. `fresh`: nothing of it was heard since it
+    // was put where it stands, so it begins at once and keeps its attack.
+    playing: bool,
+    level: f32,
+    fresh: bool,
+    // Sent there while it was fading out where it was.
+    goes_to: u64,
+    // While it is silent the old place is emptied, a part or a few a block;
+    // then it is put there, and plays if that was asked meanwhile.
+    empties: u64,
+    starts: bool,
+    loops: bool,
+    loop_from: u64,
+    loop_to: u64,
+    tops: Vec<f32>,
+    levels: Vec<f32>,
+    mono: Vec<f32>,
+    mono_at: u64,
+    since: u64,
+    picture: Vec<f32>,
+    done: u64,
+    watched: [u64; 2],
+    keys: Vec<OneKey>,
+    key_waits: Vec<OneKey>,
+    key_spare: Vec<OneKey>,
+    guard: f32,
+    /// What everything is turned by last, and where that is going: for hearing two songs equally loud.
+    louder: f32, louder_to: f32, louder_next: Option<f32>, louder_slow: bool,
+    broke: u64,
+    // The song alone: its sides now and as they fall, its highest sample, and where it first went over.
+    sum_top: [f32; 2],
+    sum_level: [f32; 2],
+    sum_high: f32,
+    sum_over: u64,
+    beats: Beats,
+    // The clicks of the frames just made, first as `add_clicks` gives them, then one a frame.
+    pairs: Vec<f32>,
+    clicks: Vec<f32>,
+    clicks_from: u64,
+    back: Vec<u64>,
+    // While a changed song takes its place, see cross.blood. `road` is the one that is heard then.
+    stage: Stage,
+    stock: Stock,
+    places: Vec<u64>,
+    road: Road,
+    quiet: bool,
+    hollow: bool,
+    thin: f32,
+    // What was asked for where the stock ends, and how many keys and turns came after it.
+    waits: Vec<[u64; 8]>,
+    owed: u64,
+    // The changed song ends before the place where it is: it fades there.
+    over: bool,
+    /// It was sent somewhere else while it sounded, and is not there yet. A song that only starts again is not.
+    sent: bool,
+    /// What `one.arrived` says once it is heard there: a ceiling gives the old place out a little longer.
+    goal: u64,
+    crossed: u64,
+    tell: bool,
+    // Frames asked for since the beginning, also silent ones: by them another count finds the frame of the song.
+    filled: u64,
+    // On the way to another sound card. `aloud`: FADE when all is heard, 0 when nothing is; then the song stands, with all that rings in it.
+    leaves: bool,
+    aloud: u64,
+    held: u64,
+    left_no: u64,
+    // Which frame of the song went out when: one entry for each time it did not simply go on, in turn round. `first`: `filled`
+    // when the card that calls now began.
+    went: Vec<Went>,
+    went_many: u64,
+    first: u64,
+    // A count-in: frames until the song begins, and of all of it.
+    count: u64,
+    count_all: u64,
+    count_beats: u64,
+    // `filled` with the first frame of this round, and with the first of the song after the last count-in.
+    round_at: u64,
+    sang: u64,
+}
+
+/// Lets a side go with its recordings. On the window's side, when no sound card calls it any more.
+fn side_ends(place: u64) {
+    if std.hot.try_box_into_inner<OneSide>(place) is .Some(s) { let OneSide { shelf, .. } = move s; shelf.unmake(takes.Watch.new()) }
+}
+
+/// A key that sounds: a small song of its own.
+struct OneKey {
+    plan: one.Plan,
+    song: one.Player,
+    place: u64,
+    // Nothing of it has been heard yet, so it may go without a fade.
+    fresh: bool,
+    // The frame at which its note is over, without its echoes.
+    stop: u64,
+    level: f32,
+    goes: bool,
+}
+
+fn one_side_new(move plan: one.Plan, move shelf: takes.Shelf) -> OneSide {
+    let song = one.player_with(plan, shelf, true)
+    one.for_hands(mut song, plan)
+    let (rows, told) = one_rows(plan)
+    let many = std.num.max(live.MAX_PARTS, plan.parts.len())
+    OneSide {
+        plan: move plan, song: move song, shelf: move shelf, rows: move rows, told: move told,
+        left: Vec.filled<f32>(256, 0.0), right: Vec.filled<f32>(256, 0.0),
+        playing: false, level: 0.0, fresh: true, goes_to: NOWHERE, empties: 0, starts: false, loops: false, loop_from: 0, loop_to: 0,
+        tops: Vec.filled<f32>(many, 0.0), levels: Vec.filled<f32>(many, 0.0), mono: Vec.filled<f32>(MONO, 0.0), mono_at: 0, since: 0,
+        picture: Vec.filled<f32>(PICTURE_ONE, 0.0), done: 0, watched: [NONE; 2],
+        keys: Vec.with_capacity(KEYS_AT_ONCE), key_waits: Vec.with_capacity(1), key_spare: Vec.with_capacity(KEYS_AT_ONCE), guard: 1.0, louder: 1.0, louder_to: 1.0, louder_next: .None, louder_slow: false, broke: 0, sum_top: [0.0; 2], sum_level: [0.0; 2], sum_high: 0.0, sum_over: NOWHERE,
+        beats: beats_new(), pairs: Vec.filled<f32>(512, 0.0), clicks: Vec.filled<f32>(256, 0.0), clicks_from: NOWHERE, back: backs_new(),
+        stage: .Plays, stock: stock_new(), places: Vec.filled<u64>(256, 0), road: Road { frame: 0, per: 1.0, end: 0, loops: false, loop_from: 0, loop_to: 0 },
+        quiet: false, hollow: false, thin: 1.0, waits: Vec.with_capacity(WAITS), owed: 0, over: false, sent: false, goal: 0, crossed: 0, tell: false,
+        filled: 0, leaves: false, aloud: FADE, held: 0, left_no: 0, went: Vec.filled(WENT, Went { at: 0, frame: NOWHERE }), went_many: 0, first: 0, count: 0, count_all: 0, count_beats: 0, round_at: 0, sang: NOWHERE,
+    }
+}
+
+// Where each part begins in what `one.ask` tells, and room for it.
+fn one_rows(plan: one.Plan) -> (Vec<u64>, Vec<f32>) {
+    let rows: Vec<u64> = []
+    let all = 0u64
+    for part in plan.parts { rows.push(all); all = all + 2 + part.knobs.len() }
+    (move rows, Vec.filled<f32>(all, 0.0))
+}
+
+@c_fn("pz_fill_one")
+pub fn pz_fill_one(side: u64, desk: u64, mut out: [f32]) needs { Desk } {
+    let .Some(s) = std.hot.try_box_take<OneSide>(side) else {
+        for i in 0..out.len() { out[i] = 0.0 }
+        return
+    }
+    one_fill(mut s, desk, mut out)
+    std.hot.box_put<OneSide>(side, move s)
+}
+
+priv fn one_fill(mut s: OneSide, desk: u64, mut out: [f32]) needs { Desk } {
+    let words: [u64; 8] = [0; 8]
+    let (asked, all) = (false, false)
+    send_back(mut s.back, desk)
+    // Looked at before the queue: what was asked for before the song was wanted is in it by then.
+    let wanted = Desk.lending(desk) == ASKED
+    one_comes_back(mut s, desk)
+    while s.back.len() < WAIT_BACK && s.waits.len() < WAITS {
+        if Desk.next(desk, mut words[0..8]) == 0 { all = true; break }
+        // What is asked of the changed song comes after it.
+        one_comes_back(mut s, desk)
+        one_hears(mut s, desk, words)
+        asked = true
+    }
+    let frames = out.len() / 2
+    let (at, made) = (0u64, 0u64)
+    while at < frames {
+        let n = std.num.min(256u64, frames - at)
+        if s.leaves {
+            if s.aloud == 0 {
+                // The song stands on its frame until it is asked for on the other card.
+                for i in 2 * at..2 * frames { out[i] = 0.0 }
+                one_went(mut s, s.filled + at, NOWHERE)
+                let was = s.held
+                s.held = std.num.min(DRAINS, was + frames - at)
+                if s.held == DRAINS && was < DRAINS { s.tell = true }
+                break
+            }
+            // It ends on the frame on which nothing is heard any more, so that not one is lost.
+            n = std.num.min(n, s.aloud)
+        }
+        s.round_at = s.filled + at
+        made = made + one_next(mut s, desk, n)
+        one_sums(mut s, n)
+        if !s.keys.is_empty() || !s.key_waits.is_empty() { one_keys(mut s, desk, n) }
+        one_guard(mut s, n)
+        for i in 0..n {
+            let place = s.places[i]
+            one_went(mut s, s.filled + at + i, if place % 2 == 1 { place / 2 } else { NOWHERE })
+            if s.louder != s.louder_to { s.louder = s.louder + (s.louder_to - s.louder) * louder_step(s); if (s.louder - s.louder_to).abs() < 0.0002 { s.louder = s.louder_to } }
+            let (l, r) = (s.left[i] * s.louder, s.right[i] * s.louder)
+            out[2 * (at + i)] = l * OUT + s.clicks[i]
+            out[2 * (at + i) + 1] = r * OUT + s.clicks[i]
+            s.mono[s.mono_at] = 0.5 * (l + r)
+            s.mono_at = (s.mono_at + 1) % MONO
+        }
+        if s.leaves || s.aloud < FADE { one_turns_down(mut s, mut out[2 * at..2 * (at + n)]) }
+        at = at + n
+    }
+    one_lends(mut s, desk, wanted, all, frames, made)
+    s.since = s.since + frames
+    s.filled = s.filled + frames
+    if asked || s.tell || s.since >= 256 { s.tell = false; one_show(mut s, desk) }
+}
+
+@derive(Copy)
+struct Went { at: u64, frame: u64 }
+const WENT: u64 = 256
+
+// Frame `at` of the card is this one of the song, or NOWHERE: it stands. Written down only where that is new.
+priv fn one_went(mut s: OneSide, at: u64, frame: u64) {
+    let last = s.went[(s.went_many + WENT - 1) % WENT]
+    let next = if last.frame == NOWHERE { NOWHERE } else { last.frame + (at - last.at) }
+    if frame == next { return }
+    s.went[s.went_many % WENT] = Went { at, frame }
+    s.went_many = s.went_many + 1
+}
+
+/// Which frame of the song sounded at frame `stream` of what `pz_fill_one` gave to the card that calls it now, counted from
+/// that card's first call; -1 while the song stood, for what has not been given yet, and for what is too long ago. The last
+/// 256 jumps, turns of a loop and pauses are known: more than five seconds even of the shortest loop. A pause counts from
+/// where it was asked, 10 ms before it is silent. Only on the sound thread, between two fills. Waits for nothing, takes no memory.
+@c_fn("pz_where")
+pub fn pz_where(side: u64, desk: u64, stream: i64) -> i64 {
+    if stream < 0 { return -1 }
+    let .Some(s) = std.hot.try_box_take<OneSide>(side) else { return -1 }
+    let (t, found) = (s.first + stream.to_u64(), -1i64)
+    if t < s.filled {
+        for k in 1..std.num.min(s.went_many, WENT) + 1 {
+            let e = s.went[(s.went_many - k) % WENT]
+            if e.at <= t { if e.frame != NOWHERE { found = (e.frame + (t - e.at)).to_i64() }; break }
+        }
+    }
+    std.hot.box_put<OneSide>(side, move s)
+    found
+}
+
+fn one_road(s: OneSide) -> Road {
+    Road { frame: one.place(s.song), per: 2880000.0 / s.plan.bpm, end: s.plan.frames, loops: s.loops, loop_from: s.loop_from, loop_to: s.loop_to }
+}
+
+fn one_still(s: OneSide) -> bool { !s.playing && s.level == 0.0 }
+
+// Everything that is heard, keys and clicks too: out within 10 ms, and in again.
+priv fn one_turns_down(mut s: OneSide, mut out: [f32]) {
+    for i in 0..out.len() / 2 {
+        s.aloud = if s.leaves { s.aloud - std.num.min(1u64, s.aloud) } else { std.num.min(FADE, s.aloud + 1) }
+        let g = s.aloud.to_f32() / FADE.to_f32()
+        out[2 * i] = out[2 * i] * g
+        out[2 * i + 1] = out[2 * i + 1] * g
+    }
+}
+
+/// Makes `n` frames of the song and its clicks, from place `from` of the 256 on.
+fn one_makes(mut s: OneSide, from: u64, n: u64) {
+    let done: u64 = 0
+    // Counted in only when the song stands where it is to begin.
+    if s.count > 0 && one_still(s) && s.goes_to == NOWHERE && s.empties == 0 {
+        done = std.num.min(n, s.count)
+        one_counts(mut s, from, done)
+        if s.count == 0 { one_play(mut s); s.sang = s.round_at + from + done }
+    }
+    if done < n { one_goes(mut s, from + done, n - done) }
+}
+
+priv fn one_goes(mut s: OneSide, from: u64, n: u64) {
+    if one_still(s) { one_empties(mut s) }
+    let (road, plays) = (one_road(s), s.playing)
+    let early = s.clicks_from != NOWHERE
+    if early { road.frame = s.clicks_from; s.clicks_from = NOWHERE }
+    one_song(mut s, from, from + n)
+    if s.beats.on || s.beats.at < CLICK {
+        for i in 0..2 * n { s.pairs[i] = 0.0 }
+        // Stretch by stretch as it went out: a jump arrives, and a loop turns, anywhere in it.
+        let i = 0u64
+        while i < n {
+            let (run, first) = (1u64, s.places[from + i])
+            while i + run < n && s.places[from + i + run] == first + 2 * run { run = run + 1 }
+            let way = Road { frame: if i == 0 && early { road.frame } else { first / 2 }, per: road.per, end: road.end, loops: false, loop_from: 0, loop_to: 0 }
+            add_clicks(mut s.beats, way, run, plays && first % 2 == 1, mut s.pairs[2 * i..2 * (i + run)])
+            i = i + run
+        }
+        for i in 0..n { s.clicks[from + i] = s.pairs[2 * i] }
+    } else { for i in from..from + n { s.clicks[i] = 0.0 } }
+}
+
+// The song alone, from one place of the 256 to another.
+priv fn one_song(mut s: OneSide, from: u64, n: u64) {
+    let done = from
+    while done < n {
+        let here = one.place(s.song)
+        if one_still(s) {
+            s.over = false
+            for i in done..n { s.left[i] = 0.0; s.right[i] = 0.0; s.places[i] = 2 * here }
+            return
+        }
+        let run = n - done
+        if !s.loops && !s.over {
+            // At its end the song is over: nothing of it rings on, as in its file.
+            if here < s.plan.frames { run = std.num.min(run, s.plan.frames - here) }
+            // Sent somewhere else, it is not over; it gets there in a moment.
+            else if !goes_elsewhere(s) { s.playing = false; s.level = 0.0; s.fresh = false; continue }
+        }
+        // With late parts it arrives somewhere in the block, and only the song knows on which frame: one by one until then.
+        if s.sent && !goes_elsewhere(s) { s.sent = false }
+        let on_its_way = s.sent || one.on_its_way(s.song)
+        let came = one.arrived(s.song)
+        if on_its_way { run = 1 } else { one_notes_places(mut s, here, done, run) }
+        one.fill_with(mut s.song, s.plan, s.shelf, mut s.left[done..done + run], mut s.right[done..done + run])
+        if on_its_way {
+            // Where nothing is heard on the way, the song stands until all of it is there.
+            let next = one.place(s.song)
+            let plays = if s.playing { 1u64 } else { 0u64 }
+            // The frame that went out is the one that was next, but where the way goes over within this one call.
+            s.places[done] = if next == here { 2 * here } else if next > 0 && next != here + 1 && (one.arrived(s.song) != came || (s.loops && here >= s.loop_to)) { 2 * (next - 1) + plays } else { 2 * here + plays }
+        }
+        if s.playing && s.level == 1.0 { done = done + run; continue }
+        let step = if s.playing { 1.0 / FADE.to_f32() } else { -1.0 / FADE.to_f32() }
+        for i in done..done + run {
+            s.level = std.f32.max(0.0, std.f32.min(1.0, s.level + step))
+            s.left[i] = s.left[i] * s.level
+            s.right[i] = s.right[i] * s.level
+        }
+        done = done + run
+    }
+}
+
+// Which frame of the song each one is, for `pz_where` and for the picture when it is heard later. A loop turns at its end.
+priv fn one_notes_places(mut s: OneSide, here: u64, at: u64, many: u64) {
+    let (pos, plays) = (here, if s.playing { 1u64 } else { 0u64 })
+    for i in at..at + many {
+        if s.loops && pos >= s.loop_to { pos = s.loop_from }
+        s.places[i] = 2 * pos + plays
+        pos = pos + 1
+    }
+}
+
+// Puts a song of which nothing is heard to a frame, as if it had been opened there.
+priv fn one_put(mut s: OneSide, frame: u64) {
+    one.hush(mut s.song)
+    one.seek(mut s.song, s.plan, frame)
+    one.arrive(mut s.song, s.plan)
+    s.fresh = true
+}
+
+// To another place while it sounds. With a late effect the old place plays on until the new one is there.
+priv fn one_sends(mut s: OneSide, to: u64) {
+    s.sent = true
+    one.seek(mut s.song, s.plan, to)
+    s.goal = one.arrives(s.song)
+}
+priv fn goes_elsewhere(s: OneSide) -> bool { s.sent && one.arrived(s.song) < s.goal }
+
+priv fn one_seek(mut s: OneSide, frame: u64) {
+    // A changed song may just have said where to look for clicks: that was the place before the jump.
+    s.clicks_from = NOWHERE
+    let to = std.num.min(frame, s.plan.frames)
+    if one_still(s) { s.goes_to = to; one_empties(mut s); return }
+    // Behind the last frame there is nothing to go on with: it fades where it is.
+    if to >= s.plan.frames { s.playing = false }
+    if s.playing { one_sends(mut s, to) } else { s.goes_to = to }
+}
+
+// A step on the way to `goes_to`, once a block at most: a sound card has a
+// millisecond, and to empty all rooms of a song at once takes nearly that.
+priv fn one_empties(mut s: OneSide) {
+    if s.goes_to == NOWHERE { return }
+    while s.empties < s.plan.parts.len() {
+        s.empties = s.empties + 1
+        if one.hush_part(mut s.song, s.empties - 1) { return }
+    }
+    let to = s.goes_to
+    s.goes_to = NOWHERE
+    s.empties = 0
+    one_put(mut s, to)
+    if s.starts { s.starts = false; one_play(mut s) }
+}
+
+priv fn one_play(mut s: OneSide) {
+    if s.goes_to != NOWHERE {
+        if one_still(s) { s.starts = true; return }
+        one_sends(mut s, s.goes_to)
+        s.goes_to = NOWHERE
+        s.empties = 0
+    }
+    if one.place(s.song) >= s.plan.frames && !s.loops && !goes_elsewhere(s) { return }
+    // From here it ends at its end again.
+    s.over = false
+    if one_still(s) {
+        one.arrive(mut s.song, s.plan)
+        if s.fresh { s.level = 1.0 }
+    }
+    s.playing = true
+    s.fresh = false
+}
+
+priv fn one_turn(mut s: OneSide, part: u64, knob: u64, value: f32) {
+    if part >= s.plan.parts.len() || knob >= s.plan.parts[part].knobs.len() { return }
+    let (low, high, hand) = (s.plan.parts[part].knobs[knob].low, s.plan.parts[part].knobs[knob].high, s.plan.parts[part].knobs[knob].hand)
+    // Not a number is no value.
+    if !hand || !(value - value == 0.0) { return }
+    one.turn(mut s.song, s.plan, part, knob, std.f32.max(low, std.f32.min(high, value))) catch { one.Wrong { .. } => return }
+    if one_still(s) { one.arrive(mut s.song, s.plan) }
+}
+
+priv fn one_back(mut s: OneSide, part: u64, knob: u64) {
+    if part >= s.plan.parts.len() || knob >= s.plan.parts[part].knobs.len() { return }
+    one_turn(mut s, part, knob, one.start_of(s.plan, part, knob))
+}
+
+fn one_follow(mut s: OneSide, desk: u64, w: [u64; 8]) needs { Desk } {
+    let (part, what) = (w[1], w[2])
+    match w[0] {
+        PLAY => { s.count = 0; s.beats.drags = false; one_play(mut s) },
+        COUNT => {
+            // Whoever still hears the song hears it fade first.
+            s.playing = false
+            s.starts = false
+            s.beats.drags = false
+            // `x`: so much of a beat the song stands before its next one; the last click is that much nearer.
+            s.count_beats = what
+            s.count_all = ((what.to_f64() - std.f64.from_bits(w[3]).clamp(0.0, 1.0)) * 2880000.0 / s.plan.bpm).round().to_u64()
+            s.count = s.count_all
+            s.sang = NOWHERE
+            if s.count == 0 { one_play(mut s) }
+        },
+        // `what` 1: only the count-in ends. A song that has begun meanwhile plays on.
+        PAUSE => { if what == 0 || s.count > 0 { s.count = 0; s.playing = false; s.starts = false } },
+        STOP => { if what == 0 { one_keys_go(mut s, desk) }; s.count = 0; s.playing = false; s.starts = false; one_seek(mut s, 0) },
+        SEEK => { beats_jump(mut s.beats); one_seek(mut s, w[3]) },
+        LOOP => {
+            // One shorter than 20 ms is made that long.
+            s.loop_from = std.num.min(w[3], s.plan.frames)
+            s.loop_to = std.num.min(std.num.max(w[4], s.loop_from + 960), s.plan.frames)
+            s.loops = one.go_round(mut s.song, s.plan, what != 0, s.loop_from, s.loop_to)
+        },
+        TURN => one_turn(mut s, part, what, std.f32.from_bits(w[5].to_u32())),
+        LET_GO => one_back(mut s, part, what),
+        LET_ALL_GO => { for j in 0..s.plan.parts.len() { for k in 0..s.plan.parts[j].knobs.len() { one_back(mut s, j, k) } } },
+        MUTE => one.mute(mut s.song, part, what != 0),
+        SOLO => one.solo(mut s.song, s.plan, part, what != 0),
+        WATCH => { if part < 2 { s.watched[part] = what } },
+        KEY => one_key_comes(mut s, desk, w[3]),
+        KEYS_OFF => one_keys_go(mut s, desk),
+        LOUDER => { let to = std.f32.from_bits(w[5].to_u32()); if std.f32.is_finite(to) { s.louder_to = std.f32.max(0.0, std.f32.min(to, LOUDER_MOST)); s.louder_slow = false } },
+        FORGET => { s.sum_high = 0.0; s.sum_over = NOWHERE; s.tell = true },
+        CLICKS => { s.beats.on = what != 0; s.beats.last = NO_BEAT; s.beats.ago = APART },
+        _ => {},
+    }
+}
+
+// frame (two halves), what was asked so far, playing, songs taken; then the knobs and level of each part; then the last sound; then the
+// notes of two parts, the loop and the length of a beat; and what stands behind PICTURE.
+priv fn one_show(mut s: OneSide, desk: u64) needs { Desk } {
+    let steps = s.since / 256
+    s.since = if steps == 0 { s.since } else { 0 }
+    let away = s.stage is .Away
+    // What is heard now comes from the stock: the song itself is further.
+    let stocked = away || s.stock.many > 0
+    let (heard, plays) = stock_place(s)
+    let here = if stocked { heard } else if s.goes_to != NOWHERE { s.goes_to } else { one.place(s.song) }
+    s.picture[0] = (here / 65536).to_f32()
+    s.picture[1] = (here % 65536).to_f32()
+    s.picture[2] = (s.done % 65536).to_f32()
+    s.picture[3] = if stocked { if plays { 1.0 } else { 0.0 } } else if s.playing || s.starts { 1.0 } else if s.goes_to != NOWHERE { ON_ITS_WAY } else { 0.0 }
+    s.picture[4] = (s.crossed % 65536).to_f32()
+    let still = one_still(s)
+    let _ = one.ask(mut s.song, mut s.told[..])
+    let parts = std.num.min(live.MAX_PARTS, s.plan.parts.len())
+    // While the song is away its parts stay in the picture as they were last.
+    for j in 0..(if away { 0u64 } else { live.MAX_PARTS }) {
+        let row = HEAD + j * ROW
+        let knobs = if j < parts { s.plan.parts[j].knobs.len() } else { 0 }
+        for k in 0..KNOBS { s.picture[row + k] = if k >= knobs { NOT } else if still { one.knob_here(s.song, s.plan, j, k) } else { s.told[s.rows[j] + 2 + k] } }
+        if j < parts && !still { s.tops[j] = std.f32.max(s.tops[j], s.told[s.rows[j]]) }
+        if steps > 0 {
+            s.levels[j] = std.f32.max(s.tops[j], s.levels[j] * FALLS)
+            s.tops[j] = 0.0
+        }
+        s.picture[row + KNOBS] = s.levels[j]
+    }
+    let first = HEAD + live.MAX_PARTS * ROW
+    for i in 0..MONO { s.picture[first + i] = s.mono[(s.mono_at + i) % MONO] }
+    for k in 0..(if away { 0u64 } else { 2u64 }) {
+        let at = NOTES + k * NOTE_ROW
+        let j = s.watched[k]
+        s.picture[at] = j.to_f32()
+        let n = if j < parts && !still { one.sounding(s.song, j, mut s.picture[at + 2..at + NOTE_ROW]) } else { 0u64 }
+        if s.stock.many > 0 { n = notes_heard(mut s.picture[at + 2..at + NOTE_ROW], n, s.stock.many.to_f32()) }
+        s.picture[at + 1] = n.to_f32()
+    }
+    let road = if s.stage is .Plays { one_road(s) } else { s.road }
+    s.picture[ROUND] = if road.loops { 1.0 } else { 0.0 }
+    s.picture[ROUND + 1] = (road.loop_from / 65536).to_f32()
+    s.picture[ROUND + 2] = (road.loop_from % 65536).to_f32()
+    s.picture[ROUND + 3] = (road.loop_to / 65536).to_f32()
+    s.picture[ROUND + 4] = (road.loop_to % 65536).to_f32()
+    s.picture[PER_BEAT] = road.per.floor().to_f32()
+    s.picture[PER_BEAT + 1] = (road.per - road.per.floor()).to_f32()
+    s.picture[LEFT] = if s.leaves && s.held == DRAINS { s.left_no.to_f32() } else { 0.0 }
+    for i in 0..3u64 { s.picture[FILLED + i] = ((s.filled >> (16 * i).to_u32()) % 65536).to_f32() }
+    s.picture[COUNTS] = (std.f64.max(0.0, s.count.to_f64() - 0.5) * s.plan.bpm / 2880000.0).ceil().to_f32()
+    for i in 0..3u64 { s.picture[SANG + i] = if s.sang == NOWHERE { NOT } else { ((s.sang >> (16 * i).to_u32()) % 65536).to_f32() } }
+    s.picture[BROKE] = (s.broke % 65536).to_f32()
+    for k in 0..2u64 {
+        if steps > 0 { s.sum_level[k] = std.f32.max(s.sum_top[k], s.sum_level[k] * FALLS); s.sum_top[k] = 0.0 }
+        s.picture[SUM + k] = s.sum_level[k]
+    }
+    s.picture[SUM + 2] = s.sum_high
+    s.picture[SUM + 3] = if s.sum_over == NOWHERE { NOT } else { (s.sum_over / 65536).to_f32() }
+    s.picture[SUM + 4] = if s.sum_over == NOWHERE { 0.0 } else { (s.sum_over % 65536).to_f32() }
+    Desk.show(desk, s.picture.view_of())
+}
+
+// Notes as old as they are where the song is heard; those that begin only behind it are left out.
+priv fn notes_heard(mut row: [f32], many: u64, ahead: f32) -> u64 {
+    let left = 0u64
+    for i in 0..many {
+        if row[4 * i] < ahead { continue }
+        for c in 0..4u64 { row[4 * left + c] = row[4 * i + c] }
+        row[4 * left] = row[4 * left] - ahead
+        left = left + 1
+    }
+    left
+}
+
+// ---- Keys ----
+
+priv fn last_one(mut from: Vec<OneKey>) -> Option<OneKey> {
+    try { .Some(from.pop()?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn one_key_back(mut back: Vec<u64>, desk: u64, move k: OneKey) needs { Desk } {
+    let place = k.place
+    std.hot.box_put<OneKey>(place, move k)
+    goes_back(mut back, desk, place)
+}
+
+priv fn one_key_comes(mut s: OneSide, desk: u64, place: u64) needs { Desk } {
+    let .Some(k) = std.hot.try_box_take<OneKey>(place) else { return }
+    k.place = place
+    one_keys_go(mut s, desk)
+    if s.keys.len() < KEYS_AT_ONCE { s.keys.push(move k) } else { s.key_waits.push(move k) }
+}
+
+fn one_keys_go(mut s: OneSide, desk: u64) needs { Desk } {
+    if last_one(mut s.key_waits) is .Some(k) { one_key_back(mut s.back, desk, move k) }
+    for i in 0..s.keys.len() { s.keys[i].goes = true }
+    one_keys_clear(mut s, desk, true)
+}
+
+priv fn one_over(k: OneKey) -> bool {
+    if k.fresh { return false }
+    if k.level == 0.0 { return true }
+    one.place(k.song) >= k.stop && one.all_silent(k.song, k.plan)
+}
+
+priv fn one_keys_clear(mut s: OneSide, desk: u64, unheard: bool) needs { Desk } {
+    let some = false
+    for k in s.keys { some = some || (unheard && k.fresh) || one_over(k) }
+    if !some { return }
+    while last_one(mut s.keys) is .Some(k) {
+        if (unheard && k.fresh) || one_over(k) { one_key_back(mut s.back, desk, move k) } else { s.key_spare.push(move k) }
+    }
+    std.mem.swap(mut s.keys, mut s.key_spare)
+}
+
+priv fn one_key_fill(mut k: OneKey, mut l: [f32], mut r: [f32]) { one.fill(mut k.song, k.plan, mut l, mut r) }
+
+priv fn one_keys(mut s: OneSide, desk: u64, n: u64) needs { Desk } {
+    if s.keys.len() < KEYS_AT_ONCE { if last_one(mut s.key_waits) is .Some(k) { s.keys.push(move k) } }
+    let l: [f32; 256] = [0.0; 256]
+    let r: [f32; 256] = [0.0; 256]
+    for i in 0..s.keys.len() {
+        one_key_fill(mut s.keys[i], mut l[0..n], mut r[0..n])
+        s.keys[i].fresh = false
+        if one.place(s.keys[i].song) > s.keys[i].stop + RINGS { s.keys[i].goes = true }
+        for f in 0..n {
+            if s.keys[i].goes { s.keys[i].level = std.f32.max(0.0, s.keys[i].level - 1.0 / FADE.to_f32()) }
+            s.left[f] = s.left[f] + l[f] * s.keys[i].level
+            s.right[f] = s.right[f] + r[f] * s.keys[i].level
+        }
+    }
+    one_keys_clear(mut s, desk, false)
+}
+
+// Holds song and keys under the ceiling, and lets go within a second.
+priv fn one_guard(mut s: OneSide, n: u64) {
+    let (g, broke) = held_under(mut s.left[0..n], mut s.right[0..n], s.guard, std.f32.min(CEILING, LOUDER_TOP / std.f32.max(s.louder, s.louder_to)))
+    s.guard = g
+    s.broke = s.broke + broke
+}
+
+// The song as the file has it: a sample above 1 is cut off there.
+priv fn one_sums(mut s: OneSide, n: u64) {
+    for i in 0..n {
+        let (l, r) = (s.left[i].abs(), s.right[i].abs())
+        if l > s.sum_top[0] { s.sum_top[0] = l }
+        if r > s.sum_top[1] { s.sum_top[1] = r }
+        let top = std.f32.max(l, r)
+        if !(top > s.sum_high) || !std.f32.is_finite(top) { continue }
+        s.sum_high = top
+        if top > 1.0 && s.sum_over == NOWHERE { s.sum_over = s.places[i] / 2 }
+    }
+}
+
+/// Both sides under `most`; `was`: by how much the frame before was turned down. Gives the same for the last one,
+/// and how many frames had no number or an endless one: these are silent, and what they were does not stay in here.
+fn held_under(mut l: [f32], mut r: [f32], was: f32, most: f32 = CEILING) -> (f32, u64) {
+    let (g, broke) = (was, 0u64)
+    for f in 0..l.len() {
+        if !std.f32.is_finite(l[f]) || !std.f32.is_finite(r[f]) { l[f] = 0.0; r[f] = 0.0; broke = broke + 1 }
+        let top = std.f32.max(l[f].abs(), r[f].abs())
+        if g != 1.0 { g = g + (1.0 - g) * LETS_GO; if g > 0.9995 { g = 1.0 } }
+        if top * g > most { g = most / top }
+        if g == 1.0 { continue }
+        l[f] = l[f] * g
+        r[f] = r[f] * g
+    }
+    (g, broke)
+}
+
+// ---- Made away from both threads ----
+
+/// Makes a key ready: the small song with the note `one.one_note` wrote. Takes some milliseconds, and belongs on neither thread.
+pub fn make_key(job: KeyJob) -> KeyMade {
+    let made = KeyMade { box: 0, why: "", stamp: job.stamp, since: job.since }
+    if job.no != "" { made.why = job.no.clone(); return move made }
+    try {
+        let plan = one.plan_of(std.json.Value.parse(job.text)?)?
+        let song = one.player_new(plan, true)
+        one.for_hands(mut song, plan)
+        for t in job.turns { for j in 0..plan.parts.len() { if plan.parts[j].id == t.part && t.pid < plan.parts[j].knobs.len() {
+            if plan.parts[j].knobs[t.pid].hand { one.turn(mut song, plan, j, t.pid, std.f32.max(plan.parts[j].knobs[t.pid].low, std.f32.min(plan.parts[j].knobs[t.pid].high, t.a)))? }
+        } } }
+        let (from, stop) = (0u64, 0u64)
+        for part in plan.parts { if !part.group { from = part.hits[0].start; stop = part.hits[0].stop } }
+        one.seek(mut song, plan, from)
+        one.arrive(mut song, plan)
+        made.box = std.hot.box_new_shared<OneKey>(OneKey { plan: move plan, song: move song, place: 0, fresh: true, stop, level: 1.0, goes: false })
+    } catch {
+        one.Wrong { at, why } => { made.why = "$at $why" },
+        _ => { made.why = "the song cannot be read" },
+    }
+    move made
+}
+
+// ---- The side of the window ----
+
+/// What the window keeps of the song.
+struct OneSong { song: std.json.Value, ids: Vec<Vec<str>> }
+
+/// The knobs of all parts of a plan by name, and which of them a hand can turn, one bit each.
+fn one_ids(plan: one.Plan) -> (Vec<Vec<str>>, Vec<u64>) {
+    let (ids, can): (Vec<Vec<str>>, Vec<u64>) = ([], [])
+    for part in plan.parts {
+        let own: Vec<str> = []
+        let bits = 0u64
+        for k in 0..part.knobs.len() { own.push(part.knobs[k].id.clone()); if part.knobs[k].hand { bits = bits | (1u64 << k.to_u32()) } }
+        ids.push(move own)
+        can.push(bits)
+    }
+    (move ids, move can)
+}
+
+/// Whether a text is a song as they are now.
+pub fn is_one(text: str) -> bool {
+    try { std.json.Value.parse(text)?.get_view("one").is_some() } catch { _ => false }
+}
+
+fn Player.open_one(text: str) -> Player needs { Desk } fails { live.LiveError } { Player.open_one_with(text, takes.Shelf.new())? }
+
+priv fn one_read(text: str) -> Ready fails { live.LiveError } {
+    let song = std.json.Value.parse(text) catch { _ => fail live.LiveError { why: "this is not a song: it cannot be read" } }
+    let plan = one.plan_of(song) catch { one.Wrong { at, why } => fail live.LiveError { why: "this song cannot be played: $at $why" } }
+    Ready { song: move song, plan: move plan }
+}
+
+fn Player.open_one_with(text: str, move shelf: takes.Shelf) -> Player needs { Desk } fails { live.LiveError } {
+    let (read, no): (Option<Ready>, str) = (.None, "")
+    try { read = .Some(one_read(text)?) } catch { live.LiveError { why } => { no = why.clone() } }
+    let .Some(ready) = move read else { shelf.unmake(takes.Watch.new()); fail live.LiveError { why: move no } }
+    let Ready { song, plan } = move ready
+    let per = 2880000.0 / plan.bpm
+    let many = plan.parts.len()
+    let p = Player {
+        desk: Desk.new(), side: 0, runs: false, frame: 0, per_beat: per, goes_per: per, long: plan.frames, playing: false, steps: 0, broke_told: 0,
+        picture: Vec.filled<f32>(PICTURE_ONE, 0.0), seen: 0, asked: 0, late: [], moved_at: 0, placed: 0, done: 0, watched: [NONE; 2], kept: [0.0; 66], kept_at: [0; 2],
+        can: [], seqs: Vec.filled<u64>(live.MAX_PARTS * live.PARAM_COUNT, 0), parts: [], muted: [], mutes: Vec.filled<bool>(many, false), solos: Vec.filled<bool>(many, false),
+        turned: [], stamp: 0, text: text.clone(), names: [], held: .None, wants: false, before: "", changed: 0, left: "",
+        hands: [], key_job: .None, key_stamp: 0, key_from: 0, keys_out: [], one: .None, knobs: [], away: false, holds: [], crossed: 0, spare: [],
+        out: Vec.filled<f32>(512, 0.0), sum_hand: .None, with_song: .None, sum_told: false,
+    }
+    for part in plan.parts {
+        p.parts.push(part.id.clone())
+        p.names.push(part.id.clone())
+        p.muted.push(part.mute)
+    }
+    let (ids, can) = one_ids(plan)
+    p.can = move can
+    p.knobs = ids.clone()
+    p.one = .Some(OneSong { song: move song, ids: move ids })
+    match std.hot.try_box_new_shared<OneSide>(one_side_new(move plan, move shelf)) {
+        .Ok(raw) => { p.side = raw },
+        .Err(s) => { let OneSide { shelf, .. } = move s; shelf.unmake(takes.Watch.new()) },
+    }
+    if p.side == 0 { Desk.free(p.desk); p.desk = 0; fail live.LiveError { why: "there is no room for one more song" } }
+    p.pull(0)
+    let _ = p.look()
+    move p
+}
+
+// The number the window gives a part's knob, by its name; below 0: it has none.
+fn Player.number(p: Player, part: u64, param: str) -> i64 {
+    if part >= p.knobs.len() { return -1 }
+    for k in 0..p.knobs[part].len() { if p.knobs[part][k] == param { return k.to_i64() } }
+    -1
+}
+
+// Where the sound has a knob of the window: its part and its number there. The two songs differ while a changed one is made.
+fn Player.knob_there(p: Player, part: u64, pid: u64) -> Option<(u64, u64)> {
+    let .Some(j) = p.sounding(part) else { return .None }
+    let .Some(song) = p.one else { return .Some((j, pid)) }
+    if part >= p.knobs.len() || pid >= p.knobs[part].len() || j >= song.ids.len() { return .None }
+    if pid < song.ids[j].len() && song.ids[j][pid] == p.knobs[part][pid] { return .Some((j, pid)) }
+    for k in 0..song.ids[j].len() { if song.ids[j][k] == p.knobs[part][pid] { return .Some((j, k)) } }
+    .None
+}
+
+fn Player.drop_key(p: Player, place: u64) {
+    let _ = std.hot.try_box_drop<OneKey>(place)
+}
+
+fn one_key_job(song: OneSong, p: Player, part: u64, key: u64, vel: u64, beat: f64, length: f64, since: u64) -> KeyJob {
+    let (text, no) = ("", "")
+    try { text = one.one_note(song.song, p.names[part], beat, length, std.num.min(key, 127).to_f64(), std.num.clamp(vel, 1, 127).to_f64())? } catch { one.Wrong { at, why } => { no = "$at $why" } }
+    let turns: Vec<KeyTurn> = []
+    for t in p.hands { if p.knob_there(t.part, t.pid) is .Some((_, pid)) { turns.push(KeyTurn { part: p.names[t.part].clone(), pid, a: t.a }) } }
+    KeyJob { text: move text, turns: move turns, stamp: p.key_stamp, since, no: move no }
+}

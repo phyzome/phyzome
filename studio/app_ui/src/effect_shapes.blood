@@ -1,0 +1,142 @@
+namespace app_ui
+
+// What the blocks of an effect do to a sound, worked out with the engine's own sums (amps/src/filters.blood, hands.blood
+// and push/src/push_drive.blood): for the curves in the large pictures.
+
+/// Where the numbers of a block stand with the knobs as they are now.
+fn block_at(s: StudioState, p: live.PartInfo, b: live.EffectBlock, key: str) -> f32 {
+    let now: Vec<f32> = Vec.with_capacity(p.knobs.len())
+    for i in 0..p.knobs.len() { now.push(stands(s, p, live.Place { knob: .Some(i), at: 0.0 })) }
+    b.at(key, now, beats_a_second(s))
+}
+fn block_of(e: live.EffectInfo, does: str) -> Option<u64> { for i in 0..e.blocks.len() { if e.blocks[i].does == does { return .Some(i) } }; .None }
+
+/// A sound of one pitch after some filters: how large it is and how far turned, as a number of two parts.
+@derive(Copy)
+struct Turned { a: f64, b: f64 }
+fn Turned.by(x: Turned, y: Turned) -> Turned { Turned { a: x.a * y.a - x.b * y.b, b: x.a * y.b + x.b * y.a } }
+fn Turned.db(x: Turned) -> f32 { (10.0 * std.f64.log10(x.a * x.a + x.b * x.b + 1.0e-12)).to_f32() }
+
+@derive(Copy, Eq)
+enum Bend { Below, Above, Bell, Deep, High, Mouth }
+/// One filter at `f` Hz: `way` of the engine.
+fn filter_at(bend: Bend, hz: f32, q: f32, db: f32, f: f32) -> Turned {
+    let a = std.f64.exp2(db.to_f64() / 12.041199826559248)
+    let g = std.f64.tan(3.141592653589793 * hz.to_f64().clamp(10.0, 20500.0) / 48000.0)
+    let k: f64 = 1.0 / q.to_f64()
+    let (x, m, n): (f64, f64, f64) = match bend {
+        .Below => (1.0, -k, -1.0),
+        .Above => (0.0, 0.0, 1.0),
+        .Bell => { k = k / a; (1.0, k * (a * a - 1.0), 0.0) },
+        .Deep => { g = g / a.sqrt(); (1.0, k * (a - 1.0), a * a - 1.0) },
+        .High => { g = g * a.sqrt(); (a * a, k * (1.0 - a) * a, 1.0 - a * a) },
+        .Mouth => (0.0, 2.5 / q.to_f64(), 0.3),
+    }
+    let w = std.f64.tan(3.141592653589793 * f.to_f64() / 48000.0) / g
+    let (re, im) = (1.0 - w * w, k * w)
+    let under = re * re + im * im
+    // The band is w turned a quarter, over the same as the lows.
+    Turned { a: x + (n * re + m * w * im) / under, b: (m * w * re - n * im) / under }
+}
+
+/// The filters of an effect as numbers, in their order; `from`: the row whose sound a `lows` hears.
+struct Ways { steps: Vec<(u64, Bend, f32, f32, f32)>, lift: f32, saved: u64, low_hz: f32, low_add: f32, low_at: u64, mix: f32 }
+fn ways_of(s: StudioState, p: live.PartInfo, e: live.EffectInfo) -> Ways {
+    let w = Ways { steps: [], lift: 0.0, saved: 0u64, low_hz: 0.0, low_add: 0.0, low_at: 1000u64, mix: 1.0 }
+    for i in 0..e.blocks.len() {
+        let b = e.blocks[i]
+        match b.does {
+            "cut" => { w.steps.push((i, .Below, block_at(s, p, b, "from"), 0.70710678, 0.0)); w.steps.push((i, .Above, block_at(s, p, b, "to"), 0.70710678, 0.0)) },
+            "tone" => {
+                w.steps.push((i, .Deep, 150.0, 0.7, block_at(s, p, b, "low").clamp(-15.0, 15.0)))
+                w.steps.push((i, .Bell, block_at(s, p, b, "at"), 0.6, block_at(s, p, b, "middle").clamp(-15.0, 15.0)))
+                w.steps.push((i, .High, 2800.0, 0.7, block_at(s, p, b, "high").clamp(-15.0, 15.0)))
+            },
+            "speaker" => {
+                let (from, to) = (block_at(s, p, b, "from"), block_at(s, p, b, "to"))
+                w.steps.push((i, .Below, from, 0.75, 0.0))
+                w.steps.push((i, .Bell, from * 1.5, 1.2, block_at(s, p, b, "body")))
+                w.steps.push((i, .Bell, 400.0, 0.9, block_at(s, p, b, "middle")))
+                w.steps.push((i, .Bell, std.f32.min(2600.0, 0.6 * to), 1.1, block_at(s, p, b, "bite")))
+                w.steps.push((i, .Above, to, 0.541, 0.0))
+                w.steps.push((i, .Above, to, 1.307, 0.0))
+            },
+            "highs" => { for _ in 0..2u64 { w.steps.push((i, .Below, block_at(s, p, b, "hz"), 0.70710678, 0.0)) } },
+            "lows" => { w.low_at = i; w.low_hz = block_at(s, p, b, "hz"); w.low_add = block_at(s, p, b, "add"); for k in 0..i { if e.blocks[k].name == b.hears { w.saved = k } } },
+            "lift" => { w.lift = w.lift + block_at(s, p, b, "db") },
+            _ => {},
+        }
+    }
+    w
+}
+/// How many dB louder a tone of `f` Hz comes out.
+fn Ways.at(w: Ways, f: f32) -> f32 {
+    let (all, kept, added) = (Turned { a: 1.0, b: 0.0 }, Turned { a: 1.0, b: 0.0 }, w.low_at == 1000u64)
+    for (i, bend, hz, q, db) in w.steps {
+        if !added && i > w.low_at { added = true; all = w.with_lows(all, kept, f) }
+        all = all.by(filter_at(bend, hz, q, db, f))
+        if i <= w.saved { kept = all }
+    }
+    if !added { all = w.with_lows(all, kept, f) }
+    all.db() + w.lift
+}
+fn Ways.with_lows(w: Ways, all: Turned, kept: Turned, f: f32) -> Turned {
+    let low = filter_at(.Above, w.low_hz, 0.70710678, 0.0, f)
+    let x = kept.by(low).by(low)
+    Turned { a: all.a + w.low_add.to_f64() * x.a, b: all.b + w.low_add.to_f64() * x.b }
+}
+/// The hill of a wah that stands at `hz`.
+fn mouth_at(hz: f32, peak: f32, mix: f32, f: f32) -> f32 {
+    let x = filter_at(.Mouth, hz, 1.5 + 5.0 * peak, 0.0, f)
+    Turned { a: 1.0 + mix.to_f64() * (x.a - 1.0), b: mix.to_f64() * x.b }.db()
+}
+
+/// What comes out of a compressor for a steady sound of `db`.
+@derive(Copy)
+struct Holds { over: f32, ratio: f32, knee: f32, up: f32, mix: f32, lift: f32 }
+fn holds_of(s: StudioState, p: live.PartInfo, e: live.EffectInfo) -> Holds {
+    let out = Holds { over: 0.0, ratio: 1.0, knee: 0.0, up: 0.0, mix: 1.0, lift: 0.0 }
+    let found = false
+    for b in e.blocks {
+        if (b.does == "squeeze" || b.does == "press") && !found {
+            found = true
+            out.over = block_at(s, p, b, "over"); out.ratio = std.f32.max(1.0, block_at(s, p, b, "ratio")); out.up = block_at(s, p, b, "up"); out.mix = block_at(s, p, b, "mix")
+            if b.does == "squeeze" { out.knee = block_at(s, p, b, "knee") }
+        } else if b.does == "lift" { out.lift = out.lift + block_at(s, p, b, "db") }
+    }
+    out
+}
+fn Holds.out(h: Holds, db: f32) -> f32 {
+    let (far, half) = (db - h.over, 0.5 * std.f32.max(h.knee, 0.01))
+    let above = if far <= -half { 0.0 } else if far >= half { far } else { (far + half) * (far + half) / (4.0 * half) }
+    let wet = std.f32.pow(10.0, (h.up - above * (1.0 - 1.0 / h.ratio)) / 20.0)
+    db + h.lift + down_db(1.0 + h.mix * (wet - 1.0))
+}
+
+/// The drives of an effect on a steady tone whose peaks reach -12 dB: gain, level, hardness, how far off its middle, what is left, mix.
+struct Pushes { all: Vec<[f32; 6]> }
+fn bent(x: f32, hard: f32) -> f32 { (1.0 - hard) * x / std.f32.sqrt(1.0 + x * x) + hard * x.clamp(-1.0, 1.0) }
+fn pushes_of(s: StudioState, p: live.PartInfo, e: live.EffectInfo) -> Pushes {
+    let out = Pushes { all: [] }
+    for b in e.blocks {
+        if b.does != "push" { continue }
+        let gain = std.f32.pow(2.0, 8.0 * block_at(s, p, b, "amount") - 1.0)
+        let hard = block_at(s, p, b, "hardness")
+        let sunk = gain * 0.25 / (1.0 + gain * 0.25)
+        let (left, off) = (1.0 - 0.55 * block_at(s, p, b, "give") * sunk, block_at(s, p, b, "lean") * (0.35 + 0.45 * sunk))
+        let (sum, power) = (0.0f32, 0.0f32)
+        for n in 0..32u64 {
+            let y = left * bent(std.f32.sin(6.2831855 * (n.to_f32() + 0.5) / 32.0) * 0.25 * gain / left + off, hard)
+            sum = sum + y
+            power = power + y * y
+        }
+        let mean = sum / 32.0
+        out.all.push([gain, 0.1767767 / std.f32.sqrt(std.f32.max(power / 32.0 - mean * mean, 1.0e-10)), hard, off, left, block_at(s, p, b, "mix")])
+    }
+    out
+}
+fn Pushes.at(q: Pushes, x: f32) -> f32 {
+    let y = x
+    for k in q.all { y = y + k[5] * ((bent(y * k[0] / k[4] + k[3], k[2]) - bent(k[3], k[2])) * k[4] * k[1] - y) }
+    y
+}

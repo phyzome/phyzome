@@ -1,0 +1,208 @@
+namespace app
+
+// Only the loop, and the small file, each read again from the disk.
+
+priv fn el_job(text: str, dir: str, name: str, part: Option<AudioLoop>) -> AudioJob { AudioJob { number: 1u64, text: text.clone(), song: "$dir/song.json", to: "$dir/$name", told: "", keeps: true, part } }
+// The sound of a WAV made here, without its head.
+priv fn el_sound(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } { let b = std.sys.Fs.read(path)?; let out = std.bytes.Bytes.with_capacity(b.len()); for x in b.view_of()[44..b.len()] { out.push_byte(x) }; move out }
+// Three sounds: a pad that is held over the end of the loop, a kick on the very beat on which it ends, and a bass; 127 beats a minute, so
+// that no beat but the first falls on a whole frame.
+priv fn el_song(beats: u64, held: str, after: str) -> str {
+    "{\"one\":1,\"title\":\"X\",\"bpm\":127,\"beats\":$beats,\"sounds\":{\"pad\":${NEW_VOICES[2].1},\"kick\":${NEW_VOICES[4].1},\"bass\":${NEW_VOICES[0].1}},\"lines\":{\"high\":[[1,$held,60,90]],\"low\":[[0,0.5,36,100],[4,0.5,36,110]$after],\"deep\":[[2.5,1,40,100]]},\"parts\":{\"pad\":{\"sound\":\"pad\",\"line\":\"high\"},\"kick\":{\"sound\":\"kick\",\"line\":\"low\"},\"bass\":{\"sound\":\"bass\",\"line\":\"deep\"}}}"
+}
+
+// What the playing loop gives out: the song from its first beat, then the loop so many times. Sample by sample as the file has it, left and right by turns.
+priv fn el_plays(text: str, song: str, q: AudioLoop, times: u64, mut lacks: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { live.LiveError } {
+    let (from, to) = q.frames(read_song(text)?)
+    let band = band_of(text, song, mut lacks)?
+    defer band.unmake()
+    if !band.goes_round(from, to) { fail live.LiveError { why: "it does not go round" } }
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(1000, 0.0f32), Vec.filled(1000, 0.0f32))
+    let (out, at, end) = (std.bytes.Bytes.with_capacity(0), 0u64, from + times * (to - from))
+    while at < end {
+        // Other pieces than the export asks for.
+        let n = std.num.min(1000u64, (if at < from { from } else { end }) - at)
+        band.fill(mut l[0..n], mut r[0..n])
+        if at >= from { one.audio_frames(mut out, l[0..n], r[0..n]) }
+        at = at + n
+    }
+    move out
+}
+priv fn el_24(b: [u8], i: u64) -> f64 { from_24(b[3 * i], b[3 * i + 1], b[3 * i + 2]).to_f64() }
+// The sharpest bend between three samples of a side: at the join of the file with itself, and anywhere else in it.
+priv fn el_bends(b: [u8]) -> (f64, f64) {
+    let (n, join, most): (u64, f64, f64) = (b.len / 6u64, 0.0, 0.0)
+    for side in 0..2u64 { for i in 0..n {
+        let bend = (el_24(b, 2 * i + side) - 2.0 * el_24(b, 2 * ((i + 1u64) % n) + side) + el_24(b, 2 * ((i + 2u64) % n) + side)).abs()
+        if i + 2u64 >= n { join = std.f64.max(join, bend) } else { most = std.f64.max(most, bend) }
+    } }
+    (join, most)
+}
+
+test "the loop alone is one time round as it plays: put behind itself it is the playing loop, and the join is no sharper than the rest" {
+    provide { std.sys.Host, Coder } {
+        let dir = sa_folder("test_loop_exact")?
+        std.sys.Fs.write_atomic("$dir/song.json", std.bytes.of_str("{\"one\":1}"))?
+        // A pad over the end of the loop, with an intro before it; the same with an echo and a room; and the long song.
+        let echo = sw_after(el_song(16u64, "9", ",[7,1,36,90]"), ["{\"set\":\"sounds.pad.after\",\"to\":[{\"as\":\"e\",\"do\":\"echo\",\"add\":0.5,\"beats\":0.75,\"again\":0.8},{\"as\":\"r\",\"do\":\"room\",\"add\":0.05,\"time\":3}]}"])?
+        let all: Vec<(str, str, f64, f64, bool)> = [("pad", el_song(16u64, "9", ",[7,1,36,90]"), 3.0, 7.0, true), ("first beat", el_song(16u64, "9", ""), 0.0, 4.0, true), ("song's end", el_song(8u64, "7", ""), 4.0, 8.0, true), ("echo", echo, 3.0, 7.0, true),
+            ("new", read_song_file("studio/tests/studio/new-song.json")?, 76.0, 84.0, false)]
+        for (name, text, from, to, still) in all {
+            let q = AudioLoop { from, to }
+            let (a, b) = q.frames(read_song(text)?)
+            let way = audio_way()
+            std.test.assert_eq("$name", sa_why(export_audio(el_job(text, dir, "loop.wav", .Some(q)), way)), "whole")
+            let own = el_sound("$dir/loop.wav")?
+            assert own.len() == (b - a) * 6u64
+            let head = std.sys.Fs.read("$dir/loop.wav")?
+            assert head.view_of()[0..44] == one.audio_head(b - a).view_of()
+            let (join, most) = el_bends(own.view_of())
+            std.sys.Stdio.eprintln("$name: ${b - a} frames, bend at the join $join, elsewhere $most at most")
+            std.test.assert_eq("$name joins", join <= most, true)
+            if !still { continue }
+            let (lacks, turns) = ("", rounds_most(b - a))
+            let plays = el_plays(text, "$dir/song.json", q, turns + 4u64, mut lacks)?
+            let far: f64 = 0.0
+            for k in 0..4u64 { let x = plays.view_of()[(turns + k) * own.len()..(turns + k + 1u64) * own.len()]; for i in 0..own.len() / 3u64 { far = std.f64.max(far, (el_24(x, i) - el_24(own.view_of(), i)).abs()) } }
+            std.sys.Stdio.eprintln("$name: ${far * 8388608.0} steps of 24 bit from the playing loop at most")
+            std.test.assert_eq("$name is what plays", far <= 2.5 / 8388608.0, true)
+        }
+        assert AudioLoop { from: 1.0, to: 5.0 }.frames(read_song(el_song(16u64, "9", ""))?) == (22677u64, 113386u64)
+        assert rounds_most(1440000u64) == 2u64 && rounds_most(9000000u64) == 2u64 && rounds_most(96000u64) == 16u64
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "ringing out, it is the same up to its end, then what rings of a song that ends there, and nothing that would come" {
+    provide { std.sys.Host, Coder } {
+        let dir = sa_folder("test_loop_rings")?
+        std.sys.Fs.write_atomic("$dir/song.json", std.bytes.of_str("{\"one\":1}"))?
+        let way = audio_way()
+        let text = el_song(16u64, "9", ",[8,1,36,120],[9,1,36,120]")
+        // The same song as if it ended on beat 8: its kick on 8 is not there, and the pad is let go on 8.
+        let ends = el_song(8u64, "7", "")
+        let (from, end) = (one.frame_of(4.0, 127.0), one.frame_of(8.0, 127.0))
+        assert sa_why(export_audio(el_job(text, dir, "exact.wav", .Some(AudioLoop { from: 4.0, to: 8.0 })), way)) == "whole"
+        assert sa_why(export_audio(el_job(text, dir, "rings.wav", .Some(AudioLoop { from: 4.0, to: 8.0, rings: true })), way)) == "whole"
+        assert sa_why(export_audio(el_job(ends, dir, "ends.wav", .None), way)) == "whole"
+        let (exact, rings, other) = (el_sound("$dir/exact.wav")?, el_sound("$dir/rings.wav")?, el_sound("$dir/ends.wav")?)
+        assert exact.len() == (end - from) * 6u64 && rings.len() > exact.len() + 48000u64 * 6u64 / 10u64
+        assert rings.view_of() == other.view_of()[from * 6u64..other.len()]
+        let head = std.sys.Fs.read("$dir/rings.wav")?
+        assert head.view_of()[0..44] == one.audio_head(rings.len() / 6u64).view_of()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a take that goes on over the end of the loop goes out in 3 ms when it rings out, and not before the end" {
+    provide { std.sys.Host, Coder } {
+        let path = saved_as("loop-take", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let text = sw_after(sw_song(path, 4u64)?, ["{\"set\":\"lines.sung\",\"to\":[{\"as\":\"p1\",\"at\":4,\"of\":\"low\",\"from\":0,\"to\":4}]}"])?
+        atomic_write_text(path, text)?
+        let dir = path[0..path.len() - 10].clone()
+        let way = audio_way()
+        let make = [false, true]
+        for rings in make {
+            let job = el_job(text, dir, if rings { "b.wav" } else { "a.wav" }, .Some(AudioLoop { from: 5.0, to: 7.0, rings }))
+            job.solo = ["sings"]
+            std.test.assert_eq("made", sa_why(export_audio(job, way)), "whole")
+        }
+        let (a, b) = (el_sound("$dir/a.wav")?, el_sound("$dir/b.wav")?)
+        // What goes on over the end goes out over the beginning: the join is no sharper than the take itself.
+        let (join, most) = el_bends(a.view_of())
+        assert join <= most
+        std.test.assert_eq("${b.len() - a.len()}", (b.len() - a.len()) / 6u64 <= 144u64 && b.len() > a.len() + 600u64, true)
+    }
+}
+
+test "no loop, one that is too short, a silent one, another name's folder and a stop leave nothing behind" {
+    provide { std.sys.Host, Coder } {
+        let dir = sa_folder("test_loop_no")?
+        let way = audio_way()
+        let text = el_song(64u64, "1", "")
+        for name in ["a.wav", "a.m4a"] {
+            assert sa_why(export_audio(el_job(text, dir, name, .Some(AudioLoop { from: 4.0, to: 4.01 })), way)) == "the loop is too short"
+            assert sa_why(export_audio(el_job(text, dir, name, .Some(AudioLoop { from: 6.0, to: 4.0 })), way)) == "the loop is too short"
+            assert sa_why(export_audio(el_job(text, dir, name, .Some(AudioLoop { from: 56.0, to: 60.0 })), way)) == "nothing sounds in the loop"
+            way.stopped.store(1, .Release)
+            assert sa_why(export_audio(el_job(text, dir, name, .Some(AudioLoop { from: 0.0, to: 4.0 })), way)) == "stopped"
+            way.stopped.store(0, .Release)
+        }
+        assert std.sys.Fs.list(dir)?.is_empty()
+        std.sys.Fs.make_dir_all("$dir/song audio")?
+        assert sa_why(export_audio(el_job(text, dir, "song audio/a.m4a", .None), way)) == "this folder keeps the recordings of the song"
+        assert std.sys.Fs.list("$dir/song audio")?.is_empty()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+// Frames, loudness and the highest sample of any file the Mac reads.
+priv fn el_heard(path: str) -> (u64, f64, f32) needs { Coder } {
+    let h = Coder.open(std.bytes.of_str(path))
+    if h < 16u64 { return (0u64, -300.0, 0.0) }
+    let x: Vec<f32> = Vec.filled(8192, 0.0f32)
+    let (m, all, top) = (one.loudness_new(), 0u64, 0.0f32)
+    let more = Coder.channels(h) == 2u32 && Coder.rate(h) == 48000.0
+    while more {
+        let n = Coder.read(h, mut x[..])
+        if n == 0u64 || n == std.u64.MAX { more = false; continue }
+        let (l, r): (Vec<f32>, Vec<f32>) = ([], [])
+        for i in 0..n { l.push(x[2 * i]); r.push(x[2 * i + 1]); top = std.f32.max(top, std.f32.max(x[2 * i].abs(), x[2 * i + 1].abs())) }
+        one.loudness_hears(mut m, l[..], r[..])
+        all = all + n
+    }
+    let _ = Coder.end(h)
+    one.loudness_ends(mut m)
+    (all, one.loudness_all(m) ?? -300.0, top)
+}
+
+test "the small file has every frame of the WAV and its loudness, in a fifth of the room; it takes the place of an old one" {
+    provide { std.sys.Host, Coder } {
+        let dir = sa_folder("test_small")?
+        std.sys.Fs.write_atomic("$dir/song.json", std.bytes.of_str("{\"one\":1}"))?
+        std.sys.Fs.write_atomic("$dir/a.m4a", std.bytes.of_str("an old one"))?
+        let text = read_song_file("studio/tests/studio/new-song.json")?
+        let way = audio_way()
+        let all: Vec<(str, Option<AudioLoop>)> = [("a", .None), ("b", .Some(AudioLoop { from: 80.0, to: 96.0 })), ("c", .Some(AudioLoop { from: 80.0, to: 96.0, rings: true }))]
+        for (name, part) in all {
+            assert sa_why(export_audio(el_job(text, dir, "$name.wav", part), way)) == "whole"
+            std.test.assert_eq("made", sa_why(export_audio(el_job(text, dir, "$name.m4a", part), way)), "whole")
+            let (w, s) = (el_heard("$dir/$name.wav"), el_heard("$dir/$name.m4a"))
+            let (big, small) = (std.sys.Fs.lstat("$dir/$name.wav")?.len, std.sys.Fs.lstat("$dir/$name.m4a")?.len)
+            std.sys.Stdio.eprintln("$name: WAV ${w.0} frames ${w.1} LUFS top ${w.2} $big bytes; small ${s.0} frames ${s.1} LUFS top ${s.2} $small bytes")
+            assert s.0 == w.0 && (big - 44u64) / 6u64 == w.0
+            assert w.1 > -60.0 && (w.1 - s.1).abs() < 0.2 && small * 5u64 < big
+        }
+        assert std.sys.Fs.list(dir)?.len() == 7u64
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a song made as loud as Studio makes one, and one that hits full level, stay under 0 dB as small files" {
+    provide { std.sys.Host, Coder } {
+        let dir = sa_folder("test_small_loud")?
+        let way = audio_way()
+        let song = read_song_file("studio/tests/studio/new-song.json")?
+        let last = app_ui.LOUD_WORDS.len() - 1u64
+        let back = loud_beside(LoudJob { number: 1u64, json: song.clone(), song: "", word: .Some(last) }, way)
+        std.test.assert_eq("loud", back.why, "")
+        let loud = with_changes(song, loud_changes(std.json.Value.parse(song)?, .Some(back.set))?)?
+        // And one far over, which the WAV cuts at full level: the worst there is for a coder.
+        let far = with_changes(el_song(16u64, "9", ""), ["{\"set\":\"parts.kick.mix\",\"to\":{\"pan\":0,\"gain\":4}}"])?
+        let all: Vec<(str, str)> = [(app_ui.LOUD_WORDS[last].0.clone(), loud), ("over full level", far)]
+        for (name, text) in all {
+            let end = export_audio(el_job(text, dir, "a.wav", .None), way)
+            assert end is .Whole { .. } && sa_why(export_audio(el_job(text, dir, "a.m4a", .None), way)) == "whole"
+            let (w, s) = (el_heard("$dir/a.wav"), el_heard("$dir/a.m4a"))
+            let (tw, ts) = (small_top("$dir/a.wav") ?? 9.0, small_top("$dir/a.m4a") ?? 9.0)
+            // As the coder leaves it by itself.
+            let _ = makes_small("$dir/a.wav", "$dir/raw.m4a", 9u64, way, 1.0)?
+            let raw = small_top("$dir/raw.m4a") ?? 9.0
+            std.sys.Fs.remove("$dir/raw.m4a")?
+            std.sys.Stdio.eprintln("$name: WAV ${w.1} LUFS, highest $tw dB; coded once $raw dB; the small file ${s.1} LUFS, highest $ts dB, highest sample ${s.2}")
+            assert ts <= SMALL_TOP && s.2 < 1.0
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

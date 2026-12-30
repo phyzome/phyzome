@@ -1,0 +1,63 @@
+namespace live
+
+priv fn si_note(beat: f32, len: f32) -> NoteInfo { NoteInfo { beat, len, key: 60, vel: 90u8 } }
+fn si_part(index: u64, id: str, notes: Vec<NoteInfo>) -> PartInfo {
+    PartInfo { index, id: id.clone(), voice: "", is_group: false, group: .None, gain: 1.0, pan: 0.0, mute_in_song: false, locked: false, key_min: 60, key_max: 60, notes: notes.clone(), duck_layer: .None, off_mask: 0u32, lanes: [] }
+}
+priv fn si_song(parts: Vec<PartInfo>) -> SongInfo {
+    let s = SongInfo { title: "t", bpm: 140.0, beats: 360.0, score_frames: 0, parts: parts.clone(),
+        sections: [SectionInfo { id: "intro", start_beat: 0.0, end_beat: 32.0 }, SectionInfo { id: "drop_2b", start_beat: 280.0, end_beat: 312.0 }] }
+    put_song_tempo(mut s, 140.0)
+    s
+}
+
+test "beats and frames of a song: there and back, at its ends, and at another tempo" {
+    let s = si_song([])
+    assert s.score_frames == 7405714u64
+    assert song_frame_at_beat(s, 0.0) == 0u64 && song_frame_at_beat(s, -3.0) == 0u64 && song_frame_at_beat(s, std.f64.NAN) == 0u64
+    assert song_frame_at_beat(s, 360.0) == s.score_frames && song_frame_at_beat(s, 1000.0) == s.score_frames && song_frame_at_beat(s, 7.0) == 144000u64
+    assert song_beat_at_frame(s, 0u64) == 0.0 && song_beat_at_frame(s, s.score_frames + 9u64) == 360.0
+    for beat in [0.5f64, 1.0, 100.0, 287.25, 359.9] { assert (song_beat_at_frame(s, song_frame_at_beat(s, beat)) - beat).abs() < 0.0001 }
+    put_song_tempo(mut s, 120.0)
+    assert s.bpm == 120.0 && s.score_frames == 8640000u64 && song_frame_at_beat(s, 1.0) == 24000u64
+    // No tempo at all is not taken.
+    put_song_tempo(mut s, 0.0)
+    assert s.bpm == 120.0
+}
+
+test "the section a beat lies in, read as a person writes it" {
+    let s = si_song([])
+    assert song_section_at_beat(s, 287.0) == "drop 2b" && song_section_at_beat(s, 0.0) == "intro"
+    // Its end belongs to what follows; before the song and between sections there is none.
+    assert song_section_at_beat(s, 32.0) == "" && song_section_at_beat(s, -5.0) == "" && song_section_at_beat(s, std.f64.NAN) == ""
+}
+
+priv fn block(from: f64, to: f64) -> BlockAt { BlockAt { part: "a", from, to } }
+
+test "what gives way to a block: notes that begin where it lands, and those that ring in" {
+    let s = si_song([si_part(0u64, "a", [si_note(0.0, 1.0), si_note(3.0, 2.5), si_note(4.0, 1.0), si_note(8.0, 1.0)]), si_part(1u64, "b", [si_note(4.0, 1.0)])])
+    // The first bar onto the second: the note at 4 goes, the one at 3 comes along.
+    assert notes_in_the_way(s, [block(0.0, 4.0)], 4.0, false) == (1u64, 0u64)
+    // A copy leaves the first bar where it is, and its last note rings into the copy.
+    assert notes_in_the_way(s, [block(0.0, 4.0)], 4.0, true) == (1u64, 1u64)
+    // Two blocks that move together do not stand in each other's way.
+    assert notes_in_the_way(s, [block(0.0, 4.0), block(4.0, 8.0)], 4.0, false) == (1u64, 0u64)
+    assert notes_in_the_way(s, [block(8.0, 12.0)], 4.0, false) == (0u64, 0u64)
+}
+
+test "a mute and a solo stand for one track each, and a track that is not there has none" {
+    let b = MixerBus.new()
+    b.set_mute(0u64, true)
+    b.set_mute(31u64, true)
+    b.set_solo(5u64, true)
+    b.set_mute(MAX_PARTS, true)
+    assert b.mute_mask() == 0x80000001u32 && b.solo_mask() == 32u32 && b.get_mute(31u64) && !b.get_mute(5u64) && b.get_solo(5u64) && !b.get_mute(MAX_PARTS) && !b.get_solo(40u64)
+    b.set_mute(31u64, false)
+    assert b.mute_mask() == 1u32
+}
+
+test "a text and its number" {
+    let h = EditHistory.new("abc")
+    assert h.current_json() == "abc" && h.current_revision() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert json_revision_hash("abd") != json_revision_hash("abc")
+}

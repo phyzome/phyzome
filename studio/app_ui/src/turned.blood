@@ -1,0 +1,137 @@
+namespace app_ui
+
+// What a hand switches and no step of the song keeps: Solo, the loop, the metronome. Undo straight after it takes
+// back that and nothing else. The next step of the song ends this: then Undo is about that step.
+
+pub struct Switches { pub solo: Vec<str>, pub loop_on: bool, pub loop_from: f64, pub loop_to: f64, pub click: bool }
+pub struct Turn { pub was: Switches, pub now: Switches }
+/// `seen`: the switches when last looked at; `asked`: so many steps of the song were on their way then. `len`: how long a new
+/// note was then, with nothing in the hand, and `lens` the same before each of the last steps of the song.
+/// `under`: switched before the last step of the song, a take: Undo of the take comes to them. `later`: taken back before the
+/// step of the song that Undo took back after them: Redo of that step comes to them.
+/// `before`: so many of `back` are from before the take that runs, or was sung last.
+pub struct Turns { pub back: Vec<Turn>, pub forth: Vec<Turn>, pub seen: Option<Switches>, pub asked: u64 = 0u64, pub len: f64 = NOTES_DEFAULT_LEN, pub lens: Vec<f64> = [], pub before: u64 = 0u64, under: Vec<Turn> = [], later: Vec<Turn> = [] }
+const TURNS_MOST: u64 = 50
+
+pub fn no_turns() -> Turns { Turns { back: [], forth: [], seen: .None } }
+
+fn switches_of(s: StudioState) -> Switches {
+    let solo: Vec<str> = []
+    for i in 0..std.num.min(32u64, s.song.parts.len()) {
+        if s.part_solo[i] { solo.push(s.song.parts[i].id.clone()) }
+    }
+    Switches { solo: move solo, loop_on: s.loop_enabled, loop_from: s.loop_start_beat, loop_to: s.loop_end_beat, click: s.metronome }
+}
+fn Switches.twin(w: Switches) -> Switches {
+    let solo: Vec<str> = []
+    for q in w.solo { solo.push(q.clone()) }
+    Switches { solo: move solo, loop_on: w.loop_on, loop_from: w.loop_from, loop_to: w.loop_to, click: w.click }
+}
+
+fn among(all: Vec<str>, id: str) -> bool { for q in all { if q == id { return true } }; false }
+
+/// What is another one, in words; empty: nothing.
+fn turn_words(was: Switches, now: Switches) -> str {
+    for q in now.solo { if !among(was.solo, q) { return "Solo on $q" } }
+    for q in was.solo { if !among(now.solo, q) { return "Solo off $q" } }
+    if now.loop_on != was.loop_on { return if now.loop_on { "Loop On" } else { "Loop Off" } }
+    if now.loop_from != was.loop_from || now.loop_to != was.loop_to { return "Move Loop" }
+    if now.click != was.click { return if now.click { "Metronome On" } else { "Metronome Off" } }
+    ""
+}
+
+/// Before each step of the hand and once a round: what was switched since. A pull of the loop counts when it is over.
+pub fn StudioState.note_turns(mut s: StudioState) {
+    let asked = s.pending_commits.len()
+    // A take is older than what was switched while it ran, see `take_landed`.
+    for e in s.pending_commits { if e.param_key == TAKE_EDIT_KEY { asked = asked - 1u64 } }
+    if asked > s.turns.asked { s.forget_turns() }
+    s.turns.asked = asked
+    // On its way to the song it still counts as before that step.
+    if asked == 0u64 && !s.notes_held() { s.turns.len = s.notes.last_len }
+    if s.ruler_held() { return }
+    let now = switches_of(s)
+    if s.turns.seen is .Some(was) {
+        if turn_words(was, now) == "" { return }
+        s.turns.back.push(Turn { was: was.twin(), now: now.twin() })
+        s.turns.forth = []
+        s.turns.later = []
+        if s.turns.back.len() > TURNS_MOST { let _ = try { s.turns.back.remove(0u64)?; true } catch { std.NotFound { .. } => false } }
+    }
+    s.turns.seen = .Some(move now)
+}
+/// The song has a step more.
+pub fn StudioState.step_landed(mut s: StudioState) {
+    s.forget_turns()
+    if s.turns.lens.len() > 4u64 * TURNS_MOST { s.turns.lens = [] }
+    s.turns.lens.push(s.turns.len)
+    s.turns.len = s.notes.last_len
+}
+/// A take begins.
+fn take_begins(mut s: StudioState) { s.rec.elsewhere = false; s.note_turns(); s.turns.before = s.turns.back.len() }
+/// The song has the take. It began before what was switched while it ran: Undo comes to that first.
+pub fn StudioState.take_landed(mut s: StudioState) {
+    let (all, before) = (move s.turns.back, s.turns.before)
+    s.turns.back = []
+    s.step_landed()
+    for k in 0..all.len() { if k < before { s.turns.under.push(Turn { was: all[k].was.twin(), now: all[k].now.twin() }) } else { s.turns.back.push(Turn { was: all[k].was.twin(), now: all[k].now.twin() }) } }
+}
+/// A step of the song is taken back: a new note is as long again as it was before that step.
+fn len_back(mut s: StudioState) {
+    let len = try { s.turns.lens.pop()? } catch { std.NotFound { .. } => return }
+    s.notes.last_len = len
+    s.turns.len = len
+}
+/// A step of the song came, by hand or from another program.
+pub fn StudioState.forget_turns(mut s: StudioState) { s.turns.back = []; s.turns.forth = []; s.turns.before = 0u64; s.turns.under = []; s.turns.later = [] }
+/// A step of the song is asked back, `true`, or to come again. The switches beside it keep their place in the order.
+fn turns_beside(mut s: StudioState, back: bool) {
+    if back {
+        let (forth, under) = (move s.turns.forth, move s.turns.under)
+        s.turns.forth = []
+        s.turns.under = []
+        s.forget_turns()
+        s.turns.later = move forth
+        s.turns.back = move under
+    } else {
+        let (later, before) = (move s.turns.later, move s.turns.back)
+        s.turns.later = []
+        s.turns.back = []
+        s.forget_turns()
+        s.turns.forth = move later
+        s.turns.under = move before
+    }
+}
+/// The song was read anew. What that did to the switches no hand did.
+pub fn StudioState.turns_stand(mut s: StudioState) { s.turns.seen = .Some(switches_of(s)) }
+
+/// The switch that Undo, or Redo, would take back now, in words; empty: it is about the song.
+pub fn StudioState.turn_said(s: StudioState, back: bool) -> str {
+    if back { if s.turns.back.is_empty() { "" } else { let t = s.turns.back[s.turns.back.len() - 1u64]; turn_words(t.was, t.now) } }
+    else if s.turns.forth.is_empty() { "" } else { let t = s.turns.forth[s.turns.forth.len() - 1u64]; turn_words(t.was, t.now) }
+}
+pub fn StudioState.may_undo(s: StudioState) -> bool { s.can_undo || !s.turns.back.is_empty() }
+pub fn StudioState.may_redo(s: StudioState) -> bool { s.can_redo || !s.turns.forth.is_empty() }
+
+/// True: it was a switch, and it is done.
+fn turn_back(mut s: StudioState, back: bool) -> bool {
+    let said = s.turn_said(back)
+    if said == "" { return false }
+    let t = try { if back { s.turns.back.pop()? } else { s.turns.forth.pop()? } } catch { std.NotFound { .. } => return false }
+    let to = if back { t.was.twin() } else { t.now.twin() }
+    if back { s.turns.forth.push(move t) } else { s.turns.back.push(move t) }
+    for i in 0..std.num.min(32u64, s.song.parts.len()) {
+        s.part_solo[i] = among(to.solo, s.song.parts[i].id)
+    }
+    s.mixer_dirty = true
+    if s.loop_enabled != to.loop_on || s.loop_start_beat != to.loop_from || s.loop_end_beat != to.loop_to {
+        s.loop_start_beat = to.loop_from
+        s.loop_end_beat = to.loop_to
+        s.loop_enabled = to.loop_on
+        s.loop_changed()
+    }
+    s.metronome = to.click
+    s.turns_stand()
+    s.notice_text = "${if back { "Undid" } else { "Redid" }} $said"
+    true
+}

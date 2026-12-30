@@ -1,0 +1,176 @@
+namespace app_ui
+
+// The song of one track: blocks full of its colour on light paper, the wave or the notes in them dark, and its name on them.
+// A canvas draws 256 lines and 128 triangles and leaves out the rest, so a row has several beside each other: the ground,
+// the sound in strips, and on top what the hand holds and the line of the song.
+
+/// So wide is one strip of a wave, with a line on every step. More lines than pixels are seen by nobody.
+const WAVE_STRIP: f32 = 120.0
+const WAVE_EACH: f32 = 0.5
+/// So many notes stand in one canvas, and so many canvases a row has at most.
+const NOTES_EACH: u64 = 120
+const NOTES_MOST: u64 = 8
+/// From the edge of the row to the block, and the height of the line with the name.
+const BLOCK_PAD: f32 = 2.5
+const NAME_LINE: f32 = 13.0
+
+/// A block as it stands in this picture.
+@derive(Copy)
+struct Seen { x0: f32, x1: f32, from: f64, piece: u64 }
+
+/// What is seen of a row; a take in the hand lies where the hand has it, and with Option once more.
+fn blocks_seen(s: StudioState, i: u64, w: f32) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    let p = s.song.parts[i]
+    if !p.records {
+        for b in s.lane_blocks[i] {
+            let (x0, x1) = (s.view.beat_to_x(b.from_beat.to_f64(), w), s.view.beat_to_x(b.to_beat.to_f64(), w))
+            if x1 > 0.0 && x0 < w { out.push(Seen { x0, x1, from: 0.0, piece: 0u64 }) }
+        }
+        return move out
+    }
+    let held = s.piece_held() && s.piece.part == p.id && s.piece.onto == ""
+    for k in 0..p.pieces.len() {
+        let q = p.pieces[k]
+        let mine = held && s.piece.id == q.id
+        for turn in 0..2u64 {
+            // Turn 0: where the song has it. Turn 1: where the hand has it.
+            if (turn == 0u64 && mine && !s.piece.copy) || (turn == 1u64 && !mine) { continue }
+            let (at, beats, from) = if turn == 1u64 { (s.piece.at, s.piece.beats, s.piece.from) } else { (q.at, q.beats, q.from) }
+            let (x0, x1) = (s.view.beat_to_x(at, w), s.view.beat_to_x(at + beats, w))
+            if x1 > 0.0 && x0 < w { out.push(Seen { x0, x1, from, piece: k }) }
+        }
+    }
+    move out
+}
+
+// The corners are round, `r`, as long as there is room for it.
+priv fn draw_block(mut c: ui.canvas.Ctx, x0: f32, x1: f32, y0: f32, y1: f32, ink: ui.Color, r: f32) {
+    if r == 0.0 || x1 - x0 < r * 2.0 + 2.0 { fill_rect_seamless(mut c, x0, y0, x1, y1, ink); return }
+    fill_rect_seamless(mut c, x0 + r, y0, x1 - r, y1, ink)
+    fill_rect_seamless(mut c, x0, y0 + r, x0 + r, y1 - r, ink)
+    fill_rect_seamless(mut c, x1 - r, y0 + r, x1, y1 - r, ink)
+    let pen = ui.canvas.StrokeStyle { width: r * 2.0, ink, caps: ui.CAP_ROUND }
+    for x in [x0 + r, x1 - r] { for y in [y0 + r, y1 - r] { c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + 0.01, y), pen) } }
+}
+
+// Every bar a thin line, every fourth one stronger, thinned where they would stand too near.
+priv fn draw_bars(s: StudioState, mut c: ui.canvas.Ctx) {
+    let (w, h) = (c.bounds.w, c.bounds.h)
+    let px = w * BAR_BEATS.to_f32() / std.f32.max(s.view.span_beats.to_f32(), 1.0e-3)
+    let every = 64u64
+    for k in [32u64, 16u64, 8u64, 4u64, 2u64, 1u64] { if k.to_f32() * px >= 16.0 { every = k } }
+    let night = s.theme is .Dark
+    let b = std.f64.max(0.0, s.view.from_beat / BAR_BEATS).floor().to_u64() / every * every
+    let end = s.view.from_beat + s.view.span_beats
+    for _ in 0..MAX_GRID_STROKES {
+        let beat = b.to_f64() * BAR_BEATS
+        if beat > end { break }
+        let x = s.view.beat_to_x(beat, w)
+        let strong = b % (if every < 4u64 { 4u64 } else { every * 4u64 }) == 0u64
+        let ink = if night { ui.Color.from_rgb(0xffffffu32, if strong { 0.04 } else { 0.013 }) } else { ui.Color.from_rgb(0x3c2d14u32, if strong { 0.13 } else { 0.055 }) }
+        if x >= 0.0 && x <= w { c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), ui.canvas.StrokeStyle { width: 1.0, ink }) }
+        b = b + every
+    }
+}
+
+/// The blocks, and the red one that grows.
+fn draw_blocks(s: StudioState, i: u64, seen: Vec<Seen>, mut c: ui.canvas.Ctx) {
+    let (w, h) = (c.bounds.w, c.bounds.h)
+    if !(w > 8.0 && h > 8.0) { return }
+    let ink = ui.Color.from_rgb(s.row_rgb(i, block_rgb(s.ink_of(i), s.theme)), 1.0)
+    let round = seen.len() <= 16u64
+    let left = 50u64
+    for q in seen {
+        if left == 0u64 { break }
+        left = left - 1u64
+        // An end out of sight is not rounded: it goes on there.
+        // On whole points: two areas that meet between two of them leave a pale line.
+        let (a, z) = (std.f32.max(q.x0.round(), -4.0), std.f32.min(q.x1.round() - 1.0, w + 4.0))
+        if z > a { draw_block(mut c, a, z, BLOCK_PAD, h - BLOCK_PAD, ink, if round { 3.0 } else { 0.0 }) }
+    }
+    if s.piece_held() && s.piece.onto == s.song.parts[i].id {
+        let (x0, x1) = (std.f32.max(-4.0, s.view.beat_to_x(s.piece.at, w)), std.f32.min(w + 4.0, s.view.beat_to_x(s.piece.at + s.piece.beats, w)))
+        if x1 > x0 { draw_block(mut c, x0, x1, BLOCK_PAD, h - BLOCK_PAD, ink, 3.0) }
+    }
+    if s.rec.busy() && s.rec.part == s.song.parts[i].id {
+        let (x0, x1) = (std.f32.max(-4.0, s.view.beat_to_x(s.rec.from, w)), std.f32.min(w + 4.0, s.view.beat_to_x(s.rec.to, w)))
+        if x1 - x0 > 1.0 { draw_block(mut c, x0, x1, BLOCK_PAD, h - BLOCK_PAD, ui.Color.from_rgb(ACCENT, 1.0), 3.0) }
+    }
+    draw_lit(s, i, mut c)
+}
+
+// ---------------------------------------------------------------- a wave
+
+/// Of a wave with heights `tops` over `seconds` the highest between two seconds; nearer than the heights lie, a line from one to the next.
+fn wave_height(tops: Vec<f32>, seconds: f64, from: f64, to: f64) -> f32 {
+    if tops.is_empty() || seconds <= 0.0 || from >= seconds { return 0.0 }
+    let n = tops.len().to_f64()
+    let at = (from + to) * 0.5 / seconds * n - 0.5
+    if (to - from) / seconds * n >= 1.0 || at < 0.0 { return wave_top(tops, seconds, from, to) }
+    let k = std.num.min(at.floor().to_u64(), tops.len() - 1u64)
+    let t = (at - at.floor()).to_f32()
+    tops[k] * (1.0 - t) + tops[std.num.min(k + 1u64, tops.len() - 1u64)] * t
+}
+
+// Where the sound stands in a row: under the line with the name, and how far it goes up and down there.
+priv fn sound_half(h: f32) -> f32 { (h - 2.0 * BLOCK_PAD - NAME_LINE - 2.0) * 0.5 }
+priv fn sound_middle(h: f32) -> f32 { BLOCK_PAD + NAME_LINE + sound_half(h) }
+priv fn wave_stroke(mut c: ui.canvas.Ctx, x: f32, top: f32, ink: ui.Color) {
+    let h = c.bounds.h
+    // Quiet is still seen: the eye reads heights as loudness, not as volts.
+    let tall = std.f32.max(0.5, sound_half(h) * std.f32.pow(std.f32.min(1.0, top), 0.7))
+    let mid = sound_middle(h)
+    c.line(ui.canvas.Pt.new(x, mid - tall), ui.canvas.Pt.new(x, mid + tall), ui.canvas.StrokeStyle { width: WAVE_EACH + 0.25, ink })
+}
+
+/// Whether a strip of the row, from `left` on, has something of a wave in it.
+fn strip_sounds(s: StudioState, i: u64, seen: Vec<Seen>, left: f32, w: f32) -> bool {
+    for q in seen { if q.x1 > left && q.x0 < left + WAVE_STRIP { return true } }
+    if !s.rec.busy() || s.rec.part != s.song.parts[i].id { return false }
+    s.view.beat_to_x(s.rec.to, w) > left && s.view.beat_to_x(s.rec.from, w) < left + WAVE_STRIP
+}
+
+/// One strip of the waves of a row that is `w` wide.
+fn draw_wave_strip(s: StudioState, i: u64, seen: Vec<Seen>, left: f32, w: f32, mut c: ui.canvas.Ctx) {
+    let p = s.song.parts[i]
+    let per = 60.0 / s.song.bpm
+    let beat_px = s.view.span_beats / w.to_f64()
+    let ink = ui.Color.from_rgb(s.row_rgb(i, wave_rgb(s.ink_of(i), s.theme)), 1.0)
+    let right = left + c.bounds.w
+    let red = s.rec.busy() && s.rec.part == p.id
+    let (r0, r1) = if red { (s.view.beat_to_x(s.rec.from, w), s.view.beat_to_x(s.rec.to, w)) } else { (0.0f32, 0.0f32) }
+    for q in seen {
+        if q.x1 <= left || q.x0 >= right { continue }
+        let late = p.pieces[q.piece].late
+        for v in s.waves {
+            if v.of != p.pieces[q.piece].of { continue }
+            let (loud, comes, goes, long) = s.shape_of(p.id, p.pieces[q.piece])
+            // Fixed to the block, so that nothing trembles while the song passes by.
+            // And on the grid of the screen, or one wave is paler than the other.
+            let begin = (q.x0 / WAVE_EACH).round() * WAVE_EACH
+            let k = std.f32.max(0.0, ((left - begin) / WAVE_EACH).ceil())
+            let x = begin + (k + 0.5) * WAVE_EACH
+            while x < std.f32.min(q.x1 - 1.0, right) {
+                if !(red && x >= r0 && x < r1) && x > q.x0 + 1.0 {
+                    // The file lies as much later as the card was late, for the sound and for the eye.
+                    let a = q.from + late + std.f32.max(0.0, x - q.x0 - WAVE_EACH * 0.5).to_f64() * beat_px * per
+                    let t = a - q.from - late
+                    wave_stroke(mut c, x - left, wave_height(v.tops, v.seconds, a, a + WAVE_EACH.to_f64() * beat_px * per) * shaped(t, loud, comes, goes, long), ink)
+                }
+                x = x + WAVE_EACH
+            }
+            break
+        }
+    }
+    if red && r1 - r0 > 1.0 {
+        let white = ui.Color.from_rgb(0xffffffu32, 1.0)
+        let long = s.rec.wave.len().to_f64() * WAVE_STEP
+        let x = std.f32.max(left, r0) + WAVE_EACH * 0.5
+        while x < std.f32.min(r1 - 1.0, right) {
+            let a = (x - r0 - WAVE_EACH * 0.5).to_f64() * beat_px
+            wave_stroke(mut c, x - left, wave_height(s.rec.wave, long, a, a + WAVE_EACH.to_f64() * beat_px), white)
+            x = x + WAVE_EACH
+        }
+    }
+}

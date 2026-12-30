@@ -1,0 +1,448 @@
+namespace app_ui
+
+// The cards of a part with a described sound: first the sides of the sound itself, which stay where they are, then its
+// effects in the order in which the sound runs through them, then the level. An effect can be put in, pulled to another
+// place, switched and taken away. That is asked for here and written by the app, one Undo each.
+
+/// `add|what|place`, `put|ready|place`, `move|name|place` or `away|name`; places count from 0.
+pub const CHAIN_EDIT_KEY: str = "__chain__"
+
+const CHAIN_CARD: f32 = 144.0
+/// Narrower than that a card has no room for its name: then there is no plus.
+const CHAIN_LEAST: f32 = 52.0
+/// The card of the input with everything at hand; narrower it is as wide as two others.
+const INPUT_WIDE: f32 = 392.0
+/// So wide a card has room for its value beside the switch.
+const CHAIN_VALUE: f32 = 84.0
+/// So far above or below the row the hand has left it.
+const CHAIN_OUT: f32 = 48.0
+
+pub enum ChainStep {
+    /// The hand on effect `k`: 0 down, 1 moves, 2 lets go, 3 is taken away. `x`, `y` in the window, `own` and `down` in the card.
+    Hand { k: u64, phase: u8, x: f32 = 0.0, y: f32 = 0.0, own: f32 = 0.0, down: f32 = 0.0, twice: bool = false, room: Option<ChainRoom> = .None }
+    /// The menu of what can be put in at this place.
+    Plus { place: u64 }
+    Add { what: str, place: u64 }
+    /// A pedal, an amp or a voice chain.
+    Put { what: str, place: u64 }
+    /// The picked card: its page, its switch.
+    Show
+    Switch
+    /// The small window of the input.
+    Input
+    Close
+}
+
+pub struct ChainPull {
+    pub on: bool = false,
+    pub moved: bool = false,
+    pub part: str = "",
+    pub id: str = "",
+    pub from: u64 = 0u64,
+    pub to: u64 = 0u64,
+    /// Where it was pressed, where the hand is, and where in the card it holds.
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub at_x: f32 = 0.0,
+    pub at_y: f32 = 0.0,
+    pub own: f32 = 0.0,
+    pub down: f32 = 0.0,
+    pub room: Option<ChainRoom> = .None,
+}
+
+pub struct ChainPick { pub part: str = "", pub id: str = "" }
+
+/// How the row is shared out. `front`: the sides that stay, close together; `gap` lies between the others.
+@derive(Copy)
+pub struct ChainRoom { pub name: f32, pub input: f32 = 0.0, pub front: u64, pub card: f32, pub close: f32, pub gap: f32, pub tall: f32, pub pictured: bool, pub thin: bool }
+
+/// `records`: the card of the input stands before all others.
+pub fn row_room(chassis_w: f32, records: bool, front: u64, effects: u64, high: f32) -> ChainRoom {
+    let thin = high == CARDS_THIN
+    let tall = high - if thin { 8.0 } else { 12.0 }
+    let n = (front + effects + 1u64).to_f32()
+    let (sides, gaps) = (std.f32.max(0.0, front.to_f32() - 1.0), effects.to_f32() + 1.0)
+    for (name, close, gap, least) in [(PICTURED_NAME, 8.0f32, 26.0f32, CARD_SIDE_BY_SIDE), (100.0f32, 6.0f32, 24.0f32, 78.0f32), (72.0f32, 4.0f32, 13.0f32, 0.0f32)] {
+        let more = if records { close } else { 0.0 }
+        let left = chassis_w - name - more - sides * close - gaps * gap
+        let input = if !records { 0.0 } else if !thin && ((left - INPUT_WIDE) / n).floor() >= 78.0 { INPUT_WIDE } else { std.f32.min(170.0, (chassis_w * 0.2).floor()) }
+        let card = ((left - input) / n).floor()
+        if card < least || thin && least == CARD_SIDE_BY_SIDE { continue }
+        return ChainRoom { name, input, front, card: std.f32.min(CHAIN_CARD, card), close, gap, tall, pictured: least == CARD_SIDE_BY_SIDE, thin }
+    }
+    ChainRoom { name: 72.0, front, card: 0.0, close: 4.0, gap: 13.0, tall, pictured: false, thin }
+}
+/// The left edge of the card at `place` behind the sides of the sound.
+pub fn ChainRoom.left(r: ChainRoom, place: u64) -> f32 { r.name + r.input + (if r.input > 0.0 { r.close } else { 0.0 }) + r.front.to_f32() * (r.card + r.close) - r.close + r.gap + place.to_f32() * (r.card + r.gap) }
+/// Whether one more still has room for its name.
+pub fn chain_has_room(chassis_w: f32, records: bool, front: u64, effects: u64, high: f32) -> bool { row_room(chassis_w, records, front, effects + 1u64, high).card >= CHAIN_LEAST }
+
+/// Whether the cards are a chain now.
+pub fn StudioState.shows_chain(s: StudioState) -> bool { let i = selected_index(s); i < s.song.parts.len() }
+
+/// Whether this side belongs to the sound itself. One with nothing but the knobs of effects goes, if their cards open it.
+fn stays_in_front(p: live.PartInfo, c: StageCard) -> bool {
+    // A recorded part begins with its input.
+    if p.records { return false }
+    if c.title == "Main" { return true }
+    if c.flat || c.title == "Level" { return false }
+    for k in p.knobs {
+        if k.group != c.title { continue }
+        let of_effect = false
+        for e in p.effects { if e.side == c.title { for id in e.knobs { if id == k.id { of_effect = true } } } }
+        if !of_effect { return true }
+    }
+    false
+}
+
+fn effect_is_off(s: StudioState, part: u64, k: u64) -> bool { part < 32u64 && k < 32u64 && s.part_off[part] & (1u32 << k.to_u32()) != 0u32 }
+
+fn effect_value(s: StudioState, p: live.PartInfo, e: live.EffectInfo) -> str {
+    let .Some(slot) = e.knob else { return e.value.clone() }
+    if slot >= p.knobs.len() { return "" }
+    let k = p.knobs[slot]
+    let v = own_value(s, p.index, "${OWN}${k.id}")
+    if k.unit == "" && k.high <= 1.5 { "${(v * 100.0).round().to_i64()} %" } else { own_words(k, v) }
+}
+
+fn hears_words(e: live.EffectInfo) -> str { if e.hears == "" { "" } else { "${if e.listens { "listens to" } else { "hears" }} ${if e.hears == "dry" { "the dry sound" } else { e.hears.clone() }}" } }
+
+/// A button asks for its menu. The Mac opens it after the next picture; a written hand is told what stands in it.
+fn StudioState.opens_menu(mut s: StudioState, what: SideThing) {
+    s.pop = what
+    s.side_asked = true
+}
+
+fn chain_step(mut s: StudioState, step: ChainStep) {
+    if !s.shows_chain() { s.chain = ChainPull {}; return }
+    let part = selected_index(s)
+    match step {
+        .Hand { k, phase, x, y, own, down, twice, room } => { chain_hand(mut s, part, k, phase, x, y, own, down, twice, room) },
+        .Plus { place } => { if !refuse_locked(mut s, part) { s.input_open = false; s.pop_place = place; s.opens_menu(.Effects) } },
+        .Add { what, place } => {
+            if refuse_locked(mut s, part) { return }
+            let title = ""
+            for o in live.chain_offers() { if o.id == what { title = o.title.clone() } }
+            ask_chain(mut s, part, "add|${what}|$place", "${s.song.parts[part].id}: ${title} added")
+        },
+        .Put { what, place } => {
+            if refuse_locked(mut s, part) { return }
+            let id = s.song.parts[part].id.clone()
+            for r in s.ready_chains { if r.id == what {
+                // One amp and one voice chain for a part: a new one takes the place of the old.
+                let was = ""
+                if r.kind != "pedal" { for e in s.song.parts[part].effects { if e.piece == r.kind { was = e.title.clone() } } }
+                // A gate behind an amp could not tell noise from playing: it goes to the front by itself.
+                if what == "gate" { ask_chain(mut s, part, "put|gate|0", if place == 0u64 { "$id: Gate added" } else { "$id: Gate added at the front, where it hears best" }); return }
+                ask_chain(mut s, part, "put|${what}|$place", if was == "" { "$id: ${r.title} added" } else { "$id: ${r.title} in place of $was" })
+                return
+            } }
+        },
+        .Show => { if s.picked_card() is .Some(k) { open_effect(mut s, part, k) } },
+        .Switch => { if s.picked_card() is .Some(k) { switch_effect(mut s, part, k) } },
+        .Close => { s.input_open = false },
+        .Input => { s.input_open = !s.input_open && s.rec.there && s.song.parts[part].records },
+    }
+}
+
+fn chain_hand(mut s: StudioState, part: u64, k: u64, phase: u8, x: f32, y: f32, own: f32, down: f32, twice: bool, room: Option<ChainRoom>) {
+    let n = s.song.parts[part].effects.len()
+    if phase == 0u8 {
+        s.chain = ChainPull {}
+        if k >= n { return }
+        let id = s.song.parts[part].id.clone()
+        let of = s.song.parts[part].effects[k].id.clone()
+        s.chain_pick = ChainPick { part: id.clone(), id: of.clone() }
+        s.block_pick = .None
+        s.last_pick = .Card
+        if on_switch(own, down) && room is .Some(q) && !q.thin { switch_effect(mut s, part, k); return }
+        if twice { open_effect(mut s, part, k); return }
+        s.chain = ChainPull { on: true, part: id, id: of, from: k, to: k, x, y, at_x: x, at_y: y, own, down, room }
+        return
+    }
+    if !s.chain.on { return }
+    // The chain has changed under the hand.
+    if s.chain.part != s.song.parts[part].id || s.chain.from >= n || s.song.parts[part].effects[s.chain.from].id != s.chain.id || phase == 3u8 { s.chain = ChainPull {}; return }
+    s.chain.at_x = x
+    s.chain.at_y = y
+    let (dx, dy) = (x - s.chain.x, y - s.chain.y)
+    if !s.chain.moved && (dx * dx + dy * dy).sqrt() > CLICK_PT {
+        if refuse_locked(mut s, part) { s.chain = ChainPull {}; return }
+        s.chain.moved = true
+    }
+    if s.chain.moved && s.chain.room is .Some(r) {
+        let top = s.chain.y - s.chain.down
+        let middle = x - SONG_EDGE - s.chain.own + r.card * 0.5 - r.left(0u64) + r.gap * 0.5
+        // Away from the row it falls back to where it was.
+        s.chain.to = if y < top - CHAIN_OUT || y > top + r.tall + CHAIN_OUT { s.chain.from } else { std.num.min(n - 1u64, std.f32.max(0.0, middle / (r.card + r.gap)).floor().to_u64()) }
+    }
+    if phase != 2u8 { return }
+    let h = move s.chain
+    s.chain = ChainPull {}
+    // A click, not a pull: its page.
+    if !h.moved {
+        let e = s.song.parts[part].effects[h.from].same()
+        if e.knobs.is_empty() { open_effect(mut s, part, h.from); return }
+        // As a click on a side: the same card once more closes it.
+        open_card(mut s, e.side.clone(), s.keys_down & KEY_OPTION != 0u32)
+        if e.hears == "" { if s.notice_text.contains(" hears ") || s.notice_text.contains(" listens to ") { s.notice_text = "" } }
+        else if s.instrument_open { s.notice_text = "${e.title} ${hears_words(e)}" }
+        return
+    }
+    if h.moved && h.to != h.from { let title = s.song.parts[part].effects[h.from].title.clone(); ask_chain(mut s, part, "move|${h.id}|${h.to}", "${h.part}: ${title} moved") }
+}
+
+// The small switch, under the name; the low row has none.
+fn on_switch(x: f32, y: f32) -> bool { x >= 2.0 && x <= 30.0 && y >= 25.0 && y <= 47.0 }
+
+fn switch_effect(mut s: StudioState, part: u64, k: u64) {
+    if part >= 32u64 || k >= 32u64 || refuse_locked(mut s, part) { return }
+    let on = effect_is_off(s, part, k)
+    s.part_off[part] = s.part_off[part] ^ (1u32 << k.to_u32())
+    push_off_commit(mut s, part, s.part_off[part], "${s.song.parts[part].id}: ${s.song.parts[part].effects[k].title} ${if on { "on" } else { "off" }}")
+}
+
+// Its knobs come up. One without any says so, and what it hears.
+fn open_effect(mut s: StudioState, part: u64, k: u64) {
+    let e = s.song.parts[part].effects[k].same()
+    let hears = hears_words(e)
+    if !e.knobs.is_empty() { s.open_sound(part, e.side.clone()); if hears != "" { s.notice_text = "${e.title} ${hears}" }; return }
+    s.notice_text = "${e.title} has nothing to turn${if hears == "" { "" } else { ". It ${hears}" }}"
+}
+
+/// The card that Delete is about: which effect of the picked part.
+pub fn StudioState.picked_card(s: StudioState) -> Option<u64> {
+    if !(s.last_pick is .Card) || !s.shows_chain() { return .None }
+    let p = s.song.parts[selected_index(s)]
+    if p.id != s.chain_pick.part { return .None }
+    for k in 0..p.effects.len() { if p.effects[k].id == s.chain_pick.id { return .Some(k) } }
+    .None
+}
+
+/// False: Delete is about something else.
+fn StudioState.delete_card(mut s: StudioState) -> bool {
+    // Another press after the card is gone means nothing, and surely not the notes.
+    let .Some(k) = s.picked_card() else { return s.last_pick is .Card }
+    let part = selected_index(s)
+    if s.chain.on || refuse_locked(mut s, part) { return true }
+    let (id, title) = (s.song.parts[part].effects[k].id.clone(), s.song.parts[part].effects[k].title.clone())
+    s.chain_pick = ChainPick {}
+    let whose = s.song.parts[part].id.clone()
+    ask_chain(mut s, part, "away|${id}", "${whose}: ${title} taken away")
+    true
+}
+
+fn ask_chain(mut s: StudioState, i: u64, word: str, called: str) {
+    s.pending_commits.push(PendingFileEdit { part_idx: i, part_id: s.song.parts[i].id.clone(), param_key: CHAIN_EDIT_KEY, is_word: true, num_val: 0.0, word_val: word.clone(), off_mask: 0u32, called: called.clone(), tells: called.clone() })
+}
+
+/// In which order the effects lie while one is in the hand.
+fn chain_order(n: u64, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..n { if i != from { out.push(i) } }
+    if n > 0u64 { out.insert(std.num.min(to, out.len()), from) catch { _ => {} } }
+    move out
+}
+
+// ---------------------------------------------------------------- drawn
+
+fn draw_chain(s: StudioState, mut v: ui.View<StudioMsg>, chassis_w: f32, high: f32, th: ui.tokens.Theme) {
+    let part = selected_index(s)
+    let p = s.song.parts[part]
+    let cards = cards_shown(p, s.active_stage, s.second_stage)
+    let front: Vec<u64> = []
+    let level = cards.len()
+    for i in 0..cards.len() { if stays_in_front(p, cards[i]) { front.push(i) } else if cards[i].title == "Level" { level = i } }
+    let n = p.effects.len()
+    let r = row_room(chassis_w, p.records && s.rec.there, front.len(), n, high)
+    let top = high - r.tall - 1.0
+    let held = s.chain.on && s.chain.moved && s.chain.from < n
+    let order = if held { chain_order(n, s.chain.from, s.chain.to) } else { chain_order(n, 0u64, 0u64) }
+    let plus = !held && !p.locked && chain_has_room(chassis_w, p.records && s.rec.there, front.len(), n, high) && n < 24u64
+    let look = look_of(p)
+    let edge = v.style(ui.Style { pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } })
+    v.stack("cards", ui.Box { w: .Fixed(chassis_w), h: .Fixed(high) }) { mut v =>
+        v.canvas("line", ui.Size { w: chassis_w, h: high }) { mut c, _t =>
+            c.line(ui.canvas.Pt.new(0.0, 0.5), ui.canvas.Pt.new(c.bounds.w, 0.5), ui.canvas.StrokeStyle { width: 1.0, ink: b3_ink(th) })
+            // The way of the sound, seen between the cards. No line goes into a card that hears something else.
+            for i in 0..n + 1u64 {
+                if i < n && p.effects[order[i]].hears != "" && !p.effects[order[i]].listens && !(held && order[i] == s.chain.from) { continue }
+                let x = r.left(i)
+                c.line(ui.canvas.Pt.new(x - r.gap, top + r.tall * 0.5), ui.canvas.Pt.new(x, top + r.tall * 0.5), ui.canvas.StrokeStyle { width: 1.0, ink: col_of(PRINT_SOFT, th) })
+            }
+        }
+        v.decorative()
+        v.row("row", ui.Box { style: edge, w: .Fixed(chassis_w), h: .Fixed(high), gap: 0.0, align: .Start }) { mut v =>
+            let size = track_name_size(mut v, live.track_read(p), r.name - if r.name < 100.0 { 4.0 } else { 10.0 }, if r.thin { 13.0 } else if r.name < 100.0 { 14.0 } else { 16.0 })
+            let whose = v.style(ui.Style { font: ui.Font.aligned(size, ui.FACE_BOLD, .Left), color: .Some(b3_ink(th)), pad: ui.Insets { left: if r.name < 100.0 { 4.0 } else { 10.0 }, top: (r.tall - size * 1.5) * 0.5, right: 0.0, bottom: 0.0 } })
+            v.text_box("whose", live.track_read(p), .Fixed(r.name), .Fixed(r.tall), whose)
+            if r.input > 0.0 { draw_input_card(s, r, mut v, th) }
+            for f in 0..front.len() {
+                let i = front[f]
+                draw_card(s, look, r.pictured, cards[i], i, s.instrument_open && s.other_part().is_none(), r.thin, r.card, r.tall, mut v, th)
+                if f + 1u64 < front.len() { v.rect("close$f", ui.Box { w: .Fixed(r.close), h: .Fixed(r.tall) }) }
+            }
+            for at in 0..n {
+                draw_plus(s, at, r, plus, mut v, th)
+                draw_effect_card(s, p, order[at], r, held && order[at] == s.chain.from, mut v, th)
+            }
+            draw_plus(s, n, r, plus, mut v, th)
+            if level < cards.len() { draw_card(s, look, r.pictured, cards[level], level, s.instrument_open && s.other_part().is_none(), r.thin, r.card, r.tall, mut v, th) }
+        }
+    }
+}
+
+fn draw_plus(s: StudioState, place: u64, r: ChainRoom, there: bool, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let tall = r.tall
+    v.stack("plus$place", ui.Box { w: .Fixed(r.gap), h: .Fixed(tall) }) { mut v =>
+        if !there { v.rect("none", ui.Box { w: .Fixed(r.gap), h: .Fixed(tall) }); return }
+        v.canvas("sign", ui.Size { w: r.gap, h: tall }) { mut c, _t =>
+            let big: f32 = if r.gap < 16.0 { 9.0 } else { 14.0 }
+            let arm = big * 0.26
+            let (x, y) = (r.gap * 0.5, tall * 0.5)
+            let dot = ui.canvas.Pt.new(x, y)
+            c.line(dot, dot, ui.canvas.StrokeStyle { width: big + 2.0, ink: col_of(PRINT_FAINT, th), caps: ui.CAP_ROUND })
+            c.line(dot, dot, ui.canvas.StrokeStyle { width: big, ink: col_of(ENAMEL, th), caps: ui.CAP_ROUND })
+            let pen = ui.canvas.StrokeStyle { width: 1.3, ink: b3_ink(th) }
+            c.line(ui.canvas.Pt.new(x - arm, y), ui.canvas.Pt.new(x + arm, y), pen)
+            c.line(ui.canvas.Pt.new(x, y - arm), ui.canvas.Pt.new(x, y + arm), pen)
+        }
+        v.describe(0u8, "a menu with what can be put in here")
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+            match ev.kind { .Down { button: .Left, .. } => ui.Reply.Send(StudioMsg.Chain { step: ChainStep.Plus { place } }), _ => ui.Reply.Pass }
+        })
+    }
+}
+
+fn draw_effect_card(s: StudioState, p: live.PartInfo, k: u64, r: ChainRoom, gone: bool, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let e = p.effects[k]
+    v.stack("effect$k", ui.Box { w: .Fixed(r.card), h: .Fixed(r.tall) }) { mut v =>
+        if gone {
+            v.canvas("gap", ui.Size { w: r.card, h: r.tall }) { mut c, _t => draw_dashes(mut c, r.card, r.tall, ui.Color.from_rgb(ACCENT, 1.0)) }
+        } else { draw_effect_face(s, p, k, r, mut v, th) }
+    }
+    let hears = hears_words(e)
+    v.describe(if s.picked_card() == .Some(k) { ui.SELECTED } else { 0u8 }, "${e.title}, ${if effect_is_off(s, p.index, k) { "off" } else { effect_value(s, p, e) }}${if hears == "" { "" } else { ", ${hears}" }}")
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        let (x, y) = (ev.rect.x + ev.x, ev.rect.y + ev.y)
+        match ev.kind {
+            .Down { button: .Left, clicks } => ui.Reply.Send(StudioMsg.Chain { step: ChainStep.Hand { k, phase: 0u8, x, y, own: ev.x, down: ev.y, twice: clicks == 2u32, room: .Some(r) } }),
+            .Move => ui.Reply.Send(StudioMsg.Chain { step: ChainStep.Hand { k, phase: 1u8, x, y } }),
+            .Up { .. } => ui.Reply.Send(StudioMsg.Chain { step: ChainStep.Hand { k, phase: 2u8, x, y } }),
+            .Cancel => ui.Reply.Send(StudioMsg.Chain { step: ChainStep.Hand { k, phase: 3u8 } }),
+            _ => ui.Reply.Pass,
+        }
+    })
+}
+
+fn draw_effect_face(s: StudioState, p: live.PartInfo, k: u64, r: ChainRoom, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let e = p.effects[k]
+    let off = effect_is_off(s, p.index, k)
+    let picked = s.picked_card() == .Some(k)
+    let (ground, _, _, _) = grounds(.Pale, th)
+    let word = if off { col_of(PRINT_FAINT, th) } else { ui.Color.from_rgb(key_ink(th), 1.0) }
+    let side: f32 = if r.card < 90.0 { 4.0 } else { 10.0 }
+    let face = v.style(ui.Style {
+        blocks_input: false, bg: .Some(if off { ui.Color.clear() } else { ground }), radius: 7.0, corners: .Rounded,
+        border_w: if picked { 1.5 } else if off { 1.0 } else { 0.0 },
+        border: .Some(if picked { ui.Color.from_rgb(key_ink(th), 1.0) } else { col_of(PRINT_FAINT, th) }),
+    })
+    v.rect("ground", ui.Box { style: face, w: .Fixed(r.card), h: .Fixed(r.tall) })
+    let called = if r.card < 128.0 || r.pictured { e.short.clone() } else { e.title.clone() }
+    if (called == "Compressor" || called == "Studio comp") && r.card < 66.0 { called = "Comp" }
+    let (word_on, size) = card_name(mut v, called, name_room(r.card, side, r.pictured), if r.thin || r.card < 64.0 { 12.0 } else { 13.0 })
+    let name = v.style(ui.Style { blocks_input: false, font: ui.Font.aligned(size, ui.FACE_SEMIBOLD, .Left), color: .Some(word), pad: ui.Insets { left: side, top: if r.thin { 3.0 } else { 6.0 }, right: 1.0, bottom: 0.0 } })
+    v.text_box("name", word_on, .Fixed(r.card), .Fixed(if r.thin { 19.0 } else { 23.0 }), name)
+    // A screen reader reads the whole name, which is not seen.
+    if word_on != e.title {
+        v.decorative()
+        v.text_box("whole", e.title, .Fixed(r.card), .Fixed(19.0), v.style(ui.Style { blocks_input: false, color: .Some(ui.Color.clear()) }))
+    }
+    if r.thin { return }
+    v.canvas("switch", ui.Size { w: r.card, h: r.tall }) { mut c, _t => draw_switch(mut c, side + 4.5, 36.0, !off, false, th) }
+    if r.card >= CHAIN_VALUE {
+        let small = v.style(ui.Style { blocks_input: false, font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Left), color: .Some(word), opacity: if off { 1.0 } else { 0.75 }, pad: ui.Insets { left: side + 25.0, top: 28.0, right: 0.0, bottom: 0.0 } })
+        v.text_box("value", if off { "off" } else { effect_value(s, p, e) }, .Fixed(r.card), .Fixed(r.tall), small)
+    }
+    if r.pictured && e.piece != "" { draw_main_dials(s, p, e, r.card, key_ink(th), if off { 0.3 } else { 1.0 }, mut v) }
+    else if r.pictured && small_differs(e) { draw_effect_small(s, e, r.card, key_ink(th), if off { 0.3 } else { 1.0 }, mut v) }
+    else if r.pictured { draw_card_picture(s, e.look, e.tab, r.card, key_ink(th), if off { 0.3 } else { 1.0 }, mut v) }
+}
+
+fn draw_switch(mut c: ui.canvas.Ctx, x: f32, y: f32, on: bool, dark: bool, th: ui.tokens.Theme) {
+    let from = ui.canvas.Pt.new(x, y)
+    let to = ui.canvas.Pt.new(x + 11.0, y)
+    let (ground, dot) = if dark { (key_on_ink(th), key_on(th)) } else { (key_on(th), key_pale(th)) }
+    c.line(from, to, ui.canvas.StrokeStyle { width: 11.0, ink: if on { full(ground) } else { col_of(PRINT_FAINT, th) }, caps: ui.CAP_ROUND })
+    let at = if on { to } else { from }
+    c.line(at, at, ui.canvas.StrokeStyle { width: 7.0, ink: full(dot), caps: ui.CAP_ROUND })
+}
+
+// A dashed line round a place.
+fn draw_dashes(mut c: ui.canvas.Ctx, w: f32, h: f32, ink: ui.Color) {
+    let pen = ui.canvas.StrokeStyle { width: 1.5, ink }
+    let x: f32 = 3.0
+    while x < w - 3.0 {
+        let z = std.f32.min(x + 5.0, w - 3.0)
+        c.line(ui.canvas.Pt.new(x, 1.0), ui.canvas.Pt.new(z, 1.0), pen)
+        c.line(ui.canvas.Pt.new(x, h - 1.0), ui.canvas.Pt.new(z, h - 1.0), pen)
+        x = x + 9.0
+    }
+    let y: f32 = 3.0
+    while y < h - 3.0 {
+        let z = std.f32.min(y + 5.0, h - 3.0)
+        c.line(ui.canvas.Pt.new(1.0, y), ui.canvas.Pt.new(1.0, z), pen)
+        c.line(ui.canvas.Pt.new(w - 1.0, y), ui.canvas.Pt.new(w - 1.0, z), pen)
+        y = y + 9.0
+    }
+}
+
+/// Over everything: the card in the hand, and the small window of the input.
+fn draw_chain_over(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32, th: ui.tokens.Theme) {
+    if s.panel_open() { draw_panel_over(s, mut v, vw, vh, th); return }
+    if !s.shows_chain() || cards_height(s, vh) == 0.0 { return }
+    let p = s.song.parts[selected_index(s)]
+    if s.chain.on && s.chain.moved && s.chain.from < p.effects.len() && s.chain.room is .Some(r) {
+        let (left, top) = ((s.chain.at_x - s.chain.own).clamp(0.0, vw - r.card), (s.chain.at_y - s.chain.down).clamp(0.0, vh - r.tall))
+        let over = v.style(ui.Style { blocks_input: false, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } })
+        v.stack("lifted", ui.Box { style: over, w: .Fixed(vw), h: .Fixed(vh) }) { mut v =>
+            let card = v.style(ui.Style { bg: .Some(col_of(ENAMEL, th)), radius: 7.0, corners: .Rounded, shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.25, blocks_input: false })
+            v.stack("face", ui.Box { style: card, w: .Fixed(r.card), h: .Fixed(r.tall) }) { mut v => draw_effect_face(s, p, s.chain.from, r, mut v, th) }
+        }
+        v.decorative()
+        return
+    }
+    if s.input_open && s.rec.there && p.records { draw_input_over(s, mut v, vw, vh, cards_height(s, vh), th) }
+}
+
+// A click beside it does what it is for, and `leaves_input` closes the window.
+priv fn draw_input_over(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32, cards: f32, th: ui.tokens.Theme) {
+    let (w, h): (f32, f32) = (446.0, input_window_height(s))
+    let left = (SONG_EDGE + 72.0).clamp(SONG_EDGE, std.f32.max(SONG_EDGE, vw - w - SONG_EDGE))
+    let top = std.f32.max(8.0, vh - 8.0 - cards - h - 6.0)
+    let beside = v.style(ui.Style { blocks_input: false, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } })
+    v.stack("chain_over", ui.Box { style: beside, w: .Fixed(vw), h: .Fixed(vh - 8.0 - cards) }) { mut v =>
+        let card = v.style(ui.Style { bg: .Some(b3_card(th)), radius: 10.0, corners: .Rounded, border_w: 1.0, border: .Some(col_of(SEAM_SOFT, th)), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.25, pad: ui.Insets.xy(16.0, 14.0) })
+        v.col("card", ui.Box { style: card, w: .Fixed(w), h: .Fixed(h), gap: 8.0 }) { mut v => draw_input_window(s, mut v, th) }
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> { match ev.kind { .Down { .. } => ui.Reply.Take, _ => ui.Reply.Pass } })
+    }
+}
+
+// The two or three knobs that say most, as small dials: the card shut. Its page has all of them.
+fn draw_main_dials(s: StudioState, p: live.PartInfo, e: live.EffectInfo, wide: f32, ink: u32, strength: f32, mut v: ui.View<StudioMsg>) {
+    let turns: Vec<f32> = []
+    for id in e.main {
+        let spec = own_spec(p, id, .None)
+        if turns.len() < 3u64 { turns.push(scale_turn(spec.scale, own_value(s, p.index, "${OWN}$id")).to_f32()) }
+    }
+    let clear = v.style(ui.Style { clip_children: true, blocks_input: false, opacity: strength })
+    v.canvas_styled("picture", ui.Size { w: wide, h: 52.0 }, clear) { mut c, _t =>
+        let n = turns.len()
+        for i in 0..n {
+            let mid = ui.canvas.Pt.new(wide - 18.0 - (n - 1u64 - i).to_f32() * 22.0, 25.0)
+            c.arc(mid, 8.0, KNOB_A0, KNOB_A1, ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.from_rgb(ink, 0.35), caps: ui.CAP_ROUND })
+            c.arc(mid, 8.0, KNOB_A0, KNOB_A0 + (KNOB_A1 - KNOB_A0) * turns[i].clamp(0.02, 1.0), ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.from_rgb(ink, 1.0), caps: ui.CAP_ROUND })
+        }
+    }
+    v.decorative()
+}

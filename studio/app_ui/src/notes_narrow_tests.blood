@@ -1,0 +1,112 @@
+namespace app_ui
+
+test "the bar over the notes: nothing of it lies on anything else from 900 to 1440, with the panel open and closed, whatever is picked" {
+    provide { std.sys.Host } {
+        let chassis = ui.key("window").child("root").child("chassis")
+        let bar = chassis.child("notes_drawer").child("body").child("bar")
+        for open in [true, false] {
+            for k in 0..28u64 {
+                let app = new_open("growl", .Light)?
+                app.instrument_open = false
+                app.settling = false
+                app.panel.wish = .Some(open)
+                app.notes.open = true
+                // A name of the longest kind.
+                app.song.parts[app.selected_part].id = "growl of the second voice"
+                let wide = 900.0 + 20.0 * k.to_f32()
+                let sh = ui.Window.headless(.Light)
+                let w = ui.Scene.open<StudioMsg>(4096u64, wide, 900.0)
+                w.prefer(.Instant)
+                for _ in 0..3u64 { let _ = w.step(app, mut sh, ui.OutlineText { advance: 5.8 }) }
+                let ends = if open { PANEL_W } else { 0.0 }
+                let seen = 0u64
+                for name in ["whose", "what", "tool", "cmd_lbl", "second", "snap_lbl", "snap", "snap_one", "quantize", "len_lbl", "length", "length_one", "bars", "bars_one", "prev_bar", "next_bar", "octaves", "octaves_one", "fit", "oct_dn", "oct_up", "sel_read", "close"] {
+                    let .Some(r) = w.rect_of(bar.child(name)) else { continue }
+                    if r.x < ends - 0.5 || r.x + r.w > wide + 0.5 { assert "$wide $open: $name lies at ${r.x} to ${r.x + r.w}" == "after $ends" }
+                    ends = r.x + r.w
+                    seen = seen + 1u64
+                }
+                assert seen >= 13
+            }
+        }
+    }
+}
+
+test "one button for a row of choices goes through all of them" {
+    provide { std.sys.Host } {
+        let app = new_open("growl", .Light)?
+        app.instrument_open = false
+        app.settling = false
+        app.panel.wish = .Some(true)
+        app.notes.open = true
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 900.0, 900.0)
+        w.prefer(.Instant)
+        let bar = ui.key("window").child("root").child("chassis").child("notes_drawer").child("body").child("bar")
+        let now = 1000000000u64
+        for (name, many) in [("snap_one", 5u64), ("bars_one", 6u64), ("octaves_one", 4u64)] {
+            let was: Vec<str> = []
+            for _ in 0..many {
+                now = now + 1000000000u64
+                w.input(mut app, ui.Input.Tick { now_ns: now })
+                let _ = w.step(app, mut sh, ui.OutlineText { advance: 5.8 })
+                let .Some(r) = w.rect_of(bar.child(name)) else { assert false; return }
+                let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+                w.input(mut app, ui.Input.Move { x, y })
+                w.input(mut app, ui.Input.Down { x, y })
+                w.input(mut app, ui.Input.Up { x, y })
+                let stands = if name == "snap_one" { "${app.notes.step}" } else if name == "bars_one" { "${app.view.span_beats}" } else { "${app.notes.key_span}" }
+                assert !was.contains(stands)
+                was.push(stands)
+            }
+        }
+    }
+}
+
+test "a change by another program: Keep and Refuse in one order, and nothing under the strip moves, with the panel open and closed" {
+    provide { std.sys.Host } {
+        let chassis = ui.key("window").child("root").child("chassis")
+        for (open, wide) in [(true, 1440.0f32), (false, 1440.0), (true, 900.0), (false, 900.0)] {
+            let app = new_open("growl", .Light)?
+            app.instrument_open = false
+            app.settling = false
+            app.panel.wish = .Some(open)
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, wide, 900.0)
+            w.prefer(.Instant)
+            let _ = w.step(app, mut sh, ui.OutlineText { advance: 5.8 })
+            let .Some(before) = w.rect_of(chassis.child("tracks")) else { assert false; return }
+            app.has_external_changes = true
+            app.change_summary = "1 track changed: growl cutoff"
+            w.invalidate()
+            for _ in 0..3u64 { let _ = w.step(app, mut sh, ui.OutlineText { advance: 5.8 }) }
+            let .Some(after) = w.rect_of(chassis.child("tracks")) else { assert false; return }
+            assert "${before.y} ${before.h}" == "${after.y} ${after.h}"
+            let card = chassis.child("strip").child("change")
+            let .Some(keep) = w.rect_of(card.child("keep")) else { assert false; return }
+            let .Some(refuse) = w.rect_of(card.child("refuse")) else { assert false; return }
+            assert keep.x + keep.w <= refuse.x && refuse.x + refuse.w <= wide && w.rect_of(chassis.child("banner")) is .None
+        }
+    }
+}
+
+test "a held volume begins from where it is" {
+    provide { std.sys.Host } {
+        let app = new_open("kick", .Light)?
+        let i = app.selected_part
+        app.part_gain[i] = 1.0
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let width = TRACK_FADER_W
+        let x = 4.0 + gain_to_turn(1.0).to_f32() * (width - 8.0)
+        ui.App.on(mut app, StudioMsg.MixDrag { index: i, is_pan: false, phase: 0u8, x: x, width, fine: false }, mut cmds)
+        ui.App.on(mut app, StudioMsg.MixDrag { index: i, is_pan: false, phase: 1u8, x: x + 2.0, width, fine: false }, mut cmds)
+        assert app.part_gain[i] == 1.0
+        // The third point is the first that counts, and it is one point.
+        ui.App.on(mut app, StudioMsg.MixDrag { index: i, is_pan: false, phase: 1u8, x: x - 3.0, width, fine: false }, mut cmds)
+        let one = turn_to_gain(gain_to_turn(1.0) - (1.0 / (width - 8.0)).to_f64()).to_f32()
+        assert (app.part_gain[i] - one).abs() < 0.0001
+        ui.App.on(mut app, StudioMsg.MixDrag { index: i, is_pan: false, phase: 1u8, x: x - 4.0, width, fine: false }, mut cmds)
+        let two = turn_to_gain(gain_to_turn(1.0) - (2.0 / (width - 8.0)).to_f64()).to_f32()
+        assert (app.part_gain[i] - two).abs() < 0.0001
+    }
+}

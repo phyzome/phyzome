@@ -1,0 +1,418 @@
+namespace command
+
+// Whole commands on a disk that is only memory.
+
+priv fn typed(words: [str], json: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let args: Vec<str> = []
+    for w in words { args.push(w.clone()) }
+    match answered(args) { .Ok(a) => if json { a.as_json() } else { a.as_text() }, .Err(n) => if json { n.as_json() } else { n.as_text() } }
+}
+priv fn first(t: str) -> str { t.split("\n")[0].clone() }
+priv fn number_in(t: str, key: str) -> f64 { let v = std.json.Value.parse(t) catch { _ => return -999.0 }; number_at(v, [key.clone()]) ?? -999.0 }
+priv fn song_now(path: str) -> std.json.Value needs { std.sys.Fs } { try { std.json.Value.parse(std.sys.Fs.read_text(path)?)? } catch { _ => .Null } }
+priv fn begun() needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let _ = typed(["new", "/n", "--tempo", "120", "--bars", "4"], false)
+    let _ = typed(["add", "/n", "round_bass", "--track", "bass", "--notes", "[[0,1,33,100],[2,1,40,90]]"], false)
+    let _ = typed(["add", "/n", "wood_kick", "--track", "kick", "--notes", "[[0,1,36,110]]"], false)
+}
+
+test "a new song is empty, holds tracks, and is never written over" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        std.test.assert_eq("new", first(typed(["new", "/n", "--bars", "4"], false)), "ok: n is there and empty; put a sound in with phyzome add")
+        std.test.assert_eq("no tracks", tracks_of(song_now("/n/song.json")).len(), 0)
+        std.test.assert_eq("again", first(typed(["new", "/n"], false)), "no: /n is there already, and is left alone")
+        std.test.assert_eq("nothing to hear", first(typed(["render", "/n", "/a.wav"], false)), "no: n has no tracks yet, so there is nothing to hear")
+        std.test.assert_eq("add", first(typed(["add", "/n", "round_bass", "--track", "bass"], false)), "ok: bass is in: Round bass")
+        std.test.assert_eq("the empty one is gone", keys_at(song_now("/n/song.json"), "parts").len(), 1)
+        std.test.assert_eq("no ready sound", first(typed(["add", "/n", "round_bas"], false)), "no: round_bas is no ready sound")
+        std.test.assert_eq("tempo", first(typed(["new", "/m", "--tempo", "5"], false)), "no: --tempo is 5, and that is outside its limits")
+        std.test.assert_eq("and no folder", is_there("/m"), false)
+    }
+}
+test "a track is the way to its notes and effects" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        for c in ["{\"add\":\"bass\",\"note\":[1,0.5,35,80]}", "{\"set\":\"bass@1.key\",\"to\":36}", "{\"add\":\"bass.after\",\"item\":{\"as\":\"far\",\"do\":\"room\",\"add\":0.2}}", "{\"set\":\"bass.after.far.add\",\"to\":0.1}", "{\"set\":\"bass.volume\",\"to\":0.5}", "{\"set\":\"bass.duck\",\"to\":{\"by\":\"kick\",\"down\":6}}", "{\"add\":\"master.after\",\"item\":{\"as\":\"low_cut\",\"do\":\"cut\",\"from\":30}}", "{\"set\":\"master.mix.gain\",\"to\":0.8}"] {
+            std.test.assert_eq(c, first(typed(["change", "/n", c.clone()], false)), "ok: 1 change made; phyzome undo /n takes it back")
+        }
+        let v = song_now("/n/song.json")
+        std.test.assert_eq("notes", (under(v, ["lines", "bass_notes"]) ?? .Null).encode(), "[[0,1,33,100],[1,0.5,36,80],[2,1,40,90]]")
+        std.test.assert_eq("effect", (under(v, ["sounds", "round_bass", "after"]) ?? .Null).encode(), "[{\"as\":\"far\",\"do\":\"room\",\"add\":0.1}]")
+        std.test.assert_eq("gain", number_at(v, ["parts", "bass", "mix", "gain"]) ?? 0.0, 0.5)
+        std.test.assert_eq("master", number_at(v, ["parts", "master", "mix", "gain"]) ?? 0.0, 0.8)
+    }
+}
+test "all changes or none, and a wrong one says where" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let was = std.sys.Fs.read_text("/n/song.json")?
+        std.test.assert_eq("refused", typed(["change", "/n", "{\"set\":\"bass.tone\",\"to\":900}", "{\"set\":\"bass.tone\",\"to\":90000}"], false), "no: bass.tone is 90000, and that is outside its limits\nlimit: 90 to 4500 Hz\ndo: choose a number from 90 to 4500 Hz\n")
+        std.test.assert_eq("nothing happened", std.sys.Fs.read_text("/n/song.json")? == was, true)
+        std.test.assert_eq("a locked track", first(typed(["change", "/n", "{\"set\":\"bass.locked\",\"to\":true}", "{\"set\":\"bass.tone\",\"to\":900}"], false)), "no: parts.bass is locked")
+        std.test.assert_eq("no JSON", first(typed(["change", "/n", "bass louder"], false)).starts_with("no: a change is not readable JSON"), true)
+    }
+}
+test "bars are copied, moved up, and replace what was there" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        std.test.assert_eq("copy", first(typed(["copy-bars", "/n", "bass", "--bars", "1", "--to", "2-3", "--up", "12"], false)), "ok: bar 1 of bass is in 2 more places")
+        std.test.assert_eq("notes", (under(song_now("/n/song.json"), ["lines", "bass_notes"]) ?? .Null).encode(), "[[0,1,33,100],[2,1,40,90],[4,1,45,100],[6,1,52,90],[8,1,45,100],[10,1,52,90]]")
+        let again = typed(["copy-bars", "/n", "bass", "--bars", "1", "--to", "2"], true)
+        std.test.assert_eq("replaced", number_in(again, "notes_replaced"), 2.0)
+        std.test.assert_eq("no room", first(typed(["copy-bars", "/n", "bass", "--bars", "1-2", "--to", "4"], false)), "no: --to 4 leaves no room for 2 bars")
+        std.test.assert_eq("over each other", first(typed(["copy-bars", "/n", "bass", "--bars", "1-2", "--to", "2,3"], false)), "no: --to 2,3 lets two copies lie over each other")
+    }
+}
+test "undo, redo and restore go to where they say" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let _ = typed(["change", "/n", "{\"set\":\"bpm\",\"to\":90}", "--wish", "slower"], false)
+        std.test.assert_eq("undo", first(typed(["undo", "/n"], false)), "ok: taken back: wish: slower")
+        std.test.assert_eq("120", number_at(song_now("/n/song.json"), ["bpm"]) ?? 0.0, 120.0)
+        std.test.assert_eq("redo", first(typed(["redo", "/n"], false)), "ok: done again: wish: slower")
+        std.test.assert_eq("90", number_at(song_now("/n/song.json"), ["bpm"]) ?? 0.0, 90.0)
+        std.test.assert_eq("restore", first(typed(["restore", "/n", "2"], false)), "ok: the song is as it was in version 2; phyzome undo /n takes that back")
+        std.test.assert_eq("one track", tracks_of(song_now("/n/song.json")).len(), 1)
+        std.test.assert_eq("no such", first(typed(["restore", "/n", "99"], false)), "no: version 99 is none that can be read")
+    }
+}
+test "a stretch is as long as its bars, and is what the whole song has there" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let s = song_of("/n", .None)?
+        let p = s.plan()?
+        let whole_ = hear(s, p, [], .None, false, false)?
+        let bar = hear(s, p, [], .Some((1, 2)), false, false)?
+        std.test.assert_eq("two bars", bar.l.len(), 192000)
+        std.test.assert_eq("the same samples", { let same = true; for i in 0..190000u64 { if bar.l[i] != whole_.l[i] { same = false } }; same }, true)
+        let later = hear(s, p, [], .Some((2, 2)), false, false)?
+        std.test.assert_eq("the same in the middle", { let same = true; for i in 1000..90000u64 { if later.l[i] != whole_.l[96000 + i] { same = false } }; same }, true)
+        std.test.assert_eq("no click", later.l[0] == 0.0, true)
+        let kick = hear(s, p, places(s, p, ["kick"])?, .None, false, false)?
+        std.test.assert_eq("the other is silent", kick.tops[0] == 0.0 || kick.tops[1] == 0.0, true)
+    }
+}
+test "only a file of ours is written over, and never among the recordings" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        std.test.assert_eq("first", first(typed(["render", "/n", "/a.wav"], false)), "ok: n is whole and written")
+        std.test.assert_eq("again", first(typed(["render", "/n", "/a.wav"], false)), "ok: n is whole and written")
+        std.sys.Fs.write_atomic("/b.wav", std.bytes.of_str("my own voice, not to be lost, and long enough to be asked for its last forty bytes"))?
+        std.test.assert_eq("not ours", first(typed(["render", "/n", "/b.wav"], false)), "no: /b.wav is there already, and PHYZOME did not make it")
+        std.sys.Fs.make_dir_all("/n/song audio")?
+        std.test.assert_eq("recordings", first(typed(["render", "/n", "/n/song audio/x.wav"], false)).contains("would lie in the folder"), true)
+        std.test.assert_eq("name", first(typed(["render", "/n", "/a.mp3"], false)), "no: /a.mp3 is no name for a sound file")
+        std.test.assert_eq("no folder", first(typed(["render", "/n", "/nowhere/a.wav"], false)), "no: /nowhere is no folder that is there")
+        // Still a WAV to everybody.
+        let of = takes.wav(std.sys.Fs.read_regular_bounded("/a.wav", 100000000)?.view_of())?.facts()
+        std.test.assert_eq("rate", of.rate, 48000)
+    }
+}
+test "finished: as loud as asked for, exactly as long, down to nothing, and undo takes it out" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let was = std.sys.Fs.read_text("/n/song.json")?
+        for (word, goal) in [("calm", -14.0f64), ("normal", -11.0)] {
+            let said = typed(["finish", "/n", "/f.wav", "--loudness", word.clone(), "--length", "7.5", "--fade", "2"], true)
+            std.test.assert_eq("$word: ${number_in(said, "lufs")}", (number_in(said, "lufs") - goal).abs() <= 0.1, true)
+            std.test.assert_eq("$word peak", number_in(said, "peak_db") <= -1.0, true)
+            let sound = takes.wav(std.sys.Fs.read_regular_bounded("/f.wav", 100000000)?.view_of())?.facts()
+            std.test.assert_eq("frames", sound.frames, 360000)
+            // Twice in a row the four take the place of the four before.
+            std.test.assert_eq("four effects", items_of(under(song_now("/n/song.json"), ["sounds", "master", "after"]) ?? .Null).len(), 4)
+        }
+        let _ = typed(["undo", "/n"], false)
+        let _ = typed(["undo", "/n"], false)
+        std.test.assert_eq("as before", std.sys.Fs.read_text("/n/song.json")? == was, true)
+        std.test.assert_eq("a word", first(typed(["finish", "/n", "/f.wav", "--loudness", "max"], false)), "no: --loudness is max")
+    }
+}
+test "two versions come out equally loud" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let _ = typed(["change", "/n", "{\"set\":\"master.mix.gain\",\"to\":0.5}"], false)
+        let said = typed(["compare", "/n", "3", "now", "/c.wav"], true)
+        std.test.assert_eq(said, said.contains("/c-3.wav") && said.contains("/c-now.wav"), true)
+        let v: Vec<f64> = []
+        for f in ["/c-3.wav", "/c-now.wav"] { let s = takes.wav(std.sys.Fs.read_regular_bounded(f, 100000000)?.view_of())?.facts(); v.push(s.peak) }
+        std.test.assert_eq("peaks ${v[0]} ${v[1]}", (v[0] - v[1]).abs() < 0.11, true)
+    }
+}
+test "a saved sound goes into another song and plays by itself" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        std.test.assert_eq("save", first(typed(["save-sound", "/n", "bass", "/b.json"], false)), "ok: the sound of bass is saved; put it into a song with phyzome add SONG b.json")
+        std.test.assert_eq("render", first(typed(["render", "/b.json", "/b.wav"], false)), "ok: b.json is whole and written")
+        let _ = typed(["new", "/m", "--bars", "4"], false)
+        std.test.assert_eq("add", first(typed(["add", "/m", "/b.json", "--track", "low", "--notes", "[[0,1,33,100]]"], false)), "ok: low is in: Round bass")
+    }
+}
+// A WAV of `frames` frames that climbs and falls, so that nobody takes it for silence.
+priv fn a_wav(path: str, frames: u64) needs { std.sys.Fs } {
+    let (l, r): (Vec<f32>, Vec<f32>) = ([], [])
+    for i in 0..frames { let x = ((i % 100).to_f32() - 50.0) / 200.0; l.push(x); r.push(x) }
+    let _ = try { std.sys.Fs.write_atomic(path, wav_bytes(l, r).view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+test "what was worked out from an older song is not put over a newer one" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let s = song_of("/n", .None)?
+        let _ = typed(["change", "/n", "{\"add\":\"bass\",\"note\":[3,1,50,77]}"], false)
+        let now = std.sys.Fs.read_text("/n/song.json")?
+        let w: Vec<str> = []
+        let said = try { let _ = keep(s, ["{\"set\":\"=lines.bass_notes\",\"to\":[]}".clone()], "x", mut w)?; "written" } catch { No { at, .. } => at }
+        std.test.assert_eq("again", said, AGAIN)
+        std.test.assert_eq("untouched", std.sys.Fs.read_text("/n/song.json")? == now, true)
+    }
+}
+test "a saved sound is never written over" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let _ = typed(["save-sound", "/n", "bass", "/s.json"], false)
+        let was = std.sys.Fs.read_text("/s.json")?
+        std.test.assert_eq("refused", typed(["save-sound", "/n", "kick", "/s.json"], false), "no: /s.json is there already, and is left alone\nlimit: a saved sound is never written over\ndo: take another name: /s-2.json\n")
+        std.test.assert_eq("the first is there", std.sys.Fs.read_text("/s.json")? == was, true)
+    }
+}
+test "finish --off takes only the loudness out, and later changes stay" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let _ = typed(["change", "/n", "{\"add\":\"master.after\",\"item\":{\"as\":\"air\",\"do\":\"cut\",\"from\":30}}"], false)
+        let _ = typed(["finish", "/n", "/f.wav"], false)
+        let _ = typed(["finish", "/n", "/f.wav", "--loudness", "calm"], false)
+        let _ = typed(["change", "/n", "{\"set\":\"bpm\",\"to\":100}"], false)
+        std.test.assert_eq("off", first(typed(["finish", "/n", "--off"], false)), "ok: the loudness of finish is out of n; everything else is as it was")
+        let v = song_now("/n/song.json")
+        std.test.assert_eq("its own effect stays", (under(v, ["sounds", "master", "after"]) ?? .Null).encode(), "[{\"as\":\"air\",\"do\":\"cut\",\"from\":30}]")
+        std.test.assert_eq("the later change stays", number_at(v, ["bpm"]) ?? 0.0, 100.0)
+        std.test.assert_eq("twice", first(typed(["finish", "/n", "--off"], false)), "ok: nothing to take out: no loudness of finish is in n")
+        std.test.assert_eq("no track of that name", first(typed(["add", "/n", "round_bass", "--track", "master"], false)), "no: --track master is what all tracks run through, and no track")
+        std.test.assert_eq("no file", first(typed(["finish", "/n"], false)), "no: finish needs more: where the finished file goes")
+    }
+}
+test "a ceiling of the song's own that is too high is refused, and nothing changes; one that is low is named as the reason" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let _ = typed(["change", "/n", "{\"add\":\"master.after\",\"item\":{\"as\":\"mine\",\"do\":\"ceiling\",\"top\":0}}"], false)
+        let was = std.sys.Fs.read_text("/n/song.json")?
+        std.test.assert_eq("refused", first(typed(["finish", "/n", "/f.wav", "--loudness", "loud"], false)).starts_with("no: master.after lets the peak go to"), true)
+        std.test.assert_eq("song as it was", std.sys.Fs.read_text("/n/song.json")? == was, true)
+        std.test.assert_eq("no file, no leavings", std.sys.Fs.list("/")?.len(), 1)
+        let _ = typed(["change", "/n", "{\"set\":\"master.after.mine.top\",\"to\":-12}"], false)
+        std.test.assert_eq("low", typed(["finish", "/n", "/f.wav", "--loudness", "loud"], false).contains("a ceiling of its own on the Master, and that holds it down"), true)
+    }
+}
+test "the finished file does not get its name: what is said of the song is what is so then" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let s = song_of("/n", .None)?
+        let _ = typed(["finish", "/n", "/f.wav"], false)
+        let mine = std.sys.Fs.read_text("/n/song.json")?
+        assert mine != s.text
+        let said = not_placed(s, .Some(mine.clone()), "/n", "/x/f.wav", .Denied).as_text()
+        std.test.assert_eq("put back", said, "no: /x/f.wav may not be read or written\ndo: take another folder; the song is as it was\n")
+        assert std.sys.Fs.read_text("/n/song.json")? == s.text
+        // Another program changes the song after finish did: its change stays, and so does what finish did.
+        let _ = typed(["finish", "/n", "/f.wav"], false)
+        let _ = typed(["change", "/n", "{\"set\":\"bpm\",\"to\":100}"], false)
+        let theirs = std.sys.Fs.read_text("/n/song.json")?
+        std.test.assert_eq("changed meanwhile", not_placed(s, .Some(mine.clone()), "/n", "/x/f.wav", .Denied).as_text(), "no: /x/f.wav may not be read or written, and another program has changed the song meanwhile, and that stays\ndo: take another folder; the loudness of finish is in the song, and phyzome finish /n --off takes only that out\n")
+        assert std.sys.Fs.read_text("/n/song.json")? == theirs
+        // It took the loudness out itself.
+        let _ = typed(["finish", "/n", "--off"], false)
+        std.test.assert_eq("and none is left", not_placed(s, .Some(mine.clone()), "/n", "/x/f.wav", .Denied).as_text().contains("no loudness of finish is in the song"), true)
+        // The song had that loudness already: finish wrote nothing into it.
+        std.test.assert_eq("nothing written", not_placed(s, .None, "/n", "/x/f.wav", .Denied).as_text(), "no: /x/f.wav may not be read or written\ndo: take another folder; finish changed nothing in the song\n")
+        std.sys.Fs.remove("/n/song.json")?
+        std.test.assert_eq("gone", not_placed(s, .Some(mine.clone()), "/n", "/x/f.wav", .Denied).as_text().contains("the song cannot be read now"), true)
+    }
+}
+test "a song too soft for the most gain is told so" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let _ = typed(["change", "/n", "{\"set\":\"bass.mix.gain\",\"to\":0.005}", "{\"set\":\"kick.mix.gain\",\"to\":0.005}"], false)
+        std.test.assert_eq("why", typed(["finish", "/n", "/f.wav"], false).contains("even 24 dB more, the most there is, are not enough"), true)
+    }
+}
+test "a recording: its piece moves, is cut and gets louder; missing, the song is not whole" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        a_wav("/voice.wav", 48000)
+        std.test.assert_eq("in", first(typed(["add", "/n", "/voice.wav", "--at", "0,4"], false)), "ok: voice is in: Recording")
+        std.test.assert_eq("changed", first(typed(["change", "/n", "{\"set\":\"voice@at_1.at\",\"to\":2}", "{\"set\":\"voice@at_1.from\",\"to\":0.25}", "{\"set\":\"voice@at_1.gain\",\"to\":1.5}"], false)), "ok: 3 changes made; phyzome undo /n takes them back")
+        std.test.assert_eq("no empty list", typed(["change", "/n", "{\"set\":\"voice.tone\",\"to\":2}"], false).contains("there are \n") , false)
+        std.test.assert_eq("whole", first(typed(["check", "/n"], false)), "ok: n is whole")
+        std.sys.Fs.remove("/n/song audio/voice.wav")?
+        std.test.assert_eq("not whole", first(typed(["check", "/n"], false)).starts_with("no: recordings.voice cannot be heard"), true)
+        std.test.assert_eq("master", first(typed(["add", "/n", "round_bass", "--track", "master"], false)), "no: --track master is what all tracks run through, and no track")
+    }
+}
+test "places of a recording, sounds without a voice, chords and a damaged song are answered so that one can go on" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        a_wav("/voice.wav", 48000)
+        let _ = typed(["add", "/n", "/voice.wav"], false)
+        std.test.assert_eq("without @", first(typed(["change", "/n", "{\"set\":\"voice.at_1.at\",\"to\":2}"], false)), "ok: 1 change made; phyzome undo /n takes it back")
+        std.test.assert_eq("a beat", typed(["change", "/n", "{\"set\":\"voice@8.beat\",\"to\":2}"], false).contains("name the piece, such as voice@at_1.at"), true)
+        std.test.assert_eq("saved", typed(["save-sound", "/n", "voice", "/v.json"], false).contains("only its effects are saved"), true)
+        std.test.assert_eq("added", typed(["add", "/n", "/v.json", "--track", "w"], false).contains("w is a group"), true)
+        std.test.assert_eq("checked", typed(["check", "/n"], false).contains("no track goes into it"), true)
+        std.test.assert_eq("one note at a time has keys", typed(["measure", "/n", "bass"], true).contains("\"key\":"), true)
+        let _ = typed(["change", "/n", "{\"add\":\"bass\",\"note\":[0,1,40,100]}"], false)
+        std.test.assert_eq("a chord has none", typed(["measure", "/n", "bass"], true).contains("\"key\":"), false)
+        let whole_ = std.sys.Fs.read_text("/n/song.json")?
+        std.sys.Fs.write_atomic("/n/song.json", std.bytes.of_str(whole_[0..whole_.len() / 2]))?
+        std.test.assert_eq("damaged", typed(["show", "/n"], false).contains("do: phyzome undo /n brings back"), true)
+        let _ = typed(["undo", "/n"], false)
+        std.test.assert_eq("whole again", std.sys.Fs.read_text("/n/song.json")? == whole_, true)
+        std.test.assert_eq("how", HOW[how_places("move a recording")[0]].id, "recording")
+        for wish in ["sounds like a recording", "a sound like this recording", "imitate a flute", "copy the sound of a sample", "recreate an instrument from a wav file", "make it match this recording", "clone a real instrument"] { std.test.assert_eq(wish, HOW[how_places(wish)[0]].id, "imitate") }
+    }
+}
+
+test "another name takes along all a track has, and all that name it" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let _ = typed(["change", "/n", "{\"set\":\"kick.mix.gain\",\"to\":0.5}", "{\"set\":\"kick.drawn.mix.gain\",\"to\":[[0,0],[8,1]]}", "{\"set\":\"bass.duck\",\"to\":{\"by\":\"kick\",\"down\":6}}", "{\"set\":\"bass.tone\",\"to\":900}"], false)
+        let was = std.sys.Fs.read_text("/n/song.json")?
+        std.test.assert_eq("done", first(typed(["change", "/n", "{\"rename\":\"kick\",\"to\":\"boom\"}", "{\"set\":\"boom.mix.pan\",\"to\":0.1}", "{\"drop\":\"boom.mix.pan\"}"], false)), "ok: 3 changes made; phyzome undo /n takes them back")
+        std.test.assert_eq("only the name", std.sys.Fs.read_text("/n/song.json")?, was.replace("\"kick\"", "\"boom\""))
+        let _ = typed(["undo", "/n"], false)
+        std.test.assert_eq("one step back", std.sys.Fs.read_text("/n/song.json")?, was)
+        for (to, why) in [("bass", "no: bass is a track of this song already"), ("kick_notes", "no: kick_notes is what the song calls the notes of a track"), ("master", "no: master is what all tracks run through, and no track"), ("", "no: kick gets no new name")] {
+            std.test.assert_eq(to, first(typed(["change", "/n", "{\"rename\":\"kick\",\"to\":\"$to\"}"], false)), why)
+        }
+        std.test.assert_eq("a bad name", first(typed(["change", "/n", "{\"rename\":\"kick\",\"to\":\"Big Kick\"}"], false)).starts_with("no: "), true)
+        std.test.assert_eq("no track", first(typed(["change", "/n", "{\"rename\":\"kik\",\"to\":\"boom\"}"], false)).starts_with("no: "), true)
+        std.test.assert_eq("locked", first(typed(["change", "/n", "{\"set\":\"kick.locked\",\"to\":true}", "{\"rename\":\"kick\",\"to\":\"boom\"}"], false)), "no: parts.kick is locked")
+        std.test.assert_eq("one that names it is locked", first(typed(["change", "/n", "{\"set\":\"bass.locked\",\"to\":true}", "{\"rename\":\"kick\",\"to\":\"boom\"}"], false)), "no: parts.bass is locked")
+        std.test.assert_eq("nothing happened", std.sys.Fs.read_text("/n/song.json")?, was)
+    }
+}
+test "an old song with a track named master: the refusal, followed, keeps its notes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let old = std.sys.Fs.read_text("/n/song.json")?.replace("\"kick\"", "\"master\"")
+        std.sys.Fs.write_atomic("/n/song.json", std.bytes.of_str(old))?
+        let said = typed(["finish", "/n", "/f.wav"], false)
+        std.test.assert_eq("named", said.contains("phyzome change SONG '{\"rename\":\"master\",\"to\":\"NAME\"}'"), true)
+        std.test.assert_eq("followed", first(typed(["change", "/n", "{\"rename\":\"master\",\"to\":\"tune\"}"], false)).starts_with("ok: 1 change made"), true)
+        std.test.assert_eq("all of it", std.sys.Fs.read_text("/n/song.json")?, old.replace("\"master\"", "\"tune\""))
+        std.test.assert_eq("finished", first(typed(["finish", "/n", "/f.wav"], false)).starts_with("ok: n is finished"), true)
+        std.test.assert_eq("the real one stays", first(typed(["change", "/n", "{\"rename\":\"master\",\"to\":\"tune2\"}"], false)), "no: master is what all tracks run through, and keeps its name")
+    }
+}
+test "finish says which tracks are never heard" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let _ = typed(["change", "/n", "{\"set\":\"kick.mute\",\"to\":true}"], false)
+        let _ = typed(["add", "/n", "round_bass", "--track", "low"], false)
+        let said = typed(["finish", "/n", "/f.wav"], false)
+        std.test.assert_eq("both", said.contains("never heard: kick, low;"), true)
+        std.test.assert_eq("as render does", typed(["render", "/n", "/g.wav"], false).contains("never heard: kick, low;"), true)
+    }
+}
+test "who measures one track by itself is told nothing of the others" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let _ = typed(["change", "/n", "{\"set\":\"kick.mute\",\"to\":true}"], false)
+        let _ = typed(["add", "/n", "round_bass", "--track", "low", "--notes", "[[0,1,40,100]]"], false)
+        std.test.assert_eq("the other", typed(["measure", "/n", "low"], false).contains("never heard"), false)
+        std.test.assert_eq("itself", typed(["measure", "/n", "kick"], false).contains("never heard: kick;"), true)
+    }
+}
+test "a ceiling somebody switched off outlives finish, and --off leaves the song as it was" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let _ = typed(["change", "/n", "{\"add\":\"master.after\",\"item\":{\"as\":\"air\",\"do\":\"cut\",\"from\":30}}", "{\"add\":\"master.after\",\"item\":{\"as\":\"mine\",\"do\":\"ceiling\",\"top\":-6,\"release\":50}}", "{\"set\":\"master.off\",\"to\":[\"mine\"]}", "{\"set\":\"master.mix.gain\",\"to\":0.9}"], false)
+        let was = std.sys.Fs.read_text("/n/song.json")?
+        std.test.assert_eq("it is there", was.contains("\"off\": [\"mine\"]"), true)
+        for word in ["calm", "normal"] {
+            let said = typed(["finish", "/n", "/f.wav", "--loudness", word.clone()], true)
+            std.test.assert_eq("wanted", (number_in(said, "lufs") - number_in(said, "wanted_lufs")).abs() < 0.3, true)
+        }
+        std.test.assert_eq("it is still somewhere", std.sys.Fs.read_text("/n/song.json")?.contains("\"mine\""), true)
+        let _ = typed(["finish", "/n", "--off"], false)
+        std.test.assert_eq("as it was", std.sys.Fs.read_text("/n/song.json")?, was)
+        std.test.assert_eq("twice", first(typed(["finish", "/n", "--off"], false)), "ok: nothing to take out: no loudness of finish is in n")
+        // What came in between stays.
+        let _ = typed(["finish", "/n", "/f.wav"], false)
+        let _ = typed(["change", "/n", "{\"set\":\"master.after.air.from\",\"to\":40}"], false)
+        let _ = typed(["finish", "/n", "--off"], false)
+        std.test.assert_eq("and the change", std.sys.Fs.read_text("/n/song.json")?, was.replace("\"from\":30", "\"from\":40"))
+    }
+}
+
+// ---- what fresh agents asked for
+
+test "the words of a wish are one line of eighty signs" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        for (given, wants) in [("Bass a bit softer", "Bass a bit softer"), ("  two\n lines\tand\u{202e} more ", "two lines and more"), ("ä".repeat(80), "ä".repeat(80)), ("ä".repeat(100), "${"ä".repeat(79)}…")] {
+            let _ = typed(["change", "/n", "{\"set\":\"bpm\",\"to\":90}", "--wish", given.clone()], false)
+            std.test.assert_eq(given, first(typed(["undo", "/n"], false)), "ok: taken back: wish: $wants")
+        }
+    }
+}
+test "who adds a sound that is only effects is told that it is a group and what it needs" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        std.sys.Fs.write_atomic("/chain.json", std.bytes.of_str("{\"preset\":1,\"name\":\"c\",\"set\":{},\"sound\":{\"title\":\"C\",\"knobs\":{},\"after\":[]}}")[..])?
+        let said = typed(["add", "/n", "/chain.json", "--track", "sing"], false)
+        std.test.assert_eq(said, said.contains("sing is a group") && said.contains("{\"set\":\"OTHER.into\",\"to\":\"sing\"}"), true)
+        std.test.assert_eq("with a voice", typed(["add", "/n", "round_bass", "--track", "two"], false).contains("is a group"), false)
+    }
+}
+priv fn below(t: str, i: u64) -> f64 { let v = std.json.Value.parse(t) catch { _ => return -999.0 }; let list = items_of(under(v, ["tracks"]) ?? .Null); if i < list.len() { number_at(list[i], ["below_all_db"]) ?? -999.0 } else { -999.0 } }
+test "the balance is told against all together, does not move with finish, and what is cut off is named" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let was = typed(["measure", "/n"], true)
+        std.test.assert_eq("told", below(was, 0) > -1.0 && below(was, 1) > -1.0, true)
+        let _ = typed(["finish", "/n", "/f.wav"], false)
+        std.test.assert_eq("the same", below(typed(["measure", "/n"], true), 0), below(was, 0))
+        let _ = typed(["finish", "/n", "--off"], false)
+        let _ = typed(["change", "/n", "{\"set\":\"kick.mix.gain\",\"to\":4}"], false)
+        let said = typed(["render", "/n", "/r.wav"], false)
+        std.test.assert_eq(said, said.contains("cut off, the first at beat") && said.contains("where the loudest are kick"), true)
+    }
+}
+test "finish shows each section before and after, and says what a cut takes; the way through the song is short" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let _ = typed(["copy-bars", "/n", "bass", "--bars", "1", "--to", "2-4"], false)
+        let _ = typed(["change", "/n", "{\"set\":\"sections.soft\",\"to\":[1,2]}", "{\"set\":\"sections.loud\",\"to\":[3,4]}", "{\"set\":\"bass.drawn.mix.gain\",\"to\":[[0,0.3],[7.9,0.3],[8,1]]}", "{\"drop\":\"parts.kick\"}"], false)
+        let said = typed(["finish", "/n", "/f.wav", "--loudness", "loud"], false)
+        std.test.assert_eq(said[200..said.len()].clone(), said.contains("- soft: bars 1-2, lufs before") && said.contains("- loud: bars 3-4, lufs before") && said.contains("loud and quiet have come nearer to each other than in the song before finish made it louder: loud stood"), true)
+        let cut = typed(["finish", "/n", "/f.wav", "--length", "7.1"], false)
+        std.test.assert_eq(cut, cut.contains("cut off at second 7.1 while it still sounds, at"), true)
+        let way = typed(["measure", "/n", "--over-time"], true)
+        std.test.assert_eq("a line a bar", items_of(under(std.json.Value.parse(way)?, ["song_over_time"]) ?? .Null).len(), 4u64)
+        let _ = typed(["change", "/n", "{\"set\":\"beats\",\"to\":400}"], false)
+        std.test.assert_eq("never many", items_of(under(std.json.Value.parse(typed(["measure", "/n", "--over-time"], true))?, ["song_over_time"]) ?? .Null).len(), 25u64)
+    }
+}
+test "an instrument that is not here: told, silent, kept as it is, and none is put in" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        if one.lacking("tine") == "" { return }
+        begun()
+        let sound = "{\"title\":\"Lamp\",\"rules\":2,\"knobs\":{},\"voice\":[{\"as\":\"keys\",\"do\":\"tine\"}],\"out\":\"keys\"}"
+        let brings = ["{\"set\":\"sounds.lamp\",\"to\":$sound}", "{\"set\":\"lines.lamp_notes\",\"to\":[[0,1,60,100]]}", "{\"set\":\"parts.lamp\",\"to\":{\"sound\":\"lamp\",\"line\":\"lamp_notes\"}}"]
+        std.test.assert_eq("put in", first(typed(["change", "/n", brings[0].clone(), brings[1].clone(), brings[2].clone()], false)).contains("built without it"), true)
+        // It came from a PHYZOME that has it.
+        let bare = typed(["measure", "/n"], true)
+        let (with, _) = one.changed_all(song_now("/n/song.json"), brings[..]) catch { _ => { assert false; return } }
+        std.sys.Fs.write("/n/song.json", std.bytes.of_str(one.song_text(with)))?
+        let said = typed(["measure", "/n"], true)
+        std.test.assert_eq(said, said.contains("lamp is silent: it needs the electric piano, which this version of ${brand.NAME} does not have"), true)
+        std.test.assert_eq("no second reason", said.contains("never heard"), false)
+        std.test.assert_eq("nor from render", typed(["render", "/n", "/g.wav"], false).contains("never heard"), false)
+        std.test.assert_eq("all others as before", number_in(said, "peak_db"), number_in(bare, "peak_db"))
+        std.test.assert_eq("another track", first(typed(["change", "/n", "{\"set\":\"bass.tone\",\"to\":900}"], false)), "ok: 1 change made; phyzome undo /n takes it back")
+        std.test.assert_eq("its sound", (under(song_now("/n/song.json"), ["sounds", "lamp"]) ?? .Null).encode(), sound)
+        let _ = typed(["undo", "/n"], false)
+        std.test.assert_eq("undo", song_now("/n/song.json").encode(), with.encode())
+        let done = typed(["finish", "/n", "/f.wav"], false)
+        std.test.assert_eq(done, done.starts_with("ok") && done.contains("lamp is silent") && !done.contains("never heard"), true)
+    }
+}

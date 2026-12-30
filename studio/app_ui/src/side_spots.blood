@@ -1,0 +1,137 @@
+namespace app_ui
+
+// The right click on what a hand turns or pulls, on the panel and the window of a sound, and in the notes beside a note. Each
+// row does what two clicks or the pencil do at this place; which places there are else is in side_click.blood.
+
+const MENU_NOTE: u64 = 79
+const MENU_HOME: u64 = 94
+const SIDE_KNOB: [u64; 3] = [MENU_HOME, 0, 43]
+/// With two sounds beside each other only the first is left: the others would have to say which of the two they mean.
+const SIDE_WINDOW: [u64; 5] = [43, 90, 0, MENU_SOUNDS, 44]
+/// What has nowhere to go back to is grey.
+const IS_THERE: str = "It is there already"
+const SIDE_INPUT: [u64; 7] = [76, 83, 0, 80, 81, 82, 78]
+const SIDE_ROLL: [u64; 12] = [MENU_NOTE, 27, 0, 22, 24, 0, 210, 211, 212, 213, 0, 58]
+const SIDE_PIANO: [u64; 9] = [58, 0, 230, 231, 232, 233, 0, 234, 235]
+const SIDE_VIEW: [u64; 10] = [50, 51, 52, 53, 0, 220, 221, 222, 223, 224]
+const SIDE_TEMPO: [u64; 2] = [MENU_TEMPO, 75]
+
+/// What goes back to where it began: a knob or a number of the open sound, a knob in the panel, pan or volume of a track.
+@derive(Copy, Eq)
+enum SideHome { Nothing, Knob { slot: u64 }, Small { idx: u64 }, Line { slot: u64 }, Level { is_pan: bool }, Master }
+
+/// What the last right click was on, for the rows that are about just that.
+pub struct SideSpot { home: SideHome = .Nothing, note: NotesOver = NOTES_AWAY }
+
+fn spot_rows(s: StudioState, free: bool, mut out: Vec<MenuRow>) {
+    let i = selected_index(s)
+    let mine = free && i < s.song.parts.len() && !s.song.parts[i].locked
+    let (word, can, away) = match s.spot.home {
+        .Nothing => ("Reset Value", false, true),
+        .Level { is_pan } => (if is_pan { "Pan to Middle" } else { "Volume to 0 dB" }, mine, i < 32u64 && (if is_pan { s.part_pan[i] != 0.0 } else { s.part_gain[i] != 1.0 })),
+        .Master => ("Volume to 0 dB", free && s.song.master_gain.is_some(), s.song.master_gain != .Some(1.0)),
+        _ => ("Reset Value", mine && !s.rec.busy(), mine && is_turned(s, i, s.spot_called())),
+    }
+    out.push(MenuRow { menu: "Track", id: MENU_HOME, title: word, key: "", mods: "", on: can && away, tick: false, why: if can && !away { IS_THERE } else { "" } })
+    menu_add(mut out, "Edit", MENU_NOTE, "New Note", "", "", mine && s.notes.open && !s.rec.busy() && room_there(s, i), false)
+}
+
+priv fn room_there(s: StudioState, part: u64) -> bool {
+    let at = s.spot.note
+    if at.area is .Away || note_part_readonly(s.song.parts[part]) { return false }
+    let g = notes_grid_for(s, at.w, at.h)
+    new_note_at(s, part, NoteGrid.beat_at(g, at.x), NoteGrid.key_at(g, at.y)).1
+}
+
+fn spot_step(mut s: StudioState, note: bool) {
+    let part = selected_index(s)
+    if note {
+        // One press of the pencil, whatever is in the hand.
+        let (at, tool) = (s.spot.note, s.notes.tool)
+        s.notes.tool = .Pencil
+        for phase in [0u8, 2u8] { handle_notes_pointer(mut s, phase, at.x, at.y, at.w, at.h, 1u32, 0u32) }
+        s.notes.tool = tool
+        return
+    }
+    let msg = match s.spot.home {
+        .Nothing => return,
+        .Knob { slot } => StudioMsg.InstKnobReset { slot },
+        .Small { idx } => StudioMsg.InstSmallValReset { idx },
+        .Line { slot } => StudioMsg.Panel { step: PanelStep.Knob { slot, phase: 4u8, x: 0.0, fine: false } },
+        .Level { is_pan } => StudioMsg.MixReset { index: part, is_pan },
+        .Master => { if s.song.master_gain is .Some(now) { master_done(mut s, now, 1.0) }; return },
+    }
+    ui.App.on(mut s, msg, mut ui.Cmds.new<StudioMsg>())
+}
+
+/// The setting the click was on: the same slot may be another one by the time something is chosen.
+fn StudioState.spot_called(s: StudioState) -> str {
+    let i = selected_index(s)
+    if i >= s.song.parts.len() { return "" }
+    match s.spot.home {
+        .Knob { slot } => { if s.instrument_open { for (all, _, first, _) in s.sound_sides() { if slot >= first && slot - first < all.knobs.len() { return all.knobs[slot - first].param_key.clone() } } } },
+        .Small { idx } => { if s.instrument_open { for (all, _, _, first) in s.sound_sides() { if idx >= first && idx - first < all.small_vals.len() { return all.small_vals[idx - first].param_key.clone() } } } },
+        .Line { slot } => { let all = own_main(s.song.parts[i]); if slot < all.len() { return all[slot].param_key.clone() } },
+        _ => {},
+    }
+    ""
+}
+
+// The controls of the open sound, one side or two: what they are, where they stand, and the number of the first knob and the first small one.
+priv fn StudioState.sound_sides(s: StudioState) -> Vec<(StageControlSet, ui.Id, u64, u64)> {
+    let p = s.song.parts[selected_index(s)]
+    let out: Vec<(StageControlSet, ui.Id, u64, u64)> = []
+    // Of two sounds beside each other each has knobs of its own; there a click is about the window.
+    if s.second_part.is_some() { return out }
+    if s.second_stage == "" { out.push((active_controls_for_part(s, p), knobs_at(s), 0u64, 0u64)); return out }
+    let left = split_stage_side(stage_controls_for_part(p, s.active_stage))
+    let (knobs, smalls) = (left.knobs.len(), left.small_vals.len())
+    let both = sound_body(s).child("two_stage_ctrls")
+    out.push((move left, both.child("left_side"), 0u64, 0u64))
+    out.push((split_stage_side(stage_controls_for_part(p, s.second_stage)), both.child("right_side"), knobs, smalls))
+    out
+}
+
+fn StudioState.spot_in_sound(mut s: StudioState, w: ui.Scene<StudioMsg>, x: f32, y: f32) -> SideThing {
+    if selected_index(s) >= s.song.parts.len() { return .Nothing }
+    for (all, base, knob, small) in s.sound_sides() {
+        for k in 0..all.knobs.len() { if !all.knobs[k].disabled && holds(w.rect_of(base.child("knobs_row").index(k)), x, y) { s.spot.home = .Knob { slot: knob + k }; return .Knob } }
+        for k in 0..all.small_vals.len() { if !all.small_vals[k].disabled && holds(w.rect_of(base.child("small_vals_row").index(k).child("pill")), x, y) { s.spot.home = .Small { idx: small + k }; return .Knob } }
+    }
+    .Window
+}
+
+/// The panel is about the picked track, and so is a click beside its knobs.
+fn StudioState.spot_in_panel(mut s: StudioState, w: ui.Scene<StudioMsg>, x: f32, y: f32) -> SideThing {
+    if s.master_picked() { return if s.rec.busy() { .Nothing } else { .Master } }
+    let i = selected_index(s)
+    if i >= s.song.parts.len() { return .Nothing }
+    if holds(w.rect_of(panel_id().child("all").child("input")), x, y) { return .Input }
+    if !s.rec.busy() && holds(w.rect_of(sound_name_id()), x, y) { return .Sound }
+    for is_pan in [false, true] { if holds(w.rect_of(panel_part("level", if is_pan { "pan" } else { "volume" })), x, y) { s.spot.home = .Level { is_pan }; return .Volume } }
+    let knobs = own_main(s.song.parts[i])
+    for k in 0..std.num.min(PANEL_KNOBS, knobs.len()) { if !knobs[k].disabled && holds(w.rect_of(panel_part("sound", "knob$k")), x, y) { s.spot.home = .Line { slot: k }; return .Knob } }
+    // Picked first, as with a click on its name: the menu says what Cut and Copy take, and they take just that.
+    ui.App.on(mut s, StudioMsg.SelectPart { index: i }, mut ui.Cmds.new<StudioMsg>())
+    .Track
+}
+
+/// In the notes: a note, the piano, or a place without one.
+fn StudioState.spot_in_notes(mut s: StudioState, part: u64) -> SideThing {
+    let over = s.notes_hand.over
+    let g = notes_grid_for(s, over.w, over.h)
+    let busy = s.rec.busy()
+    if over.area is .Piano { return .Piano }
+    if over.area is .Roll && over.y < NOTES_RULER_H {
+        if !busy && !s.playing { StudioState.seek_to(mut s, NoteGrid.beat_at(g, over.x)) }
+        return .Place
+    }
+    let notes = s.song.parts[part].notes
+    let hit: Option<u64> = if over.area is .Dots { nearest_dot(s, part, over) } else { match NoteGrid.hit_test(g, notes[0..notes.len()], over.x, over.y) { .Some(h) => if h.beside { .None } else { .Some(h.index) }, .None => .None } }
+    let .Some(n) = hit else { s.spot.note = if over.area is .Roll { over } else { NOTES_AWAY }; return .Roll }
+    // One of several that are picked is about all of them.
+    if busy { return .Nothing }
+    if !has(s.notes_hand.picked, n) { pick_only(mut s, n) }
+    s.only_picks(.Notes)
+    .Note
+}

@@ -1,0 +1,145 @@
+namespace app
+
+// What goes along with a shared sound: from a file into a song, and out again.
+
+// Opens `text` into a new song, changes the song by `then`, and gives the track's file and the volume it began with.
+priv fn sa_sent_on(name: str, text: str, then: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, live.LiveError, one.Wrong } {
+    let path = saved_as(name, new_song("x"))?
+    defer away(path)
+    let sess = SongSession.open(path, .None)?
+    let d = new_desk(sess.current_info)
+    let .Some(it) = opens_beside(text).opened else { return ("", "") }
+    if it.kind != "sound" { std.sys.Stdio.eprintln("not opened: ${it.word}") }
+    assert it.kind == "sound"
+    sound_comes_from(mut d.app, it, path)
+    let _ = drain_pending_commits(mut sess, mut d.app)
+    let part = sess.current_info.parts[0].id.clone()
+    let song = std.json.Value.parse(sess.history.current_json()) catch { _ => return ("", "") }
+    let json = if then == "" { song.encode() } else { let (v, _) = one.changed_all(song, [then.replace("LINE", name_at(song, ["parts", part.clone(), "line"]))])?; v.encode() }
+    let (again, _) = share_text(json, path, part, "")?
+    (again, word_at(song, ["parts", part, "mix", "gain"]))
+}
+priv fn sa_of(text: str, key: str) -> str { let v = std.json.Value.parse(text) catch { _ => return "?" }; word_at(v, ["sound", key.clone()]) }
+
+test "what its maker wrote and the example go along; notes of one's own take the place of the example" {
+    provide { std.sys.Host } {
+        let text = sound_file("studio/tests/studio/sounds/Silver voice.phyzome")?
+        let (again, _) = sa_sent_on("share-along", text, "")?
+        std.test.assert_eq("about", sa_of(again, "about"), sa_of(text, "about"))
+        std.test.assert_eq("example", sa_of(again, "phrase"), sa_of(text, "phrase"))
+        let (own, _) = sa_sent_on("share-along-2", text, "{\"set\":\"=lines.LINE\",\"to\":[[0,1,61,99]]}")?
+        std.test.assert_eq("own notes", sa_of(own, "phrase").contains("[[0,1,61,99]]"), true)
+        std.test.assert_eq("about, with them", sa_of(own, "about"), sa_of(text, "about"))
+    }
+}
+
+test "the volume of the track goes along, once, and is a volume again where it is opened" {
+    provide { std.sys.Host } {
+        let voice = READY_VOICES[0].1.clone()
+        let json = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":16,\"sounds\":{\"s\":$voice},\"lines\":{\"l\":[[0,2,60,90]]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\",\"mix\":{\"gain\":0.251189}}}}"
+        let (text, _) = share_text(json, "nowhere.json", "p", "Soft")?
+        assert text.contains("{\"as\":\"$TRACK_VOLUME\",\"do\":\"lift\",\"db\":-12") && text.split(TRACK_VOLUME).len() == 2u64
+        let (again, gain) = sa_sent_on("share-volume", text, "")?
+        let now = std.num.parse_f64(gain)?
+        std.test.assert_eq("the new track is at $gain", (now - 0.251189).abs() < 0.0001, true)
+        std.test.assert_eq("sent on it is the same sound", sa_of(again, "sound"), sa_of(text, "sound"))
+        let (plain, _) = share_text(json.replace(",\"mix\":{\"gain\":0.251189}", ""), "nowhere.json", "p", "Soft")?
+        assert !plain.contains(TRACK_VOLUME)
+    }
+}
+
+test "a single drum says its own key and is heard on it; a pitched sound, and one that names two keys, does not" {
+    provide { std.sys.Host } {
+        let drum = "{\"title\":\"Knock\",\"rules\":2,\"knobs\":{\"k\":{\"low\":0,\"high\":1,\"start\":0.5}},\"main\":[\"k\"],\"voice\":[{\"as\":\"amp\",\"do\":\"fall\",\"time\":200},{\"as\":\"s\",\"do\":\"sine\",\"pitch\":\"45 + (key - 36)\"}],\"out\":\"s * amp * vel * 0.3 * (0.5 + k)\",\"ends\":\"amp\"}"
+        for (from, to, key) in [("", "", Option<u64>.Some(36u64)), ("key - 36", "key-41", .Some(41u64)), ("key - 36", "key", .None), ("key - 36", "key - 36.5", .None), ("45 + (key - 36)", "(key - 36) + (key - 38)", .None), ("\"do\":\"sine\"", "\"do\":\"swing\",\"hz\":3", .None), ("(key - 36)", "0", .None)] {
+            let v = std.json.Value.parse(if from == "" { drum.clone() } else { drum.replace(from, to) })?
+            std.test.assert_eq("$from to $to", home_key(v) == key, true)
+        }
+        let json = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":16,\"sounds\":{\"s\":$drum},\"lines\":{\"l\":[]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\"}}}"
+        let (text, _) = share_text(json, "nowhere.json", "p", "Knock")?
+        assert sa_of(text, "about").contains("\"keys\":[36,36]") && sa_of(text, "phrase").contains("[[0,0.5,36,100],")
+        // One that says neither is opened on it, too, and says it from then on.
+        let (about, phrase) = (sa_of(text, "about"), sa_of(text, "phrase"))
+        let bare = text.replace(",\"about\":$about", "").replace(",\"phrase\":$phrase", "")
+        assert !bare.contains("\"about\"") && !bare.contains("\"phrase\"")
+        let (again, _) = sa_sent_on("share-drum", bare, "")?
+        std.test.assert_eq("again", sa_of(again, "about") == about && sa_of(again, "phrase") == phrase, true)
+    }
+}
+
+test "a volume counts only as the last block and only once, and no louder than a track goes" {
+    provide { std.sys.Host } {
+        let voice = READY_VOICES[0].1.clone()
+        let json = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":16,\"sounds\":{\"s\":$voice},\"lines\":{\"l\":[[0,2,60,90]]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\",\"mix\":{\"gain\":0.5}}}}"
+        let (text, _) = share_text(json, "nowhere.json", "p", "Soft")?
+        let own = text[(std.text.find(text, "{\"as\":\"$TRACK_VOLUME\"") ?? 0u64)..text.len()]
+        let block = own[0..(std.text.find(own, "}") ?? 0u64) + 1u64].clone()
+        let loud = block.replace("-6.0206", "24")
+        assert loud != block
+        let limit = "{\"as\":\"flat\",\"do\":\"clip\",\"amount\":0.5},{\"as\":\"down\",\"do\":\"lift\",\"db\":-12}"
+        // From a stranger: made loud in front of what holds it, twice, or louder than a track goes. All of it stays in the sound that was tried.
+        for (n, blocks) in [(0u64, "$loud,$limit"), (1, "$loud,$limit,$block"), (2, loud.clone())] {
+            let given = std.json.Value.parse(text.replace(block, blocks))?
+            let .Some(preset) = given.get_view("sound") else { assert false; return }
+            let (left, by) = volume_out(preset)
+            std.test.assert_eq("$n", by == 1.0 && left.encode() == preset.encode(), true)
+        }
+        // And it is opened so.
+        let (_, gain) = sa_sent_on("share-stranger", text.replace(block, "$loud,$limit"), "")?
+        std.test.assert_eq("its track is at '$gain'", gain == "" || std.num.parse_f64(gain)? <= 1.0, true)
+    }
+}
+
+test "a kit that is sent on keeps its maker, its page and its words, whatever its track's volume" {
+    provide { std.sys.Host } {
+        let voice = ready_text("deep_kit")
+        assert voice != ""
+        let json = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":16,\"sounds\":{\"s\":$voice},\"lines\":{\"l\":[[0,1,36,100],[1,1,38,90]]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\",\"mix\":{\"gain\":0.5}}}}"
+        let (bare, _) = share_text(json, "nowhere.json", "p", "Deep")?
+        assert bare.contains(TRACK_VOLUME)
+        let text = bare.replace("\"theirs\":{", "\"theirs\":{\"maker\":\"June\",")
+        let (again, _) = sa_sent_on("share-kit", text, "")?
+        std.test.assert_eq("its maker", again.contains("\"June\""), true)
+        // Switched off, the volume would make the sound louder than what it says: refused.
+        let off = text.replace("\"sound\":{\"title\"", "\"off\":[\"$TRACK_VOLUME\"],\"sound\":{\"title\"")
+        assert off != text
+        std.test.assert_eq("switched off", try { let _ = open_sound(off)?; "" } catch { live.LiveError { why } => why.clone() }, "its volume is switched off")
+    }
+}
+
+test "a guard is tried at places between the ends too, and grows from half the way to where it is needed" {
+    // The places between the ends, written down, for one knob to six.
+    let theirs: [str; 6] = ["1 2 3 4 0 4 1 3 3 0 3 4 0 3 2 4 4 2 1 0 3 4 4 1",
+            "11 22 33 40 41 33 03 40 32 44 21 03 44 13 31 22 20 44 02 34 22 44 12 14",
+            "111 222 333 404 133 034 032 442 103 441 331 222 044 023 422 441 214 141 313 113 444 413 020 113",
+            "1111 2222 3333 4041 3303 4032 4421 0344 1331 2220 4402 3422 4412 1414 1313 1134 4441 3020 1134 1030 0220 0030 1203 3432",
+            "11111 22222 33333 40413 30340 32442 10344 13312 22044 02342 24412 14141 31311 34444 13020 11341 03002 20003 01203 34322 32004 00040 20242 02334",
+            "111111 222222 333333 404133 034032 442103 441331 222044 023422 441214 141313 113444 413020 113410 300220 003012 033432 232004 000402 024202 334041 331124 411043 422010"]
+    assert site_places(0).is_empty()
+    for n in 1..7u64 {
+        let ours: Vec<str> = []
+        for p in site_places(n) { let w = ""; for q in p { w.push("$q") }; ours.push(move w) }
+        std.test.assert_eq("$n knobs", ours.len(), if n == 1 { 5u64 } else if n == 2 { 25u64 } else { (1u64 << n) + 24 })
+        for w in theirs[n - 1].split(" ") { std.test.assert_eq("$n knobs, $w", ours.contains(w), true) }
+        assert ours.contains("0".repeat(n)) && ours.contains("4".repeat(n))
+    }
+    // A knob that goes by ratio.
+    let k = SiteKnob { id: "f", at: 20.0, low: 20.0, high: 16000.0, ratio: true }
+    for (q, x) in [(0u64, 20.0f64), (1, 106.36591793889977), (2, 565.685424949238), (3, 3008.482474469115), (4, 16000.0)] { assert (k.place(q) / x - 1.0).abs() < 0.000000001 }
+    assert SiteKnob { id: "f", at: 20.0, low: 20.0, high: 16000.0, ratio: false }.place(1) == 4015.0
+    assert part_of_way(0.0, 10.0, 5.0) == 0.0 && part_of_way(0.0, 10.0, 7.5) == 0.5 && part_of_way(0.0, 10.0, 12.0) == 1.0
+    // To the other side it does nothing.
+    assert part_of_way(5.0, 0.0, 8.0) == 0.0 && part_of_way(5.0, 0.0, 0.0) == 1.0
+}
+
+test "a loud pedal gets a guard that holds at every place of its knobs" {
+    let bare = one.SharedSound { kind: "pedal", title: "Boost", preset: r#"{"preset":1,"name":"boost","set":{},"sound":{"title":"Boost","made_for":{"peak":-12},"knobs":{"much":{"name":"Level","low":0,"high":20,"start":10.8,"unit":"dB"},"bite":{"name":"Mids","low":-6,"high":9,"start":2,"unit":"dB"}},"main":["much","bite"],"after":[{"as":"shape","do":"tone","middle":"bite","at":1500},{"as":"out","do":"lift","db":"much"}],"rules":2}}"#, mark: "" }
+    let from = Origin { fits: ["guitar"] }
+    let text = file_text(bare, from, "Boost", "boost")?
+    let .Some(terms) = site_terms(text)? else { assert false; return }
+    assert !terms.is_empty()
+    let held = file_text(with_these_terms(bare, terms)?, from, "Boost", "boost")?
+    std.test.assert_eq("nothing left to hold", site_terms(held)? is .Some(more) && more.is_empty(), true)
+    // As it stands it is as it was.
+    assert (site_top(held)?.still - site_top(text)?.still).abs() < 0.01
+}

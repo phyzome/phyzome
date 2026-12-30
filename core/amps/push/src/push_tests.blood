@@ -1,0 +1,142 @@
+namespace push_drive
+
+priv fn rows(k: [f32; 5]) -> [[f32; 16]; 5] { [[k[0]; 16], [k[1]; 16], [k[2]; 16], [k[3]; 16], [k[4]; 16]] }
+// Something like a take: two strings that ring off, struck again and again.
+priv fn string(n: u64) -> f32 {
+    let age = (n % 9000).to_f32() / 48000.0
+    let t = n.to_f64() / 48000.0
+    (0.3 * std.f64.sin(690.0 * t) + 0.2 * std.f64.sin(2073.0 * t)).to_f32() / (1.0 + 30.0 * age)
+}
+// Plays `x` in rows of the lengths given, in turn. `k` may move: knob `moves` goes
+// from its value to `to` in frame `from`.
+priv fn through(x: [f32], k: [f32; 5], sizes: [u64], moves: u64, to: f32, from: u64) -> Vec<f32> {
+    let (q, out) = (push_new(), Vec.with_capacity<f32>(2 * x.len))
+    let (at, i) = (0u64, 0u64)
+    while at < x.len {
+        let count = std.num.min(sizes[i % sizes.len], x.len - at)
+        i = i + 1
+        let steer = rows(k)
+        let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+        for n in 0..count { l[n] = x[at + n]; r[n] = 0.7 * x[at + n]; if at + n >= from { steer[moves][n] = to } }
+        push_row(mut q, steer[..], count, mut l, mut r)
+        for n in 0..count { out.push(l[n]); out.push(r[n]) }
+        at = at + count
+    }
+    out
+}
+priv fn take(frames: u64) -> Vec<f32> { let x: Vec<f32> = []; for n in 0..frames { x.push(string(n)) }; x }
+
+test "the drive gives the same samples in rows of any length, while a knob moves too" {
+    let x = take(24000)
+    for moves in 0..5u64 {
+        let a = through(x, [0.6, 0.4, 0.3, 0.5, 0.8], [16], moves, 0.1, 9001)
+        for sizes in [[1u64, 1, 1], [7, 7, 7], [3, 16, 5]] { assert(a == through(x, [0.6, 0.4, 0.3, 0.5, 0.8], sizes[..], moves, 0.1, 9001)) }
+    }
+}
+
+test "the sound beside the drive comes out 31 frames later and unchanged, and in step with it" {
+    let x = take(9000)
+    let dry = through(x, [0.7, 0.5, 0.3, 0.5, 0.0], [16], 0, 0.7, 0)
+    for n in 31..9000u64 { assert(dry[2 * n] == x[n - 31]) }
+    // Driven as little as can be, it is nearly the same sound: what is left when
+    // one is taken off the other is 25 dB down, so the two are in step.
+    let wet = through(x, [0.0, 0.0, 0.0, 0.0, 1.0], [16], 0, 0.0, 0)
+    let (off, all) = (0.0f32, 0.0f32)
+    for n in 400..9000u64 { off = off + (wet[2 * n] - dry[2 * n]) * (wet[2 * n] - dry[2 * n]); all = all + dry[2 * n] * dry[2 * n] }
+    std.test.assert_eq("${off / all}", off / all < 0.004, true)
+}
+
+test "broken and far too loud numbers go in, usable ones come out, and it goes on afterwards" {
+    let x = take(12000)
+    x[4000] = std.f32.from_bits(0x7fc00000u32)
+    x[4001] = std.f32.from_bits(0x7f800000u32)
+    x[4002] = 1.0e30
+    x[4003] = -900000.0
+    for k in [[1.0f32, 1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0], [0.5, 0.5, 0.0, 1.0, 1.0]] {
+        for y in through(x, k, [16], 0, k[0], 0) { assert(std.f32.is_finite(y)) }
+    }
+}
+
+test "a turned knob makes no click" {
+    // A slow, soft tone: any edge stands out.
+    let x: Vec<f32> = []
+    for n in 0..24000u64 { x.push((0.2 * std.f64.sin(0.01 * n.to_f64())).to_f32()) }
+    for moves in 0..4u64 { for to in [0.0f32, 1.0] {
+        let y = through(x, [0.3, 0.3, 0.3, 0.3, 1.0], [16], moves, to, 12005)
+        // How sharply it bends around the turn, beside what it does before and after.
+        let bend = [0.0f32; 3]
+        for (i, from, until) in [(0u64, 8000u64, 11000u64), (1, 12000, 13000), (2, 20000, 23000)] {
+            for n in from..until { bend[i] = std.f32.max(bend[i], (y[2 * n + 2] - 2.0 * y[2 * n] + y[2 * n - 2]).abs()) }
+        }
+        std.test.assert_eq("knob $moves to $to: ${bend[0]} ${bend[1]} ${bend[2]}", bend[1] < 1.1 * std.f32.max(bend[0], bend[2]) + 0.004, true)
+    } }
+}
+
+test "a firm tone keeps its level at every setting" {
+    let x: Vec<f32> = []
+    for n in 0..48000u64 { x.push((0.25 * std.f64.sin(0.0327249 * n.to_f64())).to_f32()) }
+    for k in [[0.0f32, 0.0, 0.0, 0.0, 1.0], [0.4, 0.0, 0.0, 0.0, 1.0], [0.5, 1.0, 0.5, 1.0, 1.0], [0.8, 0.5, 1.0, 0.5, 1.0], [1.0, 1.0, 1.0, 1.0, 1.0]] {
+        let y = through(x, k, [16], 0, k[0], 0)
+        let (a, b) = (0.0f64, 0.0f64)
+        for n in 24000..48000u64 { a = a + (x[n] * x[n]).to_f64(); b = b + (y[2 * n] * y[2 * n]).to_f64() }
+        let db = 10.0 * std.f64.log10(b / a)
+        std.test.assert_eq("$db", db.abs() < 0.2, true)
+    }
+}
+
+test "it comes to rest, and then it is as good as new" {
+    let x = take(12000)
+    for n in 0..200000u64 { x.push(0.0) }
+    let (q, z) = (push_new(), 0u64)
+    let steer = rows([0.9, 0.5, 0.8, 0.7, 1.0])
+    while z < x.len() {
+        let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+        for n in 0..16u64 { if z + n < x.len() { l[n] = x[z + n] } }
+        push_row(mut q, steer[..], 16, mut l, mut r)
+        z = z + 16
+    }
+    assert(push_rests(q))
+}
+
+test "a click comes out 31 frames later at every setting, driven or not" {
+    let x: Vec<f32> = Vec.filled(400, 0.0f32)
+    x[100] = 0.2
+    for amount in [0.0f32, 0.5, 1.0] { for hard in [0.0f32, 1.0] { for lean in [0.0f32, 0.5] { for mix in [0.0f32, 0.5, 1.0] {
+        let y = through(x, [amount, hard, lean, 0.5, mix], [16], 0, amount, 0)
+        let (top, at) = (0.0f32, 0u64)
+        for n in 0..400u64 { if y[2 * n].abs() > top { top = y[2 * n].abs(); at = n } }
+        std.test.assert_eq("$amount $hard $lean $mix: $at", at == 100 + PUSH_LATE, true)
+    } } } }
+}
+
+test "it takes no memory while it plays" {
+    let (q, l, r) = (push_new(), [0.1f32; 16], [0.1f32; 16])
+    let before = std.perf.heap_allocs()
+    for i in 0..400u64 {
+        let at = (i % 11).to_f32() / 10.0
+        push_row(mut q, [[at; 16], [at; 16], [at; 16], [at; 16], [at; 16]], 16, mut l, mut r)
+        for n in 0..16u64 { l[n] = 0.1; r[n] = -0.1 }
+    }
+    std.test.assert_eq("memory taken", std.perf.heap_allocs() - before, 0u64)
+}
+
+test "a sound that is the same on both sides is worked out once, and gives the same bits, also when the sides go apart" {
+    for apart in [100000u64, 6001] {
+        let (a, b) = (push_new(), push_new())
+        b.alike = false
+        let at = 0u64
+        while at < 24000 {
+            let count = [16u64, 3, 11][at % 3]
+            let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+            // With a pause in which it comes to rest, and signs of nothing.
+            for n in 0..count { let t = at + n; l[n] = if t > 9000 && t < 12000 { -0.0 } else { string(t) }; r[n] = if t >= apart { 0.4 * l[n] } else { l[n] } }
+            let (x, y) = (l, r)
+            let steer = rows([if at > 4000 { 0.7 } else { 0.4 }, 0.3, 0.6, 0.5, 0.9])
+            push_row(mut a, steer[..], count, mut l, mut r)
+            push_row(mut b, steer[..], count, mut x, mut y)
+            for n in 0..count { std.test.assert_eq("${at + n}", l[n].to_bits() == x[n].to_bits() && r[n].to_bits() == y[n].to_bits(), true) }
+            at = at + count
+        }
+        assert(a.alike == (apart > 24000))
+    }
+}

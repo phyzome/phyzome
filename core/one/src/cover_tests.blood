@@ -1,0 +1,102 @@
+namespace one
+
+// Three parts that hold a sine for eight beats: `a` and `b` on one key, `c` far above. `b` is as loud as `more` says.
+priv fn v_song(more: str) -> std.json.Value {
+    let tone = "{\"knobs\":{},\"voice\":[{\"as\":\"g\",\"do\":\"gate\",\"attack\":5,\"release\":5},{\"as\":\"s\",\"do\":\"sine\"}],\"out\":\"s * g * 0.1\",\"ends\":\"g\"}"
+    h_json("{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":16,\"sounds\":{\"tone\":$tone},\"lines\":{\"low\":[[0,8,69,100]],\"up\":[[0,8,100,100]],\"late\":[[12,2,69,100]]},\"parts\":{\"a\":{\"sound\":\"tone\",\"line\":\"low\"},\"b\":{\"sound\":\"tone\",\"line\":\"low\"$more},\"c\":{\"sound\":\"tone\",\"line\":\"up\"},\"d\":{\"sound\":\"tone\",\"line\":\"late\"}}}")
+}
+priv fn v_said(song: std.json.Value, to: f64) -> std.json.Value {
+    let shelf = h_tone_of(220.0)
+    let list: Vec<Alone> = []
+    let groups: Vec<Together> = []
+    let wrong = ""
+    for g in cover_groups(song) { try { groups.push(cover_together(song, shelf, g.0, g.1, 0.0, to)?) } catch { Wrong { at, why } => { wrong = "$wrong $at $why" } } }
+    for id in cover_parts(song) { try { list.push(cover_alone(song, shelf, id, groups, 0.0, to)?) } catch { Wrong { at, why } => { wrong = "$wrong $at $why" } } }
+    off(move shelf)
+    if wrong != "" { return h_json("{\"wrong\":${std.json.encode(wrong)}}") }
+    h_json("{${cover_said(list)}}")
+}
+priv fn v_of(said: std.json.Value, id: str) -> (f64, str) {
+    for q in ms_rows(said, "parts") { if ms_in(q, "part").encode() == "\"$id\"" {
+        let by = ms_rows(q, "hidden_by")
+        return (ms_at(q, "hidden_percent"), if by.is_empty() { "" } else { ms_in(by[0], "part").encode() })
+    } }
+    (-1.0, "")
+}
+test "a part four times as loud on the same key hides the other, and none hides what lies elsewhere" {
+    let said = v_said(v_song(",\"mix\":{\"gain\":4}"), 8.0)
+    let (a, b, c) = (v_of(said, "a"), v_of(said, "b"), v_of(said, "c"))
+    let text = if a.0 > 95.0 && a.1 == "\"b\"" && b.0 < 1.0 && c.0 < 1.0 && ms_in(said, "silent_here").encode() == "[\"d\"]" { "" } else { said.encode() }
+    std.test.assert_eq(text, text == "", true)
+}
+test "two as loud as each other hide neither, and a silenced one hides nothing" {
+    let text = ""
+    let even_ = v_said(v_song(""), 8.0)
+    if v_of(even_, "a").0 > 1.0 || v_of(even_, "b").0 > 1.0 { text = "${even_.encode()};" }
+    let mute = v_said(v_song(",\"mix\":{\"gain\":4},\"mute\":true"), 8.0)
+    if v_of(mute, "a").0 != 0.0 || v_of(mute, "b").0 != -1.0 { text = "$text ${mute.encode()};" }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a part that gives way is heard as softly as it is, though the other is not heard beside it" {
+    // `b` would hide `a`, but goes 40 dB down while `a` sounds. So it is `b` that is hidden.
+    let said = v_said(v_song(",\"mix\":{\"gain\":4},\"duck\":{\"by\":\"a\",\"down\":40,\"attack\":0.1}"), 8.0)
+    let (a, b) = (v_of(said, "a"), v_of(said, "b"))
+    let text = if a.0 < 5.0 && b.0 > 90.0 && b.1 == "\"a\"" { "" } else { said.encode() }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a part through a group is as loud as the group lets it" {
+    let song = h_json(v_song(",\"mix\":{\"gain\":4},\"into\":\"g\"").encode().replace("\"c\":{", "\"g\":{\"sound\":\"thru\",\"mix\":{\"gain\":0.01}},\"c\":{").replace("\"sounds\":{", "\"sounds\":{\"thru\":{\"knobs\":{},\"after\":[]},"))
+    let said = v_said(song, 8.0)
+    let (a, b) = (v_of(said, "a"), v_of(said, "b"))
+    let text = if a.0 < 1.0 && b.0 > 90.0 && v_of(said, "g").0 == -1.0 { "" } else { "${cover_parts(song).len()} ${said.encode()}" }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a compressor behind a group does not lift a soft part that plays beside a loud one" {
+    let text = ""
+    for effect in ["{\"as\":\"p\",\"do\":\"press\",\"over\":-40,\"ratio\":8}", "{\"as\":\"p\",\"do\":\"lift\",\"db\":-6}"] {
+        let song = h_json(v_song(",\"mix\":{\"gain\":4},\"into\":\"g\"").encode().replace("\"a\":{", "\"g\":{\"sound\":\"thru\"},\"a\":{\"into\":\"g\",").replace("\"sounds\":{", "\"sounds\":{\"thru\":{\"knobs\":{},\"after\":[$effect]},"))
+        let said = v_said(song, 8.0)
+        let (a, b, c) = (v_of(said, "a"), v_of(said, "b"), v_of(said, "c"))
+        if !(a.0 > 95.0 && a.1 == "\"b\"" && b.0 < 1.0 && c.0 < 1.0) { text = "$text ${said.encode()};" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a part that is hardly there says how soft it is" {
+    let said = v_said(v_song(",\"mix\":{\"gain\":0.001}"), 8.0)
+    let (a, b) = (0.0f64, 0.0f64)
+    for q in ms_rows(said, "parts") { if ms_in(q, "part").encode() == "\"a\"" { a = ms_at(q, "loudest_db") }; if ms_in(q, "part").encode() == "\"b\"" { b = ms_at(q, "loudest_db") } }
+    let text = if (a - b - 60.0).abs() < 0.3 && a < -15.0 && a > -35.0 { "" } else { said.encode() }
+    std.test.assert_eq(text, text == "", true)
+}
+test "the first effect of a sound without any brings its list along, and goes back to the byte" {
+    let song = v_song("")
+    let text = ""
+    let (now, back, _) = changed(song, h_json("{\"add\":\"sounds.tone.after\",\"item\":{\"as\":\"x\",\"do\":\"space\"}}"))?
+    if !now.encode().contains("\"after\":[{\"as\":\"x\"") { text = now.encode() }
+    let (was, _, _) = changed(now, back)?
+    if was.encode() != song.encode() { text = "$text ${was.encode()}" }
+    let wrong = try { let _ = changed(song, h_json("{\"add\":\"sounds.nobody.after\",\"item\":{\"as\":\"x\",\"do\":\"space\"}}"))?; "taken" } catch { _ => "" }
+    std.test.assert_eq("$text$wrong", "$text$wrong" == "", true)
+}
+test "a room behind a group is that of each part, also where the group is silent" {
+    // The same room twice: behind the group, and in the sound of each part. `soft` plays when the loud one has ended.
+    let tone = "\"voice\":[{\"as\":\"g\",\"do\":\"gate\",\"attack\":5,\"release\":5},{\"as\":\"s\",\"do\":\"sine\"}],\"out\":\"s * g * 0.1\",\"ends\":\"g\""
+    let room = "\"after\":[{\"as\":\"r\",\"do\":\"room\",\"add\":0.8,\"time\":6}]"
+    let found: Vec<f64> = []
+    for own in [true, false] {
+        let song = h_json("{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":16,\"sounds\":{\"tone\":{\"knobs\":{},$tone},\"wet\":{\"knobs\":{},$tone${if own { ",$room" } else { "" }}},\"thru\":{\"knobs\":{},\"after\":[${if own { "" } else { room[9..room.len - 1] }}]}},\"lines\":{\"first\":[[0,2,69,100]],\"then\":[[2.5,5,69,100]]},\"parts\":{\"g\":{\"sound\":\"thru\"},\"loud\":{\"sound\":\"wet\",\"line\":\"first\",\"into\":\"g\",\"mix\":{\"gain\":4}},\"soft\":{\"sound\":\"tone\",\"line\":\"then\",\"mix\":{\"gain\":0.02}}}}")
+        found.push(v_of(v_said(song, 8.0), "soft").0)
+    }
+    let text = if found[0] > 40.0 && (found[0] - found[1]).abs() < 2.0 { "" } else { "${found[0]} ${found[1]}" }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a group whose effects are switched off, one or all, is compared all the same" {
+    let text = ""
+    for off in ["\"p\"", "\"r\"", "\"p\",\"r\"", "\"r\",\"p\""] {
+        let song = h_json(v_song(",\"mix\":{\"gain\":4},\"into\":\"g\"").encode().replace("\"a\":{", "\"g\":{\"sound\":\"thru\",\"off\":[$off]},\"a\":{\"into\":\"g\",").replace("\"sounds\":{", "\"sounds\":{\"thru\":{\"knobs\":{},\"after\":[{\"as\":\"p\",\"do\":\"press\",\"over\":-40},{\"as\":\"r\",\"do\":\"room\"}]},"))
+        let said = v_said(song, 8.0)
+        let (a, b) = (v_of(said, "a"), v_of(said, "b"))
+        if !(a.0 > 95.0 && a.1 == "\"b\"" && b.0 < 1.0) { text = "$text $off: ${said.encode()};" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}

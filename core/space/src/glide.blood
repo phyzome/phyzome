@@ -1,0 +1,162 @@
+namespace space
+
+// One joined line: the key that a part with `glide` plays, from notes of a song
+// or from keys held and let go by hand. Both go through the same four calls, so
+// what is played by hand sounds the same when it is kept.
+//
+// The last key pressed leads. A key pressed while another is held takes the note
+// over and slides from where the pitch is just then; after a gap a note begins
+// anew, also while the last one still rings. When the leading key is let go, the line slides back to the last pressed
+// of those still held. A slide takes `glide` ms, however far it goes, and moves
+// evenly over the keys. The strength goes over to that of the leading key in 3 ms.
+priv const HELD: u64 = 32
+priv const SLEW: f64 = 144.0
+
+pub struct Line {
+    // Where the slide comes from, where it goes, and how far it is, 0 to 1.
+    priv from: f32, priv to: f32, priv way: f64,
+    // The same for the strength.
+    priv soft: f32, priv loud: f32, priv turn: f64,
+    // The keys held, the last pressed at the end.
+    priv ids: [u64; 32], priv keys: [f32; 32], priv vels: [f32; 32], priv held: u64,
+    // Whether the key that leads is still held, and whether the note is.
+    priv leads: bool, priv open: bool, priv pedal: bool,
+}
+
+pub fn line_new() -> Line { Line { from: 60.0, to: 60.0, way: 1.0, soft: 1.0, loud: 1.0, turn: 1.0, ids: [0; 32], keys: [0.0; 32], vels: [0.0; 32], held: 0, leads: false, open: false, pedal: false } }
+
+/// Whether the note is held. Once not, its gates close.
+pub fn line_open(g: Line) -> bool { g.open }
+
+priv fn line_at(g: Line) -> f32 { if g.way >= 1.0 { g.to } else { g.from + (g.to - g.from) * g.way.to_f32() } }
+
+priv fn vel_at(g: Line) -> f32 { if g.turn >= 1.0 { g.loud } else { g.soft + (g.loud - g.soft) * g.turn.to_f32() } }
+
+priv fn slide(mut g: Line, key: f32, vel: f32) {
+    g.soft = vel_at(g)
+    g.loud = vel
+    g.turn = if g.soft == vel { 1.0 } else { 0.0 }
+    let now = line_at(g)
+    g.from = now
+    g.to = key
+    g.way = if now == key { 1.0 } else { 0.0 }
+}
+
+priv fn forget(mut g: Line, id: u64) {
+    let kept = 0u64
+    for i in 0..g.held {
+        if g.ids[i] == id { continue }
+        g.ids[kept] = g.ids[i]
+        g.keys[kept] = g.keys[i]
+        g.vels[kept] = g.vels[i]
+        kept = kept + 1
+    }
+    g.held = kept
+}
+
+/// A key goes down, or a note begins. `id` tells it from others: the key's
+/// number by hand, the number of the note in a song. `joins`: whether the part's
+/// note is still held, or was let go on this very frame. Says whether a note
+/// begins anew; if not, the one that sounds goes on with its age and chance.
+pub fn line_press(mut g: Line, id: u64, key: f32, vel: f32, joins: bool) -> bool {
+    forget(mut g, id)
+    // More keys than fingers: the one held longest is forgotten.
+    if g.held == HELD { let first = g.ids[0]; forget(mut g, first) }
+    g.ids[g.held] = id
+    g.keys[g.held] = key
+    g.vels[g.held] = vel
+    g.held = g.held + 1
+    g.leads = true
+    g.open = true
+    if joins { slide(mut g, key, vel) } else { g.from = key; g.to = key; g.way = 1.0; g.soft = vel; g.loud = vel; g.turn = 1.0 }
+    !joins
+}
+
+/// A key comes up, or a note ends.
+pub fn line_release(mut g: Line, id: u64) {
+    let led = g.leads && g.held > 0 && g.ids[g.held - 1] == id
+    forget(mut g, id)
+    if !led { return }
+    g.leads = false
+    if !g.pedal { fall_back(mut g) }
+}
+
+/// The sustain pedal goes down or up. While it is down, a key let go sounds on
+/// and the line stays where it is.
+pub fn line_pedal(mut g: Line, down: bool) {
+    g.pedal = down
+    if !down && !g.leads { fall_back(mut g) }
+}
+
+/// Forgets the keys with an `id` in `from..to` that are not in `keep`, whatever
+/// the pedal does: the song jumped, stands or changed, or a keyboard is gone.
+pub fn line_drop(mut g: Line, from: u64, to: u64, keep: [u64]) {
+    let led = g.held > 0 && g.leads
+    let last = if led { g.ids[g.held - 1] } else { 0 }
+    let kept = 0u64
+    for i in 0..g.held {
+        let stays = g.ids[i] < from || g.ids[i] >= to
+        for id in keep { if id == g.ids[i] { stays = true } }
+        if !stays { continue }
+        g.ids[kept] = g.ids[i]
+        g.keys[kept] = g.keys[i]
+        g.vels[kept] = g.vels[i]
+        kept = kept + 1
+    }
+    g.held = kept
+    if led && (kept == 0 || g.ids[kept - 1] != last) { g.leads = false; fall_back(mut g) }
+}
+/// Whether this key is held.
+pub fn line_has(g: Line, id: u64) -> bool { for i in 0..g.held { if g.ids[i] == id { return true } }; false }
+
+// The leading key is gone: back to the last pressed of those held, or the end.
+priv fn fall_back(mut g: Line) {
+    if g.held == 0 { g.open = false; return }
+    g.leads = true
+    slide(mut g, g.keys[g.held - 1], g.vels[g.held - 1])
+}
+
+/// The key for each frame. `glide` in ms; it may move while a slide is on its
+/// way. 0 steps at once.
+pub fn line_row(mut g: Line, glide: [f32], mut key: [f32]) {
+    let count = std.num.min(glide.len, key.len)
+    for n in 0..count {
+        if g.way < 1.0 {
+            g.way = if glide[n] > 0.0 { g.way + 1.0 / (glide[n].to_f64() * 48.0) } else { 1.0 }
+            // Within a millionth of its end it is there.
+            if g.way > 0.999999 { g.way = 1.0 }
+        }
+        key[n] = line_at(g)
+    }
+}
+
+/// The strength once `count` frames more have gone by.
+pub fn line_vel(mut g: Line, count: u64) -> f32 {
+    if g.turn < 1.0 { g.turn = std.f64.min(g.turn + count.to_f64() / SLEW, 1.0) }
+    vel_at(g)
+}
+
+/// What the gate of a joined line remembers: how far it has opened and closed.
+@derive(Copy)
+pub struct LineGate { priv rise: f64, priv fall: f64 }
+
+pub fn line_gate_new() -> LineGate { LineGate { rise: 0.0, fall: 1.0 } }
+
+/// Opens over `attack` and closes over `release`, both in ms, as the block
+/// `gate` does. Opened again while it closes, it goes back up from where it is.
+/// Says how many frames of the row the note still lasts.
+pub fn line_gate_row(mut s: LineGate, open: bool, attack: [f32], release: [f32], mut out: [f32]) -> u64 {
+    let lasts = out.len
+    for n in 0..out.len {
+        out[n] = soft_way(s.rise.to_f32()) * soft_way(s.fall.to_f32())
+        if open {
+            let step = 1.0 / (std.f32.max(attack[n], 0.01).to_f64() * 48.0)
+            s.rise = std.f64.min(s.rise + step, 1.0)
+            s.fall = std.f64.min(s.fall + step, 1.0)
+        } else {
+            if s.fall <= 0.0 && n < lasts { lasts = n }
+            s.fall = std.f64.max(s.fall - 1.0 / (std.f32.max(release[n], 0.01).to_f64() * 48.0), 0.0)
+        }
+    }
+    lasts
+}

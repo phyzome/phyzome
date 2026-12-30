@@ -1,0 +1,180 @@
+namespace app_ui
+
+// What can happen in the window, and what waits to be written into the song.
+
+@derive(Eq)
+pub enum StudioMsg {
+    TogglePlay
+    Stop
+    /// Recording: the red button, how one hears oneself, the test.
+    Record { step: RecStep }
+    /// The row of effects of a part.
+    Chain { step: ChainStep }
+    /// The panel at the left.
+    Panel { step: PanelStep }
+    ToggleLoop
+    ToggleMetronome
+    /// A press in the line about the sound file.
+    Saving { step: SavingStep }
+    ToggleFollow
+    ZoomIn
+    ZoomOut
+    ToggleAll
+    ToggleTheme
+    /// As the Mac, light or dark; see `StudioState.look`.
+    Look { look: u8 }
+    StepBack
+    StepForward
+    /// One of the two buttons for a bar, let go.
+    StepPress { on: bool }
+    SelectPrev
+    SelectNext
+    ToggleMuteSelected
+    ToggleSoloSelected
+    Undo
+    Redo
+    SelectPart { index: u64 }
+    ToggleMute { index: u64 }
+    ToggleSolo { index: u64 }
+    SetGain { index: u64, gain: f32 }
+    SetGainCommit { index: u64, gain: f32 }
+    SetPan { index: u64, pan: f32 }
+    SetPanCommit { index: u64, pan: f32 }
+    MixDrag { index: u64, is_pan: bool, phase: u8, x: f32, width: f32, fine: bool }
+    MixReset { index: u64, is_pan: bool }
+    ToggleKeysSheet
+    HandleEscape
+    ToggleNotes
+    NotesSetStep { step_idx: u64 }
+    NotesSetSpan { bars: f64 }
+    NotesStepSpan { dir: i32 }
+    NotesWriteLen { beats: f64 }
+    NotesSetOctaves { octs: i32 }
+    NotesFitKeys
+    NotesShiftOctave { dir: i32 }
+    NotesPointer { phase: u8, x: f32, y: f32, w: f32, h: f32, clicks: u32, mods: u32 = 0 }
+    NotesDot { phase: u8, x: f32, y: f32, w: f32, h: f32, clicks: u32, mods: u32 = 0 }
+    NotesPiano { y: f32, h: f32, shift: bool = false }
+    NotesPianoOver { y: f32, h: f32 }
+    NotesLeave { area: NotesArea }
+    NotesWheel { dx: f32, dy: f32, ratio: f32, w: f32, key_h: f32, zoom: bool }
+    NotesTake { tool: NotesTool }
+    /// 1 the list of the plain click, 2 of the one with Cmd, 0 none; the open one closes.
+    NotesToolList { which: u8 }
+    NotesToolLetter
+    NotesQuantize
+    /// The picked notes go so many steps of Snap along, and so many keys up.
+    NotesNudge { steps: i32, keys: i32 }
+    NotesPickAll
+    /// Another sound for the picked track; it counts in live.READY_SOUNDS or in live.NEW_SOUNDS.
+    PartSound { ready: bool, sound: u64 }
+    /// A new track at the end of the list; `sound` counts in live.NEW_SOUNDS, one more is for recordings.
+    PartNew { sound: u64 }
+    /// A new track with its notes open.
+    NotesBegin
+    PartCopy
+    /// The picked take in two, at the light line.
+    CutTake
+    Song { step: SongStep }
+    PartDelete
+    /// Its name is typed in the row, letter by letter, then kept or not.
+    PartName
+    PartTyped { text: str }
+    PartNamed { keep: bool }
+    NotesDeleteSelected
+    ClipCut
+    ClipCopy
+    ClipPaste
+    ClipRepeat
+    KeepChanges
+    HoldBefore { on: bool }
+    /// A click on what the bar says of the change: to the place, and at the next click to the next one.
+    ShowChange
+    RefuseChanges
+    ToggleLock { part_idx: u64 }
+    Ruler { phase: u8, x: f32, y: f32, w: f32 }
+    Overview { phase: u8, x: f32, y: f32, w: f32, twice: bool }
+    Wheel { dx: f32, dy: f32, ratio: f32, beats_per_px: f32, zoom: bool }
+    OpenInstrument { index: u64 }
+    /// The window of a sound by its head: `x`, `y` in it, `left`, `top` where it stands. 0 pressed, 1 pulled, 2 let go, 3 given up.
+    PullWindow { phase: u8, x: f32, y: f32, left: f32, top: f32 }
+    /// The chosen name of the open sound on or off.
+    SwitchStage
+    /// The line between song and sound: pressed, pulled, let go, given up; `y` and `foot` in the window. 4: back to its own place.
+    PullTempo { phase: u8, y: f32, fine: bool }
+    TypeTempo
+    /// About what the right click was on: `note` writes one there, else its value goes back to where it began.
+    Spot { note: bool }
+    /// The Master's row: 0 to 3 as in every pull of its volume, MASTER_HOME, MASTER_SHOW.
+    Master { phase: u8, x: f32, width: f32, fine: bool }
+    /// The Master is picked, or something below the song is pressed while it is.
+    Loudness { step: LoudStep }
+    PullBelow { phase: u8, y: f32, foot: f32, high: f32 }
+    /// A double click in a part's lane, at `ratio` of its width: on a clip its notes, beside one the sound.
+    /// The hand on the row of a part, on its name or its bars: 0 down, 1 moves, 2 lets go, 3 is taken away. `x`, `y` in the whole window.
+    LaneHand { index: u64, phase: u8, x: f32 = 0.0, y: f32 = 0.0, ratio: f32 = 0.0, twice: bool = false, name: bool = false, mods: u32 = 0, wide: f32 = 0.0, up: f32 = 99.0 }
+    OpenSelectedInstrument
+    CloseInstrument
+    /// One of the menus that open at a button.
+    OpenMenu { what: SideThing }
+    InstPickKnob { slot: u64 }
+    InstStepKnob { dir: i32, fine: bool }
+    InstKnobDrag { slot: u64, phase: u8, x: f32, y: f32, fine: bool }
+    InstKnobReset { slot: u64 }
+    InstToggleMain { slot: u64 }
+    InstPeakPointer { phase: u8, x: f32, y: f32, w: f32, h: f32 }
+    InstSelectStage { stage: str }
+    /// A card below the song; with Option held one more.
+    OpenCard { stage: str }
+    InstSmallValDrag { idx: u64, phase: u8, x: f32, fine: bool }
+    InstSmallValReset { idx: u64 }
+    InstToggleBeside
+    InstOpenBesidePart { index: u64 }
+    InstFocusSound { side: u8 }
+    InstSwapSound
+    InstCloseSound { side: u8 }
+    InstCloseStage { side: u8 }
+    InstOpenBesideStage { stage: str }
+    Quit
+}
+
+pub struct PendingFileEdit {
+    pub part_idx: u64
+    pub part_id: str
+    pub param_key: str
+    pub is_word: bool
+    pub num_val: f64
+    pub word_val: str
+    pub off_mask: u32
+    /// The name this step has for Undo and among the versions; empty: found from what it changes.
+    pub called: str = ""
+    /// What the bar says once it is saved; empty: that it is saved, by its name.
+    pub tells: str = ""
+    /// What makes the part as loud as before, worked out beside the window; "-": nothing is needed, empty: not worked out.
+    pub evens: str = ""
+    /// The movement of the hand it belongs to, where that made more than this round; 0: a new one. One Undo takes all of it back.
+    pub hand: u64 = 0u64
+}
+
+pub struct KnobHome {
+    pub part_id: str
+    pub key: str
+    pub val: f64
+    /// The points of a moving knob; empty for one that stands still.
+    pub points: Vec<f64>
+    /// Of a line: each point as the file has it, whatever its knob does.
+    pub ways: Vec<f64>
+}
+
+pub struct FreshNoteMark {
+    pub part_idx: u64
+    pub beat: f32
+    pub len: f32
+    pub key: i32
+}
+
+pub struct GoneMark {
+    pub step: u64,
+    pub id: str,
+    pub solo: bool
+}

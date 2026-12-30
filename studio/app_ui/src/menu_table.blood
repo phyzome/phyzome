@@ -1,0 +1,239 @@
+namespace app_ui
+
+// What stands in the Mac's menus: one table with the name, the key and the step of each item. The steps are those of the window's own
+// buttons and keys. What cannot be done now is grey.
+
+pub struct MenuRow {
+    pub menu: str
+    /// 0: a line between two groups.
+    pub id: u64
+    /// "Sound/Bass": Bass, in a menu Sound of its own. There "Sound/" is a line, "Sound/=Name" the name of a group.
+    pub title: str
+    pub key: str
+    /// c: with Cmd, s: with Shift, o: with Option. Without c the key is only shown: it is the window's.
+    pub mods: str
+    pub on: bool
+    pub tick: bool
+    /// It stands without the name of its menu, in a menu at a button.
+    pub flat: bool = false
+    /// It has its place in the window or under the right click: the menu bar does not have it.
+    pub aside: bool = false
+    /// Why it is grey, where that is not plain to see.
+    pub why: str = ""
+}
+
+pub const MENU_NEW: u64 = 10
+pub const MENU_OPEN: u64 = 11
+pub const MENU_SAVE: u64 = 12
+pub const MENU_SAVE_NAME: u64 = 13
+pub const MENU_COPY: u64 = 14
+pub const MENU_AUDIO: u64 = 15
+pub const MENU_REPORT: u64 = 16
+pub const MENU_SHOW: u64 = 17
+pub const MENU_BRING: u64 = 96
+pub const MENU_RENAME: u64 = 34
+const MENU_PANEL: u64 = 95
+pub const MENU_REPEAT: u64 = 29
+const MENU_RECENT: u64 = 900
+const MENU_MIDI: u64 = 30
+const MENU_TAKES: u64 = 31
+/// The list of the sounds twice: for the track that is there, and for a new one. See sound_menu.blood.
+const MENU_SOUNDS: u64 = 110
+const MENU_WITH: u64 = 150
+/// What a new track plays until another sound is chosen: Keys, which is heard at every pitch.
+const PLAIN_SOUND: u64 = 1
+
+fn menu_add(mut out: Vec<MenuRow>, menu: str, id: u64, title: str, key: str, mods: str, on: bool, tick: bool) {
+    out.push(MenuRow { menu: menu.clone(), id, title: title.clone(), key: key.clone(), mods: mods.clone(), on, tick })
+}
+
+// While a name is typed these act on its letters and never on the song. See app/src/field_keys.blood.
+priv fn rows_for_text(mut out: Vec<MenuRow>) {
+    for k in 0..out.len() {
+        let title = match out[k].id { 20 => "Undo", 21 => "Redo", 22 => "Select All", 25 => "Cut", 26 => "Copy", 27 => "Paste", _ => continue }
+        out[k].title = title.clone()
+        out[k].on = true
+    }
+}
+
+/// Whether the mouse holds anything whose end is still to be written or taken back.
+pub fn StudioState.hand_holds(s: StudioState) -> bool {
+    s.chain.on || s.block_held() || s.piece_held() || s.notes_held() || s.ruler_held() || s.mix_drag_on || s.master.held || s.inst_drag_on || s.peak_drag_on || s.small_drag_on || s.tempo.held || s.win.held || s.below_held
+}
+
+/// `undo` and `redo`: what the next step back or forward is about, empty if there is none.
+pub fn menu_rows(s: StudioState, undo: str, redo: str) -> Vec<MenuRow> {
+    let out: Vec<MenuRow> = []
+    // While a name is typed or a hand holds something, the menus wait.
+    let free = s.naming.is_none() && !s.hand_holds()
+    let part = selected_index(s) < s.song.parts.len()
+    let notes = free && s.notes.open
+    let track = s.clip_from() is .Part
+    // The Master is no track, and a locked one stays as it is: the tick at Lock is the reason. By its key each still says why.
+    let own = free && part && !s.master_picked()
+    let locked = part && part_is_locked(s, selected_index(s))
+    let plays = part && !s.master_picked() && no_notes_on(s.song.parts[selected_index(s)]) == ""
+    let sings = own && !locked && s.song.parts[selected_index(s)].records
+    menu_add(mut out, "File", MENU_NEW, "New\u{2026}", "n", "c", free, false)
+    menu_add(mut out, "File", MENU_OPEN, "Open\u{2026}", "o", "c", free, false)
+    menu_add(mut out, "File", MENU_RECENT, "Open Recent", "", "", free, false)
+    menu_add(mut out, "File", 0u64, "", "", "", false, false)
+    menu_add(mut out, "File", MENU_SAVE, "Save", "s", "c", free, false)
+    menu_add(mut out, "File", MENU_SAVE_NAME, "Name This Version\u{2026}", "s", "cs", free, false)
+    version_rows(s, free, mut out)
+    menu_add(mut out, "File", MENU_COPY, "Save a Copy\u{2026}", "", "", free, false)
+    menu_add(mut out, "File", MENU_RENAME, "Rename\u{2026}", "", "", free && s.nameable && !s.rec.busy() && !s.saving.runs, false)
+    // One at a time.
+    menu_add(mut out, "File", MENU_BRING, "Bring In Audio\u{2026}", "", "", free && !s.rec.busy(), false)
+    menu_add(mut out, "File", MENU_AUDIO, "Export Song\u{2026}", "e", "c", free && !s.saving.runs, false)
+    share_row(s, free, mut out)
+    menu_add(mut out, "File", 0u64, "", "", "", false, false)
+    menu_add(mut out, "File", MENU_SHOW, "Show in Finder", "", "", free, false)
+    menu_add(mut out, "Edit", 20u64, if undo == "" { "Undo" } else { "Undo ${live.line_read(says_track(undo), s.song.parts)}" }, "z", "c", free && s.may_undo(), false)
+    menu_add(mut out, "Edit", 21u64, if redo == "" { "Redo" } else { "Redo ${live.line_read(says_track(redo), s.song.parts)}" }, "z", "cs", free && s.may_redo(), false)
+    menu_add(mut out, "Edit", 0u64, "", "", "", false, false)
+    let from = s.clip_from()
+    let comes = s.clip_comes()
+    let what = if from is .Nothing { "" } else { " ${clip_word(from)}" }
+    // A group is only the road of its tracks: there is nothing of it to put in elsewhere.
+    let goes = free && !(from is .Nothing) && !(from is .Part && s.song.parts[selected_index(s)].is_group)
+    menu_add(mut out, "Edit", 25u64, "Cut$what", "x", "c", goes && !locked, false)
+    menu_add(mut out, "Edit", 26u64, "Copy$what", "c", "c", goes, false)
+    menu_add(mut out, "Edit", 27u64, if comes is .Part { "Paste Track" } else { "Paste" }, "v", "c", free && (match comes { .Nothing | .Bars => false, .Part => s.song.parts.len() < live.PARTS_MOST, .Take => sings, .Notes => plays }), false)
+    menu_add(mut out, "Edit", MENU_REPEAT, if s.repeats() { "Repeat ${clip_word(from)}" } else { "Repeat" }, "", "", free && s.repeats() && !locked, false)
+    menu_add(mut out, "Edit", 0u64, "", "", "", false, false)
+    menu_add(mut out, "Edit", 22u64, "Select All", "a", "c", notes && part && !s.song.parts[selected_index(s)].notes.is_empty(), false)
+    menu_add(mut out, "Edit", 23u64, if s.picked_card() is .Some(k) { "Delete ${s.song.parts[selected_index(s)].effects[k].title}" } else if s.picked_piece().is_some() { "Delete Take" } else if s.picked_block().is_some() { "Delete Bars" } else if track { "Delete Track" } else { "Delete Notes" }, "\u{8}", "", (free && part && !locked && (s.picked_card().is_some() || s.picked_piece().is_some() || s.picked_block().is_some() || track)) || (notes && plays && s.picked_notes() > 0u64), false)
+    menu_add(mut out, "Edit", 28u64, "Split at Playhead", "t", "c", free && !s.master_picked() && (!locked && piece_under(s).is_some() || plays && cuts_bars(s).is_some()), false)
+    menu_add(mut out, "Edit", 24u64, "Quantize", "q", "", notes && plays && !s.song.parts[selected_index(s)].notes.is_empty(), false)
+    edit_rows(s, notes, mut out)
+    if s.naming.is_some() { rows_for_text(mut out) }
+    let more = free && s.song.parts.len() < live.PARTS_MOST
+    menu_add(mut out, "Track", MENU_MIDI, "New MIDI Track", "s", "co", more, false)
+    sound_rows(WITH_SOUND, MENU_WITH, more, mut out)
+    menu_add(mut out, "Track", MENU_TAKES, "New Audio Track", "a", "co", more && s.rec.there, false)
+    menu_line("Track", mut out)
+    menu_add(mut out, "Track", 40u64, "Duplicate Track", "d", "c", own && !s.song.parts[selected_index(s)].is_group && s.song.parts.len() < live.PARTS_MOST, false)
+    menu_add(mut out, "Track", 41u64, "Rename Track", "", "", own && !locked, false)
+    menu_add(mut out, "Track", 42u64, "Delete Track", "\u{8}", "c", own && !locked, false)
+    menu_add(mut out, "Track", 0u64, "", "", "", false, false)
+    menu_add(mut out, "Track", 43u64, "Show Sound", "\r", "", own || free && s.instrument_open, s.instrument_open)
+    sound_rows("Sound", MENU_SOUNDS, free && s.takes_a_sound(), mut out)
+    menu_add(mut out, "Track", 44u64, "Show Notes", "p", "", own && !s.song.parts[selected_index(s)].records || free && s.notes.open, s.notes.open)
+    menu_add(mut out, "Track", 45u64, "Mute", "m", "", own, part && s.part_mute[selected_index(s)])
+    menu_add(mut out, "Track", 46u64, "Solo", "s", "", own, part && s.part_solo[selected_index(s)])
+    menu_add(mut out, "Track", 47u64, "Lock", "", "", own, part && s.song.parts[selected_index(s)].locked)
+    track_rows(s, free, mut out)
+    track_names(s, free, mut out)
+    spot_rows(s, free, mut out)
+    menu_add(mut out, "View", 50u64, "Zoom In", "+", "", free && s.view.span_beats > MIN_SPAN_BEATS, false)
+    menu_add(mut out, "View", 51u64, "Zoom Out", "-", "", free && !s.view.shows_all(), false)
+    menu_add(mut out, "View", 52u64, "Zoom to Song", "z", "", free, s.view.shows_all())
+    menu_add(mut out, "View", 0u64, "", "", "", false, false)
+    menu_add(mut out, "View", 53u64, "Follow Playhead", "f", "", free, s.view.follow)
+    menu_add(mut out, "View", MENU_PANEL, "Track Panel", "i", "", free, s.panel_open())
+    menu_add(mut out, "View", MENU_LOOK, "Appearance/As the Mac", "", "", free, s.look == 0u8)
+    menu_add(mut out, "View", MENU_LOOK + 1u64, "Appearance/Light", "", "", free, s.look == 1u8)
+    menu_add(mut out, "View", MENU_LOOK + 2u64, "Appearance/Dark", "", "", free, s.look == 2u8)
+    view_rows(s, free, mut out)
+    tempo_row(s, free, mut out)
+    song_rows(s, free, mut out)
+    play_rows(s, free, mut out)
+    settings_rows(s, free, mut out)
+    menu_add(mut out, "Help", 59u64, "Keyboard Shortcuts", "?", "", free, s.show_keys_sheet)
+    menu_add(mut out, "Help", MENU_REPORT, "Report a Problem\u{2026}", "", "", free && !s.rec.busy(), false)
+    for i in 0..out.len() { if stands_aside(out[i]) { out[i].aside = true } }
+    // Nothing is changed behind a list or a panel that lies over the song.
+    if s.covered() { for i in 0..out.len() { if out[i].menu == "Edit" || out[i].menu == "Track" || out[i].menu == "Song" { out[i].on = false } } }
+    // What a take that runs does not let the hand do is grey as well.
+    if s.rec.busy() { for i in 0..out.len() { if out[i].on { if menu_step(s, out[i].id) is .Some(m) { if !(m is .Stop) && !goes_in_a_take(m) { out[i].on = false } } } } }
+    move out
+}
+
+/// The last step as the menu bar names it: there a part is a track.
+fn says_track(step: str) -> str {
+    let (out, first) = ("", true)
+    for w in step.split(" ") {
+        let word = match w { "part" => "track", "Part" => "Track", "part," => "track,", _ => w.clone() }
+        out = if first { word } else { "$out $word" }
+        first = false
+    }
+    move out
+}
+
+/// The step of an item, the same as that of its button or key. None: it is the file's, and done by the app.
+pub fn menu_step(s: StudioState, id: u64) -> Option<StudioMsg> {
+    if sound_step(id) is .Some(m) { return .Some(m) }
+    match id {
+        MENU_MIDI => .Some(StudioMsg.PartNew { sound: PLAIN_SOUND }),
+        MENU_TAKES => .Some(StudioMsg.PartNew { sound: live.NEW_SOUNDS.len() }),
+        20 => .Some(StudioMsg.Undo),
+        21 => .Some(StudioMsg.Redo),
+        22 => .Some(StudioMsg.NotesPickAll),
+        23 => .Some(StudioMsg.NotesDeleteSelected),
+        24 => .Some(StudioMsg.NotesQuantize),
+        25 => .Some(StudioMsg.ClipCut),
+        26 => .Some(StudioMsg.ClipCopy),
+        27 => .Some(StudioMsg.ClipPaste),
+        MENU_REPEAT => .Some(StudioMsg.ClipRepeat),
+        40 => .Some(StudioMsg.PartCopy),
+        41 => .Some(StudioMsg.PartName),
+        42 => .Some(StudioMsg.PartDelete),
+        43 => .Some(if s.instrument_open { StudioMsg.CloseInstrument } else { StudioMsg.OpenSelectedInstrument }),
+        44 => .Some(StudioMsg.ToggleNotes),
+        45 => .Some(StudioMsg.ToggleMuteSelected),
+        46 => .Some(StudioMsg.ToggleSoloSelected),
+        47 => .Some(StudioMsg.ToggleLock { part_idx: selected_index(s) }),
+        50 => .Some(StudioMsg.ZoomIn),
+        51 => .Some(StudioMsg.ZoomOut),
+        52 => .Some(StudioMsg.ToggleAll),
+        53 => .Some(StudioMsg.ToggleFollow),
+        MENU_PANEL => .Some(StudioMsg.Panel { step: .Toggle }),
+        MENU_LOOK => .Some(StudioMsg.Look { look: 0u8 }),
+        92 => .Some(StudioMsg.Look { look: 1u8 }),
+        93 => .Some(StudioMsg.Look { look: 2u8 }),
+        28 => .Some(StudioMsg.CutTake),
+        MENU_TEMPO => .Some(StudioMsg.TypeTempo),
+        MENU_HOME | MENU_NOTE => .Some(StudioMsg.Spot { note: id == MENU_NOTE }),
+        60 => .Some(StudioMsg.Song { step: .Longer }),
+        61 => .Some(StudioMsg.Song { step: .Shorter }),
+        62 => .Some(StudioMsg.Song { step: .EndHere }),
+        63 => .Some(StudioMsg.Song { step: .Fade }),
+        _ => more_step(s, id),
+    }
+}
+
+/// Tools, grids and views of the notes, and what a button in the window says better.
+priv fn stands_aside(r: MenuRow) -> bool {
+    for q in ["Tool/", "New Notes/", "Bars/", "Pitches/", "Count In/", "Settings "] { if r.title.starts_with(q) { return true } }
+    match r.id { 49 | 55 | 56 | 57 | 58 | MENU_NOTE | 83 | 90 | MENU_HOME | 240 | 241 => true, _ => false }
+}
+
+/// The table as the Mac's side reads it, a line for each item of the bar. What stands aside comes last, in the menu "-", for the right click alone; no two lines are left together where it was, and none at the end of a menu.
+pub fn menu_text(rows: Vec<MenuRow>) -> str {
+    let (out, last, line) = ("", "", true)
+    let here: Vec<MenuRow> = []
+    let beside: Vec<MenuRow> = []
+    for r in rows {
+        if r.aside { let q = r.clone(); q.menu = "-"; beside.push(move q); continue }
+        let plain = r.id == 0u64 && r.title == ""
+        if r.menu != last {
+            if line && last != "" { let _ = try { here.pop()?; true } catch { std.NotFound { .. } => false } }
+            last = r.menu.clone()
+            line = true
+        }
+        if plain && line { continue }
+        line = plain
+        here.push(r.clone())
+    }
+    if line { let _ = try { here.pop()?; true } catch { std.NotFound { .. } => false } }
+    for r in beside { here.push(r.clone()) }
+    for r in here { out = "${out}${r.menu}\t${r.id}\t${r.title}\t${r.key}\t${r.mods}\t${if r.on { "1" } else { "0" }}\t${if r.tick { "1" } else { "0" }}${if r.why == "" { "" } else { "\t${r.why}" }}\n" }
+    move out
+}
+
+/// The item with this name, with its menu before it or without, as a written hand says it. Grey ones too.
+pub fn menu_find(rows: Vec<MenuRow>, name: str) -> Option<MenuRow> {
+    for r in rows { if r.id != 0u64 && (r.title == name || "${r.menu}/${r.title}" == name || r.aside && "-/${r.title}" == name || r.title.replace("\u{2026}", "") == name) { return .Some(r.clone()) } }
+    .None
+}

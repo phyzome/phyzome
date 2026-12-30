@@ -1,0 +1,220 @@
+namespace app
+
+test "microphones and headphones are two lists: what can be used stands first, and each other one says why not" {
+    let (mics, outs) = cards_of("a\tMicrophone\t1\t0\t48000\t0\nc\tScreen\t1\t2\t48000\t1\nd\tJoined\t4\t4\t48000\t2\nb\tBox\t2\t2\t44100\t0\ne\tHeadphones\t0\t2\t48000\t0\nf\tNew\t1\t2\t48000\t7\nhalf a line\n")
+    // Any known device can be a microphone, also one beside a loudspeaker.
+    assert mics.len() == 5 && mics[4].uid == "f" && mics[4].why != ""
+    for i in 0..4u64 { assert mics[i].why == "" }
+    assert mics[3].uid == "b" && mics[3].rate == 44100 && mics[3].inputs == 2
+    assert outs.len() == 5 && outs[0].uid == "b" && outs[1].uid == "e" && outs[0].why == "" && outs[1].why == ""
+    // A loudspeaker can be used, and stands behind the headphones.
+    assert outs[2].uid == "c" && outs[2].loud && outs[2].why == "" && outs[3].why.contains("joined") && outs[4].why.contains("not known")
+}
+
+priv fn two_lists(text: str) -> OpenInput {
+    let c = OpenInput { kind: .Memory }
+    let (mics, outs) = cards_of(text)
+    c.list = move mics
+    c.outs = move outs
+    // Answered earlier.
+    for q in c.outs { if q.unsure { c.answers.push((q.uid.clone(), false)) } }
+    c
+}
+
+test "an input that is not there is never wanted, and a changed list takes the choice along" {
+    let c = two_lists("b\tBox\t2\t2\t44100\t0\nf\tNew\t1\t2\t48000\t7\n")
+    c.choose(1u64, 0u64); c.choose(0u64, 2u64); c.choose(7u64, 0u64)
+    assert c.want is .None
+    c.choose(0u64, 1u64)
+    assert c.want is .Some(w) && w.uid == "b" && w.input == 1 && w.ears.uid == "b" && !w.two()
+    let (mics, outs) = cards_of("x\tOther\t2\t2\t44100\t0\nb\tBox\t2\t2\t44100\t0\n")
+    c.list = move mics
+    c.outs = move outs
+    assert c.chosen() == Option<(u64, u64)>.Some((1u64, 1u64)) && c.phones_now() == Option<(u64, u64)>.Some((1u64, 0u64))
+}
+
+test "a microphone alone waits for headphones, and headphones chosen by hand stay for another input" {
+    let c = two_lists("m\tMic\t1\t0\t48000\t0\nb\tBox\t2\t4\t44100\t0\nh\tPhones\t0\t2\t48000\t0\n")
+    // m, b; b, h
+    c.choose(0u64, 0u64)
+    assert c.want is .None && c.chosen() == Option<(u64, u64)>.Some((0u64, 0u64)) && c.phones_now() is .None && c.last_says() == ""
+    c.phones(1u64, 1u64)
+    assert c.want is .None
+    c.phones(1u64, 0u64)
+    assert c.want is .Some(w) && w.uid == "m" && w.ears.uid == "h" && w.two()
+    c.choose(1u64, 1u64)
+    assert c.want is .Some(x) && x.uid == "b" && x.ears.uid == "h"
+    // Back on the device of the input they go with it.
+    c.phones(0u64, 1u64)
+    assert c.want is .Some(y) && !y.two() && y.ears.pair == 1
+    c.choose(0u64, 0u64)
+    assert c.want is .Some(z) && z.uid == "m" && z.ears.uid == "b" && z.ears.pair == 1
+}
+
+test "what was open last time is offered only while all of it is there, and opens by a press alone" {
+    let c = two_lists("m\tMic\t2\t0\t48000\t0\nh\tPhones\t0\t2\t48000\t0\n")
+    for bad in ["", "m\t1", "m\tx\th\t0", "\t1\th\t0", "m\t1\th\t-1"] { c.remembers(bad); assert c.last is .None }
+    c.remembers("m\t1\th\t0")
+    assert c.last_says() == "Mic, input 2, and Phones" && c.want is .None && c.phones_now() is .Some(_)
+    let gone = two_lists("m\tMic\t1\t0\t48000\t0\nh\tPhones\t0\t2\t48000\t0\n")
+    gone.remembers("m\t1\th\t0")
+    assert gone.last_says() == ""
+    c.as_last()
+    assert c.want is .Some(w) && w.input == 1 && w.kept() == "m\t1\th\t0" && c.last_says() == ""
+}
+
+test "of a device that is not surely a loudspeaker the person is asked once whether these are headphones, and nothing is wanted before" {
+    provide { std.sys.Host, Mic } {
+        let text = "b\tBox\t2\t4\t48000\t0\nm\tMic\t1\t0\t48000\t0\ns\tScreen\t1\t2\t48000\t1\n"
+        let c = two_lists(text)
+        c.answers = []
+        c.choose(0u64, 1u64)
+        assert c.want is .None && c.unsaid is .Some(_) && c.changes() && c.phones_now() == Option<(u64, u64)>.Some((0u64, 0u64)) && !c.over_loud()
+        // Another pair is still the same device: no answer yet.
+        c.phones(0u64, 1u64)
+        assert c.want is .None && c.unsaid is .Some(u) && u.ears.pair == 1 && u.input == 1
+        c.answers_kind("b", true)
+        assert c.want is .Some(w) && w.uid == "b" && w.ears.pair == 1 && c.unsaid is .None && c.over_loud()
+        // Changed in the same place: opened once more. The same answer again does nothing.
+        c.want = .None
+        c.open = .Some(Chosen { uid: "b", name: "Box", input: 1u64, ears: Ears { uid: "b", name: "Box", pair: 1u64 } })
+        c.answers_kind("b", true)
+        assert c.want is .None
+        c.answers_kind("b", false)
+        assert c.want is .Some(x) && x.ears.pair == 1 && !c.over_loud()
+        // Kept, and not asked a second time. Rubbish in what is kept changes nothing.
+        c.opened_last()
+        let kept = c.keeps()
+        assert kept == "b\t1\tb\t1\nb\t0\nname of the input\tBox\nname of the headphones\tBox"
+        let d = two_lists(text)
+        d.answers = []
+        d.recalls("$kept\nm\nm\t2\n\t1\n\n")
+        assert d.answers.len() == 1 && d.last_says() == "Box, input 2"
+        d.as_last()
+        assert d.want is .Some(y) && y.ears.pair == 1 && d.unsaid is .None
+        let e = two_lists(text)
+        e.answers = []
+        e.recalls("\nb\t1")
+        assert e.last is .None && e.is_loud("b") == Option<bool>.Some(true)
+        // A loudspeaker is never taken by itself, whoever said that it is one.
+        e.choose(0u64, 0u64)
+        assert e.want is .None && e.half is .Some(_)
+        e.phones(1u64, 0u64)
+        assert e.want is .Some(z) && z.ears.uid == "s" && e.over_loud()
+        for i in 0..100u64 { e.says_of("device $i", i % 2u64 == 0u64) }
+        assert e.answers.len() == ANSWERS && e.answers[ANSWERS - 1u64].0 == "device 99"
+    }
+}
+
+test "the early try knows its own folder, also through a link or a way round, and nothing beside it" {
+    provide { std.sys.Host } {
+        let path = saved_as("trial-home", "{}")?
+        defer away(path)
+        let above = real_song(path)
+        let words: Vec<str> = above.split("/")
+        let home = above[0..above.len() - words[words.len() - 1].len() - 1].clone()
+        assert lies_in(home, path) && lies_in(home, "$home/New Song")
+        assert !lies_in("$home/other", path) && !lies_in("", path)
+        assert !lies_in(home, "$home/../New Song") && !lies_in(home, "$home/..") && !lies_in(home, "$home/not there/New Song") && !lies_in(home, "/")
+        assert !lies_in(home, "${home} 2/New Song")
+        // The last song counts only if it is one of its own.
+        assert song_of_trial(.Some(path.clone()), home) == Option<str>.Some(path.clone())
+        assert song_of_trial(.Some("/somewhere/song.json"), home) == Option<str>.Some("$home/A Plain Test Song/song.json")
+        assert song_of_trial(.None, home) == Option<str>.Some("$home/A Plain Test Song/song.json") && song_of_trial(.None, "").is_none()
+    }
+}
+
+test "headphones on outputs 3 and 4 stay chosen for another input of the same card, and not for another card" {
+    let c = two_lists("b\tBox\t2\t6\t44100\t0\nd\tOther\t2\t4\t44100\t0\n")
+    c.choose(0u64, 0u64); c.phones(0u64, 1u64)
+    assert c.pair() == 1 && c.want is .Some(w) && w.uid == "b" && w.input == 0
+    c.phones(0u64, 3u64)
+    assert c.pair() == 1
+    c.choose(0u64, 1u64)
+    assert c.pair() == 1 && c.want is .Some(x) && x.input == 1
+    c.choose(1u64, 0u64)
+    assert c.pair() == 0 && c.want is .Some(y) && y.ears.uid == "d"
+}
+
+test "an answer that comes after another input was chosen is not taken for that one's device" {
+    provide { std.sys.Host, Mic } {
+        let c = two_lists("a\tA\t2\t2\t48000\t3\nb\tB\t2\t2\t48000\t3\n")
+        c.answers = []
+        c.choose(0u64, 0u64)
+        c.choose(1u64, 0u64)
+        c.answers_kind("a", false)
+        assert c.is_loud("b") is .None && c.is_loud("a") is .None && c.want is .None && c.unsaid is .Some(_)
+        assert card_place(c.list, "b") == 1 && card_place(c.list, "gone") == 2
+    }
+}
+
+test "what Settings remembers opens nothing, stays when another device stands in for it, and is taken again" {
+    provide { Mic } {
+        let all = "m\tMic\t2\t0\t48000\t0\nb\tBox\t2\t2\t48000\t0\nh\tPhones\t0\t2\t48000\t0\ns\tSpeaker\t0\t2\t48000\t1\n"
+        let c = two_lists(all)
+        // b, h, s
+        c.sets(false, 1u64, 1u64); c.sets(true, 1u64, 0u64); c.sets(true, 9u64, 0u64); c.sets(false, 1u64, 7u64)
+        assert c.want is .None && c.open is .None && c.now() is .None && c.last_line == "b\t1\th\t0"
+        let kept = c.keeps()
+        // The next start: both are there, and Record opens just these.
+        let d = two_lists(all)
+        d.recalls(kept)
+        let now = d.set_now()
+        assert now.input == Option<(u64, u64)>.Some((1u64, 1u64)) && now.ears == Option<(u64, u64)>.Some((1u64, 0u64)) && now.lost_input == "" && now.lost_ears == "" && d.answers.len() == c.answers.len()
+        d.as_last()
+        assert d.want is .Some(w) && w.kept() == "b\t1\th\t0" && !d.stands_in
+        // Without the headphones: the jack of the box stands in, a loudspeaker never does, and what is kept stays.
+        let e = two_lists("m\tMic\t2\t0\t48000\t0\nb\tBox\t2\t2\t48000\t0\ns\tSpeaker\t0\t2\t48000\t1\n")
+        e.recalls(kept)
+        assert e.set_now().ears is .None && e.set_now().lost_ears == "Phones"
+        e.as_last()
+        assert e.want is .Some(x) && x.ears.uid == "b" && e.stands_in
+        e.open = std.mem.replace(mut e.want, .None)
+        e.opened_last()
+        assert e.keeps() == kept
+        // They are there again: back to them.
+        let (mics, outs) = cards_of(all)
+        e.list = move mics
+        e.outs = move outs
+        e.hearing = true
+        e.comes_back()
+        assert e.want is .None && e.stands_in
+        e.hearing = false
+        e.comes_back()
+        assert e.want is .Some(y) && y.ears.uid == "h" && !e.stands_in
+        // A microphone without outputs of its own asks for headphones; the loudspeaker is not taken.
+        let f = two_lists("m\tMic\t2\t0\t48000\t0\ns\tSpeaker\t0\t2\t48000\t1\n")
+        f.recalls("m\t0\th\t0\nname of the headphones\tPhones")
+        f.as_last()
+        assert f.want is .None && f.half is .Some(_) && !f.stands_in
+        // Other headphones chosen in the window of the input, with nothing open: these are opened, and these are kept.
+        d.want = .None
+        d.phones_kept(0u64, 0u64)
+        assert d.want is .None && d.last_line == "b\t1\tb\t0" && d.set_now().ears == Option<(u64, u64)>.Some((0u64, 0u64))
+        d.as_last()
+        assert d.want is .Some(z) && z.ears.uid == "b"
+        // It fell away while it was open: chosen again it can be opened again. Other headphones say nothing about the input.
+        d.failed = true
+        d.sets(true, 1u64, 0u64)
+        assert d.set_now().failed
+        d.sets(false, 1u64, 1u64)
+        assert !d.set_now().failed
+        // Only an input was chosen: it is kept as well.
+        let g = two_lists(all)
+        g.sets(false, 0u64, 1u64)
+        let again = two_lists(all)
+        again.recalls(g.keeps())
+        assert again.set_now().input == Option<(u64, u64)>.Some((0u64, 1u64)) && again.set_now().ears is .None && again.last_says() == ""
+    }
+}
+
+test "an input that fell away stays so while Studio looks at the devices anew with a new handle, and nobody chose or plugged in anything" {
+    provide { std.sys.Host, player.Desk, input.Input, Mic } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let p = player.Player.open(json, read_song(json)?)?
+        // As the round leaves it in which the input fell away.
+        let c = OpenInput { kind: .Memory, at: .Stopped, falls: true, waits: true, failed: true }
+        for i in 1..4u64 { assert c.turn(mut p, false, true, i * 600000000u64) == "" && c.failed && !c.list.is_empty() }
+        c.shuts()
+    }
+}

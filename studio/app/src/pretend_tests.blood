@@ -1,0 +1,513 @@
+namespace app
+
+// A take on its way into the song, with a made-up voice: whoever changes the song meanwhile, it gets in, once, and is told as it is.
+
+priv fn pr_ready(path: str) -> SongSession needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let sess = SongSession.open(path, .None)?
+    sess.hand = 1u64
+    let _ = sess.commit_edit(app_ui.PendingFileEdit { part_idx: 0u64, part_id: sess.current_info.parts[0].id.clone(), param_key: app_ui.PART_EDIT_KEY, is_word: true, num_val: 0.0, word_val: "new|${live.NEW_SOUNDS.len()}", off_mask: 0u32 })?
+    sess
+}
+priv fn pr_open(name: str) -> (str, SongSession, app_ui.StudioState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let path = saved_as(name, read_song_file("studio/tests/studio/new-song.json")?)?
+    let sess = pr_ready(path)?
+    let app = app_ui.StudioState.new(sess.current_info.clone(), .Light, false)
+    (path, move sess, move app)
+}
+// One second sung onto the new part, ended, and on its way.
+priv fn pr_sung(mut m: Pretend, mut app: app_ui.StudioState, sess: SongSession) -> str needs { std.sys.Fs, record.Drive, input.Input } {
+    m.part = sess.part_now.clone()
+    m.beat = 4.0
+    let why = m.paper(mut app, sess)
+    if why != "" { return why }
+    let sung: Vec<f32> = []
+    for i in 0..48000u64 { sung.push(made_voice(i)) }
+    for k in 0..48u64 {
+        let _ = m.queue.with({ q => q.hears(sung[k * 1000u64..(k + 1u64) * 1000u64], sung[0..0], k * 1000u64) })
+        if std.mem.replace(mut m.run, .None) is .Some(r) { let _ = m.queue.with({ q => r.turn(q, 0i64) }); m.holds(move r) }
+    }
+    m.queue.with({ q => q.stop() })
+    m.keep(mut app, sess)
+}
+priv fn pr_takes(path: str) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let json = read_song_file(path)?
+    let pieces = 0u64
+    for p in read_song(json)?.parts { pieces = pieces + p.pieces.len() }
+    (player.recordings(json).len(), pieces)
+}
+
+test "a take goes into the song as one step, its block shows at once, Undo takes it out again" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = pr_open("take-plain")?
+        defer away(path)
+        let m = Pretend { on: true }
+        defer m.close()
+        assert pr_sung(mut m, mut app, sess) == ""
+        assert m.at_work() && pr_takes(path)? == (0u64, 0u64)
+        assert drain_pending_commits(mut sess, mut app).failed_parts.is_empty()
+        assert m.after_the_save(mut app, sess, 1u64) == "" && !m.at_work() && !m.missed
+        assert pr_takes(path)? == (1u64, 1u64)
+        assert app.notice_text == "Take recorded"
+        let blocks = 0u64
+        for i in 0..app.song.parts.len() { if app.song.parts[i].records { blocks = app.lane_blocks[i].len() } }
+        assert blocks == 1u64
+        assert sess.undo().is_some() && pr_takes(path)? == (0u64, 0u64)
+    }
+}
+
+test "another program saves the song at the same moment: the take gets in at once, with the other change" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = pr_open("take-stale")?
+        defer away(path)
+        let m = Pretend { on: true }
+        defer m.close()
+        assert pr_sung(mut m, mut app, sess) == ""
+        let other = std.json.Value.parse(read_song_file(path)?)?
+        let (changed, _) = one.changed_all(other, ["{\"set\":\"bpm\",\"to\":101}"])?
+        atomic_write_text(path, changed.encode())?
+        let _ = all_in(mut sess, mut app)
+        assert m.after_the_save(mut app, sess, 1u64) == "" && !m.at_work() && !m.missed
+        assert pr_takes(path)? == (1u64, 1u64) && read_song(read_song_file(path)?)?.bpm == 101.0
+    }
+}
+
+test "the part is gone when the take ends: it comes into a part of its own, alone, and the bar says so" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = pr_open("take-gone")?
+        defer away(path)
+        let m = Pretend { on: true }
+        defer m.close()
+        m.part = sess.part_now.clone()
+        m.beat = 4.0
+        assert m.paper(mut app, sess) == ""
+        let sung: Vec<f32> = []
+        for i in 0..4000u64 { sung.push(made_voice(i)) }
+        let _ = m.queue.with({ q => q.hears(sung[0..4000], sung[0..0], 0u64) })
+        sess.hand = 2u64
+        let _ = sess.commit_edit(app_ui.PendingFileEdit { part_idx: 0u64, part_id: m.part.clone(), param_key: app_ui.PART_EDIT_KEY, is_word: true, num_val: 0.0, word_val: "delete", off_mask: 0u32 })?
+        app.song = clone_song_info(sess.current_info)
+        m.queue.with({ q => q.stop() })
+        assert m.keep(mut app, sess) == ""
+        let _ = drain_pending_commits(mut sess, mut app)
+        assert m.after_the_save(mut app, sess, 1u64) == "" && !m.missed
+        assert pr_takes(path)? == (1u64, 1u64)
+        std.test.assert_eq(app.notice_text, app.notice_text.starts_with("Kept. ") && app.notice_text.contains("track is gone"), true)
+    }
+}
+
+test "an agent takes the part out, its line, or both, while somebody sings on it: the take is heard, and never lost" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        for (what, early) in [("part", false), ("line", false), ("both", false), ("both", true), ("empty", false), ("bass", false), ("notes", false)] {
+            let (path, sess, app) = pr_open("take-taken")?
+            defer away(path)
+            let m = Pretend { on: true }
+            defer m.close()
+            m.part = sess.part_now.clone()
+            m.beat = 4.0
+            assert m.paper(mut app, sess) == ""
+            let sung: Vec<f32> = []
+            for i in 0..4000u64 { sung.push(made_voice(i)) }
+            if !early { let _ = m.queue.with({ q => q.hears(sung[0..4000], sung[0..0], 0u64) }) }
+            // From outside, as an agent does it. A line without its part, or a part that plays nothing.
+            let song = std.json.Value.parse(read_song_file(path)?)?
+            let (part, line) = (m.part.clone(), name_at(song, ["parts", m.part.clone(), "line"]))
+            let drops = "{\"drop\":\"=parts.$part\"}"
+            let steps: Vec<str> = if what == "part" { [drops.clone()] }
+                else if what == "line" { ["{\"set\":\"=lines.other\",\"to\":[]}", "{\"set\":\"=parts.$part.line\",\"to\":\"other\"}", "{\"drop\":\"=lines.$line\"}"] }
+                else { ["{\"set\":\"=sounds.s\",\"to\":${NEW_VOICES[0].1}}", "{\"set\":\"=lines.l\",\"to\":[]}", "{\"set\":\"=parts.s\",\"to\":{\"sound\":\"s\",\"line\":\"l\"}}", drops.clone(), "{\"drop\":\"=lines.$line\"}"] }
+            // The part is there, and can have no take any more.
+            if what == "bass" { steps = ["{\"set\":\"=sounds.s\",\"to\":${NEW_VOICES[0].1}}", "{\"set\":\"=parts.$part.sound\",\"to\":\"s\"}"] }
+            if what == "notes" { steps = ["{\"set\":\"=sounds.s\",\"to\":${NEW_VOICES[0].1}}", "{\"set\":\"=lines.$line\",\"to\":[[0,1,60,90]]}", "{\"set\":\"=parts.$part.sound\",\"to\":\"s\"}"] }
+            let (gone, _) = one.changed_all(song, steps[..])?
+            atomic_write_text(path, if what == "empty" { new_song("x") } else { gone.encode() })?
+            if early { let _ = m.queue.with({ q => q.hears(sung[0..4000], sung[0..0], 0u64) }) }
+            assert sess.poll_external(1u64, true).is_some()
+            app.song = clone_song_info(sess.current_info)
+            m.queue.with({ q => q.stop() })
+            std.test.assert_eq(what, m.keep(mut app, sess) == "", true)
+            let _ = drain_pending_commits(mut sess, mut app)
+            // Another word of the same round does not cover it.
+            sess.took_it_in = true
+            still_asked(mut app, mut sess)
+            std.test.assert_eq("$what: ${app.notice_text}", app.notice_text.contains("one of its own: ") && !app.rec.take_step && (what == "bass" || what == "notes") != app.notice_text.contains("track is gone"), true)
+            assert m.after_the_save(mut app, sess, 1u64) == "" && !m.missed && pr_takes(path)? == (1u64, 1u64)
+            assert record.left(path).is_empty()
+            for i in 0..app.song.parts.len() { if i < 32 { assert app.part_gain[i] == app.song.parts[i].gain && app.part_pan[i] == app.song.parts[i].pan } }
+            // Undo takes it out as any take; closed and opened again, Redo brings it back.
+            assert sess.undo().is_some() && pr_takes(path)? == (0u64, 0u64)
+            let again = SongSession.open(path, .None)?
+            assert again.can_redo() && again.redo().is_some() && pr_takes(path)? == (1u64, 1u64)
+        }
+    }
+}
+
+test "the song ends before the take begins now, with its part or without: the take is offered, and comes in when the song is long enough" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        for gone in [false, true] {
+            let (path, sess, app) = pr_open("take-behind")?
+            defer away(path)
+            let m = Pretend { on: true }
+            defer m.close()
+            m.part = sess.part_now.clone()
+            m.beat = 100.0
+            assert m.paper(mut app, sess) == ""
+            let sung: Vec<f32> = []
+            for i in 0..4000u64 { sung.push(made_voice(i)) }
+            let _ = m.queue.with({ q => q.hears(sung[0..4000], sung[0..0], 0u64) })
+            let short = new_song("x")
+            if !gone {
+                let line = name_at(std.json.Value.parse(sess.history.current_json())?, ["parts", m.part.clone(), "line"])
+                let (v, _) = one.changed_all(std.json.Value.parse(short)?, ["{\"set\":\"=sounds.recording\",\"to\":${NEW_RECORDING.1}}", "{\"set\":\"=lines.$line\",\"to\":[]}", "{\"set\":\"=parts.${m.part}\",\"to\":{\"sound\":\"recording\",\"line\":\"$line\"}}"])?
+                short = v.encode()
+            }
+            let (v, _) = one.changed_all(std.json.Value.parse(short)?, ["{\"set\":\"beats\",\"to\":16}"])?
+            atomic_write_text(path, v.encode())?
+            assert sess.poll_external(1u64, true).is_some()
+            app.song = clone_song_info(sess.current_info)
+            m.queue.with({ q => q.stop() })
+            let says = m.keep(mut app, sess)
+            std.test.assert_eq(says, says == PAST_END && says.len() <= NOTICE_MOST && app.pending_commits.is_empty() && pr_takes(path)? == (0u64, 0u64), true)
+            let left = record.left(path)
+            assert left.len() == 1u64
+            let (long, _) = one.changed_all(v, ["{\"set\":\"beats\",\"to\":256}"])?
+            let d = match record.take_up(path, left[0].id) { .Ok(d) => d, .Err(_) => { assert false; return } }
+            let info = clone_song_info(sess.current_info)
+            info.beats = 256.0
+            let (step, own) = steps_in(long, info, d)
+            d.not_saved()
+            let .Ok(s) = step else { assert false; return }
+            assert has_piece(s) && (own == "") == !gone
+        }
+    }
+}
+
+test "a song that will not have the take: the file stays beside it, and that is said" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = pr_open("take-never")?
+        defer away(path)
+        let m = Pretend { on: true }
+        defer m.close()
+        assert pr_sung(mut m, mut app, sess) == ""
+        let (now, said) = (1u64, "")
+        for _ in 0..40u64 {
+            app.pending_commits = []
+            now = now + TAKE_AGAIN_NS
+            let s = m.after_the_save(mut app, sess, now)
+            if s != "" { said = s }
+        }
+        assert said.contains("not in the song") && m.missed && !m.at_work()
+        assert pr_takes(path)? == (0u64, 0u64)
+        // What was sung is still there.
+        assert std.sys.Fs.read_regular_bounded_nofollow("${folder.folder_of(path)}/${m.id}.wav", takes.FILE_MOST)?.view_of().len > 90000
+    }
+}
+
+test "closed while the take waits for its next try: it ends, and the take is in the song" {
+    provide { std.sys.Host, record.RealDrive, player.Desk, input.Input } {
+        let (path, sess, app) = pr_open("take-quit")?
+        defer away(path)
+        let missing = ""
+        let tapes = tapes_new()
+        defer { let _ = tapes_close(move tapes) }
+        let p = open_whole(sess.history.current_json(), clone_song_info(sess.current_info), tapes, path, mut missing)?
+        defer p.close()
+        let m = Pretend { on: true }
+        defer m.close()
+        assert pr_sung(mut m, mut app, sess) == ""
+        let (changed, _) = one.changed_all(std.json.Value.parse(read_song_file(path)?)?, ["{\"set\":\"bpm\",\"to\":101}"])?
+        atomic_write_text(path, changed.encode())?
+        let _ = drain_pending_commits(mut sess, mut app)
+        m.closes_after()
+        std.test.assert_eq("closing", m.word, CLOSES_AFTER)
+        // What else there is to say of the take stays.
+        m.word = LOSES_END
+        m.closes_after()
+        assert m.word == LOSES_END
+        m.word = ""
+        // The clock of a Mac that has been on for a week.
+        assert m.after_the_save(mut app, sess, 600000000000000u64) == "" && m.done.is_some()
+        assert m.last_turn(mut app, mut p, mut sess) == "" && !m.at_work() && !m.missed
+        assert pr_takes(path)? == (1u64, 1u64) && read_song(read_song_file(path)?)?.bpm == 101.0
+    }
+}
+
+test "closed while another program holds the versions for good: it ends, and the take lies beside the song" {
+    provide { std.sys.Host, record.RealDrive, player.Desk, input.Input } {
+        let (path, sess, app) = pr_open("take-held")?
+        defer away(path)
+        let missing = ""
+        let tapes = tapes_new()
+        defer { let _ = tapes_close(move tapes) }
+        let p = open_whole(sess.history.current_json(), clone_song_info(sess.current_info), tapes, path, mut missing)?
+        defer p.close()
+        let m = Pretend { on: true }
+        defer m.close()
+        sess.save_version("one")
+        assert pr_sung(mut m, mut app, sess) == ""
+        let fd = std.sys.Fs.open("${path[0..path.len() - 10]}/song versions/versions.jsonl", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        let began = std.perf.now_ns()
+        let says = m.last_turn(mut app, mut p, mut sess)
+        assert std.perf.now_ns() - began < 20000000000u64
+        assert says.contains("take") && pr_takes(path)?.0 == 0u64
+    }
+}
+
+test "a song whose recording is gone from its folder says so when it opens" {
+    provide { std.sys.Host, record.RealDrive, player.Desk, input.Input } {
+        let (path, sess, app) = pr_open("take-lost")?
+        defer away(path)
+        let m = Pretend { on: true }
+        defer m.close()
+        assert pr_sung(mut m, mut app, sess) == ""
+        let _ = drain_pending_commits(mut sess, mut app)
+        m.got_in(mut app, sess)
+        assert !m.at_work() && !m.missed
+        std.sys.Fs.remove_tree(folder.folder_of(path))?
+        let why = ""
+        let tapes = tapes_new()
+        defer { let _ = tapes_close(move tapes) }
+        let p = open_whole(sess.history.current_json(), clone_song_info(sess.current_info), tapes, path, mut why)?
+        p.close()
+        assert why != ""
+    }
+}
+
+test "an Undo right behind the save is the person's: the take is not put in again" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = pr_open("take-undone")?
+        defer away(path)
+        let m = Pretend { on: true }
+        defer m.close()
+        assert pr_sung(mut m, mut app, sess) == ""
+        let _ = drain_pending_commits(mut sess, mut app)
+        m.got_in(mut app, sess)
+        assert m.word == "" && !m.missed && sess.undo().is_some()
+        for k in 1..5u64 { assert m.after_the_save(mut app, sess, k * 2u64 * TAKE_AGAIN_NS) == "" && app.pending_commits.is_empty() }
+        assert pr_takes(path)? == (0u64, 0u64)
+    }
+}
+
+test "another program writes over the song right behind the save: the take is not called good, and gets in again" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = pr_open("take-over")?
+        defer away(path)
+        let m = Pretend { on: true }
+        defer m.close()
+        let before = read_song_file(path)?
+        assert pr_sung(mut m, mut app, sess) == ""
+        let _ = drain_pending_commits(mut sess, mut app)
+        atomic_write_text(path, before)?
+        m.got_in(mut app, sess)
+        assert m.at_work()
+        let _ = sess.poll_external(1u64, true)
+        assert m.after_the_save(mut app, sess, 1u64) == "" && m.after_the_save(mut app, sess, 1u64 + TAKE_AGAIN_NS) == ""
+        let _ = drain_pending_commits(mut sess, mut app)
+        m.got_in(mut app, sess)
+        assert !m.at_work() && !m.missed && pr_takes(path)? == (1u64, 1u64)
+    }
+}
+
+test "the take is not confirmed: that is said, and not that it was recorded" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = pr_open("take-unsure")?
+        defer away(path)
+        let m = Pretend { on: true }
+        defer m.close()
+        assert pr_sung(mut m, mut app, sess) == ""
+        let _ = drain_pending_commits(mut sess, mut app)
+        // The sound itself is another by now.
+        std.sys.Fs.write("${folder.folder_of(path)}/${m.id}.wav", std.bytes.of_str("not a sound"))?
+        m.got_in(mut app, sess)
+        assert m.missed && m.word == NOT_SAFE && !m.at_work()
+    }
+}
+
+test "the song is renamed while somebody sings: the take stays in memory, and Retry brings it in" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = pr_open("take-stuck")?
+        defer away(path)
+        let m = Pretend { on: true }
+        defer m.close()
+        m.part = sess.part_now.clone()
+        m.beat = 4.0
+        assert m.paper(mut app, sess) == ""
+        let sung: Vec<f32> = []
+        for i in 0..4000u64 { sung.push(made_voice(i)) }
+        let _ = m.queue.with({ q => q.hears(sung[..], sung[0..0], 0u64) })
+        let (home, other) = (folder.folder_of(path), "${folder.folder_of(path)} elsewhere")
+        std.sys.Fs.rename(home, other)?
+        m.queue.with({ q => q.stop() })
+        assert m.keep(mut app, sess).contains("press Retry") && m.at_work() && !m.keeps_awake() && m.stuck.is_some() && m.why.contains("put the disk back or give the folder its old name")
+        assert m.again(mut app, sess).contains("press Retry") && m.stuck.is_some()
+        m.word = ""
+        m.closes_after()
+        assert m.word == ""
+        std.sys.Fs.rename(other, home)?
+        assert m.again(mut app, sess) == "" && m.stuck.is_none()
+        let _ = drain_pending_commits(mut sess, mut app)
+        m.got_in(mut app, sess)
+        assert !m.at_work() && !m.missed && pr_takes(path)? == (1u64, 1u64)
+    }
+}
+
+test "with somebody beside the window a take goes to them and back twice, and the song on the disk stands still for the second" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = pr_open("take-beside")?
+        defer away(path)
+        let m = Pretend { on: true, beside: true }
+        defer m.close()
+        assert pr_sung(mut m, mut app, sess) == ""
+        assert m.at_work() && !m.saves() && app.pending_commits.is_empty()
+        let .Some(j) = std.mem.replace(mut m.job, .None) else { assert false; return }
+        assert m.comes_back(does(move j), mut app, sess) == "" && app.pending_commits.len() == 1u64
+        let _ = drain_pending_commits(mut sess, mut app)
+        m.got_in(mut app, sess)
+        assert m.saves() && m.at_work()
+        let .Some(j) = std.mem.replace(mut m.job, .None) else { assert false; return }
+        assert m.comes_back(does(move j), mut app, sess) == "" && !m.at_work() && !m.missed
+        assert pr_takes(path)? == (1u64, 1u64)
+    }
+}
+
+test "a take that did not come into the song: the folder is looked through at once, so that it can be put back" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = pr_open("take-not-in")?
+        defer away(path)
+        let m = Pretend { on: true, beside: true }
+        defer m.close()
+        assert m.comes_back(TakeBack.Saved { good: false }, mut app, sess).starts_with("The take is not in the song") && m.missed
+        let .Some(j) = std.mem.replace(mut m.job, .None) else { assert false; return }
+        let looks = j is .Look { .. }
+        lets_lie(move j)
+        assert looks
+    }
+}
+
+test "a take that Studio left behind is offered at the next start and put back as one step" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = pr_open("take-left")?
+        defer away(path)
+        {
+            // It ends, and Studio is gone before the song was saved.
+            let m = Pretend { on: true }
+            assert pr_sung(mut m, mut app, sess) == ""
+            app.pending_commits.clear()
+            m.close()
+        }
+        let m = Pretend { on: true }
+        defer m.close()
+        m.looks_round(mut app, sess)
+        assert app.rec.kept.len() == 1u64 && app.rec.kept[0].part == sess.part_now && (app.rec.kept[0].seconds - 1.0).abs() < 0.01
+        let id = app.rec.kept[0].id.clone()
+        assert m.gives(TakeJob.TakeUp { song: path.clone(), id }, .Fetches, mut app, sess) == ""
+        assert app.pending_commits.len() == 1u64 && app.pending_commits[0].tells.starts_with("Take put back")
+        let _ = drain_pending_commits(mut sess, mut app)
+        m.got_in(mut app, sess)
+        assert !m.at_work() && !m.missed && pr_takes(path)? == (1u64, 1u64)
+        app.takes_kept([])
+        m.looks_round(mut app, sess)
+        assert app.rec.kept.is_empty()
+    }
+}
+
+test "the count-in ends where the song stands, and its clicks lie on the song's beats" {
+    assert counts_to(8.0, 4u64, 120.0, 48000u64) == (96000u64, 4.0)
+    let (frames, beat) = counts_to(2.5, 4u64, 120.0, 44100u64)
+    // Clicks on -1, 0, 1 and 2, then half a beat.
+    assert frames == 77175u64 && (beat + 1.0).abs() < 0.0001
+}
+
+test "a take whose input went away says so, and that it is kept" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = pr_open("take-pulled")?
+        defer away(path)
+        let m = Pretend { on: true, fell: true }
+        defer m.close()
+        assert pr_sung(mut m, mut app, sess) == ""
+        let _ = drain_pending_commits(mut sess, mut app)
+        std.test.assert_eq(app.notice_text, app.notice_text == "Kept. The input went away. Choose it again when it is back.", true)
+        assert pr_takes(path)? == (1u64, 1u64)
+    }
+}
+
+test "whenever the input goes away, round the end of the count-in too: the bar says so, whole and first" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (short, whole, none) = (0u64, 0u64, 0u64)
+        // The clicks last a second, and what is sung comes 20 ms late: 48000 and 960 frames.
+        for step in 0..18u64 {
+            let much = 47600u64 + step * 100u64
+            let (path, sess, app) = pr_open("take-cable")?
+            defer away(path)
+            let m = Pretend { on: true, fell: true }
+            defer m.close()
+            m.part = sess.part_now.clone()
+            m.beat = 4.0
+            let song = std.json.Value.parse(read_song_file(path)?)?
+            let w = record.Want { name: m.part.clone(), part: m.part.clone(), line: name_at(song, ["parts", m.part.clone(), "line"]), start: 4.0, beat: 4.0 - app.song.bpm / 60.0, bpm: app.song.bpm, session: record.new_session(song), title: "", late_ms: 20.0, late_from: "card" }
+            let r = record.begin(sess.path, w, 48000u64, 1u64, keys_at(song, "recordings"))?
+            r.n = m.queue.with({ q => q.start() })
+            m.holds(move r)
+            let sung: Vec<f32> = []
+            for i in 0..much { sung.push(made_voice(i)) }
+            let at = 0u64
+            while at < much {
+                let next = std.num.min(at + 1000u64, much)
+                let _ = m.queue.with({ q => q.hears(sung[at..next], sung[0..0], at) })
+                if std.mem.replace(mut m.run, .None) is .Some(r) { let _ = m.queue.with({ q => r.turn(q, 0i64) }); m.holds(move r) }
+                at = next
+            }
+            m.queue.with({ q => q.stop() })
+            let says = m.keep(mut app, sess)
+            let _ = drain_pending_commits(mut sess, mut app)
+            let bar = if says != "" { says } else { app.notice_text.clone() }
+            if bar.starts_with("Nothing recorded: the input went away.") { none = none + 1u64 }
+            else if bar == "Kept. The input went away. It is too short to be heard." { short = short + 1u64 }
+            else { std.test.assert_eq("$much", bar == "Kept. The input went away. Choose it again when it is back." || bar == "Kept. The input went away. It was soft, so it plays 12 dB louder.", true); whole = whole + 1u64 }
+        }
+        std.test.assert_eq("$none none, $short too short, $whole heard", short > 0u64 && whole > 0u64, true)
+    }
+}
+
+test "a take put back over a newer one names it, and says how that one comes back" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = pr_open("take-put-back")?
+        defer away(path)
+        {
+            let m = Pretend { on: true }
+            assert pr_sung(mut m, mut app, sess) == ""
+            app.pending_commits.clear()
+            m.close()
+        }
+        let m = Pretend { on: true }
+        defer m.close()
+        m.looks_round(mut app, sess)
+        let id = app.rec.kept[0].id.clone()
+        // The same place is sung again first.
+        assert pr_sung(mut m, mut app, sess) == ""
+        let _ = drain_pending_commits(mut sess, mut app)
+        m.got_in(mut app, sess)
+        assert pr_takes(path)? == (1u64, 1u64)
+        let good = read_song_file(path)?
+        assert m.gives(TakeJob.TakeUp { song: path.clone(), id }, .Fetches, mut app, sess) == ""
+        let _ = drain_pending_commits(mut sess, mut app)
+        std.test.assert_eq(app.notice_text, app.notice_text.starts_with("Put back. It covers ") && app.notice_text.contains(". Cmd Z undoes that."), true)
+        assert sess.undo().is_some() && read_song_file(path)? == good
+    }
+}
+
+test "the song's file is not where it was: no take begins, nothing is made, and it is said" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = pr_open("take-moved")?
+        defer away(path)
+        let m = Pretend { on: true }
+        defer m.close()
+        m.part = sess.part_now.clone()
+        std.sys.Fs.rename(path, "$path.moved")?
+        defer away("$path.moved")
+        let why = m.paper(mut app, sess)
+        assert why.starts_with("Not begun: ") && m.run.is_none()
+        assert why.len() <= NOTICE_MOST
+    }
+}

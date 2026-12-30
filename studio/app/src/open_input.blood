@@ -1,0 +1,696 @@
+namespace app
+
+// The open input: which one, how the song goes over to its card and back, and what is heard of oneself. The card is one of the Mac's, or one of memory (`--pretend-card`) that opens nothing.
+// Everything behind it is the same for both.
+
+@target(os: "macos")
+pub shareable extern service Mic {
+    priv fn may() -> u64 = "pz_mic_may"
+    priv fn ask() -> u64 = "pz_mic_ask"
+    priv fn home(mut out: [u8]) -> u64 = "pz_mic_home"
+    priv fn air(uid: [u8]) -> u64 = "pz_mic_air"
+    priv fn keep(text: [u8]) = "pz_mic_keep"
+    priv fn kept(mut out: [u8]) -> u64 = "pz_mic_kept"
+}
+
+@derive(Copy)
+enum CardKind { None, Memory, Real }
+/// Home: the song is on the Mac's own card. Leaves: it fades there. Abroad: it goes out with the open input. Returns: it fades there.
+@derive(Copy)
+enum CardAt { Home, Leaves, Abroad, Returns, Stopped }
+
+/// A device as a microphone or as headphones: `why` says why not as this one. `loud`: a loudspeaker. `air`: it has no cable.
+/// `unsure`: not surely a loudspeaker. Then the person says once whether these are headphones, for the Mac's own jack too.
+struct InputCard { uid: str, name: str, inputs: u64, why: str, rate: u64, outputs: u64 = 2u64, loud: bool = false, air: bool = false, unsure: bool = false }
+fn InputCard.same(c: InputCard) -> InputCard { InputCard { uid: c.uid.clone(), name: c.name.clone(), inputs: c.inputs, why: c.why.clone(), rate: c.rate, outputs: c.outputs, loud: c.loud, air: c.air, unsure: c.unsure } }
+/// The headphones: which device, and out of which pair of its outputs the song comes; 0 is 1 and 2.
+struct Ears { uid: str, name: str, pair: u64 = 0u64 }
+fn Ears.same(e: Ears) -> Ears { Ears { uid: e.uid.clone(), name: e.name.clone(), pair: e.pair } }
+/// An input of one device, and the headphones on it or on another.
+struct Chosen { uid: str, name: str, input: u64, ears: Ears }
+fn Chosen.same(c: Chosen) -> Chosen { Chosen { uid: c.uid.clone(), name: c.name.clone(), input: c.input, ears: c.ears.same() } }
+fn Chosen.two(c: Chosen) -> bool { c.uid != c.ears.uid }
+
+struct OpenInput {
+    kind: CardKind = .None,
+    /// For the card of memory: "refused" or "asks" by the Mac, "loud", "even": one tone that never changes, "stands" still after three seconds, "pulled" out after six, "falls silent" after six, "falls silent, held": and lets go only after three more,
+    /// "leaves out 200 ms", "leaves out a block" and "does not count" one: once, after six,
+    /// "rate": it says another one than before; "once": its card is not there a second time; "44100": at that rate, and who sings gives back what they hear.
+    case: str = "",
+    at: CardAt = .Home,
+    /// The microphones and the headphones: a device with both stands in both.
+    list: Vec<InputCard> = [],
+    outs: Vec<InputCard> = [],
+    /// The headphones as they were chosen last. They stay when the input goes. `by_hand`: not only because they are on the device of the input.
+    ears: Option<Ears> = .None,
+    by_hand: bool = false,
+    /// An input whose headphones are still to be chosen.
+    half: Option<(str, str, u64)> = .None,
+    /// What was open when Studio ran last. Only offered: a press of the hand opens it.
+    last: Option<(str, u64)> = .None,
+    /// What the person said of a device the Mac is not sure about: true is a loudspeaker. The newest last; kept for the next time.
+    answers: Vec<(str, bool)> = [],
+    /// Chosen, but nobody has said yet whether its headphones are some. Nothing is opened before.
+    unsaid: Option<Chosen> = .None,
+    /// The first line of what is kept.
+    last_line: str = "",
+    /// The names of those two devices, and whether another one is open in the place of the headphones, which are away.
+    name_in: str = "",
+    name_out: str = "",
+    stands_in: bool = false,
+    /// The person hears themselves.
+    hearing: bool = false,
+    /// It fell away while it was open, and neither was one chosen since nor did the list of devices change.
+    failed: bool = false,
+    want: Option<Chosen> = .None,
+    open: Option<Chosen> = .None,
+    h: u64 = 0u64,
+    ear: u64 = 0u64,
+    /// One that went away and is still being closed, beside the window, with its ear. Until then no other card gets the song.
+    old: u64 = 0u64,
+    old_ear: u64 = 0u64,
+    heard: input.Heard = input.Heard.new(0u64, 48000u64),
+    rate: u64 = 48000u64,
+    /// `filled` of the player's step before this card's first call.
+    from: u64 = 0u64,
+    since: u64 = 0u64,
+    looked: u64 = 0u64,
+    may: u64 = 0u64,
+    asked: bool = false,
+    told: u64 = 9u64,
+    /// The takes of the row play instead of oneself, until the song stands: the answer of the sound itself.
+    instead: bool = false,
+    level: f32 = 0.0,
+    gone: bool = false,
+    /// It went away in the middle of a take, whose note says so.
+    said: bool = false,
+    /// It went away in this round.
+    falls: bool = false,
+    /// The Mac's own sound is not to come back before somebody presses Play.
+    waits: bool = false,
+    /// So many blocks when the card was last seen working, and when that was.
+    worked: u64 = 0u64,
+    worked_at: u64 = 0u64,
+    late: Vec<f32> = [],
+    starts_done: u64 = 0u64,
+    start_block: u64 = 0u64,
+    pcm: Vec<u8> = [],
+    howled: bool = false,
+    hushed: bool = false,
+    /// The Mac's own card runs, but in silence: only on the way from one input to another.
+    mute: bool = false,
+    /// The way there is barred: the song leaves the silent card, so that Play brings back a loud one.
+    barred: bool = false,
+    /// For whoever checks: the loudest of each block that left the card of memory, and what was done before which one.
+    blocks: u64 = 0u64,
+    skipped: bool = false,
+    turned: u64 = 0u64,
+    /// With two devices of memory: blocks that left at the headphones since they were opened, and their rate.
+    outs_done: u64 = 0u64,
+    rate_out: u64 = 48000u64,
+    x: Vec<f32> = [],
+    out: Vec<f32> = [],
+    left: Vec<(f32, u64)> = [],
+    notes: Vec<str> = [],
+    traces: str = "",
+    /// The cards of the picked part, while one plays or sings; and which song and part it was told of.
+    chain: input.Chain = input.Chain.new(),
+    chain_song: str = "",
+    chain_part: str = "",
+    chain_row: u64 = 0u64,
+    /// The last turn of each knob of that part that was seen.
+    seqs: Vec<u64> = [],
+}
+
+const CARD_BLOCK: u64 = 64
+const LEAVE_NS: u64 = 1000000000
+
+/// So many answers are kept.
+const ANSWERS: u64 = 24
+
+/// Lines of `Input.devices`: uid, name, inputs, outputs, rate, kind (1 a loudspeaker, 2 joined or made by a program, 3 the Mac cannot say
+/// whether headphones or a loudspeaker). The microphones and the headphones, each with the ones that can be used first; loudspeakers after headphones.
+fn cards_of(text: str) -> (Vec<InputCard>, Vec<InputCard>) {
+    let (mics, outs, speakers): (Vec<InputCard>, Vec<InputCard>, Vec<InputCard>) = ([], [], [])
+    for good in [true, false] { for l in text.split("\n") {
+        let w: Vec<str> = l.split("\t")
+        if w.len() != 6 { continue }
+        let (ins, out) = (std.num.parse_u64(w[2]) ?? 0u64, std.num.parse_u64(w[3]) ?? 0u64)
+        let known = w[5] == "0" || w[5] == "1" || w[5] == "2" || w[5] == "3"
+        let c = InputCard { uid: w[0].clone(), name: w[1].clone(), inputs: ins, why: if known { "" } else { "is not known" }, rate: std.num.max(1u64, std.num.parse_u64(w[4]) ?? 48000u64), outputs: out, loud: w[5] == "1", unsure: known && w[5] != "1" && w[5] != "2" }
+        if ins > 0 && (c.why == "") == good { mics.push(c.same()) }
+        if known { c.why = if w[5] == "2" { "is joined or made by a program" } else { "" } }
+        if out >= 2 && (c.why == "") == good { if good && c.loud { speakers.push(c.same()) } else { outs.push(c.same()) } }
+    }
+        if good { for q in speakers { outs.push(q.same()) } }
+    }
+    (mics, outs)
+}
+
+fn OpenInput.lists(mut c: OpenInput) needs { input.Input, Mic } {
+    let text = ""
+    match c.kind {
+        .Real => {
+            let at: [u8; 8192] = [0u8; 8192]
+            let n = input.Input.devices(mut at[0..8192])
+            text = try { std.bytes.to_str(at[0..n])? } catch { std.Malformed { .. } => "" }
+        },
+        .Memory => {
+            let gone = c.case == "once" && c.starts_done > 0 && c.at is .Leaves
+            if !gone { text.push("m1\tMade-up interface\t${if c.case == "twenty outputs" { 20u64 } else { 4u64 }}\t${if c.case == "four outputs" { 4u64 } else if c.case == "twenty outputs" { 20u64 } else { 2u64 }}\t${if c.case == "44100" { 44100u64 } else { 48000u64 }}\t0\n") }
+            text.push("m2\tMade-up loudspeaker\t1\t2\t48000\t1\nm3\tMade-up microphone\t1\t0\t48000\t0\n")
+            if !(c.case == "phones gone" && c.starts_done > 0) { text.push("m4\tMade-up headphones\t0\t2\t${if c.case == "two rates" { 44100u64 } else { 48000u64 }}\t0\n") }
+            // In the checks they were answered earlier, except where the question itself is looked at.
+            if c.case != "unsure" && c.answers.is_empty() { for uid in ["m1", "m4", "air"] { c.says_of(uid, false) } }
+            text.push("air\tMade-up wireless\t1\t2\t48000\t0\n")
+        },
+        .None => {},
+    }
+    let (mics, outs) = cards_of(text)
+    c.list = move mics
+    c.outs = move outs
+    for i in 0..c.list.len() { c.list[i].air = if c.kind is .Real { Mic.air(std.bytes.of_str(c.list[i].uid)) != 0 } else { c.list[i].uid == "air" } }
+    for i in 0..c.outs.len() { c.outs[i].air = if c.kind is .Real { Mic.air(std.bytes.of_str(c.outs[i].uid)) != 0 } else { c.outs[i].uid == "air" } }
+}
+
+/// What was open last time, as it is kept: input's device, input, headphones' device, pair. Nothing is opened for it.
+fn OpenInput.remembers(mut c: OpenInput, text: str) {
+    let w: Vec<str> = text.split("\t")
+    if w.len() != 4 { return }
+    let (i, pair) = (std.num.parse_u64(w[1]) ?? 9999u64, std.num.parse_u64(w[3]) ?? 9999u64)
+    if i == 9999u64 || pair == 9999u64 { return }
+    if w[0] != "" { c.last = .Some((w[0].clone(), i)) }
+    if w[2] == "" { return }
+    let name = ""
+    for q in c.outs { if q.uid == w[2] { name = q.name.clone() } }
+    c.ears = .Some(Ears { uid: w[2].clone(), name, pair })
+    c.by_hand = w[0] != w[2]
+}
+/// The same with what the person said of their devices: a line for each, behind the first one.
+fn OpenInput.recalls(mut c: OpenInput, text: str) {
+    let lines: Vec<str> = text.split("\n")
+    if lines.is_empty() { return }
+    c.last_line = lines[0].clone()
+    c.remembers(lines[0])
+    c.takes_names(lines)
+    for k in 1..lines.len() {
+        let w: Vec<str> = lines[k].split("\t")
+        if w.len() == 2 && w[0] != "" && (w[1] == "0" || w[1] == "1") { c.says_of(w[0], w[1] == "1") }
+    }
+}
+fn OpenInput.keeps(c: OpenInput) -> str { let out = c.last_line.clone(); for a in c.answers { out.push("\n${a.0}\t${if a.1 { 1u64 } else { 0u64 }}") }; out.push(c.names_kept()); out }
+fn OpenInput.says_of(mut c: OpenInput, uid: str, loud: bool) {
+    let rest: Vec<(str, bool)> = []
+    let from = if c.answers.len() >= ANSWERS { c.answers.len() + 1u64 - ANSWERS } else { 0u64 }
+    for k in from..c.answers.len() { if c.answers[k].0 != uid { rest.push((c.answers[k].0.clone(), c.answers[k].1)) } }
+    rest.push((uid.clone(), loud))
+    c.answers = move rest
+}
+/// Whether the song comes out of a loudspeaker there. `None`: the person is still to be asked.
+fn OpenInput.is_loud(c: OpenInput, uid: str) -> Option<bool> {
+    for q in c.outs { if q.uid == uid {
+        if !q.unsure { return .Some(q.loud) }
+        for a in c.answers { if a.0 == uid { return .Some(a.1) } }
+        return .None
+    } }
+    .Some(false)
+}
+// The one way to a card: with headphones nobody has spoken about it waits.
+priv fn OpenInput.wants(mut c: OpenInput, w: Chosen) {
+    c.asked = false
+    if c.is_loud(w.ears.uid) is .None { c.want = .None; c.unsaid = .Some(w.same()) } else { c.unsaid = .None; c.want = .Some(w.same()) }
+}
+/// "Are these headphones?", answered or changed. What is open there is opened once more, in the way that fits.
+/// `asked`: the device the question was about. If another one stands there by now, nobody said anything of that.
+fn OpenInput.answers_kind(mut c: OpenInput, asked: str, loud: bool) needs { Mic } {
+    let .Some(e) = c.ears else { return }
+    if e.uid != asked { return }
+    let sure = true
+    for q in c.outs { if q.uid == e.uid && q.unsure { sure = false } }
+    if sure || c.is_loud(e.uid) == Option<bool>.Some(loud) { return }
+    let uid = e.uid.clone()
+    c.says_of(uid, loud)
+    c.keep()
+    let waits: Option<Chosen> = match c.unsaid { .Some(u) => .Some(u.same()), .None => c.now() }
+    c.unsaid = .None
+    if waits is .Some(w) && w.ears.uid == uid { c.wants(w) }
+}
+fn OpenInput.keep(c: OpenInput) needs { Mic } { if c.kind is .Real { Mic.keep(std.bytes.of_str(c.keeps())) } }
+fn Chosen.kept(c: Chosen) -> str { "${c.uid}\t${c.input}\t${c.ears.uid}\t${c.ears.pair}" }
+
+fn OpenInput.refused(c: OpenInput) -> bool { c.may == 1 || c.may == 2 }
+fn OpenInput.runs(c: OpenInput) -> bool { c.at is .Abroad && !c.gone }
+
+// These headphones, if they are there and can be used.
+fn OpenInput.good_ears(c: OpenInput, uid: str, pair: u64) -> Option<Ears> {
+    for q in c.outs { if q.uid == uid && q.why == "" && pair < q.outputs / 2 { return .Some(Ears { uid: q.uid.clone(), name: q.name.clone(), pair }) } }
+    .None
+}
+fn OpenInput.choose(mut c: OpenInput, device: u64, i: u64) {
+    if device >= c.list.len() || c.list[device].why != "" || i >= c.list[device].inputs { return }
+    c.stands_in = false
+    c.failed = false
+    let (uid, name) = (c.list[device].uid.clone(), c.list[device].name.clone())
+    let had: Option<Ears> = match c.ears { .Some(e) => c.good_ears(e.uid, e.pair), .None => .None }
+    // Headphones chosen by hand stay. The others are on the device of the input where it has some.
+    let stays = if had is .Some(e) { c.by_hand || e.uid == uid } else { false }
+    // A loudspeaker is never taken by itself.
+    let own: Option<Ears> = if c.is_loud(uid) == Option<bool>.Some(true) { .None } else { c.good_ears(uid, 0u64) }
+    let ears = if stays || own.is_none() { had } else { own }
+    c.half = .None
+    c.unsaid = .None
+    let .Some(e) = ears else { c.want = .None; c.half = .Some((uid, name, i)); return }
+    c.ears = .Some(e.same())
+    c.wants(Chosen { uid, name, input: i, ears: e.same() })
+}
+/// Another input or other outputs are chosen, and the card is not there yet: a take now would be of the old ones.
+fn OpenInput.changes(c: OpenInput) -> bool { c.want.is_some() || c.unsaid.is_some() }
+/// The one that is wanted, or else the one that is open.
+fn OpenInput.now(c: OpenInput) -> Option<Chosen> { if c.unsaid is .Some(u) { return .Some(u.same()) }; match c.want { .Some(w) => .Some(w.same()), .None => match c.open { .Some(o) => .Some(o.same()), .None => .None } } }
+/// Headphones on this device, out of this pair of its outputs. With an input the card is opened once more for it; without one they are only chosen.
+fn OpenInput.phones(mut c: OpenInput, device: u64, pair: u64) {
+    if device >= c.outs.len() { return }
+    let .Some(e) = c.good_ears(c.outs[device].uid, pair) else { return }
+    let was = c.now()
+    c.stands_in = false
+    if was is .Some(q) && q.ears.uid == e.uid && q.ears.pair == e.pair { return }
+    c.ears = .Some(e.same())
+    if c.half is .Some((uid, name, i)) { c.wants(Chosen { uid: uid.clone(), name: name.clone(), input: i, ears: e.same() }) }
+    else if was is .Some(q) { c.wants(Chosen { uid: q.uid.clone(), name: q.name.clone(), input: q.input, ears: e.same() }) }
+    c.half = .None
+    c.by_hand = if c.now() is .Some(w) { w.two() } else { true }
+}
+/// The input and the headphones of last time, by a press of the hand.
+fn OpenInput.as_last(mut c: OpenInput) {
+    let .Some((uid, i)) = c.last else { return }
+    let had = c.set_ears()
+    if had is .Some(e) { c.by_hand = e.uid != uid; c.ears = .Some(e.same()) }
+    c.choose(card_place(c.list, uid), i)
+    if had is .Some(e) && c.good_ears(e.uid, e.pair) is .None && c.now().is_some() { c.stands_in = true }
+}
+/// "Scarlett, input 2", with the headphones if they are elsewhere. "": nothing to offer, or something is open.
+fn OpenInput.last_says(c: OpenInput) -> str {
+    let .Some((uid, i)) = c.last else { return "" }
+    let .Some(e) = c.ears else { return "" }
+    if c.now().is_some() || c.half.is_some() || c.refused() { return "" }
+    let .Some(good) = c.good_ears(e.uid, e.pair) else { return "" }
+    for q in c.list { if q.uid == uid && q.why == "" && i < q.inputs { return "${fits(q.name, 24u64)}, input ${i + 1u64}${if good.uid == uid { "" } else { ", and ${fits(good.name, 24u64)}" }}" } }
+    ""
+}
+/// Where the chosen one stands in the list as it is now.
+fn OpenInput.chosen(c: OpenInput) -> Option<(u64, u64)> {
+    let (uid, i) = if c.now() is .Some(q) { (q.uid.clone(), q.input) } else if c.half is .Some((uid, _, i)) { (uid.clone(), i) } else { return .None }
+    for d in 0..c.list.len() { if c.list[d].uid == uid { return .Some((d, i)) } }
+    .None
+}
+/// The same for the headphones, and out of which pair.
+fn OpenInput.phones_now(c: OpenInput) -> Option<(u64, u64)> {
+    let .Some(e) = c.ears else { return .None }
+    if c.good_ears(e.uid, e.pair) is .None { return .None }
+    for d in 0..c.outs.len() { if c.outs[d].uid == e.uid { return .Some((d, e.pair)) } }
+    .None
+}
+
+fn OpenInput.note(mut c: OpenInput, what: str) { if c.traces != "" { c.notes.push("${c.left.len()}\t$what") } }
+
+/// Every way to hearing oneself goes through here: the choice first, which is silent, and then on, which begins low.
+fn OpenInput.hears(mut c: OpenInput, on: bool) needs { input.Input } {
+    if !(c.at is .Abroad) { return }
+    c.hearing = on
+    input.Input.way(c.h, if on { 2u32 } else { 0u32 })
+    input.Input.listen(c.h, if on { 1u32 } else { 0u32 })
+    // What howled before is over with this.
+    if on { c.howled = false }
+    c.note(if on { "hears" } else { "off" })
+}
+fn OpenInput.loud(mut c: OpenInput, db: f64) needs { input.Input } { if c.at is .Abroad { input.Input.level(c.h, db); c.note("level $db") } }
+fn OpenInput.hush(mut c: OpenInput) needs { input.Input } { if c.at is .Abroad { let _ = input.Input.try_it(c.h); c.note("hush") } }
+/// 0 the song stands, 1 it counts in, 2 it records, 3 it plays. `take`: the row has something of its own to play.
+fn OpenInput.song_does(mut c: OpenInput, what: u32, take: bool, muted: bool) needs { input.Input } {
+    let all = what.to_u64() + (if take { 4u64 } else { 0u64 }) + (if muted { 8u64 } else { 0u64 })
+    if c.h == 0 || c.told == all { return }
+    c.told = all
+    c.instead = input.Input.song_does(c.h, what, if take { 1u32 } else { 0u32 }, if muted { 1u32 } else { 0u32 }) == 1u32
+}
+
+// No input will be opened. The song stands; a card that runs in silence is let go first, or Play would bring back only silence.
+priv fn OpenInput.bars(mut c: OpenInput, mut p: player.Player, now: u64) needs { player.Desk } {
+    c.want = .None
+    c.falls = true
+    c.waits = true
+    if c.mute && p.leaves() { c.at = .Leaves; c.barred = true; c.since = now } else { c.at = .Stopped }
+}
+
+/// One round. "" or a sentence. `may_move`: no take is on.
+fn OpenInput.turn(mut c: OpenInput, mut p: player.Player, quiet: bool, may_move: bool, now: u64) -> str needs { player.Desk, input.Input, Mic } {
+    if c.kind is .None { return "" }
+    if c.h == 0 { c.h = input.Input.new(); input.with_chains(c.h, .Some(player.one_where_symbol())) }
+    if c.looked == 0 || now - c.looked > 500000000u64 {
+        let first = c.looked == 0
+        c.looked = now
+        c.may = if c.kind is .Real { Mic.may() } else if c.case == "refused" { 2u64 } else if c.case == "asks" { if c.asked { 3u64 } else { 0u64 } } else { 3u64 }
+        let moved = c.kind is .Real && input.Input.moved(c.h) != 0
+        if first || moved { c.lists() }
+        // A new handle looks for the first time, too: that alone brings nothing back.
+        if moved { c.failed = false }
+        if may_move { c.comes_back() }
+        if first && c.last is .None && c.ears is .None {
+            let at: [u8; 8192] = [0u8; 8192]
+            let n = if c.kind is .Real { Mic.kept(mut at[0..8192]) } else { 0u64 }
+            c.recalls(if c.case == "last time" { "m3\t0\tm4\t0" } else { try { std.bytes.to_str(at[0..n])? } catch { std.Malformed { .. } => "" } })
+        }
+    }
+    c.plays(now)
+    c.looks(now)
+    c.chain.goes(c.h)
+    let says = ""
+    let silent = quiet
+    match c.at {
+        .Home => {
+            if c.want is .None || !may_move { return "" }
+            if c.refused() { c.bars(mut p, now); return "The Mac does not let ${brand.NAME} hear the microphone" }
+            if c.may != 3 {
+                if c.asked { return "" }
+                c.asked = true
+                if c.kind is .Real && Mic.ask() == 0 { c.bars(mut p, now); return "This program has no right to ask for the microphone" }
+                return "The Mac asks whether ${brand.NAME} may hear you. Only you answer that"
+            }
+            if !p.leaves() { c.want = .None; return "The input needs the sound card, and none is running" }
+            c.at = .Leaves
+            c.since = now
+        },
+        .Leaves => {
+            if !p.has_left() {
+                if now - c.since > 5u64 * LEAVE_NS { c.since = now; return "The sound card still holds the song. Quit ${brand.NAME} and open it again" }
+                return ""
+            }
+            let .Some(on) = p.hands_on() else { return "" }
+            if c.barred { c.barred = false; c.mute = false; c.at = .Stopped; c.falls = true; c.waits = true; return "" }
+            let why = c.starts(on)
+            if why == "" { p.comes(); c.at = .Abroad; c.said = false; c.waits = false; c.worked_at = 0; c.gone = false; c.since = now; c.opened_last(); c.keep(); says = "${c.called()} is open" }
+            else { c.want = .None; c.at = .Stopped; if c.waits { c.falls = true }; says = "Not opened: $why" }
+        },
+        .Abroad => {
+            if c.gone && may_move {
+                // Nobody calls the song any more: it cannot fade there. The next round begins with a new handle.
+                let name = match c.open { .Some(o) => o.name.clone(), .None => "The input" }
+                input.Input.leave(c.h)
+                c.old = c.h
+                c.old_ear = c.ear
+                c.h = 0
+                c.ear = 0
+                c.looked = 0
+                c.told = 9
+                c.since = now
+                c.stops()
+                c.at = .Stopped
+                c.falls = true
+                c.waits = true
+                c.failed = true
+                // At the end of a take its own words say why it ended; they may be about a file that is not safe.
+                if c.said { c.said = false; return "" }
+                return "$name is gone or was changed. Choose the input again"
+            }
+            if c.want is .Some(_) && may_move && p.leaves() { c.at = .Returns; c.since = now }
+        },
+        .Returns => { if p.has_left() || now - c.since > LEAVE_NS { c.stops(); c.at = .Stopped } },
+        .Stopped => {
+            // Another one was chosen: over the Mac's own card on the way, and in silence.
+            let on = c.want is .Some(_)
+            if c.waits && !on { return "" }
+            if input.Input.left(c.old) == 0 {
+                if now - c.since > 5u64 * LEAVE_NS { c.since = now; return "The sound card still holds the song. Quit ${brand.NAME} and open it again" }
+                return ""
+            }
+            c.frees_old()
+            if on { silent = true; c.waits = true }
+            if p.home(CARD_BLOCK.to_u32(), silent) { c.at = .Home; c.mute = on && !quiet }
+            else if now - c.since > 5u64 * LEAVE_NS { c.since = now; says = "The Mac's own sound does not come back yet; I go on trying" }
+        },
+    }
+    says
+}
+
+priv fn OpenInput.starts(mut c: OpenInput, on: player.Handed) -> str needs { input.Input, player.Desk, Mic } {
+    let .Some(w) = std.mem.replace(mut c.want, .None) else { return "no input is chosen" }
+    // Read once more: a loudspeaker may have taken its place meanwhile.
+    c.lists()
+    let (good, air) = (false, false)
+    for q in c.list { if q.uid == w.uid { if q.why != "" { return "${w.name} ${q.why}" }; good = w.input < q.inputs; air = q.air; c.rate = q.rate } }
+    if !good { return "${w.name} is not connected any more" }
+    for q in c.outs { if q.uid == w.ears.uid { if q.why != "" { return "${w.ears.name} ${q.why}" }; c.rate_out = q.rate } }
+    if c.good_ears(w.ears.uid, w.ears.pair) is .None { return "${w.ears.name} is not connected any more" }
+    // Also a device about which the Mac is no longer sure.
+    let .Some(loud) = c.is_loud(w.ears.uid) else { c.unsaid = .Some(w.same()); return "say first whether ${w.ears.name} is headphones" }
+    c.ear = input.Input.ear_new(c.rate.to_f64())
+    let (fill, dry) = (Option<std.ffi.CFn<player.FillShape>>.Some { value: player.one_fill_symbol() }, Option<std.ffi.CFn<input.DryShape>>.Some { value: input.Input.ear_symbol() })
+    // Only this call opens a loudspeaker, and nobody can hear themselves then.
+    let runs = if c.kind is .Real && loud { input.Input.start_speakers(c.h, std.bytes.of_str(w.uid), std.bytes.of_str(w.ears.uid), w.input.to_i32(), (2 * w.ears.pair).to_u32(), CARD_BLOCK.to_u32(), 0u32, fill, on.side, on.desk, dry, c.ear) }
+        else if c.kind is .Real { input.Input.start_headphones(c.h, std.bytes.of_str(w.uid), std.bytes.of_str(w.ears.uid), w.input.to_i32(), (2 * w.ears.pair).to_u32(), CARD_BLOCK.to_u32(), 0u32, fill, on.side, on.desk, dry, c.ear) }
+        else if w.two() {
+            // Each says a quarter of the way, and the rest lies between their times: see `plays`.
+            let quarter = c.late_frames().to_f64() / 4.0 / c.rate.to_f64()
+            if loud { input.Input.start_memory_two_speakers(c.h, c.rate.to_f64(), c.rate_out.to_f64(), 4u32, w.input.to_i32(), CARD_BLOCK.to_u32(), CARD_BLOCK.to_u32(), quarter, quarter, 0u32, fill, on.side, on.desk, dry, c.ear) }
+            else { input.Input.start_memory_two(c.h, c.rate.to_f64(), c.rate_out.to_f64(), 4u32, w.input.to_i32(), CARD_BLOCK.to_u32(), CARD_BLOCK.to_u32(), quarter, quarter, 0u32, fill, on.side, on.desk, dry, c.ear) }
+        }
+        else if loud { input.Input.start_memory_speakers(c.h, c.rate.to_f64(), 4u32, w.input.to_i32(), CARD_BLOCK.to_u32(), c.late_frames().to_f64() / c.rate.to_f64(), 0u32, fill, on.side, on.desk, dry, c.ear) }
+        else { input.Input.start_memory(c.h, if c.case == "rate" { 96000.0 } else { c.rate.to_f64() }, 4u32, w.input.to_i32(), CARD_BLOCK.to_u32(), c.late_frames().to_f64() / c.rate.to_f64(), 0u32, fill, on.side, on.desk, dry, c.ear) }
+    if runs == 0 {
+        let at: [u8; 256] = [0u8; 256]
+        let n = input.Input.why(c.h, mut at[0..256])
+        input.Input.ear_free(c.ear)
+        c.ear = 0
+        if air { return "without a cable it sounds like a phone call. Use another" }
+        return try { std.bytes.to_str(at[0..n])? } catch { std.Malformed { .. } => "the card does not say why" }
+    }
+    // After every start: off, whatever was chosen before.
+    input.Input.way(c.h, 0u32)
+    c.heard = input.Heard.new(c.ear, c.rate)
+    c.from = on.filled
+    if w.ears.pair > 0 { c.note("outputs ${2 * w.ears.pair + 1} and ${2 * w.ears.pair + 2}") }
+    if w.two() { c.note("${if loud { "loudspeaker" } else { "headphones" }} ${w.ears.name}") }
+    else if loud { c.note("loudspeaker") }
+    c.outs_done = 0
+    c.open = .Some(move w)
+    c.turned = 0
+    c.start_block = c.blocks
+    c.late = Vec.filled(c.late_frames(), 0.0f32)
+    c.x = Vec.filled(4 * CARD_BLOCK, 0.0f32)
+    c.out = Vec.filled(2 * CARD_BLOCK, 0.0f32)
+    c.howled = false
+    // A check of the ceiling needs the song as loud as it can get.
+    if c.case == "loud" { input.Input.song(c.h, 1.0) }
+    c.starts_done = c.starts_done + 1
+    c.note("starts")
+    ""
+}
+priv fn OpenInput.frees_old(mut c: OpenInput) needs { input.Input } {
+    if c.old != 0 { input.Input.free(c.old) }
+    if c.old_ear != 0 { input.Input.ear_free(c.old_ear) }
+    c.old = 0
+    c.old_ear = 0
+}
+priv fn OpenInput.late_frames(c: OpenInput) -> u64 { c.rate * 12 / 1000 }
+fn OpenInput.opened_last(mut c: OpenInput) {
+    let .Some(o) = c.open else { return }
+    let (uid, i, line) = (o.uid.clone(), o.input, o.kept())
+    c.hearing = false
+    if c.stands_in { return }
+    c.last = .Some((uid, i))
+    c.last_line = line
+    c.name_them()
+}
+/// The input is closed, softly; from here on nobody calls the song.
+priv fn OpenInput.stops(mut c: OpenInput) needs { input.Input } {
+    if c.h != 0 { input.Input.stop(c.h) }
+    if c.ear != 0 { input.Input.ear_free(c.ear) }
+    c.ear = 0
+    c.heard = input.Heard.new(0u64, 48000u64)
+    c.open = .None
+    c.gone = false
+    c.level = 0.0
+    c.hushed = false
+    c.note("stops")
+}
+
+// The card of memory has nobody who calls it: as many blocks as really went by.
+priv fn OpenInput.plays(mut c: OpenInput, now: u64) needs { input.Input } {
+    if !(c.kind is .Memory) || !(c.at is .Abroad || c.at is .Returns) { return }
+    if c.turned == 0 { c.turned = now; return }
+    let one = CARD_BLOCK * 1000000000u64 / c.rate
+    let since = (c.blocks - c.start_block) * one
+    if c.case == "stands" && since > 3u64 * LEAVE_NS { return }
+    if c.case.starts_with("falls silent") && since > 6u64 * LEAVE_NS { if c.case.ends_with("held") { input.Input.held(c.h, 3000u32) }; return }
+    if c.case == "pulled" && since > 6u64 * LEAVE_NS { input.Input.pull(c.h) }
+    while now - c.turned >= one {
+        let loud: f32 = match c.case { "loud" => 2.0, "soft" | "knock" => 0.08, "usual" => 0.3, "hiss" => 0.0, _ => 1.0 }
+        for i in 0..CARD_BLOCK {
+            let k = c.blocks * CARD_BLOCK + i
+            let y = if c.case == "44100" { c.late[k % c.late.len()] } else if c.case == "even" { (0.5 * std.f64.sin(k.to_f64() / 48000.0 * 1382.0)).to_f32() } else { loud * made_voice(k) + beside(c.case, k) }
+            // Something else on every other input.
+            for j in 0..4u64 { c.x[4 * i + j] = if c.open is .Some(o) && o.input == j { y } else { 0.03 } }
+        }
+        // Once, in the middle of a take, before a block a check can name.
+        let skips = if since > 6u64 * LEAVE_NS && c.blocks % 1000u64 == 0u64 && !c.skipped { match c.case { "leaves out 200 ms" => 9600u32, "leaves out a block" => CARD_BLOCK.to_u32(), "does not count" => input.NO_COUNT, _ => 0u32 } } else { 0u32 }
+        if skips != 0 { c.skipped = true }
+        // Each short enough to go on, and together too much.
+        if c.case == "leaves out more and more" && since > 6u64 * LEAVE_NS && c.blocks % 100u64 == 0u64 { skips = 4096u32 }
+        if c.open is .Some(o) && o.two() {
+            let t = 100.0 + (c.blocks - c.start_block).to_f64() * CARD_BLOCK.to_f64() / c.rate.to_f64()
+            let _ = input.Input.turn_in(c.h, c.x[..], skips, t)
+            let each = CARD_BLOCK.to_f64() / c.rate_out.to_f64()
+            while c.outs_done.to_f64() * each <= t - 100.0 + 0.000001 {
+                let at = 100.0 + c.outs_done.to_f64() * each + c.late_frames().to_f64() / 2.0 / c.rate.to_f64()
+                let _ = input.Input.turn_out(c.h, mut c.out[..], skips, at)
+                c.outs_done = c.outs_done + 1u64
+            }
+        } else { let _ = input.Input.turn(c.h, c.x[..], mut c.out[..], skips) }
+        if c.case == "44100" {
+            for i in 0..CARD_BLOCK {
+                let k = c.blocks * CARD_BLOCK + i
+                c.late[k % c.late.len()] = 2.0 * c.out[2 * i]
+                if c.traces != "" { let v = ((c.out[2 * i].to_f64() * 32767.0).round() + 32768.0).to_u64(); c.pcm.push((v % 256).to_u8()); c.pcm.push((v / 256).to_u8()) }
+            }
+        }
+        if c.traces != "" {
+            let (top, first): (f32, u64) = (0.0, c.out.len())
+            for i in 0..c.out.len() { let y = c.out[i].abs(); if y > 0.0 && first == c.out.len() { first = i }; top = std.f32.max(top, y) }
+            c.left.push((top, first / 2u64))
+        }
+        c.blocks = c.blocks + 1
+        c.turned = c.turned + one
+    }
+}
+/// For a check: the window does not come round for so long, but the card goes on.
+fn OpenInput.held(mut c: OpenInput, ms: f64, tracks: bool) needs { input.Input, Frame, std.sys.Clock, std.sys.Stdio } {
+    let (till, fired) = (std.perf.now_ns() + ms.to_u64() * 1000000u64, 0u64)
+    while std.perf.now_ns() < till {
+        if tracks { fired = fired + Frame.menu_tracks(2u64) } else { std.time.sleep(std.time.millis(2)) }
+        c.plays(std.perf.now_ns())
+    }
+    if tracks { let _ = err_line("tracked ${ms.to_u64()} ms, the Mac's timers came $fired times") }
+}
+priv fn OpenInput.looks(mut c: OpenInput, now: u64) needs { input.Input } {
+    if !(c.at is .Abroad) { return }
+    let v: [f64; 36] = [0.0; 36]
+    input.Input.look(c.h, mut v[0..36])
+    if v[1] == 1.0 || v[0] != 1.0 { c.gone = true }
+    // Another speed than its list said: a take would have the wrong pitch.
+    if (v[12] - c.rate.to_f64()).abs() > 0.5 { c.gone = true }
+    // It stands still without a word. Two count only once both run, and headphones without a cable take their time.
+    let n = v[6].to_u64()
+    if n != c.worked || c.worked_at == 0 { c.worked = n; c.worked_at = now } else if now - c.worked_at > (if n == 0 && c.open is .Some(o) && o.two() { 6u64 } else { 2u64 }) * LEAVE_NS { c.gone = true }
+    c.howled = v[2] == 1.0
+    c.level = v[3].to_f32()
+    c.hushed = v[19] > 0.0
+}
+
+/// Where the song began, for the ear: none as long as it does not play. `first`: its frame then.
+fn OpenInput.began(c: OpenInput, p: player.Player, first: u64) -> Option<u64> {
+    let s = p.step()
+    // It came to its end before anybody looked: it began with this one all the same.
+    if !s.plays && s.frame > first && p.sang_from() is .Some(n) && n >= c.from { return .Some(n - c.from) }
+    if !s.plays || p.counting() != 0 || s.frame < first || s.filled < c.from + (s.frame - first) { return .None }
+    .Some(s.filled - c.from - (s.frame - first))
+}
+
+/// The song has ended by itself: with this frame of what the card was given.
+fn OpenInput.ended(c: OpenInput, p: player.Player, first: u64) -> Option<u64> {
+    let s = p.step()
+    if s.plays { return .None }
+    let .Some(n) = c.began(p, first) else { return .None }
+    .Some(n + s.frame - first)
+}
+
+/// In every round: the live part learns what the picked part goes through, and each turn of its knobs. While a take is on
+/// (`rests` is false) it keeps the part it has; the knobs go on.
+fn OpenInput.cards(mut c: OpenInput, app: app_ui.StudioState, bus: live.SettingsBus, json: str, revision: str, rests: bool) {
+    if c.kind is .None || revision == "" { return }
+    let i = app.selected_part
+    let sings = i < app.song.parts.len() && i < live.MAX_PARTS && app.song.parts[i].records
+    let part = if sings { app.song.parts[i].id.clone() } else { "" }
+    if revision != c.chain_song || part != c.chain_part || i != c.chain_row {
+        if !rests { return }
+        // The song has every knob now; what was turned before is in it.
+        c.seqs = Vec.filled(live.PARAM_COUNT, 0u64)
+        if sings { for slot in 0..live.PARAM_COUNT { if bus.poll_param(i, slot, 0u64) is .Some((_, seq)) { c.seqs[slot] = seq } } }
+        c.chain_song = revision.clone()
+        c.chain_part = part.clone()
+        c.chain_row = i
+        let song = std.json.Value.parse(json) catch { _ => { return } }
+        c.chain.wants(song, part)
+        return
+    }
+    if !sings { return }
+    for slot in 0..std.num.min(live.PARAM_COUNT, app.song.parts[i].knobs.len()) {
+        let .Some((value, seq)) = bus.poll_param(i, slot, c.seqs[slot]) else { continue }
+        c.seqs[slot] = seq
+        c.chain.turns(app.song.parts[i].knobs[slot].id, value)
+    }
+}
+fn hears_through(s: input.ChainState) -> app_ui.HearsCards {
+    match s { .None => .Bare, .GettingReady => .Soon, .On => .Cards, .TooLate | .TooHeavy | .Refused => .Not }
+}
+
+/// Before the player goes, or Studio does. The song stands wherever it was.
+fn OpenInput.shuts(mut c: OpenInput) needs { input.Input, std.sys.Fs } {
+    if c.at is .Abroad || c.at is .Returns { c.stops() }
+    c.frees_old()
+    c.chain.shuts()
+    c.chain_song = ""
+    if c.h != 0 { input.Input.free(c.h); c.h = 0 }
+    c.at = .Home
+    c.mute = false
+    c.barred = false
+    c.want = .None
+    c.half = .None
+    c.looked = 0
+    c.told = 9
+    c.instead = false
+    if c.traces != "" {
+        let text = ""
+        for n in c.notes { text.push("did\t$n\n") }
+        // How loud each block was, and its first frame that is not silent.
+        for (top, first) in c.left { text.push(if top > 0.0 { "$top\t$first\n" } else { "$top\n" }) }
+        try { std.sys.Fs.write(c.traces, std.bytes.of_str(text))?; std.sys.Fs.write("${c.traces}.pcm", c.pcm)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+// ---------------------------------------------------------------- the early try and its folder
+
+/// The folder of the early try, when this is one: the one its app lies in. Songs elsewhere are not opened, written or recorded into by it.
+fn trial_home() -> str needs { std.sys.Env, std.sys.Fs, Mic } {
+    if std.sys.Env.var_non_empty("PHYZOME_TRIAL") is .None { return "" }
+    let at: [u8; 4096] = [0u8; 4096]
+    let n = Mic.home(mut at[0..4096])
+    let text = try { std.bytes.to_str(at[0..n])? } catch { std.Malformed { .. } => "" }
+    if text == "" { "" } else { real_song(text) }
+}
+/// Whether this file or folder is in there, also one that does not exist yet. Where a link leads to counts.
+fn lies_in(home: str, path: str) -> bool needs { std.sys.Fs } {
+    if home == "" { return false }
+    let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if there { return real_song(path).starts_with("$home/") }
+    let words: Vec<str> = path.split("/")
+    let last = words[words.len() - 1]
+    if last == "" || last == ".." || last == "." || path.len() < last.len() + 2 { return false }
+    let above = path[0..path.len() - last.len() - 1].clone()
+    let whole = try { std.sys.Fs.exists(above)? } catch { std.sys.IoError { .. } => false }
+    whole && (real_song(above) == home || real_song(above).starts_with("$home/"))
+}
+const ONLY_HERE: str = "This early try keeps to the songs in its own folder"
+const NOT_HERE: str = "This early try records only into songs in its own folder"
+
+/// What the early try begins with: the last song if it is one of its own, else the one that came with it.
+fn song_of_trial(last: Option<str>, home: str) -> Option<str> needs { std.sys.Fs } {
+    if home == "" { return match last { .Some(p) => .Some(p.clone()), .None => .None } }
+    if last is .Some(p) && lies_in(home, p) { return .Some(p.clone()) }
+    .Some("$home/A Plain Test Song/song.json")
+}
+
+// What a microphone hears beside the voice: its hiss, and one knock ten seconds after the card began.
+priv fn beside(case: str, k: u64) -> f32 {
+    if case != "hiss" && case != "soft" && case != "knock" { return 0.0 }
+    let u = ((k * 7919u64 + 13) * 104729u64 % 2147483647u64 * 48271u64 % 2147483647u64).to_f32() / 1073741824.0 - 1.0
+    if case == "knock" && k >= 480000 && k < 480720 { 0.8 * u } else { 0.0008 * u }
+}

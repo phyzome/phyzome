@@ -1,0 +1,497 @@
+namespace app_ui
+
+// The large pictures of the gate, the compressor, the wah, the boost, the drive, the tremolo, the tape echo, the amps, the
+// EQ, the chorus, Crush and Tuning. What moves is what `Sight` has seen (effect_seen.blood); the curves come from the
+// numbers of the song (effect_shapes.blood). Faint is what goes in, strong what comes out, red only what sounds now.
+
+fn Frame.part(f: Frame, a: f32, b: f32) -> Frame { Frame { x: f.x + a * f.w, y: f.y, w: (b - a) * f.w, h: f.h, ink: f.ink, soft: f.soft, ground: f.ground } }
+fn loud_db(x: f32) -> f32 { 20.0 * std.f32.log10(std.f32.max(x, 1.0e-6)) }
+/// Loudness as a height on both sides of the middle, from -72 to -6 dB.
+fn both_ways(db: f32) -> f32 { 0.48 * ((db + 72.0) / 66.0).clamp(0.0, 1.0) }
+/// So many steps are four beats.
+fn four_beats(s: StudioState) -> f32 { std.f32.min((SIGHT_STEPS - 1u64).to_f32(), 240.0 / beats_a_second(s)) }
+fn minus_words(x: f32) -> str { let t = (x.abs() * 10.0).round().to_i64(); "${if t > 0i64 && x < 0.0 { "\u{2212}" } else { "" }}${t / 10i64}.${t % 10i64}" }
+fn hz_short(hz: f32) -> str { if hz >= 1000.0 { let t = (hz / 100.0).round().to_i64(); "${t / 10i64}.${t % 10i64} kHz" } else { "${(hz / 10.0).round().to_i64() * 10i64} Hz" } }
+fn dashes(ink: ui.Color, width: f32) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width, ink, dash_period: 7.0, dash_duty: 0.6, caps: ui.CAP_DASH } }
+
+/// What went by, in so many bars that keep their own moment and travel to the left: middle, the loudest in and out, the
+/// most of the first number, and whether it is now.
+@derive(Copy)
+struct Passed { u: f32, i: f32, o: f32, a: f32, now: bool }
+fn passing(q: Sight, span: f32, many: u64) -> Vec<Passed> {
+    let out: Vec<Passed> = []
+    if q.known == 0u64 { return out }
+    let slot = span / many.to_f32()
+    let last = (q.count.to_f32() / slot).floor()
+    let at: f32 = -1.0
+    for n in 0..std.num.min(q.known, span.to_u64() + 1u64) {
+        let x = q.back(n) ?? SeenStep { i: 0.0, o: 0.0, a: 0.0, b: 0.0 }
+        let k = ((q.count - n).to_f32() / slot).floor()
+        if k != at {
+            at = k
+            let u = 1.0 - (q.count.to_f32() - (k + 0.5) * slot) / span
+            if u < 0.0 { break }
+            out.push(Passed { u: std.f32.min(u, 1.0 - 0.5 / many.to_f32()), i: 0.0, o: 0.0, a: 0.0, now: k == last })
+        }
+        let z = out.len() - 1u64
+        out[z].i = std.f32.max(out[z].i, x.i); out[z].o = std.f32.max(out[z].o, x.o); out[z].a = std.f32.max(out[z].a, x.a)
+    }
+    out
+}
+
+/// The wave of now, begun where the clean one rises through the middle at its steepest, so that it stands still.
+fn wave_start(q: Sight, many: u64) -> u64 { steepest(if q.clean.is_empty() { q.wave_in } else { q.clean }, many) }
+fn steepest(c: Vec<f32>, many: u64) -> u64 {
+    let last = SIGHT_WAVE - many - 52u64
+    let (best, most) = (last, 0.0f32)
+    let j = last
+    while j > last - 1100u64 {
+        if c[j - 1u64] <= 0.0 && c[j] > 0.0 { let sum: f32 = 0.0; for k in 0..50u64 { sum = sum + c[j + k] }; if sum > most * 1.02 { most = sum; best = j } }
+        j = j - 1u64
+    }
+    best
+}
+fn most_of(x: Vec<f32>, from: u64, many: u64) -> f32 { let top: f32 = 0.0; for k in from..std.num.min(x.len(), from + many) { top = std.f32.max(top, x[k].abs()) }; top }
+/// The share of what comes out that is not the clean sound. None: it is quiet.
+pub fn Sight.grit(q: Sight, many: u64) -> Option<f32> {
+    if q.clean.is_empty() { return .None }
+    let from = wave_start(q, many)
+    if most_of(q.wave_in, from, many) < 0.004 { return .None }
+    let (cc, oo, co) = (0.0f64, 0.0f64, 0.0f64)
+    for k in from..from + many { let (c, o) = (q.clean[k].to_f64(), q.wave_out[k].to_f64()); cc = cc + c * c; oo = oo + o * o; co = co + c * o }
+    .Some(std.f64.sqrt(std.f64.max(0.0, 1.0 - co * co / std.f64.max(1.0e-12, cc * oo))).to_f32())
+}
+/// A wave as a line of at most 240 pieces. The height of the field is `top` up and down, or steps of 3 dB more while something is louder.
+fn draw_wave(mut c: ui.canvas.Ctx, f: Frame, x: Vec<f32>, from: u64, many: u64, top: f32, width: f32, ink: ui.Color, over: f32) {
+    let by = std.num.max(1u64, many / 240u64)
+    let k = 0u64
+    while k + by < many {
+        let (a, b) = (x[from + k], x[from + k + by])
+        if over <= 0.0 || (a.abs() > over && b.abs() > over) { c.line(f.at(k.to_f32() / many.to_f32(), 0.5 + 0.5 * a / top), f.at((k + by).to_f32() / many.to_f32(), 0.5 + 0.5 * b / top), ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }) }
+        k = k + by
+    }
+}
+fn wave_reach(q: Sight, least: f32) -> f32 {
+    let (top, m) = (least, std.f32.max(q.now().o, q.now().i))
+    for n in 0..60u64 { if q.back(n) is .Some(x) { m = std.f32.max(m, std.f32.max(x.i, x.o)) } }
+    while top < m && top < 16.0 { top = top * 1.4142135 }
+    top
+}
+/// Before anything sounds: a turn and a half at -12 dB through the bend alone.
+fn draw_still_wave(mut c: ui.canvas.Ctx, f: Frame, pushes: Pushes, top: f32, clean: bool, width: f32, ink: ui.Color) {
+    let pen = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    let last: f32 = 0.5
+    for k in 1..91u64 {
+        let x = 0.25 * std.f32.sin(9.424778 * k.to_f32() / 90.0)
+        let next = 0.5 + 0.5 * (if clean { x } else { pushes.at(x) }) / top
+        c.line(f.at((k - 1u64).to_f32() / 90.0, last), f.at(k.to_f32() / 90.0, next), pen)
+        last = next
+    }
+}
+
+fn tone_height(db: f32) -> f32 { ((db + 78.0) / 66.0).clamp(0.0, 1.0) }
+/// How strong each pitch is, in and out; the strongest that comes out is red.
+fn draw_tones(q: Sight, mut c: ui.canvas.Ctx, f: Frame, n: Pens) {
+    if q.id == "" { return }
+    let top = 0u64
+    for i in 0..SIGHT_TONES { if q.tones_out[i] > q.tones_out[top] { top = i } }
+    let w = f.w / 40.0
+    for i in 0..SIGHT_TONES {
+        let (u, a, b) = ((i.to_f32() + 0.5) / 40.0, tone_height(q.tones_in[i]), tone_height(q.tones_out[i]))
+        if a > 0.01 { c.line(f.at(u, 0.0), f.at(u, a), ui.canvas.StrokeStyle { width: w * 0.78, ink: n.faint }) }
+        if b > 0.01 { c.line(f.at(u, 0.0), f.at(u, b), ui.canvas.StrokeStyle { width: w * 0.38, ink: if i == top && b > 0.3 { n.lit } else { n.soft } }) }
+    }
+}
+/// A curve over pitch; `v`: how high each stands.
+fn draw_over_pitch(mut c: ui.canvas.Ctx, f: Frame, v: [f32; 97], pen: ui.canvas.StrokeStyle) {
+    for i in 0..96u64 { if (v[i] > 0.0 && v[i] < 1.0) || (v[i + 1u64] > 0.0 && v[i + 1u64] < 1.0) { c.line(f.at(i.to_f32() / 96.0, v[i]), f.at((i + 1u64).to_f32() / 96.0, v[i + 1u64]), pen) } }
+}
+/// The curve of the filters: `middle` is as it came, `reach` dB fill the field.
+fn way_curve(w: Ways, middle: f32, reach: f32) -> [f32; 97] {
+    let v: [f32; 97] = [0.0; 97]
+    for i in 0..97u64 { v[i] = middle + w.at(visuals.freq_at_norm(i.to_f32() / 96.0)) / reach }
+    v
+}
+
+/// The parts of the field that are beside each other: the first, and the second if there is one.
+fn sight_fields(kind: SightKind, f: Frame) -> (Frame, Option<Frame>) {
+    match kind {
+        .Comp => (f.part(0.0, 0.44), .Some(f.part(0.54, 1.0))),
+        .Boost => (f.part(0.0, 0.76), .Some(f.part(0.84, 1.0))),
+        .Amp => { let r = std.f32.min(0.44, f.h / f.w); (f.part(0.0, r), .Some(f.part(r + 0.06, 1.0))) },
+        .Chorus => (f.part(0.07, 0.92), .None),
+        .Tuning => (f.part(0.08, 1.0), .None),
+        _ => (f.part(0.0, 1.0), .None),
+    }
+}
+/// The lines behind it: across the first field, up; then across the second.
+fn sight_grid(kind: SightKind) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    match kind {
+        .Gate | .Tremolo | .Echo | .Drive | .Crush => ([0.0, 0.25, 0.5, 0.75, 1.0], [0.5], [], []),
+        .Comp => ([0.25, 0.5, 0.75], [0.2, 0.4, 0.6, 0.8], [0.0, 0.5, 1.0], [1.0, 0.6666667, 0.3333333]),
+        .Wah | .Tones => (pitch_lines(), [], [], []),
+        .Boost => (pitch_lines(), [], [], [0.8]),
+        .Amp => ([], [], pitch_lines(), []),
+        .Chorus => ([0.0, 0.25, 0.5, 0.75, 1.0], [late_height(0.0), late_height(10.0), late_height(20.0)], [], []),
+        .Tuning => ([0.0, 0.3333333, 0.6666667, 1.0], [], [], []),
+        .None => ([], [], [], []),
+    }
+}
+fn pitch_lines() -> Vec<f32> { let v: Vec<f32> = []; for hz in [60.0f32, 200.0, 1000.0, 5000.0] { v.push(visuals.norm_at_freq(hz)) }; v }
+/// How late the two copies are so many seconds after the start, in ms; the engine's own numbers.
+fn chorus_late(t: f32) -> (f32, f32) { ((640.0 + 88.0 * std.f32.sin(2.61 * t)) / 48.0, (797.0 + 110.0 * std.f32.sin(1.5707964 + 2.07 * t)) / 48.0) }
+/// How late a copy of the chorus is, 0 to 22 ms from the top down.
+fn late_height(ms: f32) -> f32 { 0.94 - ms / 22.0 * 0.94 }
+fn key_height(key: f32, middle: f32) -> f32 { (key - middle + 3.6) / 7.2 }
+fn tuned_to(s: StudioState, p: live.PartInfo, e: live.EffectInfo) -> f32 { match block_of(e, "retune") { .Some(b) => block_at(s, p, e.blocks[b], "to").round(), .None => 60.0 } }
+
+/// The repeats of a tape: how loud each comes back of a sound of 300 Hz with this peak, and how much of 2 kHz the dark took by then.
+struct TapeRepeats { every: f32, add: f32, again: f32, cut: f32, push: f32, dark: f32, age: f32 }
+fn tape_of(s: StudioState, p: live.PartInfo, e: live.EffectInfo) -> TapeRepeats {
+    let which = block_of(e, "worn_echo") ?? 0u64
+    let b = e.blocks[which]
+    let dark = block_at(s, p, b, "dark").clamp(100.0, 12000.0)
+    let low = 300.0 / dark
+    TapeRepeats { every: block_at(s, p, b, "seconds").clamp(0.02, 2.5) * beats_a_second(s), add: block_at(s, p, b, "add"), again: block_at(s, p, b, "again"),
+        cut: 1.0 / (1.0 + low * low) / std.f32.sqrt(1.0 + 0.0900), push: 0.5 + 4.0 * block_at(s, p, b, "drive"), dark, age: block_at(s, p, b, "wobble") }
+}
+fn TapeRepeats.peak(t: TapeRepeats, of: f32, k: u64) -> f32 {
+    let x = of
+    for n in 1..k + 1u64 { x = t.cut * x / std.f32.sqrt(1.0 + t.push * t.push * x * x); if n < k { x = x * t.again } }
+    t.add * x
+}
+fn TapeRepeats.dull(t: TapeRepeats, k: u64) -> f32 { let r = 2000.0 / t.dark; (k.to_f32() * 20.0 * std.f32.log10(1.0 + r * r) / 36.0).clamp(0.0, 1.0) * 0.62 }
+fn tape_height(x: f32) -> f32 { 0.47 * ((loud_db(x) + 54.0) / 44.0).clamp(0.0, 1.0) }
+
+/// One of the four canvases of a picture, from the back to the front: each holds at most 256 strokes.
+fn draw_sight(s: StudioState, p: live.PartInfo, e: live.EffectInfo, kind: SightKind, layer: u64, all: Frame, n: Pens, mut c: ui.canvas.Ctx, th: ui.tokens.Theme) {
+    let q = s.sight
+    let (f, other) = sight_fields(kind, all)
+    let g = other ?? f
+    let quiet = q.now().i < 0.00003 && q.now().o < 0.00003
+    let second = ui.Color.from_rgb(resting(screen_second(th), n.still, th), 1.0)
+    let strong = ui.canvas.StrokeStyle { width: 2.6, ink: n.ink, caps: ui.CAP_ROUND }
+    match kind {
+        .Gate => {
+            if layer == 1u64 {
+                let w = f.w / 56.0 * 0.56
+                for b in passing(q, four_beats(s), 56u64) {
+                    let (i, o) = (both_ways(loud_db(b.i)), both_ways(loud_db(b.o)))
+                    if i > 0.004 { stroke(mut c, f, b.u, 0.5 - i, 0.5 + i, w, n.faint) }
+                    if o > 0.004 { stroke(mut c, f, b.u, 0.5 - o, 0.5 + o, w, if b.now { n.lit } else { n.ink }) }
+                }
+            } else if layer == 2u64 && block_of(e, "hush") is .Some(b) {
+                let at = both_ways(block_at(s, p, e.blocks[b], "below"))
+                for v in [0.5 - at, 0.5 + at] { c.line(f.at(0.0, v), f.at(1.0, v), dashes(n.soft, 1.4)) }
+            }
+        },
+        .Comp => {
+            let h = holds_of(s, p, e)
+            if layer == 1u64 {
+                c.line(f.at(0.0, 0.0), f.at(1.0, 0.8), ui.canvas.StrokeStyle { width: 1.6, ink: second, caps: ui.CAP_ROUND })
+                for k in 0..60u64 { let (a, b) = (k.to_f32() / 60.0, (k + 1u64).to_f32() / 60.0); c.line(f.at(a, h.height(a)), f.at(b, h.height(b)), strong) }
+            } else if layer == 2u64 {
+                for b in passing(q, four_beats(s), 30u64) { if b.a > 0.05 { c.line(g.at(b.u, 1.0), g.at(b.u, 1.0 - b.a / 18.0), ui.canvas.StrokeStyle { width: g.w / 30.0 * 0.56, ink: if b.now { n.lit } else { n.ink } }) } }
+                let level = q.now().b
+                if !quiet && level > -48.0 { draw_now_dot(mut c, f.at(((level + 48.0) / 48.0).clamp(0.0, 1.0), (h.out(level) + 48.0) / 60.0), th) }
+            }
+        },
+        .Wah => {
+            let which = block_of(e, "touch") ?? 0u64
+            let b = e.blocks[which]
+            let (low, high, peak, mix) = (block_at(s, p, b, "low"), block_at(s, p, b, "high"), block_at(s, p, b, "peak"), block_at(s, p, b, "mix"))
+            let at = if quiet || q.now().a < 20.0 { low } else { q.now().a }
+            if layer == 0u64 { draw_tones(q, mut c, f, n) }
+            if layer == 1u64 { for hz in [low, high] { draw_over_pitch(mut c, f, mouth_curve(hz, peak, mix), dashes(second, 1.4)) } }
+            if layer == 2u64 { draw_over_pitch(mut c, f, mouth_curve(at, peak, mix), strong); if !quiet { draw_now_dot(mut c, f.at(visuals.norm_at_freq(at), (mouth_at(at, peak, mix, at) + 30.0) / 42.0), th) } }
+        },
+        .Boost => {
+            if layer == 1u64 {
+                c.line(f.at(0.0, 0.2), f.at(1.0, 0.2), ui.canvas.StrokeStyle { width: 2.0, ink: second, caps: ui.CAP_ROUND })
+                draw_over_pitch(mut c, f, way_curve(ways_of(s, p, e), 0.2, 37.5), strong)
+            } else if layer == 2u64 {
+                let (i, o) = (meter_height(q.now().i), meter_height(q.now().o))
+                for u in [0.26f32, 0.78] { c.line(g.at(u, 0.0), g.at(u, 1.0), ui.canvas.StrokeStyle { width: g.w * 0.28, ink: n.ground }) }
+                if i > 0.0 { c.line(g.at(0.26, 0.0), g.at(0.26, i), ui.canvas.StrokeStyle { width: g.w * 0.28, ink: second }) }
+                if o > 0.0 { c.line(g.at(0.78, 0.0), g.at(0.78, o), ui.canvas.StrokeStyle { width: g.w * 0.28, ink: n.ink }); c.line(g.at(0.78, std.f32.max(0.0, o - 0.05)), g.at(0.78, o), ui.canvas.StrokeStyle { width: g.w * 0.28, ink: n.lit }) }
+            }
+        },
+        .Drive => draw_bent(s, p, e, 720u64, layer, f, n, second, mut c),
+        .Tremolo => {
+            let span = four_beats(s)
+            let which = block_of(e, "tremble") ?? 0u64
+            let b = e.blocks[which]
+            if layer == 0u64 {
+                let w = f.w / 64.0 * 0.56
+                let top = std.f32.max(0.02, passing_most(q, span))
+                for x in passing(q, span, 64u64) {
+                    if x.i > 0.0005 { stroke(mut c, f, x.u, 0.5 - 0.46 * x.i / top, 0.5 + 0.46 * x.i / top, w, n.faint) }
+                    if x.o > 0.0005 { stroke(mut c, f, x.u, 0.5 - 0.46 * x.o / top, 0.5 + 0.46 * x.o / top, w, if x.now { n.lit } else { n.soft }) }
+                }
+            } else if layer < 3u64 {
+                let up: f32 = if layer == 1u64 { 1.0 } else { -1.0 }
+                let (hz, depth, square) = (block_at(s, p, b, "hz"), block_at(s, p, b, "depth"), block_at(s, p, b, "square"))
+                // The swing the engine counted; where nothing sounded it stands, and the song says it.
+                let last = swing_height(s, span, hz, depth, square, 0u64)
+                for k in 0..240u64 { let next = swing_height(s, span, hz, depth, square, k + 1u64); c.line(f.at(k.to_f32() / 240.0, 0.5 + up * 0.46 * last), f.at((k + 1u64).to_f32() / 240.0, 0.5 + up * 0.46 * next), ui.canvas.StrokeStyle { width: 2.2, ink: n.ink, caps: ui.CAP_ROUND }); last = next }
+                if !quiet && up > 0.0 { draw_now_dot(mut c, f.at(1.0, 0.5 + 0.46 * last), th) }
+            }
+        },
+        .Echo => {
+            if layer != 1u64 { return }
+            let t = tape_of(s, p, e)
+            let pace = beats_a_second(s)
+            stroke(mut c, f, 0.012, 0.5 - tape_height(0.25), 0.5 + tape_height(0.25), 7.0, n.faint)
+            let first = tape_height(came_before(q, pace, 0.0))
+            if first > 0.01 { stroke(mut c, f, 0.012, 0.5 - first, 0.5 + first, 7.0, n.lit) }
+            for k in 1..40u64 {
+                // The sway of the tape, as it was heard.
+                let sway = if quiet { 0.0 } else { (q.now().b - 1.5 * t.age) / 1000.0 * pace * k.to_f32() }
+                let u = k.to_f32() * t.every / 4.0
+                if u > 1.001 { break }
+                let h = tape_height(t.peak(0.25, k))
+                if h < 0.01 { break }
+                let at = (u + sway / 4.0).clamp(0.02, 1.0)
+                stroke(mut c, f, at, 0.5 - h, 0.5 + h, 7.0, between(n.rgb, screen_grid(th), t.dull(k)))
+                let now = tape_height(t.peak(came_before(q, pace, k.to_f32() * t.every), k))
+                if now > 0.01 { stroke(mut c, f, at, 0.5 - now, 0.5 + now, 4.0, n.lit) }
+            }
+        },
+        .Amp => {
+            if layer == 0u64 { draw_tones(q, mut c, g, n) }
+            let (mid, r) = (f.at(0.5, 0.5), std.f32.min(f.w, f.h) * 0.5 - 2.0)
+            if layer == 1u64 {
+                c.arc(mid, r, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 4.0, ink: n.faint })
+                let push = ((loud_db(q.now().o) + 42.0) / 36.0).clamp(0.0, 1.0)
+                c.arc(mid, r * (0.3 + 0.4 * push), 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.from_rgb(screen_grid(th), 1.0) })
+                if push > 0.02 { c.arc(mid, r, -1.5707964, -1.5707964 + 6.2831855 * push, ui.canvas.StrokeStyle { width: 4.0, ink: n.lit, caps: ui.CAP_ROUND }) }
+                draw_over_pitch(mut c, g, way_curve(ways_of(s, p, e), 30.0 / 42.0, 42.0), strong)
+            }
+            let inner = Frame { x: mid.x - 0.84 * r, y: mid.y - 0.55 * r, w: 1.68 * r, h: 1.1 * r, ink: f.ink, soft: f.soft, ground: f.ground }
+            if layer >= 2u64 { draw_bent(s, p, e, 480u64, layer - 1u64, inner, n, second, mut c) }
+        },
+        .Tones => {
+            if layer == 0u64 { draw_tones(q, mut c, f, n) }
+            if layer == 1u64 {
+                c.line(f.at(0.0, 0.5), f.at(1.0, 0.5), ui.canvas.StrokeStyle { width: 1.3, ink: second, caps: ui.CAP_ROUND })
+                let w = ways_of(s, p, e)
+                draw_over_pitch(mut c, f, way_curve(w, 0.5, 40.0), strong)
+                let at = match block_of(e, "tone") { .Some(b) => block_at(s, p, e.blocks[b], "at"), .None => 650.0 }
+                for hz in [80.0f32, at, 7000.0f32] { let dot = f.at(visuals.norm_at_freq(hz), 0.5 + w.at(hz) / 40.0); c.line(dot, dot, ui.canvas.StrokeStyle { width: 10.0, ink: n.ink, caps: ui.CAP_ROUND }) }
+            }
+        },
+        .Chorus => {
+            // Three lines: the sound, and its copies as late as they were; none where nothing sounded.
+            if layer == 0u64 { return }
+            let add = match block_of(e, "chorus") { .Some(b) => block_at(s, p, e.blocks[b], "add"), .None => 0.0 }
+            let copies = if layer == 1u64 { ui.canvas.StrokeStyle { width: 1.8, ink: second, caps: ui.CAP_ROUND } } else { ui.canvas.StrokeStyle { width: 1.0 + 2.4 * add.clamp(0.0, 1.0), ink: n.ink, caps: ui.CAP_ROUND } }
+            if quiet || n.still {
+                // How they drift, from the start.
+                if layer > 1u64 && add < 0.0005 { return }
+                for k in 0..120u64 {
+                    let (from, v) = if layer == 1u64 { (0.0f32, 0.0f32) } else { let (a, b) = (chorus_late(k.to_f32() / 30.0), chorus_late((k + 1u64).to_f32() / 30.0)); if layer == 2u64 { (a.0, b.0) } else { (a.1, b.1) } }
+                    c.line(f.at(k.to_f32() / 120.0, late_height(from)), f.at((k + 1u64).to_f32() / 120.0, late_height(v)), copies)
+                }
+                return
+            }
+            for k in 0..240u64 {
+                let (.Some(x), .Some(y)) = (q.back(240u64 - k), q.back(239u64 - k)) else { continue }
+                if std.f32.max(x.i, y.i) * (if layer == 1u64 { 1.0f32 } else { add }) < 0.0005 { continue }
+                let (from, v) = if layer == 1u64 { (late_height(0.0), late_height(0.0)) } else if layer == 2u64 { (late_height(x.a), late_height(y.a)) } else { (late_height(x.b), late_height(y.b)) }
+                c.line(f.at(k.to_f32() / 240.0, from), f.at((k + 1u64).to_f32() / 240.0, v), copies)
+                if k == 239u64 && layer > 1u64 { draw_now_dot(mut c, f.at(1.0, v), th) }
+            }
+        },
+        .Crush => {
+            if layer == 0u64 { return }
+            if quiet || q.wave_in.is_empty() {
+                let amount = match block_of(e, "crush") { .Some(b) => block_at(s, p, e.blocks[b], "amount"), .None => 0.0 }
+                if layer == 1u64 { draw_still_wave(mut c, f, Pushes { all: [] }, 0.31, true, 1.8, second) }
+                if layer == 2u64 { draw_still_steps(mut c, f, amount, 0.31, strong) }
+                return
+            }
+            let (from, top) = (wave_start(q, 240u64), wave_reach(q, 0.31))
+            if layer == 1u64 { draw_wave(mut c, f, q.wave_in, from, 240u64, top, 1.8, second, 0.0) } else if layer == 2u64 { draw_wave(mut c, f, q.wave_out, from, 240u64, top, 2.4, n.ink, 0.0) }
+        },
+        .Tuning => {
+            let mid = tuned_to(s, p, e)
+            if layer == 0u64 {
+                c.line(f.at(0.0, key_height(mid, mid)), f.at(1.0, key_height(mid, mid)), ui.canvas.StrokeStyle { width: f.h / 7.2, ink: n.ground })
+                for k in 0..7u64 { let v = key_height(mid - 3.0 + k.to_f32(), mid); c.line(f.at(0.0, v), f.at(1.0, v), ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(screen_grid(th), 1.0) }) }
+            } else if layer < 3u64 {
+                for k in 0..179u64 {
+                    let (.Some(x), .Some(y)) = (q.back(180u64 - k), q.back(179u64 - k)) else { continue }
+                    if x.a <= 0.0 || y.a <= 0.0 || (x.a - y.a).abs() > 0.9 { continue }
+                    let (a, b) = if layer == 1u64 { (x.a, y.a) } else { (x.a + x.b, y.a + y.b) }
+                    let (va, vb) = (key_height(a, mid), key_height(b, mid))
+                    if va < 0.0 || va > 1.0 || vb < 0.0 || vb > 1.0 { continue }
+                    c.line(f.at(k.to_f32() / 179.0, va), f.at((k + 1u64).to_f32() / 179.0, vb), if layer == 1u64 { ui.canvas.StrokeStyle { width: 1.8, ink: second, caps: ui.CAP_ROUND } } else { strong })
+                }
+                let x = q.now()
+                if layer == 2u64 && !quiet && x.a > 0.0 && (x.a + x.b - mid).abs() < 3.6 { draw_now_dot(mut c, f.at(1.0, key_height(x.a + x.b, mid)), th) }
+            }
+        },
+        .None => {},
+    }
+}
+fn Holds.height(h: Holds, u: f32) -> f32 { (h.out(48.0 * u - 48.0) + 48.0) / 60.0 }
+fn mouth_curve(hz: f32, peak: f32, mix: f32) -> [f32; 97] { let v: [f32; 97] = [0.0; 97]; for i in 0..97u64 { v[i] = (mouth_at(hz, peak, mix, visuals.freq_at_norm(i.to_f32() / 96.0)) + 30.0) / 42.0 }; v }
+fn meter_height(x: f32) -> f32 { ((loud_db(x) + 48.0) / 60.0).clamp(0.0, 1.0) }
+/// How loud a tremolo made the sound at one of 240 places: as the engine counted it; where nothing sounded, as the song says it.
+fn swing_height(s: StudioState, span: f32, hz: f32, depth: f32, square: f32, k: u64) -> f32 {
+    let back = (240u64 - k).to_f32() / 240.0 * span
+    let whole = back.floor()
+    if s.sight.back(whole.to_u64()) is .Some(x) { if x.i > 0.0 {
+        let y = s.sight.back(whole.to_u64() + 1u64) ?? x
+        return if y.i > 0.0 { x.b + (back - whole) * (y.b - x.b) } else { x.b }
+    } }
+    tremble_at(s.head_frame.to_f64() / 48000.0 * hz.to_f64() - (back * hz / 60.0).to_f64(), depth, square)
+}
+/// The loudest that came in so many beats ago.
+fn came_before(q: Sight, pace: f32, beats: f32) -> f32 {
+    let (m, k) = (0.0f32, (beats / pace * 60.0).round().to_u64())
+    for d in 0..3u64 { if q.back(k + d) is .Some(x) { m = std.f32.max(m, x.i) } }
+    m
+}
+fn passing_most(q: Sight, span: f32) -> f32 { let m: f32 = 0.0; for n in 0..span.to_u64() { if q.back(n) is .Some(x) { m = std.f32.max(m, std.f32.max(x.i, x.o)) } }; m }
+
+/// The wave of a drive or an amp: faint without the drive, strong as it comes out, red where it is flat.
+fn draw_bent(s: StudioState, p: live.PartInfo, e: live.EffectInfo, many: u64, layer: u64, f: Frame, n: Pens, second: ui.Color, mut c: ui.canvas.Ctx) {
+    let q = s.sight
+    if layer == 0u64 { return }
+    let small = many < 700u64
+    let (thin, thick): (f32, f32) = if small { (1.5, 2.3) } else { (1.8, 2.6) }
+    if q.clean.is_empty() || q.now().o < 0.002 {
+        if layer == 1u64 { draw_still_wave(mut c, f, Pushes { all: [] }, 0.36, true, thin, second); if small { draw_still_wave(mut c, f, pushes_of(s, p, e), 0.36, false, thick, n.ink) } }
+        if layer == 2u64 && !small { draw_still_wave(mut c, f, pushes_of(s, p, e), 0.36, false, thick, n.ink) }
+        return
+    }
+    let (from, top) = (wave_start(q, many), wave_reach(q, 0.36))
+    // An amp has one canvas less: its waves are of half as many pieces.
+    if layer == 1u64 { draw_wave(mut c, f, q.clean, from, many, top, thin, second, 0.0); return }
+    if layer == 2u64 { draw_wave(mut c, f, q.wave_out, from, many, top, thick, n.ink, 0.0) }
+    if layer == (if small { 2u64 } else { 3u64 }) && (q.grit(many) ?? 0.0) > 0.05 { draw_wave(mut c, f, q.wave_out, from, many, top, thick + 1.0, n.lit, 0.86 * most_of(q.wave_out, from, many)) }
+}
+fn draw_still_steps(mut c: ui.canvas.Ctx, f: Frame, amount: f32, top: f32, pen: ui.canvas.StrokeStyle) {
+    let (step, rate) = (std.f32.pow(2.0, 12.0 * amount - 15.0), std.f32.pow(2.0, -4.0 * amount))
+    let (due, held, before) = (0.0f32, 0.0f32, 0.0f32)
+    for k in 0..240u64 {
+        let x = 0.25 * std.f32.sin(9.424778 * k.to_f32() / 240.0)
+        if amount <= 0.0 { held = x } else { if due <= 0.0 { held = (x / step).round() * step; due = due + 1.0 }; due = due - rate }
+        if k > 0u64 { c.line(f.at((k - 1u64).to_f32() / 240.0, 0.5 + 0.5 * before / top), f.at(k.to_f32() / 240.0, 0.5 + 0.5 * held / top), pen) }
+        before = held
+    }
+}
+
+/// What stands under the picture: words, where along the whole field, and to which side of it they lie.
+fn sight_marks(kind: SightKind, f: Frame) -> Vec<(str, f32, ui.TextAlign)> {
+    let out: Vec<(str, f32, ui.TextAlign)> = []
+    let (a, b) = sight_fields(kind, f)
+    let pitch = match kind { .Wah | .Tones | .Boost => true, .Amp => true, _ => false }
+    if pitch {
+        let g = if kind == .Amp { b ?? a } else { a }
+        for (words, hz) in [("60 Hz", 60.0f32), ("200 Hz", 200.0), ("1 kHz", 1000.0), ("5 kHz", 5000.0)] { out.push((words.clone(), g.x + visuals.norm_at_freq(hz) * g.w, .Center)) }
+        if kind == .Boost && b is .Some(m) { out.push(("in", m.x + 0.26 * m.w, .Center)); out.push(("out", m.x + 0.78 * m.w, .Center)) }
+        return out
+    }
+    let (left, right) = match kind {
+        .Gate | .Tremolo => ("4 beats ago", "now"), .Echo => ("sound", "4 beats"), .Drive => ("faint: without the drive", "15 ms"),
+        .Crush => ("faint: as it came", "5 ms"), .Chorus => ("4 s ago", "now"), .Tuning => ("3 s ago", "now"), _ => ("soft", "loud"),
+    }
+    out.push((left.clone(), a.x, .Left)); out.push((right.clone(), a.x + a.w, .Right))
+    if kind == .Gate || kind == .Tremolo { out.push(("2", a.x + 0.5 * a.w, .Center)) }
+    if kind == .Echo { for (words, u) in [("1 beat", 0.25f32), ("2 beats", 0.5), ("3 beats", 0.75)] { out.push((words.clone(), a.x + u * a.w, .Center)) } }
+    if kind == .Comp && b is .Some(m) { out.push(("taken away, 4 beats", m.x, .Left)) }
+    out
+}
+fn sight_says(kind: SightKind) -> str {
+    match kind {
+        .Gate => "shuts when it gets quiet", .Comp => "holds loud notes back", .Wah => "opens when you play hard", .Boost => "the same, but louder", .Drive => "loud notes get flat tops",
+        .Tremolo => "louder and softer, in the beat", .Echo => "repeats that wear out", .Amp => "the wave, and low and high", .Tones => "louder and softer by pitch",
+        .Chorus => "two copies that drift", .Crush => "smooth turns into steps", .Tuning => "pulls a note to its place", .None => "",
+    }
+}
+/// What is so now, in words, for the right end of the title. "": nothing sounds.
+pub fn StudioState.sight_now(s: StudioState, p: live.PartInfo, e: live.EffectInfo) -> str {
+    let q = s.sight
+    let kind = sight_kind(e)
+    let x = q.now()
+    if kind == .Gate && q.known > 0u64 && x.b <= 0.03 { return "shut" }
+    if x.i < 0.00003 && x.o < 0.00003 { return "" }
+    match kind {
+        .Echo => { let ms = (tape_of(s, p, e).every / beats_a_second(s) * 1000.0).round().to_i64(); "$ms ms apart" },
+        .Gate => if x.b > 0.97 { "open" } else if x.b > 0.03 { "closing" } else { "shut" },
+        .Comp => "${minus_words(-x.a)} dB",
+        .Wah => if x.a < 20.0 { "" } else { hz_short(x.a) },
+        .Boost => if x.i < 0.0002 { "" } else { let d = loud_db(x.o) - loud_db(x.i); "${if d >= 0.05 { "+" } else { "" }}${minus_words(d)} dB" },
+        .Drive | .Amp => match q.grit(if kind == .Amp { 480u64 } else { 720u64 }) { .Some(g) => "${(g * 100.0).round().to_i64()}% grit", .None => "" },
+        .Tremolo => "${(x.b * 100.0).round().to_i64()}%",
+        .Crush => {
+            let amount = match block_of(e, "crush") { .Some(b) => block_at(s, p, e.blocks[b], "amount"), .None => 0.0 }
+            if amount <= 0.0 { return "no steps" }
+            let many = (2.0 * x.i / std.f32.pow(2.0, 12.0 * amount - 15.0)).round()
+            if many > 999.0 { "over 999 steps high" } else { "about ${std.f32.max(1.0, many).to_i64()} steps high" }
+        },
+        .Tuning => if x.a <= 0.0 { "" } else if x.b.abs() < 0.02 { "left alone" } else { "${if x.b > 0.0 { "+" } else { "\u{2212}" }}${(x.b.abs() * 100.0).round().to_i64()} cents" },
+        _ => "",
+    }
+}
+
+/// The large picture of one of them, in place of the words that stood there.
+fn draw_sight_large(s: StudioState, p: live.PartInfo, e: live.EffectInfo, also: str, off: bool, side: Option<u8>, mut v: ui.View<StudioMsg>, big_w: f32, big_h: f32, th: ui.tokens.Theme) {
+    let hdr_h: f32 = 44.0
+    let plot_h = std.f32.max(60.0, big_h - hdr_h)
+    let n = large_pens(off, th)
+    let f = Frame { x: 40.0, y: 8.0, w: std.f32.max(60.0, big_w - 80.0), h: std.f32.max(30.0, plot_h - 38.0), ink: n.ink, soft: n.soft, ground: n.ground }
+    let kind = sight_kind(e)
+    let seen = s.sight.id == e.id && s.sight.part == p.id
+    let now = if seen && !off { s.sight_now(p, e) } else { "" }
+    let hint = if big_w < 460.0 { "" } else if also == "" { sight_says(kind) } else if big_w > 700.0 { also.clone() } else { short_also(s, p, e) }
+    v.stack("sight", ui.Box { w: .Fixed(big_w), h: .Fixed(big_h) }) { mut v =>
+        v.col("sight_box", ui.Box { w: .Fixed(big_w), h: .Fixed(big_h), gap: 0.0 }) { mut v =>
+            draw_oled_header(mut v, e.side, hint, hdr_h, side, th)
+            let clear = v.style(ui.Style { clip_children: true })
+            v.stack("plot", ui.Box { w: .Fixed(big_w), h: .Fixed(plot_h) }) { mut v =>
+                v.canvas_styled("lines", ui.Size { w: big_w, h: plot_h }, clear) { mut c, _t =>
+                    let grid = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(screen_grid(th), 1.0) }
+                    let (a, b) = sight_fields(kind, f)
+                    let (au, av, bu, bv) = sight_grid(kind)
+                    for u in au { c.line(a.at(u, 0.0), a.at(u, 1.0), grid) }
+                    for y in av { c.line(a.at(0.0, y), a.at(1.0, y), grid) }
+                    if b is .Some(g) { for u in bu { c.line(g.at(u, 0.0), g.at(u, 1.0), grid) }; for y in bv { c.line(g.at(0.0, y), g.at(1.0, y), grid) } }
+                }
+                for layer in 0..4u64 { v.canvas_styled("layer$layer", ui.Size { w: big_w, h: plot_h }, clear) { mut c, _t => draw_sight(s, p, e, kind, layer, f, n, mut c, th) } }
+                let marks = sight_marks(kind, f)
+                for i in 0..marks.len() {
+                    let (words, x, align) = marks[i]
+                    let wide: f32 = if align == .Center { 64.0 } else { 150.0 }
+                    draw_oled_plot_caption(mut v, "m$i", words, if align == .Left { x } else if align == .Right { x - wide } else { x - 0.5 * wide }, f.y + f.h + 8.0, wide, align, th)
+                }
+                let (a, b) = sight_fields(kind, f)
+                if kind == .Comp && b is .Some(g) { for (words, y) in [("0", 0.0f32), ("\u{2212}6", 0.3333333), ("\u{2212}12", 0.6666667)] { draw_oled_plot_caption(mut v, "db$words", words, g.x - 40.0, g.y + y * g.h - 8.0, 34.0, .Right, th) } }
+                if kind == .Chorus {
+                    for (words, ms) in [("0", 0.0f32), ("10 ms", 10.0), ("20 ms", 20.0)] { draw_oled_plot_caption(mut v, "late$words", words, a.x - 50.0, a.at(0.0, late_height(ms)).y - 8.0, 44.0, .Right, th) }
+                    let (l, r) = if seen && s.sight.known > 0u64 && s.sight.now().a > 0.0 { (s.sight.now().a, s.sight.now().b) } else { chorus_late(4.0) }
+                    // They never stand on each other.
+                    let half = std.f32.max(8.0, 0.5 * (r - l).abs() / 22.0 * 0.94 * a.h)
+                    let mid = a.at(1.0, late_height(0.5 * (l + r))).y
+                    for (words, y) in [("sound", a.at(1.0, late_height(0.0)).y), (if l <= r { "left" } else { "right" }, mid - half), (if l <= r { "right" } else { "left" }, mid + half)] { draw_oled_plot_caption(mut v, "band$words", words, a.x + a.w + 9.0, y - 8.0, 50.0, .Left, th) }
+                }
+                if kind == .Tuning { let mid = tuned_to(s, p, e); for k in 0..3u64 { let key = mid - 2.0 + 2.0 * k.to_f32(); draw_oled_plot_caption(mut v, "key$k", key_words(key), a.x - 46.0, a.at(0.0, key_height(key, mid)).y - 8.0, 38.0, .Right, th) } }
+                if kind == .Boost { draw_oled_plot_caption(mut v, "came", "as it came", a.x + 4.0, a.at(0.0, 0.2).y + 4.0, 90.0, .Left, th) }
+            }
+        }
+        if now != "" && (also == "" || big_w > 700.0) { draw_oled_plot_label(mut v, "now", now, big_w - (if side is .Some(_) { 206.0 } else { 172.0 }), 18.0, 150.0, .Right, screen_ink(th)) }
+    }
+}
+fn key_words(key: f32) -> str { let k = std.f32.max(0.0, key.round()).to_u64(); let names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]; "${names[k % 12u64]}${(k / 12u64).to_i64() - 1i64}" }
+
+/// For a written hand: what the open picture says now, the frame of the song it says it at, and its last step.
+fn sight_told(s: StudioState) -> str {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return "" }
+    let note = note_told(s)
+    if note != "" { return note }
+    for e in s.song.parts[part].effects { if e.id == s.sight.id { let x = s.sight.back(0u64) ?? SeenStep { i: 0.0, o: 0.0, a: 0.0, b: 0.0 }; return "sight\t${e.id}\t${s.sight_now(s.song.parts[part], e)}\t${s.sight.frame}\t${fmt_f64_6(x.i.to_f64())}\t${fmt_f64_6(x.o.to_f64())}\t${fmt_f64_6(x.a.to_f64())}\t${fmt_f64_6(x.b.to_f64())}" } }
+    ""
+}

@@ -1,0 +1,262 @@
+namespace command
+
+// Playing without a speaker: a stretch or some tracks, their numbers, and the file.
+
+struct Heard { l: Vec<f32>, r: Vec<f32>, tops: Vec<f32>, faded: bool, warnings: Vec<str> }
+
+/// `bars`: none for the whole song with what rings behind it.
+fn hear(s: Song, p: one.Plan, only: Vec<u64>, bars: Option<(u64, u64)>, ring: bool, without: bool) -> Heard needs { std.sys.Fs } fails { No } {
+    let (w, notes): (takes.Watch, Vec<folder.Note>) = (takes.Watch.new(), [])
+    let shelf = shelf_of(s, p, mut notes)?
+    let lacks = ""
+    for n in notes { if n.silent && lacks == "" { lacks = n.id.clone() } }
+    let (from, to) = if bars is .Some((a, b)) { (one.frame_of(((a - 1) * 4).to_f64(), p.bpm), std.num.min(p.frames, one.frame_of((b * 4).to_f64(), p.bpm))) } else { (0u64, p.frames) }
+    let done = if lacks != "" && !without { Option<one.Listened>.None } else { Option<one.Listened>.Some(one.listened(p, shelf, only, from, to, ring && bars.is_none())) }
+    shelf.unmake(w)
+    let told: Vec<str> = []
+    for n in notes { told.push("the recording ${n.id}: ${n.why}") }
+    let .Some(x) = done else { fail no("recordings.$lacks", "cannot be heard: ${std.text.join(told, "; ")}", "every recording of the song has to be there", "bring the file back, or say --without-missing to make it all the same") }
+    if bars is .Some((a, _)) { one.eased(mut x.l, mut x.r, a > 1, to < p.frames) }
+    Heard { l: move x.l, r: move x.r, tops: move x.tops, faded: x.faded, warnings: move told }
+}
+/// The caller lets it go.
+fn shelf_of(s: Song, p: one.Plan, mut notes: Vec<folder.Note>) -> takes.Shelf needs { std.sys.Fs } fails { No } {
+    let (w, library) = (takes.Watch.new(), takes.Library.new())
+    let made: Result<takes.Shelf, str> = try { .Ok(move folder.shelf(mut library, p.recordings, versions.real_song(s.path), mut notes, w)?) } catch { folder.TooMuch { why } => .Err(why) }
+    library.unmake(w)
+    match move made { .Ok(shelf) => shelf, .Err(why) => fail no("recordings", why, RECORDINGS_MOST, "take the last change back with phyzome undo ${s.name}, take a recording out of the song, or use shorter ones") }
+}
+
+// ---- the file
+
+// Behind the sound stands who made it, where players do not look. So a file of ours is known again, and may be written anew.
+priv const OURS: str = "LIST\u{14}\u{0}\u{0}\u{0}INFOISFT\u{8}\u{0}\u{0}\u{0}PHYZOME\u{0}"
+fn wav_bytes(l: Vec<f32>, r: Vec<f32>) -> std.bytes.Bytes {
+    let b = one.audio_head(l.len())
+    one.audio_frames(mut b, l[..], r[..])
+    b.push_str(OURS)
+    b.put_u32_le(4, (36 + l.len() * 6 + OURS.len()).to_u32())
+    move b
+}
+/// Refused before anything is worked out. Gives the whole path.
+fn may_write(out: str) -> str needs { std.sys.Fs } fails { No } {
+    if !out.ends_with(".wav") || last_of(out).len() < 5 { fail no(out, "is no name for a sound file", "it ends in .wav", "write it like ${if out.contains(".") || out.ends_with("/") { "try.wav" } else { "$out.wav" }}") }
+    let dir = folder_of(out)
+    if !is_dir(dir) { fail no(dir, "is no folder that is there", "", "make the folder first, or write the file somewhere else") }
+    let path = full(out)
+    not_a_songs(out)?
+    if folder.is_there(path) { if !is_ours(path) { fail no(path, "is there already, and PHYZOME did not make it", "only a file of PHYZOME's own is written anew", "take another name, for example ${last_of(out)[0..last_of(out).len() - 4]}-2.wav") } }
+    path
+}
+/// Nothing of ours goes into the folders beside a song that hold its recordings and versions.
+pub fn not_a_songs(out: str) needs { std.sys.Fs } fails { No } {
+    let last = last_of(folder_of(full(out)))
+    if last.ends_with(" audio") || last.ends_with(" versions") { fail no(out, "would lie in the folder of a song's own recordings or versions", "", "write it somewhere else, for example ${last_of(out)}") }
+}
+fn is_ours(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.lstat(path)?.kind != .File { return false }
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        if size < 44 + OURS.len() { return false }
+        std.sys.Fs.read_exact_at(fd, size - OURS.len(), OURS.len())?.view_of() == std.bytes.of_str(OURS)[..]
+    } catch { std.sys.IoError { .. } => false }
+}
+/// A file beside its place; it gets its name later, or goes again. It is locked for as long as this is open, so that everybody sees it is in use.
+struct Part { at: str, fd: std.os.Fd }
+fn Part.goes(move p: Part) needs { std.sys.Fs } { gone(p.at); p.done() }
+/// It has its name.
+fn Part.done(move p: Part) needs { std.sys.Fs } { let Part { at: _, fd } = move p; std.sys.Fs.close_quiet(move fd) }
+fn beside(path: str, bytes: [u8]) -> Part needs { std.sys.Fs } fails { No } {
+    try {
+        loop {
+            let (pid, seed) = std.sys.Fs.temp_seed("phyzome")
+            let at = "${folder_of(path)}/.phyzome-$pid-$seed.part"
+            let fd = std.sys.Fs.open(at, .ReadWriteCreateNew)?
+            // Whoever tidied up in the moment before the lock has taken it for one that was left behind: then another one.
+            let ours = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; folder.is_there(at) } catch { std.sys.IoError { kind, .. } => !(kind is .WouldBlock) }
+            if !ours { std.sys.Fs.close_quiet(move fd); continue }
+            try { std.sys.Fs.write_all(fd, bytes)?; std.sys.Fs.sync(fd, .Stable)? } catch { std.sys.IoError { kind, path: p } => { gone(at); std.sys.Fs.close_quiet(move fd); fail std.sys.IoError { kind, path: p } } }
+            return Part { at, fd: move fd }
+        }
+    } catch { std.sys.IoError { kind, .. } => fail no(path, why_not(kind), "", "make room or take another folder") }
+}
+priv fn is_number(t: str) -> bool { let b = std.bytes.of_str(t); for x in b { if x < 48u8 || x > 57u8 { return false } }; b.len() > 0 }
+// Whether `beside` gives such names: .phyzome-PROGRAM-TURN.part
+fn is_part(name: str) -> bool {
+    if !name.starts_with(".phyzome-") || !name.ends_with(".part") || name.len() < 15 { return false }
+    let t = name[9..name.len() - 5].clone()
+    let w = t.split("-")
+    w.len() == 2 && is_number(w[0]) && is_number(w[1])
+}
+/// Takes away what a `finish` that was stopped has left in this folder: only a plain file with such a name that is empty or begins as a WAV, and that
+/// nobody holds. Where a disk knows no locks nobody can tell, and all of it stays.
+fn tidied(dir: str) needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(dir) catch { _ => return }
+    for e in all {
+        if !is_part(e.name) { continue }
+        let _ = try {
+            let at = "$dir/${e.name}"
+            if std.sys.Fs.lstat(at)?.kind == .File {
+                let fd = std.sys.Fs.open(at, .ReadNonBlockNoFollow)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+                let size = std.sys.Fs.size(fd)?
+                if size == 0 || (size >= 4 && std.sys.Fs.read_exact_at(fd, 0, 4)?.view_of() == std.bytes.of_str("RIFF")[..]) { std.sys.Fs.remove(at)? }
+            }
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+}
+fn gone(path: str) needs { std.sys.Fs } { let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} } }
+/// A file that is never written over another. False: there is one.
+fn new_file(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } fails { No } {
+    let part = beside(path, bytes)?
+    let done: Result<bool, No> = try { .Ok(folder.named(part.at, path)?) } catch { std.sys.IoError { kind, .. } => .Err(no(path, why_not(kind), "", "take another folder")) }
+    part.goes()
+    match done { .Ok(x) => x, .Err(n) => fail n }
+}
+fn write_wav(path: str, l: Vec<f32>, r: Vec<f32>) needs { std.sys.Fs } fails { No } {
+    std.sys.Fs.write_atomic(path, wav_bytes(l, r).view_of()) catch { std.sys.IoError { kind, .. } => fail no(path, why_not(kind), "", "make room or take another folder") }
+}
+
+// ---- the numbers
+
+fn two(x: f64) -> str { let y = (x * 100.0).round() / 100.0; short_number("${if y == 0.0 { 0.0 } else { y }}") }
+fn one_place(x: f64) -> str { let y = (x * 10.0).round() / 10.0; short_number("${if y == 0.0 { 0.0 } else { y }}") }
+fn db(x: f32) -> Option<f64> { if x > 0.000001 { .Some(20.0 * std.f64.log10(x.to_f64())) } else { .None } }
+fn bar_at(beat: f64) -> str { "bar ${(beat / 4.0).floor().to_u64() + 1}" }
+
+/// How loud, how high, what is cut off. `from`: the beat with which the samples begin.
+fn Answer.loudness(mut a: Answer, said: std.json.Value, from: f64, mut warnings: Vec<str>, there: str) {
+    let lufs = number_at(said, ["lufs"])
+    a.put_as("lufs", if lufs is .Some(x) { two(x) } else { "null" }, "loudness", if lufs is .Some(x) { "${two(x)} LUFS" } else { "none" })
+    if number_at(said, ["peak_db"]) is .Some(x) {
+        let at = from + (number_at(said, ["peak_at"]) ?? 0.0)
+        a.put_as("peak_db", two(x), "peak", "${two(x)} dB at beat ${two(at)}, ${bar_at(at)}")
+        a.put_as("peak_at", two(at), "", "")
+    } else { a.put_as("peak_db", "null", "peak", "none"); warnings.push("nothing is heard") }
+    let cut = (number_at(said, ["cut_off"]) ?? 0.0).to_u64()
+    a.put("cut_off", "$cut")
+    if cut > 0 {
+        let at = from + (number_at(said, ["cut_off_at"]) ?? 0.0)
+        warnings.push("too loud for a file: $cut samples are cut off, the first at beat ${two(at)}, ${bar_at(at)}$there; turn them or the Master down, {\"set\":\"master.mix.gain\",\"to\":0.7}")
+    }
+    if under(said, ["broken"]) is .Some(x) { warnings.push("a sound is broken: ${plain_of(x)} frames are no number, and none of these numbers is to be trusted") }
+}
+fn plain_of(v: std.json.Value) -> str { short_number(v.encode()) }
+/// How high each track gets, the loudest first; and which are not heard at all.
+fn Answer.tops(mut a: Answer, s: Song, p: one.Plan, only: Vec<u64>, tops: Vec<f32>, loud: one.TracksLoud, whole_song: bool, mut warnings: Vec<str>) {
+    let order: Vec<u64> = []
+    for i in 0..tops.len() {
+        if i == p.sum || p.parts[i].id == NOTHING && is_nothing(s.value) || (!only.is_empty() && !only.contains(i)) { continue }
+        let k = 0u64
+        while k < order.len() && tops[order[k]] >= tops[i] { k = k + 1 }
+        let next: Vec<u64> = []
+        for n in 0..order.len() { if n == k { next.push(i) }; next.push(order[n]) }
+        if k == order.len() { next.push(i) }
+        order = move next
+    }
+    let t = "["
+    for n in 0..order.len() {
+        let i = order[n]
+        t.push("${if n > 0 { "," } else { "" }}{\"track\":${std.json.encode(p.parts[i].id)},\"peak_db\":${if db(tops[i]) is .Some(x) { one_place(x) } else { "null" }}")
+        for x in loud.tracks { if x.id == p.parts[i].id { if x.lufs is .Some(own) { if loud.all is .Some(all) { t.push(",\"lufs\":${one_place(own)},\"below_all_db\":${one_place(all - own)}") } } } }
+        t.push("}")
+    }
+    t.push("]")
+    a.put("tracks", t)
+    if whole_song { never_heard(s, p, only, tops, mut warnings) }
+}
+/// Says which tracks have not made a sound in the whole song; of those that were asked for, if only some were. One whose instrument
+/// this version does not have is left out: that was said already, with its own reason.
+fn never_heard(s: Song, p: one.Plan, only: Vec<u64>, tops: Vec<f32>, mut warnings: Vec<str>) {
+    let silent: Vec<str> = []
+    let told: Vec<str> = []
+    for (track, _) in one.song_lacks(s.value) { told.push(track.clone()) }
+    for i in 0..tops.len() { if i != p.sum && !told.contains(p.parts[i].id) && (only.is_empty() || only.contains(i)) && !(p.parts[i].id == NOTHING && is_nothing(s.value)) && db(tops[i]).is_none() { silent.push(p.parts[i].id.clone()) } }
+    if !silent.is_empty() { warnings.push("never heard: ${std.text.join(silent, ", ")}; without notes, muted, turned down to 0 or behind the end of the song") }
+}
+/// The rest of what `measure` knows, with beats counted from the start of the song.
+fn Answer.sound(mut a: Answer, said: std.json.Value, from: f64, all: bool, keys_too: bool) {
+    if under(said, ["bands"]) is .Some(x) { a.put_as("bands_db", x.encode(), "bands in Hz, dB of the whole", bands_text(x)) }
+    if under(said, ["width"]) is .Some(x) { a.put_as("width", x.encode(), "width", "left and right alike ${two(number_at(x, ["alike"]) ?? 0.0)} (1 is mono, 0 is very wide), the sides ${two(number_at(x, ["sides_db"]) ?? 0.0)} dB") }
+    if !all { return }
+    if under(said, ["heard"]) is .Some(x) { let e = items_of(x); if e.len() == 2 { a.put_as("heard", "[${two(from + (e[0].as_f64() ?? 0.0))},${two(from + (e[1].as_f64() ?? 0.0))}]", "heard", "from beat ${two(from + (e[0].as_f64() ?? 0.0))} to ${two(from + (e[1].as_f64() ?? 0.0))}") } }
+    if under(said, ["starts"]) is .Some(x) { a.put("starts", x.encode()) }
+    if under(said, ["starts_at"]) is .Some(x) { let t = "["; let e = items_of(x); for i in 0..e.len() { t.push("${if i > 0 { "," } else { "" }}${two(from + (e[i].as_f64() ?? 0.0))}") }; t.push("]"); a.put_as("starts_at", t, "starts at beats", if e.is_empty() { "none" } else { t[1..t.len() - 1].clone().replace(",", ", ") }) }
+    if under(said, ["loudest_start"]) is .Some(x) { a.put("loudest_start", moved(x, from, true)) }
+    if under(said, ["over_time"]) is .Some(x) {
+        let t = "["
+        let e = items_of(x)
+        for i in 0..e.len() { t.push("${if i > 0 { "," } else { "" }}${moved(e[i], from, keys_too)}") }
+        t.push("]")
+        a.put("over_time", t)
+    }
+}
+priv fn bands_text(x: std.json.Value) -> str { let t = ""; for k in keys_of(x) { t.push("${if t == "" { "" } else { ", " }}$k: ${two(number_at(x, [k.clone()]) ?? 0.0)}") }; t }
+priv fn moved(v: std.json.Value, from: f64, keys_too: bool) -> str {
+    let .Object { keys, values } = v else { return v.encode() }
+    let t = "{"
+    for i in 0..keys.len() {
+        if keys[i] == "key" && !keys_too { continue }
+        let x = if keys[i] == "at" { two(from + (values[i].as_f64() ?? 0.0)) } else { values[i].encode() }
+        t.push("${if i > 0 { "," } else { "" }}${std.json.encode(if keys[i] == "at" { "beat" } else { keys[i] })}:$x")
+    }
+    t.push("}")
+    t
+}
+
+// ---- balance, the way through the song, and its end
+
+/// The 16 bars that are loudest, or all if there are no more; `first` is the bar with which the samples begin.
+fn loudest_bars(m: one.Loudness, bpm: f64, first: u64, last: u64) -> (u64, u64) {
+    if last - first < BALANCE_BARS { return (first, last) }
+    let (best, most) = (first, -1000.0f64)
+    let at = first
+    while at + BALANCE_BARS - 1 <= last {
+        let x = one.loudness_in(m, one.frame_of(((at - first) * 4).to_f64(), bpm), one.frame_of(((at - first + BALANCE_BARS) * 4).to_f64(), bpm)) ?? -1000.0
+        if x > most + 0.05 { best = at; most = x }
+        at = at + 4
+    }
+    (best, best + BALANCE_BARS - 1)
+}
+const BALANCE_BARS: u64 = 16
+/// The song from one bar to another in at most 32 lines.
+fn over_time(m: one.Loudness, bpm: f64, first: u64, last: u64) -> str {
+    let step = 1u64
+    while (last - first + step) / step > 32 { step = step * 2 }
+    let t = "["
+    let at = first
+    while at <= last {
+        let end = std.num.min(at + step - 1, last)
+        let x = one.loudness_in(m, one.frame_of(((at - first) * 4).to_f64(), bpm), one.frame_of(((end - first + 1) * 4).to_f64(), bpm))
+        t.push("${if at > first { "," } else { "" }}{\"bars\":\"${if end > at { "$at-$end" } else { "$at" }}\",\"from_second\":${two(((at - 1) * 4).to_f64() * 60.0 / bpm)},\"lufs\":${if x is .Some(y) { one_place(y) } else { "null" }}}")
+        at = end + 1
+    }
+    "$t]"
+}
+/// When the last note is let go, in seconds; none without notes.
+fn last_note_ends(s: Song, bpm: f64) -> Option<f64> {
+    let last: Option<f64> = .None
+    for id in tracks_of(s.value) {
+        if under(s.value, ["parts", id.clone(), "mute"]) is .Some(x) { if x.as_bool() ?? false { continue } }
+        for x in items_of(under(s.value, ["lines", line_name(s.value, id)]) ?? .Null) {
+            let (at, end) = if x.is_array() { let b = number_at_item(x, 0) ?? 0.0; (b, (b + (number_at_item(x, 1) ?? 0.0)) * 60.0 / bpm) } else { let b = number_at(x, ["at"]) ?? 0.0; (b, b * 60.0 / bpm + (number_at(x, ["to"]) ?? 0.0) - (number_at(x, ["from"]) ?? 0.0)) }
+            if at < s.beats() && (last.is_none() || end > (last ?? 0.0)) { last = .Some(end) }
+        }
+    }
+    if last is .Some(x) { .Some(std.f64.min(x, s.beats() * 60.0 / bpm)) } else { .None }
+}
+/// From when on nothing is louder than -60 dB, in seconds.
+fn silent_from(l: Vec<f32>, r: Vec<f32>) -> f64 {
+    let n = l.len()
+    while n > 0 && l[n - 1].abs() <= 0.001 && r[n - 1].abs() <= 0.001 { n = n - 1 }
+    n.to_f64() / 48000.0
+}
+/// `file`: how long the file is. One that is cut may end before the song is silent.
+fn Answer.ending(mut a: Answer, s: Song, bpm: f64, silent: f64, file: f64) {
+    let .Some(end) = last_note_ends(s, bpm) else { return }
+    a.put_as("ending", "{\"last_note_ends\":${two(end)},\"silent_from\":${two(silent)}}", "ending", "the last note is let go at second ${two(end)}, ${if silent > file + 0.01 { "and the file ends at ${two(file)}; not cut, the song would ring until second ${two(silent)}" } else { "and from second ${two(silent)} on nothing is louder than -60 dB" }}")
+}

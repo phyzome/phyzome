@@ -1,0 +1,118 @@
+namespace app
+
+// Reading what an early PHYZOME kept beside its songs. Nothing writes such a log any more: `sv_log` does it here, the way it was done.
+
+priv fn sv_bed(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, live.LiveError } {
+    let dir = "${ss_resolve_path(["../tmp", "../../tmp", "../../../tmp"])?}/versions-${name}"
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.make_dir_all("${dir}/s versions")?
+    dir
+}
+
+priv fn sv_line(v: Version) -> str {
+    let json = std.json.encode(v)
+    let body: view str = json[0..json.len() - 1u64]
+    "${body}${MARK}${body.len()} ${std.hash.crc32c(body)}\"}\n"
+}
+
+/// `b` told from `a` by one piece. It is cut in the middle of no letter.
+priv fn sv_cut(a: str, b: str) -> str {
+    let (x, y) = (std.bytes.of_str(a), std.bytes.of_str(b))
+    let most = std.num.min(x.len(), y.len())
+    let (from, back) = (0u64, 0u64)
+    while from < most && x[from] == y[from] { from = from + 1u64 }
+    while from > 0u64 && from < y.len() && (y[from] & 192u8) == 128u8 { from = from - 1u64 }
+    while from > 0u64 && from < x.len() && (x[from] & 192u8) == 128u8 { from = from - 1u64 }
+    while back < most - from && x[x.len() - 1u64 - back] == y[y.len() - 1u64 - back] { back = back + 1u64 }
+    while back > 0u64 && ((y[y.len() - back] & 192u8) == 128u8 || (x[x.len() - back] & 192u8) == 128u8) { back = back - 1u64 }
+    "$from ${x.len() - back - from} ${b[from..b.len() - back]}"
+}
+
+/// The texts as versions 1, 2, 3 ... in `folder`: every `each`-th as a whole copy, the others from the one before. The log's lines.
+priv fn sv_log(folder: str, texts: Vec<str>, each: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines: Vec<str> = []
+    for i in 0..texts.len() {
+        let (n, t) = (i + 1u64, texts[i].clone())
+        let whole = if i % each == 0u64 { "whole $n.json" } else { "" }
+        if whole != "" { std.sys.Fs.write("$folder/$whole", std.bytes.of_str(t))? }
+        lines.push(sv_line(Version { n, time: "2026-12-01 10:00:0${n % 10}", who: "this window", made: "edit", join: n == 3u64, never: if n == 5u64 { [4u64] } else { [] }, label: "Bass", what: "Bass: tone $n",
+            size: t.len(), sum: std.hash.crc32c(t).to_u64(), whole: whole.clone(), cuts: if whole == "" { [sv_cut(texts[i - 1u64], t)] } else { [] } }))
+    }
+    std.sys.Fs.write("$folder/versions.jsonl", std.bytes.of_str(std.text.join(lines, "")))?
+    move lines
+}
+
+priv fn sv_texts() -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..31u64 {
+        let t = "{\"title\":\"Ünder $i\""
+        for k in 0..40u64 { t = "$t,\"v$k\":${if k == i % 40u64 || k < i / 9u64 { i * 7u64 } else { k }}" }
+        out.push("$t}")
+    }
+    move out
+}
+
+test "the versions beside an early song are read: a harmed line costs what is told from it, and nothing else is ever told wrong" {
+    provide { std.sys.Host } {
+        let dir = sv_bed("harm")?
+        let folder = "$dir/s versions"
+        let texts = sv_texts()
+        let lines = sv_log(folder, texts, 10u64)?
+        let (all, bad) = versions_list(folder)?
+        assert all.len() == 30u64 && bad == 0u64
+        for i in 0..30u64 { assert version_text(folder, i + 1u64)? == Option<str>.Some(texts[i].clone()) }
+        assert version_text(folder, 31u64)? is .None && version_text(folder, 0u64)? is .None
+        let log = std.sys.Fs.read("$folder/versions.jsonl")?
+        // Cut anywhere, or one byte flipped anywhere: whole lines before it stay, and what is told is the truth.
+        let at = 1u64
+        while at < log.len() {
+            for flips in [false, true] {
+                let harmed = if flips { log.clone() } else { log[0..at].to_vec() }
+                if flips { harmed[at] = harmed[at] ^ 4u8 }
+                std.sys.Fs.write("$folder/versions.jsonl", harmed)?
+                let (before, end) = (0u64, 0u64)
+                for l in lines { end = end + l.len(); if end <= at { before = before + 1u64 } }
+                let (still, _) = versions_list(folder)?
+                assert still.len() >= before
+                for n in [1u64, before, before + 1u64, before + 2u64, 30u64] {
+                    if n == 0u64 || n > 30u64 { continue }
+                    match version_text(folder, n)? { .Some(t) => { assert t == texts[n - 1u64] }, .None => { assert n > before } }
+                }
+            }
+            at = at + 211u64
+        }
+        // A harmed whole copy costs the ones told from it, and no others.
+        std.sys.Fs.write("$folder/versions.jsonl", log)?
+        std.sys.Fs.write("$folder/whole 11.json", std.bytes.of_str("{}"))?
+        for n in 1..31u64 { assert (version_text(folder, n)? is .Some(_)) == (n < 11u64 || n > 20u64) }
+    }
+}
+
+test "a version of an early song written with new lines, indents, two kinds of line ends or strange letters comes back byte for byte" {
+    provide { std.sys.Host } {
+        let folder = "${sv_bed("written")?}/s versions"
+        let some: Vec<str> = ["{\"a\":[1,2,3],\"b\":{\"c\":1}}", "{\"a\":[1,2,3],\"b\":{\"c\":1}}\n", "{\n  \"a\": [\n    1,\n    2\n  ]\n}\n", "{\r\n  \"a\": [\r\n    1\r\n  ]\r\n}", "ä,\nö\n,,\n", "å,\nö", "", ",", "\n", "a b 3 4", "x"]
+        let texts: Vec<str> = []
+        for a in some { for b in some { texts.push(a.clone()); texts.push(b.clone()) } }
+        let _ = sv_log(folder, texts, 50u64)?
+        for i in 0..texts.len() { assert version_text(folder, i + 1u64)? == Option<str>.Some(texts[i].clone()) }
+    }
+}
+
+test "--version N --out writes a version of an early song to a new file, never over one that is there, and never to the song" {
+    provide { std.sys.Host } {
+        let dir = sv_bed("out")?
+        let (song, to) = ("$dir/s.json", "$dir/out.json")
+        let texts = sv_texts()
+        let _ = sv_log("$dir/s versions", texts, 10u64)?
+        std.sys.Fs.write(song, std.bytes.of_str(texts[29]))?
+        assert versions_command([song.clone()]) is .None
+        assert versions_command(["--version", "7", "--out", to.clone(), song.clone()]) == Option<u8>.Some(0u8)
+        assert std.sys.Fs.read_text(to)? == texts[6]
+        assert versions_command(["--version", "8", "--out", to.clone(), song.clone()]) == Option<u8>.Some(2u8)
+        assert versions_command(["--version", "8", "--out", song.clone(), song.clone()]) == Option<u8>.Some(2u8)
+        assert versions_command(["--version", "31", "--out", "$dir/none.json", song.clone()]) == Option<u8>.Some(2u8)
+        assert std.sys.Fs.read_text(to)? == texts[6] && std.sys.Fs.read_text(song)? == texts[29] && !std.sys.Fs.exists("$dir/none.json")?
+        assert versions_command(["--versions", song.clone()]) == Option<u8>.Some(0u8)
+    }
+}

@@ -1,0 +1,95 @@
+namespace app
+
+// Sound files on their way into the song: chosen in the panel or let go over the window, read by the helper beside the window, and
+// put in by one step each. See bring_sound.blood.
+
+const BRING_MOST: u64 = 64
+
+/// Where one goes: at a beat of this track, or, if it is to be fresh, on a new one below it.
+priv struct BringPlace { path: str, song: str, part: str, fresh: bool, beat: f64 }
+/// What is on its way into the song: how many files were in before it, its own name, and the track it brings below `under`, or "".
+priv struct BringTry { files: u64, file: str, under: BringPlace, onto: str }
+/// How many of those that were chosen together came in and how many did not, and why: the bar says it behind the last one.
+/// `tried`: the last one, until its step is saved or refused.
+struct BringDesk { going: Vec<BringPlace> = [], came: u64 = 0, missed: u64 = 0, why: str = "", which: str = "", tried: Option<BringTry> = .None,
+    /// Those that came in one right after the other are one step for Undo: of which movement of the hand, how many, and its name.
+    hand: u64 = 0, row: u64 = 0, last: str = "" }
+
+// `file`: the name of the one that did not come in, where `why` does not begin with it.
+priv fn BringDesk.misses(mut b: BringDesk, why: str, file: str = "") {
+    b.missed = b.missed + 1
+    b.why = why.clone()
+    b.which = if why.starts_with("$file ") { "" } else { live.cut_name(file) }
+}
+
+/// Empty for one alone, which has said it itself, and where all came in.
+priv fn BringDesk.sums_up(b: BringDesk) -> str {
+    if b.missed == 0 || b.came + b.missed < 2 { return "" }
+    let which = if b.missed == 1 && b.which != "" { b.which.clone() } else { "${b.missed}" }
+    fits(if b.came == 0 { "None of ${b.missed} came in: ${b.why}" } else { "${b.came} came in, $which did not: ${b.why}" }, NOTICE_MOST)
+}
+
+/// `p`: what the panel or the Finder gave, with the place in front for one that was let go over the window.
+fn BringDesk.asks(mut b: BringDesk, jobs: std.sync.Channel<SoundJob>, mut app: app_ui.StudioState, w: ui.Scene<app_ui.StudioMsg>, sess: SongSession, p: Picked) {
+    let (path, part, fresh, beat) = (p.text.clone(), app_ui.picked_id(app), false, app.head_beat)
+    if p.id == DROPPED {
+        let words: Vec<str> = p.text.split(" ")
+        if words.len() < 3 { return }
+        path = p.text[words[0].len() + words[1].len() + 2..p.text.len()].clone()
+        let (x, y) = ((std.num.parse_f64(words[0]) ?? 0.0).to_f32(), (std.num.parse_f64(words[1]) ?? 0.0).to_f32())
+        if app_ui.place_under(app, w, x, y) is .Some(q) { part = q.part.clone(); fresh = q.fresh; beat = q.beat }
+    } else if p.about != sess.path { app.notice_text = "Not brought in: another song is open now"; return }
+    if app.rec.busy() { app.notice_text = "Not brought in: a take is running"; return }
+    if beat >= app.song.beats { beat = 0.0 }
+    // A folder comes with a line at its end, and is to be called by its name.
+    while path.len() > 1u64 && path.ends_with("/") { path = path[0..path.len() - 1u64].clone() }
+    let job = SoundJob { path: path.clone(), song: sess.path.clone(), text: sess.history.current_json() }
+    if b.going.len() >= BRING_MOST || jobs.try_send(move job) is .Err(_) { b.misses("$BRING_MOST can come in at once"); return }
+    app.notice_text = "Bringing in ${file_name(path)}\u{2026}"
+    b.going.push(BringPlace { path, song: sess.path.clone(), part, fresh, beat })
+}
+
+/// Once a round: what the helper has read goes into the song as it is now.
+fn BringDesk.look(mut b: BringDesk, news: std.sync.Channel<SoundNews>, mut app: app_ui.StudioState, sess: SongSession) {
+    // One after the other: the second finds its place behind the first. A take that runs is waited for.
+    if !app.pending_commits.is_empty() || app.rec.busy() { return }
+    if b.tried is .Some(was) {
+        if sess.files_in == was.files { b.misses(app.notice_text.replace("Not done: ", "").replace("Not saved: ", "").replace("save failed: ", ""), was.file) }
+        else {
+            b.came = b.came + 1; b.row = b.row + 1; b.hand = sess.hand; b.last = sess.undo_label()
+            // Of several at once each has a track of its own, in their order. One that did not come in has none to stand below.
+            if was.onto != "" { for k in 0..b.going.len() { if b.going[k].part == was.under.part && b.going[k].beat == was.under.beat { b.going[k].part = was.onto.clone(); b.going[k].fresh = true } } }
+        }
+        b.tried = .None
+    }
+    if b.going.is_empty() {
+        let says = b.sums_up()
+        if says != "" { app.notice_text = says }
+        b.came = 0; b.missed = 0; b.row = 0
+        return
+    }
+    let n = match news.try_recv() { .Ok(n) => n, .Err(_) => return }
+    let q = try { b.going.remove(0u64)? } catch { std.NotFound { .. } => return }
+    if n.song != sess.path { app.notice_text = "${file_name(n.path)} did not come in: another song is open now"; b.misses("another song is open now", file_name(n.path)); return }
+    let .Some(s) = n.came else { app.notice_text = fits("Not brought in: ${n.why}", NOTICE_MOST); b.misses(n.why); return }
+    match try { Result<app_ui.PendingFileEdit, str>.Ok(sound_step(sess.history.current_json(), sess.current_info, s, q.part, q.beat, q.fresh)?) } catch { live.LiveError { why } => Result<app_ui.PendingFileEdit, str>.Err(why.clone()) } {
+        .Ok(edit) => {
+            // Something else was done in between, or taken back: from here on it is a step of its own.
+            if b.row > 0 && (sess.hand != b.hand || sess.undo_label() != b.last) { b.row = 0 }
+            let step = edit.clone()
+            if b.row > 0 { step.hand = b.hand; step.called = "$BRINGS_IN${b.row + 1} files" }
+            app.awaits_sound()
+            b.tried = .Some(BringTry { files: sess.files_in, file: s.name.clone(), onto: if edit.part_id != q.part { edit.part_id.clone() } else { "" }, under: move q })
+            app.pending_commits.push(move step)
+        },
+        .Err(why) => { app.notice_text = fits("Not brought in: $why", NOTICE_MOST); b.misses(why, s.name) },
+    }
+}
+
+/// A PHYZOME file: tried unheard before it is put in.
+fn opens_sound(path: str, mut waits: Vec<str>, mut app: app_ui.StudioState) needs { std.sys.Fs } {
+    match try { Result<str, str>.Ok(sound_file(path)?) } catch { live.LiveError { why } => Result<str, str>.Err(why.clone()) } {
+        .Ok(t) => if waits.len() < SOUNDS_AT_ONCE { waits.push(t.clone()); app.notice_text = "Trying the sound, unheard" } else { app.notice_text = "Too many files at once: some were not opened" },
+        .Err(why) => { app.notice_text = "Not opened: $why" },
+    }
+}

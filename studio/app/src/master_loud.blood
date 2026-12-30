@@ -1,0 +1,337 @@
+namespace app
+
+// How loud the whole song is, and Calm, Normal and Loud. Both are worked out beside the window, with an engine that nobody
+// hears. One of the three words puts a low cut, a compressor, a gain and a limiter at the end of the Master. How much gain is found by trying: the
+// song is played once without the four and kept, and that is then sent through them until it is as loud as wanted. So every
+// word begins with the song as it was, and the Master's own volume and cards stay as they are.
+
+/// Nothing goes over it. The measure of the highest point can read 0.2 dB too little, so it lies a little under -1.
+const LOUD_TOP: f64 = -1.3
+/// More the gain cannot do.
+priv const LOUD_MOST: f64 = 24.0
+/// Nothing below it, 2 to 1 above a place that lies so far under the loudness of the song.
+const LOUD_LOW: f64 = 26.0
+const LOUD_UNDER: f64 = 6.0
+/// The four that stand at the end of the Master, by their names in the song, in this order.
+const LOUD_CUT: str = "fx_deep"
+const LOUD_GLUE: str = "fx_glue"
+const LOUD_GAIN: str = "fx_loud"
+const LOUD_LIMIT: str = "fx_ceiling"
+
+fn is_ours(id: str) -> bool { id == LOUD_CUT || id == LOUD_GLUE || id == LOUD_GAIN || id == LOUD_LIMIT }
+
+/// What one of the words puts in: from where the compressor holds back, and the gain, both in dB.
+@derive(Copy)
+struct LoudSet { over: f64, lift: f64 }
+
+/// The changes that end the Master with these, or with none of them.
+fn loud_changes(song: std.json.Value, to: Option<LoudSet>) -> Vec<str> fails { live.LiveError } {
+    let out: Vec<str> = []
+    let m = one.MASTER.clone()
+    let there = word_at(song, ["parts", m.clone()]) != ""
+    if there && word_at(song, ["parts", m.clone(), "sum"]) != "true" { fail live.LiveError { why: "a track is called $m: give it another name first" } }
+    if word_at(song, ["parts", m.clone(), "locked"]) == "true" { fail live.LiveError { why: "the Master is locked" } }
+    let name = name_at(song, ["parts", m.clone(), "sound"])
+    let sound: std.json.Value = .Null
+    if name != "" { if song.get_view("sounds") is .Some(all) && all.get_view(name) is .Some(s) { sound = s.to_owned() } }
+    let row: Vec<RowCard> = []
+    let gone: Vec<str> = []
+    // There is room for one limiter, at the very end. One the Master has already stays, and is ours too; only one that is
+    // switched off, and so not heard, makes room.
+    let own: Option<RowCard> = .None
+    let off = word_at(song, ["parts", m.clone(), "off"])
+    for c in row_of(sound) {
+        let limits = to.is_some() && word_in(c.text, "do") == "ceiling" && !is_ours(c.id)
+        if limits && !off.contains("\"${c.id}\"") { own = .Some(c.clone()); continue }
+        if is_ours(c.id) || limits { gone.push(c.id.clone()); continue }
+        row.push(RowCard { id: c.id.clone(), hears: if holds(gone, c.hears) { "" } else { c.hears.clone() }, text: c.text.clone() })
+    }
+    if to.is_none() && gone.is_empty() { return move out }
+    if row.len() > 28 { fail live.LiveError { why: "the Master's row is full, take an effect away first" } }
+    if to is .Some(q) {
+        for t in ["{\"as\":\"$LOUD_CUT\",\"do\":\"cut\",\"from\":${plain_number(LOUD_LOW)}}", "{\"as\":\"$LOUD_GLUE\",\"do\":\"squeeze\",\"over\":${short(q.over, -60.0, 0.0)},\"ratio\":2,\"attack\":25,\"release\":140,\"knee\":8}",
+            "{\"as\":\"$LOUD_GAIN\",\"do\":\"lift\",\"db\":${short(q.lift, -LOUD_MOST, LOUD_MOST)}}", "{\"as\":\"$LOUD_LIMIT\",\"do\":\"ceiling\",\"top\":$LOUD_TOP,\"release\":100}"] {
+            let text = std.json.Value.parse(t) catch { _ => fail live.LiveError { why: "the Master cannot be written" } }
+            if own.is_some() && word_in(text, "as") == LOUD_LIMIT { continue }
+            row.push(RowCard { id: word_in(text, "as"), hears: "", text: move text })
+        }
+    }
+    if own is .Some(c) { row.push(c.clone()) }
+    // What is switched off by a name that is gone, or is one of ours, is said no more; before the new sound comes.
+    if song.get_view("parts") is .Some(parts) && parts.get_view(m) is .Some(q) && q.get_view("off") is .Some(list) && list is .List { items } {
+        let (left, some) = ("", false)
+        for i in 0..items.len() {
+            let x = (items[i].as_str() ?? "").clone()
+            if is_ours(x) || holds(gone, x) { some = true } else { left = "$left${if left == "" { "" } else { "," }}${std.json.encode(x)}" }
+        }
+        if some { out.push(if left == "" { "{\"drop\":\"=parts.$m.off\"}" } else { "{\"set\":\"=parts.$m.off\",\"to\":[$left]}" }) }
+    }
+    let named = master_sound(song, name)
+    out.push("{\"set\":\"=sounds.$named\",\"to\":${sound_with(sound, row)}}")
+    if !there { out.push("{\"set\":\"=parts.$m\",\"to\":{\"sum\":true,\"sound\":\"$named\"}}") } else if named != name { out.push("{\"set\":\"=parts.$m.sound\",\"to\":\"$named\"}") }
+    move out
+}
+
+/// The limiter the song has of itself, on: its two numbers. One that a knob moves is taken as it is by itself.
+priv fn own_limiter(song: std.json.Value) -> Option<(str, f64, f64)> {
+    let m = one.MASTER.clone()
+    let .Some(all) = song.get_view("sounds") else { return .None }
+    let .Some(sound) = all.get_view(name_at(song, ["parts", m.clone(), "sound"])) else { return .None }
+    for c in row_of(sound) {
+        if is_ours(c.id) || word_in(c.text, "do") != "ceiling" || word_at(song, ["parts", m.clone(), "off"]).contains("\"${c.id}\"") { continue }
+        let top = match c.text.get_view("top") { .Some(x) => x.as_f64() ?? LOUD_TOP, .None => LOUD_TOP }
+        let release = match c.text.get_view("release") { .Some(x) => x.as_f64() ?? 100.0, .None => 100.0 }
+        return .Some((c.id.clone(), top, release))
+    }
+    .None
+}
+
+/// The song without that limiter: what goes into it.
+priv fn before_limiter(song: std.json.Value) -> str fails { live.LiveError } {
+    let name = name_at(song, ["parts", one.MASTER.clone(), "sound"])
+    let .Some((id, _, _)) = own_limiter(song) else { return song.encode() }
+    let .Some(all) = song.get_view("sounds") else { return song.encode() }
+    let .Some(sound) = all.get_view(name) else { return song.encode() }
+    let row: Vec<RowCard> = []
+    for c in row_of(sound) { if c.id != id { row.push(c.clone()) } }
+    // A group with the same sound could not have a limiter in it.
+    with_changes(song.encode(), ["{\"set\":\"=sounds.$name\",\"to\":${sound_with(sound, row)}}".clone()])?
+}
+
+/// What the sound of the Master is called when it is written: its own, or a free name when it has none or a group has the same.
+fn master_sound(song: std.json.Value, name: str) -> str {
+    let shared = false
+    for p in keys_at(song, "parts") { if p != one.MASTER && name_at(song, ["parts", p.clone(), "sound"]) == name { shared = true } }
+    if name != "" && !shared { return name.clone() }
+    let (all, named, n) = (keys_at(song, "sounds"), one.MASTER.clone(), 2u64)
+    while holds(all, named) { named = "${one.MASTER}_$n"; n = n + 1u64 }
+    named
+}
+
+/// The sound with this row.
+priv fn sound_with(sound: std.json.Value, row: Vec<RowCard>) -> str {
+    let after = "\"after\":${row_text(row)}"
+    let .Object { keys, values } = sound else { return "{\"title\":\"Master\",\"knobs\":{},$after}" }
+    let (out, put) = ("", false)
+    for i in 0..keys.len() {
+        if out != "" { out.push(",") }
+        if keys[i] == "after" { out.push(after); put = true } else { out.push("${std.json.encode(keys[i])}:${values[i].encode()}") }
+    }
+    if put { "{$out}" } else { "{$out,$after}" }
+}
+
+// ---------------------------------------------------------------- beside the window
+
+/// `word`: one of `app_ui.LOUD_WORDS`; without one, how loud the song is now.
+struct LoudJob { number: u64, json: str, song: str, word: Option<u64> }
+struct LoudBack { number: u64, json: str, word: Option<u64>, lufs: Option<f64>, was: Option<f64>, set: LoudSet, why: str }
+
+priv const NO_SET: LoudSet = LoudSet { over: 0.0, lift: 0.0 }
+/// Further from what the word says, and the bar says so.
+const LOUD_NEAR: f64 = 0.3
+const LOUD_LEFT: str = "stopped"
+
+fn loud_beside(job: LoudJob, way: AudioWay) -> LoudBack needs { std.sys.Fs } {
+    way.done.store(0, .Release)
+    way.all.store(1, .Release)
+    try { loud_found(job, way)? } catch { live.LiveError { why } => LoudBack { number: job.number, json: job.json.clone(), word: job.word, lufs: .None, was: .None, set: NO_SET, why: why.clone() } }
+}
+
+priv fn loud_found(job: LoudJob, way: AudioWay) -> LoudBack needs { std.sys.Fs } fails { live.LiveError } {
+    if !is_new_song(job.json) { fail live.LiveError { why: "a song from an early PHYZOME has no Master" } }
+    let song = std.json.Value.parse(job.json) catch { _ => fail live.LiveError { why: "the song cannot be read" } }
+    // A locked Master can be measured, only not changed.
+    let locked = word_at(song, ["parts", one.MASTER.clone(), "locked"]) == "true" && job.word.is_none()
+    let bare = if locked { job.json.clone() } else { with_changes(job.json, loud_changes(song, .None)?)? }
+    let .Some(word) = job.word else {
+        // With what a word put in, also how loud it would be without: Before and After need both.
+        let two = bare != job.json
+        let (lufs, _, _) = heard_whole(job.json, job, way, false, 0.0, if two { 0.5 } else { 1.0 })?
+        let was: Option<f64> = .None
+        if two { was = heard_whole(bare, job, way, false, 0.5, 1.0)?.0 }
+        return LoudBack { number: job.number, json: job.json.clone(), word: .None, lufs, was, set: NO_SET, why: "" }
+    }
+    // The first hearing takes about half of the time.
+    let plain = std.json.Value.parse(bare) catch { _ => fail live.LiveError { why: "the song cannot be read" } }
+    let own = own_limiter(plain)
+    let (was, l, r) = heard_whole(if own.is_some() { before_limiter(plain)? } else { bare.clone() }, job, way, true, 0.0, if own.is_some() { 0.25 } else { 0.5 })?
+    if own.is_some() { was = heard_whole(bare, job, way, false, 0.25, 0.5)?.0 }
+    let .Some(first) = was else { fail live.LiveError { why: "there is nothing to hear yet" } }
+    let (_, goal) = app_ui.LOUD_WORDS[std.num.min(word, 2u64)]
+    // In the song the compressor comes before the Master's volume, and what was kept has that in it.
+    let fader = 20.0 * std.f64.log10(std.f64.max((read_song(job.json)?.master_gain ?? 1.0).to_f64(), 0.0001))
+    let under = (first - LOUD_UNDER).clamp(-60.0, 0.0)
+    let (lift, lufs) = lift_for(goal, first, under, own, move l, move r, job, way)?
+    LoudBack { number: job.number, json: job.json.clone(), word: job.word, lufs: .Some(lufs), was: .Some(first), set: LoudSet { over: (under - fader).clamp(-60.0, 0.0), lift }, why: "" }
+}
+
+/// Changes to the Master as one step.
+fn master_cards_edit(changes: Vec<str>, called: str) -> app_ui.PendingFileEdit {
+    let all = ""
+    for c in changes { all.push("${if all == "" { "" } else { "\n" }}$c") }
+    app_ui.PendingFileEdit { part_idx: std.u64.MAX, part_id: "", param_key: app_ui.MASTER_CARD_KEY, is_word: true, num_val: 0.0, word_val: move all, off_mask: 0u32, called: called.clone() }
+}
+
+fn with_changes(json: str, changes: Vec<str>) -> str fails { live.LiveError } {
+    if changes.is_empty() { return json.clone() }
+    new_edit(json, read_song(json)?, master_cards_edit(changes, ""))?.json
+}
+
+// The song from its start to its end. `keeps`: also every sample of it. `from`, `to`: which share of all the work this is.
+priv fn heard_whole(json: str, job: LoudJob, way: AudioWay, keeps: bool, from: f64, to: f64) -> (Option<f64>, Vec<f32>, Vec<f32>) needs { std.sys.Fs } fails { live.LiveError } {
+    let lacks = ""
+    let band = band_of(json, job.song, mut lacks)?
+    defer band.unmake()
+    if lacks != "" { fail live.LiveError { why: lacks.clone() } }
+    let all = band.frames()
+    way.all.store(1000, .Release)
+    let meter = one.loudness_new()
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(PIECE, 0.0f32), Vec.filled(PIECE, 0.0f32))
+    let room = if keeps { all } else { 0u64 }
+    let (all_l, all_r): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(room), Vec.with_capacity(room))
+    let at = 0u64
+    while at < all {
+        if way.stopped.load(.Acquire) >= job.number { fail live.LiveError { why: LOUD_LEFT.clone() } }
+        let n = std.num.min(PIECE, all - at)
+        band.fill(mut l[0..n], mut r[0..n])
+        one.loudness_hears(mut meter, l[0..n], r[0..n])
+        if keeps { for i in 0..n { all_l.push(l[i]); all_r.push(r[i]) } }
+        at = at + n
+        way.done.store((1000.0 * (from + (to - from) * at.to_f64() / all.to_f64())).round().to_u64(), .Release)
+    }
+    one.loudness_ends(mut meter)
+    if one.loudness_broken(meter) > 0u64 { fail live.LiveError { why: "a sound in this song is broken" } }
+    (one.loudness_all(meter), move all_l, move all_r)
+}
+
+// A song of one recording, the kept one, that only goes through a gain and the limiter.
+priv fn tape_song(frames: u64) -> str {
+    let sum = ""
+    for _i in 0..64u64 { sum.push("a") }
+    "{\"one\":1,\"title\":\"kept\",\"bpm\":120,\"beats\":${frames / 24000u64 + 1u64},\"sounds\":{\"plain\":{\"title\":\"Plain\",\"knobs\":{}}},\"recordings\":{\"kept\":{\"file\":\"kept.wav\",\"sha256\":\"$sum\",\"rate\":48000,\"channels\":2,\"frames\":$frames,\"peak\":0}},\"lines\":{\"whole\":[{\"as\":\"all\",\"at\":0,\"of\":\"kept\",\"from\":0,\"to\":${frames.to_f64() / 48000.0},\"fades\":[0,0]}]},\"parts\":{\"song\":{\"sound\":\"plain\",\"line\":\"whole\"}}}"
+}
+
+priv fn lift_for(goal: f64, first: f64, over: f64, own: Option<(str, f64, f64)>, move l: Vec<f32>, move r: Vec<f32>, job: LoudJob, way: AudioWay) -> (f64, f64) fails { live.LiveError } {
+    let base = tape_song(l.len())
+    if own is .Some((id, top, release)) {
+        base = with_changes(base, ["{\"set\":\"=sounds.master\",\"to\":{\"title\":\"Master\",\"knobs\":{},\"after\":[{\"as\":\"$id\",\"do\":\"ceiling\",\"top\":${plain_number(top)},\"release\":${plain_number(release)}}]}}".clone(), "{\"set\":\"=parts.master\",\"to\":{\"sum\":true,\"sound\":\"master\"}}".clone()])?
+    }
+    let song = std.json.Value.parse(base) catch { _ => fail live.LiveError { why: "the kept song cannot be read" } }
+    let shelf = takes.Shelf.new()
+    shelf.put(std.sync.Shared.new(takes.Tape { sum: "kept", of: takes.Facts.none(), l: move l, r: move r }))
+    defer shelf.unmake(takes.Watch.new())
+    // Without the limiter it would be this much. Where it holds the song down, more is needed each time.
+    let lift = (goal - first).clamp(-LOUD_MOST, LOUD_MOST)
+    let (low, high): (Option<(f64, f64)>, Option<(f64, f64)>) = (.None, .None)
+    let (best, best_lufs) = (lift, first)
+    for round in 0..8u64 {
+        let v = std.json.Value.parse(with_changes(base, loud_changes(song, .Some(LoudSet { over, lift }))?)?) catch { _ => fail live.LiveError { why: "the kept song cannot be read" } }
+        let plan = one.plan_of(v) catch { one.Wrong { at, why } => fail live.LiveError { why: "$at $why" } }
+        let meter = one.measures(plan, shelf)
+        let over = false
+        while !over {
+            if way.stopped.load(.Acquire) >= job.number { fail live.LiveError { why: LOUD_LEFT.clone() } }
+            over = one.measures_on(mut meter, plan, shelf, PIECE)
+        }
+        way.done.store((1000.0 * (0.5 + 0.1 * (std.num.min(round, 3u64) + 1u64).to_f64())).to_u64(), .Release)
+        let .Some(now) = one.loudness_all(meter.meter) else { fail live.LiveError { why: "there is nothing to hear yet" } }
+        if round == 0u64 || (now - goal).abs() < (best_lufs - goal).abs() { best = lift; best_lufs = now }
+        if (now - goal).abs() < 0.05 { break }
+        if now < goal { low = .Some((lift, now)) } else { high = .Some((lift, now)) }
+        let next = lift + (goal - now) * if now < goal { 1.4 } else { 1.0 }
+        // Between two that are known it lies where the line between them meets the goal.
+        if low is .Some((a, x)) && high is .Some((b, y)) { next = if y - x > 0.001 { a + (b - a) * (goal - x) / (y - x) } else { (a + b) * 0.5 } }
+        next = next.clamp(-LOUD_MOST, LOUD_MOST)
+        if (next - lift).abs() < 0.005 { break }
+        lift = next
+    }
+    (best, best_lufs)
+}
+
+// ---------------------------------------------------------------- the window's side
+
+/// What is being worked out, and what is known. `heard`: the revision of the song that sounds, and whether as it was.
+struct LoudDesk {
+    number: u64, running: bool, word: Option<u64>, for_: str
+    known: Vec<(str, Option<f64>, Option<f64>)>
+    seen: str, since: u64
+    /// The song as it was, for which revision; and what everything is turned by.
+    bare: str, bare_of: str, before: bool, by: f32
+}
+fn loud_desk() -> LoudDesk { LoudDesk { number: 0, running: false, word: .None, for_: "", known: [], seen: "", since: 0, bare: "", bare_of: "", before: false, by: 1.0 } }
+
+/// A song that does not change for so long is listened to.
+priv const LOUD_RESTS: u64 = 1000000000
+
+fn LoudDesk.knows(d: LoudDesk, revision: str) -> Option<(Option<f64>, Option<f64>)> { for (r, a, b) in d.known { if r == revision { return .Some((a, b)) } }; .None }
+fn LoudDesk.learns(mut d: LoudDesk, revision: str, lufs: Option<f64>, was: Option<f64>) {
+    let all: Vec<(str, Option<f64>, Option<f64>)> = [(revision.clone(), lufs, was)]
+    for (r, a, b) in d.known { if r != revision && all.len() < 12u64 { all.push((r.clone(), a, b)) } }
+    d.known = move all
+}
+/// Whatever is worked out now is not wanted any more.
+fn LoudDesk.leaves(d: LoudDesk, way: AudioWay) { way.stopped.store(d.number, .Release) }
+
+/// Once a round: takes what came back, shows it, and gives the next thing to work out.
+fn LoudDesk.round(mut d: LoudDesk, mut app: app_ui.StudioState, json: str, revision: str, song: str, back: Option<LoudBack>, way: AudioWay, now: u64) -> Option<LoudJob> {
+    if back is .Some(b) { if b.number == d.number { d.running = false; d.comes(mut app, json, revision, b) } }
+    if revision != d.seen {
+        d.seen = revision.clone()
+        d.since = now
+        app.loudness.before = false
+        if d.running && d.word.is_none() && d.for_ != revision { d.leaves(way) }
+    }
+    if app.loudness.gives_up { app.loudness.gives_up = false; if d.running && d.word.is_some() { d.leaves(way); app.notice_text = "Given up. The song is as it was" } }
+    let (lufs, was) = d.knows(revision) ?? (Option<f64>.None, Option<f64>.None)
+    app.loudness.lufs = lufs
+    app.loudness.was = was
+    app.loudness.finds = if d.running { d.word } else { .None }
+    app.loudness.done = way.done.load(.Acquire).to_f32() / std.num.max(1u64, way.all.load(.Acquire)).to_f32()
+    if app.song.master_loud.is_none() || app.rec.busy() { app.loudness.before = false }
+    // A take changes the song: what is worked out now would be about the one before it.
+    if app.rec.busy() { app.loudness.asks = .None; if d.running && d.word.is_some() { d.leaves(way) }; return .None }
+    if app.loudness.asks.is_some() && d.running && d.word.is_none() { d.leaves(way); return .None }
+    // The last step of the hand is written first.
+    if d.running || !app.pending_commits.is_empty() { return .None }
+    let word = app.loudness.asks
+    if word.is_none() && (!app.master_picked() || now - d.since < LOUD_RESTS || d.knows(revision).is_some()) { return .None }
+    app.loudness.asks = .None
+    app.loudness.finds = word
+    app.loudness.done = 0.0
+    d.number = d.number + 1u64
+    d.running = true
+    d.word = word
+    d.for_ = revision.clone()
+    .Some(LoudJob { number: d.number, json: json.clone(), song: song.clone(), word })
+}
+
+priv fn LoudDesk.comes(mut d: LoudDesk, mut app: app_ui.StudioState, json: str, revision: str, b: LoudBack) {
+    if b.why == LOUD_LEFT { return }
+    let .Some(word) = b.word else {
+        // What cannot be measured is not tried again until the song is another one.
+        d.learns(d.for_.clone(), b.lufs, b.was)
+        if b.why != "" { app.notice_text = fits("How loud it is cannot be told: ${b.why}", NOTICE_MOST) }
+        return
+    }
+    let (name, goal) = app_ui.LOUD_WORDS[std.num.min(word, 2u64)]
+    if b.why != "" { app.notice_text = fits("Nothing changed: ${b.why}", NOTICE_MOST); return }
+    if b.json != json { app.notice_text = "Nothing changed: the song is another one by now. Press $name again"; return }
+    let changes = try { loud_changes(std.json.Value.parse(json) catch { _ => .Null }, .Some(b.set))? } catch { live.LiveError { why } => { app.notice_text = fits("Nothing changed: $why", NOTICE_MOST); return } }
+    let edit = master_cards_edit(changes, "Master: $name")
+    let (lufs, was) = (b.lufs ?? 0.0, b.was ?? 0.0)
+    edit.tells = if (lufs - goal).abs() > LOUD_NEAR { "$name: this song only gets to ${app_ui.lufs_words(lufs)} LUFS, it was ${app_ui.lufs_words(was)}" } else { "$name: ${app_ui.lufs_words(lufs)} LUFS, was ${app_ui.lufs_words(was)}. ${if app.song.master_loud.is_some() { "Undo goes one word back" } else { "Undo takes all of it back" }}" }
+    let after = with_changes(json, changes) catch { live.LiveError { .. } => "" }
+    if after != "" { d.learns(live.json_revision_hash(after), b.lufs, b.was) }
+    app.pending_commits.push(move edit)
+}
+
+/// The song as it is to be heard: as it was before the word, while Before is on.
+fn LoudDesk.heard(mut d: LoudDesk, mut app: app_ui.StudioState, json: str, revision: str) -> str {
+    if !app.loudness.before { return json.clone() }
+    if d.bare_of != revision {
+        d.bare = try { with_changes(json, loud_changes(std.json.Value.parse(json) catch { _ => .Null }, .None)?)? } catch { live.LiveError { .. } => "" }
+        d.bare_of = revision.clone()
+    }
+    if d.bare == "" { app.loudness.before = false; app.notice_text = "The song as it was cannot be made"; return json.clone() }
+    d.bare.clone()
+}

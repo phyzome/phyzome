@@ -1,0 +1,89 @@
+namespace app_ui
+
+// What the hand changes on the sound of a part: knobs, switches and effects, and the change each makes in the song's file.
+
+// One edit slot for each knob a sound can have.
+priv const SLOT_COUNT: u64 = 81u64
+
+priv const SLOT_BUS_END: u64 = live.PARAM_COUNT
+
+priv fn part_is_locked(s: StudioState, part: u64) -> bool {
+    part < s.song.parts.len() && s.song.parts[part].locked
+}
+
+priv fn refuse_locked(mut s: StudioState, part: u64) -> bool {
+    if part_is_locked(s, part) {
+        s.notice_text = "${s.song.parts[part].id} is locked"
+        return true
+    }
+    false
+}
+
+priv fn push_num_commit(mut s: StudioState, part: u64, key: str, val: f64) {
+    if part >= s.song.parts.len() { return }
+    s.pending_commits.push(PendingFileEdit {
+        part_idx: part,
+        part_id: s.song.parts[part].id.clone(),
+        param_key: key.clone(),
+        is_word: false,
+        num_val: val,
+        word_val: "",
+        off_mask: 0u32,
+    })
+}
+
+// By name: a card that moves in the same moment keeps its own.
+fn names_off(p: live.PartInfo, mask: u32) -> str {
+    // No effect can be called that.
+    let out = "!"
+    for i in 0..p.effects.len() { if i < 32u64 && (mask & (1u32 << i.to_u32())) != 0u32 { out.push("|${p.effects[i].id}") } }
+    out
+}
+
+priv fn push_off_commit(mut s: StudioState, part: u64, mask: u32, called: str) {
+    if part >= s.song.parts.len() { return }
+    s.pending_commits.push(PendingFileEdit {
+        part_idx: part,
+        part_id: s.song.parts[part].id.clone(),
+        param_key: "__off_mask__",
+        is_word: false,
+        num_val: 0.0,
+        word_val: names_off(s.song.parts[part], mask),
+        off_mask: mask,
+        called: called.clone(),
+        tells: called.clone(),
+    })
+}
+
+priv fn set_part_gain(mut s: StudioState, index: u64, gain: f32) {
+    if index < 32u64 && index < s.song.parts.len() {
+        s.part_gain[index] = std.f32.min(2.0, std.f32.max(0.0, gain))
+        s.mixer_dirty = true
+        turn_mix(mut s, index, "mix.gain", s.part_gain[index])
+    }
+}
+
+priv fn set_part_pan(mut s: StudioState, index: u64, pan: f32) {
+    if index < 32u64 && index < s.song.parts.len() {
+        let p = std.f32.min(1.0, std.f32.max(-1.0, pan))
+        s.part_pan[index] = if p.abs() < 0.06 { 0.0 } else { p }
+        s.mixer_dirty = true
+        turn_mix(mut s, index, "mix.pan", s.part_pan[index])
+    }
+}
+
+// A part is locked or unlocked here, never refused: a locked part must be able to be opened again.
+priv fn toggle_lock(mut s: StudioState, part: u64) {
+    if part >= s.song.parts.len() { return }
+    let want = !s.song.parts[part].locked
+    s.song.parts[part].locked = want
+    s.pending_commits.push(PendingFileEdit {
+        part_idx: part,
+        part_id: s.song.parts[part].id.clone(),
+        param_key: "__lock__",
+        is_word: false,
+        num_val: if want { 1.0 } else { 0.0 },
+        word_val: "",
+        off_mask: 0u32,
+    })
+}

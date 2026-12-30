@@ -1,0 +1,110 @@
+namespace app_ui
+
+// What a track is, as one small drawing on a plate of its colour. Drawn in a square of 18 by 18 with its middle at 0, 0.
+
+@derive(Copy)
+priv struct Signs { x: f32, y: f32, ink: ui.Color, back: ui.Color }
+priv fn Signs.at(g: Signs, a: f32, b: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(g.x + a, g.y + b) }
+priv fn Signs.pen(g: Signs, w: f32) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width: w, ink: g.ink, caps: ui.CAP_ROUND } }
+priv fn Signs.dot(g: Signs, mut c: ui.canvas.Ctx, a: f32, b: f32, r: f32) { c.line(g.at(a, b), g.at(a + 0.01, b), g.pen(r * 2.0)) }
+priv fn Signs.bar(g: Signs, mut c: ui.canvas.Ctx, a: f32, b0: f32, b1: f32, w: f32, back: bool) { c.line(g.at(a, b0), g.at(a, b1), ui.canvas.StrokeStyle { width: w, ink: if back { g.back } else { g.ink } }) }
+
+/// A shape closed by cubics, `[c1, c2, end]` for each; filled from its middle, so it has to be seen whole from there.
+priv fn Signs.shape(g: Signs, mut c: ui.canvas.Ctx, start: (f32, f32), mid: (f32, f32), parts: [[f32; 6]]) {
+    let m = g.at(mid.0, mid.1)
+    let (px, py) = start
+    let was = g.at(px, py)
+    for q in parts {
+        for i in 1..7u64 {
+            let t = i.to_f32() / 6.0
+            let u = 1.0 - t
+            let (a, b, d, e) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+            let now = g.at(a * px + b * q[0] + d * q[2] + e * q[4], a * py + b * q[1] + d * q[3] + e * q[5])
+            c.tri_solid(m, was, now, g.ink, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+            was = now
+        }
+        px = q[4]
+        py = q[5]
+    }
+}
+
+fn draw_track_sign(mut c: ui.canvas.Ctx, k: TrackKind, x: f32, y: f32, ink: ui.Color, back: ui.Color) {
+    let g = Signs { x, y, ink, back }
+    match k {
+        .Voice => {
+            c.line(g.at(0.0, -5.0), g.at(0.0, -1.0), g.pen(6.0))
+            c.arc(g.at(0.0, -1.5), 5.5, 0.0, 3.1415927, g.pen(1.5))
+            c.line(g.at(0.0, 4.2), g.at(0.0, 7.5), g.pen(1.5))
+            c.line(g.at(-3.0, 7.5), g.at(3.0, 7.5), g.pen(1.5))
+        },
+        .Guitar => {
+            g.shape(mut c, (-6.2, 7.0), (-3.0, 3.6), [
+                [-8.6f32, 4.6, -7.0, 2.3, -5.0, 1.8], [-3.6f32, 1.4, -3.3, 0.4, -2.7, -0.6], [-1.6f32, -2.2, 0.6, -1.7, 1.6, -0.7],
+                [2.7f32, 0.4, 3.0, 2.5, 1.4, 3.5], [0.4f32, 4.1, -0.5, 4.3, -1.0, 5.8], [-1.6f32, 8.0, -4.2, 9.0, -6.2, 7.0]][..])
+            c.line(g.at(0.0, 1.0), g.at(7.0, -6.5), g.pen(1.7))
+            c.line(g.at(5.3, -7.8), g.at(8.2, -5.0), g.pen(1.7))
+        },
+        .Drums => {
+            c.line(g.at(-4.8, -1.5), g.at(4.8, -1.5), g.pen(5.2))
+            g.shape(mut c, (-7.5, 1.6), (0.0, 5.0), [[-7.5f32, 3.0, -7.5, 4.0, -7.5, 5.0], [-7.5f32, 8.2, 7.5, 8.2, 7.5, 5.0], [7.5f32, 4.0, 7.5, 3.0, 7.5, 1.6], [5.5f32, 3.8, -5.5, 3.8, -7.5, 1.6]][..])
+            c.line(g.at(-6.0, -8.5), g.at(-1.0, -4.5), g.pen(1.4))
+            c.line(g.at(6.0, -8.5), g.at(1.0, -4.5), g.pen(1.4))
+        },
+        .Shaker => {
+            c.line(g.at(1.3, -1.9), g.at(-1.3, 1.9), g.pen(9.0))
+            c.arc(g.at(0.0, 0.0), 8.2, -0.62, 0.15, g.pen(1.4))
+            c.arc(g.at(0.0, 0.0), 8.2, 2.52, 3.29, g.pen(1.4))
+        },
+        .Bass => {
+            c.cubic_bezier(g.at(-5.5, 6.0), g.at(2.0, 3.0), g.at(4.0, -1.0), g.at(2.5, -5.0), g.pen(2.0))
+            c.cubic_bezier(g.at(2.5, -5.0), g.at(1.0, -8.0), g.at(-4.5, -7.0), g.at(-5.0, -3.5), g.pen(2.0))
+            g.dot(mut c, -4.0, -2.7, 2.0)
+            g.dot(mut c, 6.5, -5.0, 1.3)
+            g.dot(mut c, 6.5, -1.0, 1.3)
+        },
+        .Sub => {
+            c.cubic_bezier(g.at(-8.0, 0.0), g.at(-6.0, -8.0), g.at(-2.5, -8.0), g.at(0.0, 0.0), g.pen(2.3))
+            c.cubic_bezier(g.at(0.0, 0.0), g.at(2.5, 8.0), g.at(6.0, 8.0), g.at(8.0, 0.0), g.pen(2.3))
+        },
+        .Keys => {
+            for a in [-5.2f32, 0.0, 5.2] { g.bar(mut c, a, -6.5, 6.5, 4.6, false) }
+            for a in [-2.6f32, 2.6] { g.bar(mut c, a, -6.6, 1.0, 4.0, true); g.bar(mut c, a, -6.5, 0.0, 2.2, false) }
+        },
+        .Bell => {
+            g.shape(mut c, (-6.5, 4.5), (0.0, 1.0), [[-4.5f32, 2.5, -5.0, -1.0, -4.0, -3.5], [-3.0f32, -7.5, 3.0, -7.5, 4.0, -3.5], [5.0f32, -1.0, 4.5, 2.5, 6.5, 4.5], [2.0f32, 4.5, -2.0, 4.5, -6.5, 4.5]][..])
+            g.dot(mut c, 0.0, 6.7, 1.7)
+        },
+        .Pad => {
+            c.arc(g.at(0.0, 4.0), 8.0, -3.1415927, 0.0, g.pen(1.7))
+            c.arc(g.at(0.0, 4.0), 4.6, -3.1415927, 0.0, g.pen(1.7))
+            g.dot(mut c, 0.0, 3.5, 1.5)
+        },
+        .Strings => {
+            for a in [-5.0f32, -1.7, 1.6, 4.9] { c.line(g.at(a, -7.0), g.at(a, 7.0), g.pen(1.3)) }
+            c.line(g.at(-8.0, 4.0), g.at(8.0, -3.0), g.pen(2.1))
+        },
+        // Three that go into one.
+        .Group => {
+            for b in [-5.5f32, 0.0, 5.5] { c.line(g.at(-7.0, b), g.at(-2.5, b), g.pen(2.6)) }
+            for b in [-5.5f32, 5.5] { c.quad_bezier(g.at(-1.0, b), g.at(2.0, b), g.at(3.2, 0.0), g.pen(1.5)) }
+            c.line(g.at(-1.0, 0.0), g.at(7.0, 0.0), g.pen(1.5))
+            g.dot(mut c, 6.2, 0.0, 2.2)
+        },
+        .Recording => {
+            for (a, h) in [(-7.5f32, 1.0f32), (-4.5, 3.5), (-1.5, 7.0), (1.5, 4.5), (4.5, 6.0), (7.5, 1.5)] { c.line(g.at(a, -h), g.at(a, h), g.pen(1.8)) }
+        },
+        .Notes => {
+            c.line(g.at(-4.6, 5.2), g.at(-3.4, 4.8), g.pen(4.6))
+            c.line(g.at(4.0, 3.4), g.at(5.2, 3.0), g.pen(4.6))
+            c.line(g.at(-1.9, 4.6), g.at(-1.9, -5.0), g.pen(1.5))
+            c.line(g.at(6.7, 2.8), g.at(6.7, -6.8), g.pen(1.5))
+            c.line(g.at(-1.9, -4.6), g.at(6.7, -6.4), g.pen(3.0))
+        },
+    }
+}
+
+/// A small lock, 9 wide and 11 high.
+fn draw_lock(mut c: ui.canvas.Ctx, x: f32, y: f32, ink: ui.Color) {
+    c.line(ui.canvas.Pt.new(x + 0.5, y + 7.5), ui.canvas.Pt.new(x + 8.5, y + 7.5), ui.canvas.StrokeStyle { width: 6.0, ink })
+    c.arc(ui.canvas.Pt.new(x + 4.5, y + 4.2), 2.7, -3.1415927, 0.0, ui.canvas.StrokeStyle { width: 1.4, ink })
+}

@@ -1,0 +1,414 @@
+namespace space
+
+// An echo in beats. What is heard goes round a line as long as the echo, a bit
+// softer and duller each time, on its own side or from side to side.
+//
+// Another time does not bend the line, which would squeal: a second line fills
+// at the new time while the first rings out at the old one, without anything
+// new going in. A knob that is dragged settles first, so that not each place on
+// its way counts; what came in since it began to move then goes over to the new
+// line after all, so that a hit on the very beat of the change echoes at the new
+// time. There are two lines: when a third time comes while the first
+// still rings, the first is faded out.
+priv const TURN_LINE: u64 = 196608
+priv const LONGEST_ECHO: f32 = 192000.0
+// Frames in which the sound goes over from one line to the other: 21 ms.
+priv const OVER: u32 = 1024
+// Cells a time must hold before it counts, and the most it is waited for.
+priv const SETTLED: u32 = 24
+priv const PATIENCE: u32 = 190
+// How much of what came in is remembered for that: 85 ms.
+priv const PAST: u64 = 4096
+
+/// One line for both sides. `age`: how many frames it has run, up to its
+/// length; what lies further back is from another time and is not read.
+/// `hush`: for how many frames nothing went in. `quiet`: nothing is left in it,
+/// in its filter neither.
+priv struct Loop { ring: Vec<f32>, at: u64, long: u64, age: u64, hush: u64, quiet: bool, a: f32, b: f32, c: f32, d: f32,
+    // What it gives in this cell, worked out as the cell begins: a line is never
+    // shorter than a cell, so all of it was put in before. `gives` when it is not nothing.
+    x: [f32; 64], y: [f32; 64], gives: bool }
+
+/// Makes `to` the same as `from`. Takes no memory.
+priv fn loop_into(from: Loop, mut to: Loop) {
+    let _ = std.slice.copy_from(mut to.ring[..], from.ring[..])
+    to.at = from.at; to.long = from.long; to.age = from.age; to.hush = from.hush; to.quiet = from.quiet; to.a = from.a
+    to.b = from.b; to.c = from.c; to.d = from.d; to.x = from.x; to.y = from.y; to.gives = from.gives
+}
+
+pub struct Echo {
+    priv one: Loop, priv two: Loop,
+    // Which of them hears the sound now.
+    priv second: bool,
+    // Frames still to go of the way over, and of the fade of a line in the way.
+    priv over: u32, priv leave: u32,
+    priv wants: u64, priv steady: u32, priv waited: u32,
+    // What came in last, and for how long the line that hears has had all of it.
+    priv past: Vec<f32>, priv past_at: u64, priv own: u64,
+    // The filter from here to there in this cell.
+    priv from: f32, priv to: f32, priv inside: u64,
+    priv set: f32, priv p: [f32; 64], priv q: [f32; 64], priv r: [f32; 64],
+    // The rows it works in.
+    priv k: Shared, priv f: Shared,
+    /// What it hears may be cut before.
+    cuts: Cuts,
+}
+
+/// Makes `to` the same as `from`. Takes no memory.
+pub fn echo_into(from: Echo, mut to: Echo) {
+    loop_into(from.one, mut to.one)
+    loop_into(from.two, mut to.two)
+    let _ = std.slice.copy_from(mut to.past[..], from.past[..])
+    to.second = from.second; to.over = from.over; to.leave = from.leave; to.wants = from.wants; to.steady = from.steady; to.waited = from.waited
+    to.past_at = from.past_at; to.own = from.own; to.from = from.from; to.to = from.to; to.inside = from.inside; to.set = from.set
+    to.p = from.p; to.q = from.q; to.r = from.r; to.k = from.k.clone(); to.f = from.f.clone(); to.cuts = from.cuts
+}
+
+priv fn loop_new() -> Loop { Loop { ring: lanes.zeros(2 * TURN_LINE), at: 0, long: CELL, age: 0, hush: CELL, quiet: true, a: 0.0, b: 0.0, c: 0.0, d: 0.0, x: [0.0; 64], y: [0.0; 64], gives: false } }
+
+pub fn echo_new() -> Echo {
+    Echo { one: loop_new(), two: loop_new(), second: false, over: 0, leave: 0, wants: 0, steady: 0, waited: 0, past: lanes.zeros(2 * PAST), past_at: 0, own: 0, from: 0.0, to: 0.0, inside: 0, set: 0.0, p: [0.0; 64], q: [0.0; 64], r: [0.0; 64], k: shared_new(), f: shared_new(), cuts: cuts_new() }
+}
+
+priv fn shared_new() -> Shared { Shared { much: [0.0; 64], own: [0.0; 64], other: [0.0; 64], l: [0.0; 64], r: [0.0; 64] } }
+
+priv fn loop_rests(l: Loop) -> bool { l.quiet }
+
+/// Whether nothing sounds in it any more.
+pub fn echo_rests(e: Echo) -> bool { loop_rests(e.one) && loop_rests(e.two) }
+/// An empty one as if it had never been played.
+pub fn echo_fresh(mut e: Echo) {
+    loop_anew(mut e.one, CELL); e.one.at = 0
+    loop_anew(mut e.two, CELL); e.two.at = 0
+    e.second = false; e.over = 0; e.leave = 0; e.wants = 0; e.steady = 0; e.waited = 0
+    for n in 0..2 * PAST { e.past[n] = 0.0 }
+    e.past_at = 0; e.own = 0; e.from = 0.0; e.to = 0.0; e.inside = 0; e.set = 0.0
+    e.cuts = cuts_new()
+}
+
+priv fn loop_anew(mut l: Loop, long: u64) {
+    l.long = long
+    l.age = 0
+    l.hush = long
+    l.quiet = true
+    l.a = 0.0
+    l.b = 0.0
+    l.c = 0.0
+    l.d = 0.0
+    l.gives = false
+}
+
+/// Adds the echo of what is heard to `left` and `right`: `add` times the
+/// sound, `beats` later, then again and again `again` times as loud. `cutoff`
+/// in Hz dulls it each time. `cross` 1: from side to side, left first. `tempo`
+/// in beats a second.
+pub fn echo_play(mut e: Echo, hear_l: [f32], hear_r: [f32], add: [f32], beats: [f32], again: [f32], cutoff: [f32], cross: [f32], tempo: f32, mut left: [f32], mut right: [f32]) {
+    let done = 0u64
+    while done < left.len {
+        if e.inside == 0 { echo_aim(mut e, beats[done], cutoff[done], tempo); echo_ahead(mut e) }
+        let count = std.num.min(CELL - e.inside, left.len - done)
+        let to = done + count
+        echo_part(mut e, hear_l[done..to], hear_r[done..to], add[done..to], again[done..to], cross[done..to], mut left[done..to], mut right[done..to])
+        done = to
+    }
+}
+
+// Once a cell: where the filter goes, and whether the time is another one.
+priv fn echo_aim(mut e: Echo, beats: f32, cutoff: f32, tempo: f32) {
+    let hz = if cutoff > 200.0 { std.f32.min(cutoff, 16000.0) } else { 200.0 }
+    let g = std.f32.tan(hz * 6.5449847e-5)
+    e.from = if e.to == 0.0 { g } else { e.to }
+    e.to = g
+    let frames = beats / tempo * 48000.0
+    let long = if frames > 64.0 { std.f32.min(frames, LONGEST_ECHO).round().to_u64() } else { CELL }
+    e.steady = if long == e.wants { std.num.min(e.steady + 1, PATIENCE) } else { 0 }
+    e.wants = long
+    if e.over > 0 { return }
+    let was = if e.second { e.two.long } else { e.one.long }
+    if was == long { e.waited = 0; return }
+    if if e.second { loop_rests(e.two) } else { loop_rests(e.one) } {
+        if e.second { loop_anew(mut e.two, long) } else { loop_anew(mut e.one, long) }
+        e.waited = 0
+        return
+    }
+    e.waited = std.num.min(e.waited + 1, 1000)
+    if e.leave > 0 { return }
+    if e.steady < SETTLED && e.waited < PATIENCE { return }
+    if if e.second { loop_rests(e.one) } else { loop_rests(e.two) } {
+        if e.second { loop_anew(mut e.one, long) } else { loop_anew(mut e.two, long) }
+        // Nothing may be taken back that was heard already, or is due already.
+        let back = std.num.min(std.num.min(e.waited.to_u64() * CELL + OVER.to_u64(), std.num.min(PAST, e.own)), std.num.min(was, long))
+        if back < OVER.to_u64() { e.over = OVER }
+        else if e.second { loop_hand(mut e.two, mut e.one, e.past, e.past_at, back) }
+        else { loop_hand(mut e.one, mut e.two, e.past, e.past_at, back) }
+        e.second = !e.second
+        e.own = 0
+        e.waited = 0
+    } else { e.leave = OVER }
+}
+
+// The last `back` frames that came in leave the old line for the new one, which
+// has just begun; the first of them bit by bit.
+priv fn loop_hand(mut old: Loop, mut new: Loop, past: Vec<f32>, past_at: u64, back: u64) {
+    for n in 0..back {
+        let w = if n < OVER.to_u64() { soft_way(n.to_f32() / OVER.to_f32()) } else { 1.0 }
+        let p = (past_at + PAST - back + n) % PAST
+        let q = (old.at + TURN_LINE - back + n) % TURN_LINE
+        let (x, y) = (w * past[p], w * past[PAST + p])
+        old.ring[q] = old.ring[q] - x
+        old.ring[TURN_LINE + q] = old.ring[TURN_LINE + q] - y
+        new.ring[n] = x
+        new.ring[TURN_LINE + n] = y
+    }
+    new.at = back
+    new.age = back
+    new.hush = 0
+    new.quiet = false
+}
+
+priv fn echo_part(mut e: Echo, hear_l: [f32], hear_r: [f32], add: [f32], again: [f32], cross: [f32], mut left: [f32], mut right: [f32]) {
+    let count = std.num.min(std.num.min(std.num.min(left.len, right.len), std.num.min(hear_l.len, hear_r.len)), CELL)
+    let ends = e.inside + count == CELL
+    let silent = true
+    for n in 0..count { if hear_l[n] != 0.0 || hear_r[n] != 0.0 { silent = false } }
+    if !(silent && echo_rests(e)) { echo_sound(mut e, silent, ends, hear_l[0..count], hear_r[0..count], add, again, cross, mut left[0..count], mut right[0..count]) }
+    else { for n in 0..count { e.past[e.past_at + n] = 0.0; e.past[PAST + e.past_at + n] = 0.0 } }
+    e.past_at = (e.past_at + count) % PAST
+    if e.over == 0 { e.own = std.num.min(e.own + count, PAST) }
+    let some = count.to_u32()
+    e.over = if e.over > some { e.over - some } else { 0 }
+    if e.leave > 0 {
+        e.leave = if e.leave > some { e.leave - some } else { 0 }
+        if e.leave == 0 { if e.second { loop_anew(mut e.one, CELL) } else { loop_anew(mut e.two, CELL) } }
+    }
+    e.inside = if ends { 0 } else { e.inside + count }
+}
+
+// What a line is told, for each frame: how much of its echo is heard, how much
+// goes back on its own side and on the other, and what goes in.
+priv struct Shared { much: [f32; 64], own: [f32; 64], other: [f32; 64], l: [f32; 64], r: [f32; 64] }
+
+// Once a cell: what each line gives in it, through the filter.
+priv fn echo_ahead(mut e: Echo) {
+    if echo_rests(e) { return }
+    // 12 dB for each octave above the cutoff, without a peak. A filter that
+    // stands still is not worked out again.
+    if !(e.from == e.to && e.from == e.set) {
+        let step = (e.to - e.from) / 64.0
+        for n in 0..64u64 {
+            let g = e.from + step * (n + 1).to_f32()
+            let by = 1.0 / (1.0 + g * (g + 1.4142135))
+            e.p[n] = 2.0 * by - 1.0
+            e.q[n] = 2.0 * g * by
+            e.r[n] = g * e.q[n]
+        }
+        e.set = if e.from == e.to { e.to } else { 0.0 }
+    }
+    loop_ahead(mut e.one, e.p, e.q, e.r)
+    loop_ahead(mut e.two, e.p, e.q, e.r)
+}
+
+priv fn loop_ahead(mut l: Loop, p: [f32; 64], q: [f32; 64], r: [f32; 64]) {
+    l.gives = !l.quiet
+    if l.quiet { return }
+    let from = if l.at >= l.long { l.at - l.long } else { l.at + TURN_LINE - l.long }
+    if l.age + CELL > l.long {
+        line_out(l.ring[0..TURN_LINE], from, mut l.x[..])
+        line_out(l.ring[TURN_LINE..2 * TURN_LINE], from, mut l.y[..])
+        if l.age < l.long { for n in 0..std.num.min(CELL, l.long - l.age) { l.x[n] = 0.0; l.y[n] = 0.0 } }
+    } else { for n in 0..CELL { l.x[n] = 0.0; l.y[n] = 0.0 } }
+    dull(p, q, r, mut l)
+}
+
+priv fn echo_sound(mut e: Echo, silent: bool, ends: bool, hear_l: [f32], hear_r: [f32], add: [f32], again: [f32], cross: [f32], mut left: [f32], mut right: [f32]) {
+    let count = std.num.min(std.num.min(left.len, right.len), std.num.min(std.num.min(hear_l.len, hear_r.len), std.num.min(std.num.min(add.len, again.len), std.num.min(cross.len, 64))))
+    for n in 0..count {
+        let v = held(cross[n], 1.0)
+        let back = held(again[n], 0.95)
+        e.k.much[n] = held(add[n], 1.0)
+        e.k.own[n] = back * (1.0 - v)
+        e.k.other[n] = back * v
+        let (x, y) = (sane(hear_l[n]), sane(hear_r[n]))
+        // From side to side it all goes in on the left: as loud as it came when
+        // both sides are the same, up to 3 dB softer when they are not.
+        e.k.l[n] = (1.0 - v) * x + v * 0.70710677 * (x + y)
+        e.k.r[n] = (1.0 - v) * y
+    }
+    let past = e.past.view_of_mut()
+    for n in 0..count { past[e.past_at + n] = e.k.l[n] }
+    for n in 0..count { past[PAST + e.past_at + n] = e.k.r[n] }
+    let from = e.inside
+    let old_rests = if e.second { loop_rests(e.one) } else { loop_rests(e.two) }
+    if e.over == 0 && old_rests {
+        if e.second { loop_part(mut e.two, e.k, from, silent, ends, mut left[0..count], mut right[0..count]) } else { loop_part(mut e.one, e.k, from, silent, ends, mut left[0..count], mut right[0..count]) }
+        return
+    }
+    let part = 1.0 / OVER.to_f32()
+    for n in 0..count {
+        let still = if e.over > n.to_u32() { soft_way((e.over - n.to_u32()).to_f32() * part) } else { 0.0 }
+        e.f.l[n] = e.k.l[n] * still
+        e.f.r[n] = e.k.r[n] * still
+        e.k.l[n] = e.k.l[n] * (1.0 - still)
+        e.k.r[n] = e.k.r[n] * (1.0 - still)
+        e.f.own[n] = e.k.own[n]
+        e.f.other[n] = e.k.other[n]
+        e.f.much[n] = if e.leave == 0 { e.k.much[n] } else if e.leave > n.to_u32() { e.k.much[n] * soft_way((e.leave - n.to_u32()).to_f32() * part) } else { 0.0 }
+    }
+    let nothing = silent || e.over == 0
+    if e.second {
+        loop_part(mut e.two, e.k, from, silent, ends, mut left[0..count], mut right[0..count])
+        loop_part(mut e.one, e.f, from, nothing, ends, mut left[0..count], mut right[0..count])
+    } else {
+        loop_part(mut e.one, e.k, from, silent, ends, mut left[0..count], mut right[0..count])
+        loop_part(mut e.two, e.f, from, nothing, ends, mut left[0..count], mut right[0..count])
+    }
+}
+
+@inline(always)
+priv fn soft_way(u: f32) -> f32 { u * u * (3.0 - 2.0 * u) }
+
+@inline(always)
+priv fn sane(x: f32) -> f32 { if x.abs() < 64.0 { x } else { 0.0 } }
+
+@inline(always)
+priv fn held(x: f32, most: f32) -> f32 { if x > 0.0 { if x < most { x } else { most } } else { 0.0 } }
+
+// A row out of one side of a line, or into it, over its end.
+@inline(always)
+priv fn line_out(ring: [f32], at: u64, mut row: [f32]) {
+    let first = std.num.min(row.len, TURN_LINE - at)
+    let a = ring[at..at + first]
+    for n in 0..first { row[n] = a[n] }
+    if first < row.len { for n in first..row.len { row[n] = ring[n - first] } }
+}
+
+@inline(always)
+priv fn line_in(mut ring: [f32], at: u64, row: [f32]) {
+    let first = std.num.min(row.len, TURN_LINE - at)
+    for n in 0..first { ring[at + n] = row[n] }
+    if first < row.len { for n in first..row.len { ring[n - first] = row[n] } }
+}
+
+// The filter over a cell of both sides. They go side by side: each frame waits
+// for the one before it, and so the second side costs hardly any time.
+@inline(always)
+priv fn dull(kp: [f32; 64], kq: [f32; 64], kr: [f32; 64], mut l: Loop) {
+    let (half, one) = (std.simd.f32x4.splat(0.5), std.simd.f32x4.splat(1.0))
+    let m = std.simd.f32x4.from_array([l.a, l.c, 0.0, 0.0])
+    let low = std.simd.f32x4.from_array([l.b, l.d, 0.0, 0.0])
+    for n in 0..64u64 {
+        // Written so that what waits for the frame before is one product and two sums.
+        let (p, q, r) = (std.simd.f32x4.splat(kp[n]), std.simd.f32x4.splat(kq[n]), std.simd.f32x4.splat(kr[n]))
+        let x_y = std.simd.f32x4.from_array([l.x[n], l.y[n], 0.0, 0.0])
+        let to = (one - r) * low + (q * m + r * x_y)
+        m = p * m + (q * x_y - q * low)
+        let out = (half * (low + to)).to_array()
+        l.x[n] = out[0]
+        l.y[n] = out[1]
+        low = to
+    }
+    let (now_m, now_low) = (m.to_array(), low.to_array())
+    l.a = tiny(now_m[0])
+    l.b = tiny(now_low[0])
+    l.c = tiny(now_m[1])
+    l.d = tiny(now_low[1])
+}
+
+// One line for at most a cell, from frame `from` of it on.
+priv fn loop_part(mut l: Loop, k: Shared, from: u64, still: bool, ends: bool, mut left: [f32], mut right: [f32]) {
+    if still && loop_rests(l) { return }
+    let count = std.num.min(std.num.min(left.len, right.len), CELL - from)
+    let (x, y) = ([0.0f32; 64], [0.0f32; 64])
+    if l.gives {
+        let (gl, gr) = (l.x[from..from + count], l.y[from..from + count])
+        for n in 0..count {
+            left[n] = left[n] + k.much[n] * gl[n]
+            right[n] = right[n] + k.much[n] * gr[n]
+            x[n] = none_of(k.l[n] + k.own[n] * gl[n] + k.other[n] * gr[n])
+            y[n] = none_of(k.r[n] + k.own[n] * gr[n] + k.other[n] * gl[n])
+        }
+    } else { for n in 0..count { x[n] = none_of(k.l[n]); y[n] = none_of(k.r[n]) } }
+    line_in(mut l.ring[0..TURN_LINE], l.at, x[0..count])
+    line_in(mut l.ring[TURN_LINE..2 * TURN_LINE], l.at, y[0..count])
+    // How many frames at the end were silent.
+    let quiet = 0u64
+    while quiet < count && x[count - 1 - quiet] == 0.0 && y[count - 1 - quiet] == 0.0 { quiet = quiet + 1 }
+    l.hush = std.num.min(if quiet == count { l.hush + count } else { quiet }, l.long)
+    if quiet < count { l.quiet = false }
+    if ends {
+        let still_there = l.a.abs() + l.b.abs() + l.c.abs() + l.d.abs()
+        if l.hush >= l.long && still_there < NOTHING {
+            l.quiet = true
+            l.a = 0.0
+            l.b = 0.0
+            l.c = 0.0
+            l.d = 0.0
+        }
+    }
+    l.age = std.num.min(l.age + count, l.long)
+    l.at = if l.at + count < TURN_LINE { l.at + count } else { l.at + count - TURN_LINE }
+}
+
+// Silence from where nobody hears it, or a long echo would never end.
+@inline(always)
+priv fn none_of(x: f32) -> f32 { if x.abs() > NOTHING { x } else { 0.0 } }
+
+/// `to` becomes what `from` is, in the memory it has.
+pub fn echo_over(mut to: Echo, from: Echo) {
+    echo_stands(mut to, from)
+    loop_over(mut to.one, from.one)
+    loop_over(mut to.two, from.two)
+}
+// All but the two rings. Every field has to stand here.
+priv fn echo_stands(mut to: Echo, from: Echo) {
+    to.cuts = from.cuts
+    loop_stands(mut to.one, from.one)
+    loop_stands(mut to.two, from.two)
+    over(mut to.past[..], from.past[..])
+    to.k = from.k.clone()
+    to.f = from.f.clone()
+    to.second = from.second; to.over = from.over; to.leave = from.leave; to.wants = from.wants; to.steady = from.steady; to.waited = from.waited; to.past_at = from.past_at
+    to.own = from.own; to.from = from.from; to.to = from.to; to.inside = from.inside; to.set = from.set; to.p = from.p; to.q = from.q
+    to.r = from.r
+}
+priv fn loop_stands(mut to: Loop, from: Loop) {
+    to.at = from.at; to.long = from.long; to.age = from.age; to.hush = from.hush; to.quiet = from.quiet; to.a = from.a; to.b = from.b
+    to.c = from.c; to.d = from.d; to.x = from.x; to.y = from.y; to.gives = from.gives
+}
+// Of the ring what it has run: what lies further back is never read.
+priv fn loop_over(mut to: Loop, from: Loop) {
+    if from.quiet { return }
+    let begins = (from.at + TURN_LINE - from.age) % TURN_LINE
+    let first = std.num.min(from.age, TURN_LINE - begins)
+    for side in [0u64, TURN_LINE] {
+        over(mut to.ring[side + begins..side + begins + first], from.ring[side + begins..side + begins + first])
+        over(mut to.ring[side..side + from.age - first], from.ring[side..side + from.age - first])
+    }
+}
+
+/// How much room it needs in a store.
+pub const ECHO_STORES: u64 = 2 + 4 * (PAST + STRETCH)
+// Only as it mostly is: no line fades out or falls silent within the next frames, so that none begins anew.
+priv fn echo_lent(e: Echo) -> bool { e.leave == 0 && e.over == 0 && stays(e.one) && stays(e.two) }
+priv fn stays(l: Loop) -> bool { l.quiet || l.hush + 2 * STRETCH < l.long }
+/// Lending, as with a room.
+pub fn echo_stood(mut to: Echo, from: Echo) { if echo_lent(from) { echo_stands(mut to, from) } else { echo_over(mut to, from) } }
+pub fn echo_lends(mut from: Echo, mut s: Store) {
+    let lent = echo_lent(from)
+    loop_lends(mut from.one, lent, mut s)
+    loop_lends(mut from.two, lent, mut s)
+}
+priv fn loop_lends(mut l: Loop, lent: bool, mut s: Store) {
+    let at = l.at
+    notes(mut s, if lent && !l.quiet { at + 1 } else { 0 })
+    if lent && !l.quiet { loop_stretch(mut l, at, mut s, false) }
+}
+pub fn echo_fetches(mut from: Echo, mut s: Store) { loop_fetches(mut from.one, mut s); loop_fetches(mut from.two, mut s) }
+priv fn loop_fetches(mut l: Loop, mut s: Store) { let at = noted(mut s); if at > 0 { loop_stretch(mut l, at - 1, mut s, true) } }
+pub fn echo_back(mut to: Echo, mut from: Echo) {
+    if !echo_lent(to) { return }
+    if !to.one.quiet { std.mem.swap(mut to.one.ring, mut from.one.ring) }
+    if !to.two.quiet { std.mem.swap(mut to.two.ring, mut from.two.ring) }
+}
+// At another time it takes back what came in last: up to PAST frames.
+priv fn loop_stretch(mut l: Loop, at: u64, mut s: Store, out: bool) { stretch(mut s, mut l.ring[..], 2, TURN_LINE, TURN_LINE, (at + TURN_LINE - PAST) % TURN_LINE, PAST + STRETCH, out) }

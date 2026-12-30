@@ -1,0 +1,52 @@
+namespace one
+
+priv fn q_song(bpm: str, notes: str, after: str) -> std.json.Value {
+    h_json("{\"one\":1,\"title\":\"A \\\"q\\\"\",\"bpm\":$bpm,\"beats\":18,\"sections\":{\"b\":[3,5],\"a\":[1,2]},\"sounds\":{\"s\":{\"title\":\"S\",\"knobs\":{},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\",\"attack\":0.01,\"release\":5},{\"as\":\"tone\",\"do\":\"saw\"}],\"out\":\"tone * amp\",\"ends\":\"amp\",\"after\":[$after]}},\"lines\":{\"l\":[$notes]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\"}}}")
+}
+priv fn q_get(v: std.json.Value, key: str) -> std.json.Value { match v.get_view(key) { .Some(x) => x.to_owned(), .None => .Null } }
+// The numbers as numbers: 0.0 is 0.
+priv fn q_plain(v: std.json.Value) -> str { v.encode().replace(".0,", ",").replace(".0}", "}") }
+priv fn q_items(v: std.json.Value) -> Vec<std.json.Value> { let out: Vec<std.json.Value> = []; if v is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }; out }
+
+test "a note's frame in the cues is where the render begins it, at odd tempos, on time and in a part that comes late" {
+    let text = ""
+    for bpm in ["120", "97.3", "133.7"] { for after in ["", "{\"as\":\"tunes\",\"do\":\"push\",\"amount\":0.2}"] {
+        let v = q_song(bpm, "[0.37,0.2,45,110],[3.3333,0.5,52,80],[7.77,0.25,40,120],[17.1,0.3,60,100]", after)
+        let (p, cues) = (plan_of(v)?, h_json(cues_of(v, 4)?))
+        let notes = q_items(q_get(q_items(q_get(cues, "parts"))[0], "notes"))
+        std.test.assert_eq("notes", notes.len(), 4)
+        let shelf = h_tone()
+        let a = player_with(p, shelf, false)
+        let x = hear(mut a, p, shelf, p.frames, 64)
+        off(move shelf)
+        for i in 0..4u64 {
+            let at = number_of(notes[i], "", "frame")?.to_u64()
+            std.test.assert_eq("the plan's", at, p.parts[0].hits[i].start)
+            // It was silent before, and sounds from there on. The filter of `push` rings in, softly, 32 frames before.
+            let rings = if after == "" { 0 } else { 32 }
+            let (before, first) = (0.0f32, at - rings)
+            for n in at - 2000..at - rings { before = std.f32.max(before, x[2 * n].abs()) }
+            while first < at + 4000 && x[2 * first].abs() <= 0.00001 { first = first + 1 }
+            if before > 0.00001 || first > at + 2 { text = "$text $bpm '$after' note $i at $at: $before before, first $first;" }
+        }
+    } }
+    std.test.assert_eq(text, text == "", true)
+}
+test "sections, bars and beats stand in the cues, and the last bar may be a short one" {
+    let v = q_song("120", "[4.5,1,45,110]", "")
+    let c = h_json(cues_of(v, 4)?)
+    let (s, bars, beats) = (q_items(q_get(c, "sections")), q_items(q_get(c, "bars")), q_items(q_get(c, "beats")))
+    std.test.assert_eq("title", text_of(c, "", "title")?, "A \"q\"")
+    std.test.assert_eq("many", "${s.len()} ${bars.len()} ${beats.len()}", "2 5 18")
+    std.test.assert_eq("the first", q_plain(s[0]), h_json("{\"id\":\"a\",\"beat\":0,\"bar\":1,\"beat_in_bar\":1,\"frame\":0,\"seconds\":0,\"end_beat\":8,\"end_frame\":192000,\"end_seconds\":4}").encode())
+    std.test.assert_eq("ends with the song", number_of(s[1], "", "end_frame")?, number_of(q_get(c, "score"), "", "frames")?)
+    std.test.assert_eq("bar 5", number_of(bars[4], "", "frame")?, 384000.0)
+    let n = q_items(q_get(q_items(q_get(c, "parts"))[0], "notes"))[0].clone()
+    std.test.assert_eq("a note", q_plain(n), h_json("{\"index\":0,\"key\":45,\"vel\":110,\"beat\":4.5,\"bar\":2,\"beat_in_bar\":1.5,\"frame\":108000,\"seconds\":2.25,\"end_frame\":132000,\"end_seconds\":2.75}").encode())
+    std.test.assert_eq("in three", number_of(q_items(q_get(h_json(cues_of(v, 3)?), "bars"))[1], "", "beat")?, 3.0)
+}
+test "pieces of recordings stand in the cues, and a muted part says so" {
+    let parts = q_items(q_get(h_json(cues_of(h_song(), 4)?), "parts"))
+    std.test.assert_eq("piece", q_items(q_get(parts[0], "pieces"))[0].encode().replace(".0,", ",").replace(".0}", "}"), h_json("{\"index\":0,\"recording\":\"memo\",\"beat\":0,\"bar\":1,\"beat_in_bar\":1,\"frame\":0,\"seconds\":0,\"end_frame\":192000,\"end_seconds\":4}").encode())
+    std.test.assert_eq("heard", "${q_get(parts[0], "audible").encode()} ${q_get(parts[1], "audible").encode()}", "true false")
+}

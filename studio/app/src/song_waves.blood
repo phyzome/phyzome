@@ -1,0 +1,102 @@
+namespace app
+
+// The recordings of a song: into memory for the sound, and as heights for the window.
+
+/// The recordings of the open song. Each is read once and kept for as long as the song is open, also one that only Undo
+/// would bring back; when there is no room, the one unused for the longest time goes. The window and the maker beside it share them.
+linear struct Tapes { library: takes.Library, watch: takes.Watch }
+fn tapes_new() -> std.sync.Shared<std.sync.Mutex<Tapes>> { std.sync.Shared.new_mutex(Tapes { library: takes.Library.new(), watch: takes.Watch.new() }) }
+/// The song is closed, and its player before it: how many recordings left the memory.
+fn tapes_close(move t: std.sync.Shared<std.sync.Mutex<Tapes>>) -> u64 {
+    let gone = 0u64
+    std.sync.Shared.release_mutex_with(move t) { move h =>
+        let Tapes { library, watch } = move h
+        library.unmake(watch)
+        gone = watch.tapes.load(.Relaxed)
+    }
+    gone
+}
+
+/// The recordings this song plays, from its folder where they are not kept yet. One that is missing is silent, and `why` says so.
+fn shelf_of(tapes: std.sync.Shared<std.sync.Mutex<Tapes>>, json: str, path: str, mut why: str) -> takes.Shelf needs { std.sys.Fs } {
+    let all = player.recordings(json)
+    if all.is_empty() { return takes.Shelf.new() }
+    let notes: Vec<folder.Note> = []
+    let shelf = std.sync.Shared.with_mutex(tapes) { mut h =>
+        folder.shelf(mut h.library, all, path, mut notes, h.watch) catch { folder.TooMuch { why: much } => { why = much.clone(); takes.Shelf.new() } }
+    }
+    for n in notes { if n.silent { why = n.why.clone() } }
+    move shelf
+}
+
+/// A job for the sound, with what it needs of the recordings.
+fn make_whole(job: player.Job, tapes: std.sync.Shared<std.sync.Mutex<Tapes>>, path: str) -> player.Made needs { player.Desk, std.sys.Fs } {
+    let why = ""
+    let shelf = shelf_of(tapes, job.text, path, mut why)
+    let made = player.make_with(job, move shelf)
+    if why != "" { made.left = why.clone() }
+    move made
+}
+
+/// `why`: a recording of the song that is silent, and what is the matter with it.
+fn open_whole(json: str, info: live.SongInfo, tapes: std.sync.Shared<std.sync.Mutex<Tapes>>, path: str, mut why: str) -> player.Player needs { player.Desk, std.sys.Fs } fails { live.LiveError } {
+    let shelf = shelf_of(tapes, json, path, mut why)
+    let p = player.Player.open_with(json, info, move shelf)?
+    if why != "" { p.silent(why) }
+    move p
+}
+
+/// So many heights for a second of a recording.
+const TOPS_A_SECOND: u64 = 50
+
+/// Takes out what the song no longer names, and gives back the recordings whose heights the window does not have yet.
+fn waves_missing(mut app: app_ui.StudioState, json: str) -> Vec<takes.Recording> {
+    let missing: Vec<takes.Recording> = []
+    let all = player.recordings(json)
+    let kept: Vec<live.WaveInfo> = []
+    let was = move app.waves
+    app.waves = []
+    for r in all {
+        let found = false
+        for w in was { if !found && w.sum == r.mark() { found = true; kept.push(live.WaveInfo { of: r.id.clone(), sum: r.mark(), seconds: w.seconds, tops: w.tops.clone() }) } }
+        if !found && r.used { missing.push(r.clone()) }
+    }
+    app.waves = move kept
+    missing
+}
+
+/// One that a helper read. The song may have changed meanwhile: another one of the same sound is not put in twice.
+fn put_wave(mut app: app_ui.StudioState, move w: live.WaveInfo) {
+    for x in app.waves { if x.sum == w.sum && x.of == w.of { return } }
+    app.waves.push(move w)
+}
+
+// A file that cannot be read has no heights; the sound says why.
+// Reading ten minutes takes 150 ms: a helper does it beside the window.
+fn wave_of(r: takes.Recording, path: str) -> live.WaveInfo needs { std.sys.Fs } {
+    let out = live.WaveInfo { of: r.id.clone(), sum: r.mark(), seconds: r.seconds(), tops: [] }
+    let .Some(b) = file_of(r, folder.folder_of(path)) else { return move out }
+    let s = takes.wav(b.view_of()) catch { _ => return move out }
+    let step = std.num.max(1u64, s.rate / TOPS_A_SECOND)
+    let top: f32 = 0.0
+    for i in 0..s.l.len() {
+        top = std.f32.max(top, s.l[i].abs())
+        if i % step == step - 1u64 || i + 1u64 == s.l.len() { out.tops.push(top); top = 0.0 }
+    }
+    move out
+}
+
+// The file as the sound finds it: the one of its name if its sum is right, or else any other in the folder with that sum.
+priv fn file_of(r: takes.Recording, at: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    if with_sum("$at/${r.file}", r.sum) is .Some(b) { return .Some(move b) }
+    let list = std.sys.Fs.list(at) catch { _ => return .None }
+    for e in list {
+        if e.name == r.file || e.name.starts_with(".") || !e.name.ends_with(".wav") { continue }
+        if with_sum("$at/${e.name}", r.sum) is .Some(b) { return .Some(move b) }
+    }
+    .None
+}
+priv fn with_sum(file: str, sum: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read_regular_bounded_nofollow(file, takes.FILE_MOST) catch { _ => return .None }
+    if folder.sum_of(b.view_of()) == sum { .Some(move b) } else { .None }
+}

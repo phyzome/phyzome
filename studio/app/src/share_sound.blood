@@ -1,0 +1,281 @@
+namespace app
+
+// Save Sound for Sharing: the sound of the picked track as a file for others, in the form that opened_sound.blood reads. What was
+// opened from such a file is remembered beside the song, so that a sound that goes on keeps its maker and the page it came from.
+
+// ---------------------------------------------------------------- where a sound came from
+
+/// Beside the song: its maker and page of every sound that came from a file, known again by its title and by what its blocks do.
+const ORIGINS: str = " sounds.json"
+priv const ORIGINS_MOST: u64 = 1048576
+priv const ORIGINS_KEPT: u64 = 500
+
+/// A track's sound as it goes to somebody else: what is known of who made it.
+struct Origin { maker: str = "", handle: str = "", from: str = "", fits: Vec<str> = [], key: f64 = 60.0, about: str = "", phrase: str = "" }
+
+fn origins_file(song: str) -> str { "${if song.ends_with(".json") { song[0..song.len() - 5].clone() } else { song.clone() }}$ORIGINS" }
+
+/// What a file says of its maker, as it is remembered. `preset`: the sound in it, or its effects as a recipe.
+fn came_from(file: std.json.Value, preset: std.json.Value) -> str {
+    let .Some(theirs) = file.get_view("theirs") else { return "" }
+    let page = word_in(file, "page").split("?")[0].clone()
+    if !page_is_whole(page) { page = word_in(file, "from") }
+    let t = "{\"title\":${std.json.encode(word_in(theirs, "title"))}"
+    for key in ["maker", "handle"] { if word_in(theirs, key) != "" { t.push(",\"$key\":${std.json.encode(word_in(theirs, key))}") } }
+    if page_is_whole(page) { t.push(",\"from\":${std.json.encode(page)}") }
+    if file.get_view("fits") is .Some(f) { t.push(",\"fits\":${f.encode()}") }
+    if file.get_view("sound") is .Some(given) {
+        if given.get_view("about") is .Some(a) { t.push(",\"key\":${one.key_for(given)},\"about\":${a.encode()}") }
+        if given.get_view("phrase") is .Some(p) { t.push(",\"phrase\":${p.encode()}") }
+    }
+    let mark = if preset.get_view("sound") is .Some(s) { one.sound_mark(s) } else { one.sound_mark(preset) }
+    "$t,\"blocks\":${std.json.encode(mark)}}"
+}
+// "/sounds/s0123456789a/3": eleven signs behind the s, and the number of a version.
+priv fn page_is_whole(t: str) -> bool {
+    let w: Vec<str> = t.split("/")
+    if w.len() != 4 || w[0] != "" || w[1] != "sounds" || w[2].len() != 12 || !w[2].starts_with("s") || w[3].len() == 0 || w[3].len() > 6 || w[3].starts_with("0") { return false }
+    let a: [u8] = w[2]
+    let b: [u8] = w[3]
+    for c in a { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z') || c == 'i' || c == 'l' || c == 'o' || c == 'u' { return false } }
+    for c in b { if c < '0' || c > '9' { return false } }
+    true
+}
+
+/// None: the file is there and is not known whole, so nobody writes over it as it is.
+priv fn origins_known(song: str) -> Option<Vec<std.json.Value>> needs { std.sys.Fs } {
+    let path = origins_file(song)
+    let text = try {
+        let s = std.sys.Fs.lstat(path)?
+        if s.kind != .File || s.len > ORIGINS_MOST { return .None }
+        std.sys.Fs.read_text(path)?
+    } catch { std.sys.IoError { kind, .. } => return if kind is .NotFound { .Some([]) } else { .None }, _ => return .None }
+    let v = std.json.Value.parse(text) catch { _ => return .None }
+    if v.get_view("sounds") is .Some(all) && all is .List { .. } { .Some(items_of(v, "sounds")) } else { .None }
+}
+priv fn origins_of(song: str) -> Vec<std.json.Value> needs { std.sys.Fs } { origins_known(song) ?? [] }
+
+/// A file that cannot be read gets another name, never one that is there. False: it stays where it is, as one that is only too large.
+priv fn origins_aside(path: str) -> bool needs { std.sys.Fs } {
+    try { let s = std.sys.Fs.lstat(path)?; if s.kind != .File || s.len > ORIGINS_MOST { return false } } catch { _ => return false }
+    for n in 1..100u64 {
+        let aside = "$path, unreadable${if n == 1 { "" } else { " $n" }}"
+        // The name is taken first: a file that comes there meanwhile is not lost either.
+        if !(try { write_new(aside, "")?; true } catch { _ => false }) { continue }
+        if try { std.sys.Fs.rename(path, aside)?; true } catch { _ => false } { return true }
+        let _ = try { std.sys.Fs.remove(aside)?; true } catch { _ => false }
+        return false
+    }
+    false
+}
+
+/// A sound came into the song from a file: the newest word about it counts. If it cannot be written, only the maker is not known later.
+fn remember_origin(song: str, it: OpenedSound) needs { std.sys.Fs } {
+    if it.kind == "" || it.theirs == "" { return }
+    let new = std.json.Value.parse(it.theirs) catch { _ => return }
+    let all: Vec<str> = []
+    let known = origins_known(song)
+    if known.is_none() && !origins_aside(origins_file(song)) { return }
+    for o in known ?? [] { if word_in(o, "title") != word_in(new, "title") || word_in(o, "blocks") != word_in(new, "blocks") { all.push(o.encode()) } }
+    all.push(it.theirs.clone())
+    // The oldest go when there are too many, or when the file would be too large to be read again.
+    let (first, size) = (all.len(), 100u64)
+    while first > 0 && first + ORIGINS_KEPT > all.len() && size + all[first - 1].len() + 2 < ORIGINS_MOST { first = first - 1; size = size + all[first].len() + 2 }
+    let kept: Vec<str> = []
+    for i in first..all.len() { kept.push(all[i].clone()) }
+    let _ = try { std.sys.Fs.write_atomic(origins_file(song), std.bytes.of_str("{\"sounds\":[\n${std.text.join(kept, ",\n")}\n]}\n"))?; true } catch { _ => false }
+}
+
+/// A copy of a song knows it too.
+fn take_origins(from: str, to: str) needs { std.sys.Fs } {
+    if from == "" || origins_of(from).is_empty() { return }
+    let _ = try { let t = std.sys.Fs.read_text(origins_file(from))?; write_new(origins_file(to), t)?; true } catch { _ => false }
+}
+
+priv fn origin_of(song: str, title: str, mark: str) -> Origin needs { std.sys.Fs } {
+    for o in origins_of(song) {
+        if word_in(o, "title") != title || word_in(o, "blocks") != mark { continue }
+        let fits: Vec<str> = []
+        for f in items_of(o, "fits") { let t = f.as_str() ?? ""; if t == "guitar" || t == "bass" { fits.push(t.clone()) } }
+        let from = word_in(o, "from")
+        return Origin { maker: word_in(o, "maker"), handle: word_in(o, "handle"), from: if page_is_whole(from) { from } else { "" }, fits: move fits, key: number_at(o, "key") ?? 60.0, about: word_at(o, ["about"]), phrase: word_at(o, ["phrase"]) }
+    }
+    Origin {}
+}
+
+// ---------------------------------------------------------------- the file
+
+/// What is asked and what was answered. `name`: what the panel suggests, "" when there is nothing to save; `says`: what is in the file, or why not.
+struct ShareDesk { part: str = "", name: str = "", says: str = "", to: str = "" }
+
+/// A name that may stand in the file, from one that a person typed: letters, digits, spaces and a few signs, 40 at most. What
+/// Studio cannot show is left out.
+fn title_of(typed: str) -> str {
+    let out = ""
+    let b: [u8] = typed
+    let (i, n) = (0u64, 0u64)
+    while i < b.len && n < 40 {
+        let c = b[i]
+        let more = if c < 0x80 { 1u64 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '\'' || c == '&' || c == '(' || c == ')' || c == '+' || c == '#' || c == '!' || c == ','
+        // The letters with accents of the languages that are written in these.
+        let letter = c >= 0xc3 && c <= 0xc5 && !(c == 0xc3 && (b[i + 1] == 0x97 || b[i + 1] == 0xb7))
+        if plain || letter { out.push(typed[i..i + more]); n = n + 1 } else if c < 0x80 && !out.ends_with(" ") { out.push(" "); n = n + 1 }
+        i = i + more
+    }
+    out.trim().clone()
+}
+
+/// What the panel suggests: how the sound itself is called, and never the name of the track, which is nobody else's. A sound of ours says behind a
+/// comma what it is made of: "Kick, five tones that die away" is "Kick". One that nobody has named is called by its kind.
+fn share_title(it: one.SharedSound) -> str {
+    let own = title_of(it.title)
+    if it.title.contains(",") && it.kind == "sound" { own = title_of(it.title.split(",")[0]) }
+    if own != "" && (it.kind == "sound" || !it.title.contains(",")) { return own }
+    if it.kind == "amp" { "Amp" } else if it.kind == "pedal" { "Pedal" } else if it.kind == "voice" { "Voice" } else { "Sound" }
+}
+
+/// The picked track, and what the panel says about its file.
+fn share_asks(app: app_ui.StudioState, sess: SongSession) -> ShareDesk needs { std.sys.Fs } {
+    let why = app.shares_not()
+    if why != "" { return ShareDesk { says: why } }
+    let (part, records) = app.share_track()
+    let it = try { shared_now(sess.history.current_json(), part)? } catch { live.LiveError { why } => return ShareDesk { says: why.clone() } }
+    let from = origin_of(sess.path, it.title, it.mark)
+    let own = part_read(sess.current_info, part)
+    let what = if it.kind == "sound" { "The sound of $own with its knobs as they stand, and up to four bars of its notes to try it." }
+        else if records { "Only the effects of $own. Your recording is not in the file." } else { "Only the effects of $own." }
+    ShareDesk { part, name: share_title(it), says: "$what${if from.maker != "" { " Made by ${from.maker}." } else { "" }} Everyone may use it freely." }
+}
+
+priv fn shared_now(json: str, part: str, key: f64 = 60.0) -> one.SharedSound fails { live.LiveError } {
+    let v = std.json.Value.parse(json) catch { _ => fail live.LiveError { why: "the song cannot be read" } }
+    let it = one.shared_sound(v, part, key) catch { one.Wrong { at, why } => fail live.LiveError { why: "$at $why" } }
+    it
+}
+
+/// The text of the file, and by how many dB the sound is softer in it. It is read and tried unheard as if a stranger had sent it: what
+/// others could not open is not written. Too loud at the ends of its knobs: it gets a guard, see share_guard.blood. Too loud as it stands: softer.
+fn share_text(json: str, song: str, part: str, title: str) -> (str, f64) needs { std.sys.Fs } fails { live.LiveError } {
+    let it = shared_now(json, part)?
+    let from = origin_of(song, it.title, it.mark)
+    let key = shared_key(from, it.preset)
+    if key != 60.0 { it = shared_now(json, part, key)? }
+    let called = if title == "" { share_title(it) } else { title.clone() }
+    // The other's track is called as the file is.
+    let name = track_name(called)
+    let soft: f64 = 0.0
+    let guard = 0u64
+    while true {
+        let whole = goes_along(it, from, json, part)
+        let text = file_text(whole, from, called, name)?
+        if text.len() > SOUND_FILE_MOST { fail live.LiveError { why: "the sound is too large for a file" } }
+        let why = try { let _ = open_sound(text)?; "" } catch { live.LiveError { why } => why.clone() }
+        if why == "" {
+            let more = site_terms(text)?
+            if more is .Some(terms) && !terms.is_empty() && guard < 6 { guard = guard + 1; it = with_these_terms(it, terms)?; continue }
+            // No guard helps, or six were not enough: then all of it goes softer, and that is said.
+            if more is .Some(terms) && terms.is_empty() { } else { why = "far too loud on some of its keys" }
+        }
+        if why == "" {
+            if with_volume(whole, text, json, part)? is .Some(v) {
+                let too = file_text(v, from, called, name)?
+                // So soft that its example is silent: then it goes as it is.
+                if try { let _ = open_sound(too)?; true } catch { live.LiveError { .. } => false } { return (too, soft) }
+            }
+            return (text, soft)
+        }
+        if !why.contains("far too loud") { fail live.LiveError { why: move why } }
+        if why.contains("knobs are turned") {
+            guard = guard + 1
+            if guard > 6 { fail live.LiveError { why: move why } }
+            it = with_a_guard(it, text)?
+            continue
+        }
+        // As it stands: then it has to be softer, and that is said.
+        soft = soft + 1.0
+        if soft > 30.0 { fail live.LiveError { why: move why } }
+        let plain = shared_now(json, part, key)?
+        it = one.made_softer(plain, soft) catch { one.Wrong { at, why } => fail live.LiveError { why: "$at $why" } }
+        guard = 0
+    }
+    fail live.LiveError { why: "the sound is far too loud" }
+}
+
+priv fn file_text(it: one.SharedSound, from: Origin, called: str, name: str) -> str fails { live.LiveError } {
+    try { one.sound_file(it, called, from.maker, from.handle, from.from, from.fits, name)? } catch { one.Wrong { at, why } => fail live.LiveError { why: "$at $why" } }
+}
+
+// A title as the name of a track: as when a track is renamed. "" where nothing of it can be one.
+fn track_name(title: str) -> str {
+    let t = live.part_name_of(title)
+    for w in ["one", "title", "bpm", "beats", "sections", "sounds", "lines", "parts", "master"] { if t == w { return "${t}_sound" } }
+    if t.len() > 24 { t[0..24].clone() } else { t }
+}
+
+/// What the line over the song says of a file: where there is little room, the name is shortened and never what happened.
+fn said_of(before: str, name: str, after: str) -> str {
+    let room = if before.len() + after.len() + 6 < NOTICE_MOST { NOTICE_MOST - before.len() - after.len() } else { 6u64 }
+    if name.len() <= room { return "$before$name$after" }
+    let b: [u8] = name
+    let n = room - 3
+    // Not in the middle of a letter that takes more than a byte.
+    while n > 0 && b[n] >= 128 && b[n] < 192 { n = n - 1 }
+    "$before${name[0..n].trim()}...$after"
+}
+
+/// Writes it. The Mac has asked before if a file with this name was there; where the ending comes from here, nobody asked. The words for the bar.
+fn share_to(json: str, song: str, part: str, to: str) -> str needs { std.sys.Fs } {
+    let path = if is_sound_file(to) { to.clone() } else { "$to$SOUND_ENDING" }
+    let name = file_name(path)
+    let title = title_of(name[0..name.len() - SOUND_ENDING.len()])
+    if path != to && folder.is_there(path) { return said_of("Not saved: there is a file ", name, " already") }
+    let (text, soft) = try { share_text(json, song, part, title)? } catch { live.LiveError { why } => return "Not saved: $why" }
+    let bytes = std.bytes.of_str(text)
+    // Beside its place first, then into it: what was there before is there until this one is whole.
+    let why = try {
+        let file = std.sys.AtomicFile.create(path, 0o644u32)?
+        let wrong: Option<std.sys.IoError> = .None
+        try { file.write_all(bytes)? } catch { std.sys.IoError { kind, path } => { wrong = .Some(std.sys.IoError { kind, path }) } }
+        if wrong.is_some() { std.sys.AtomicFile.abort(move file); fail (move wrong) ?? std.sys.IoError { kind: .Invalid, path: "" } }
+        std.sys.AtomicFile.commit_with(move file, .Some(.Ordered))?
+        ""
+    } catch { std.sys.IoError { kind, .. } => why_no_file(kind) }
+    if why == "" { if soft == 0.0 { said_of("Saved ", name, if text.contains(GUARD_TITLE) { " for sharing, softer where its knobs get too loud" } else { " for sharing" }) } else { said_of("Saved ", name, ", ${soft.to_u64()} dB softer: it was too loud") } } else { "Not saved: $why" }
+}
+
+/// What was picked in a menu, or answered in the panel, if it is about this.
+fn ShareDesk.heard(mut d: ShareDesk, p: Picked, mut app: app_ui.StudioState, sess: SongSession, mut menu: MacMenu, by_hand: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, Frame } {
+    if p.id == app_ui.MENU_SHARE {
+        d = share_asks(app, sess)
+        if by_hand { let _ = try { out_line("panel\t${d.name}\t${d.says}")?; true } catch { _ => false } }
+        else if d.name != "" { menu.ask(FROM_PANEL_SHARE, "${d.name}\n${d.says}", sess.path) }
+        if d.name == "" { app.notice_text = fits("Not saved: ${d.says}", NOTICE_MOST) }
+        return true
+    }
+    if p.id != FROM_PANEL_SHARE { return false }
+    // The written hand has seen no panel: it is asked now.
+    if by_hand { d = share_asks(app, sess) }
+    if p.about != sess.path { app.notice_text = "Not saved: another song is open now" }
+    else if d.part == "" { app.notice_text = fits("Not saved: ${d.says}", NOTICE_MOST) }
+    else { d.to = p.text.clone() }
+    true
+}
+
+/// The song stands as the hand left it: now the file is made, of the track that was asked about. Beside the window, as trying it takes a moment;
+/// for the written hand at once. `busy`: something else is being tried there.
+fn ShareDesk.saves(mut d: ShareDesk, mut app: app_ui.StudioState, sess: SongSession, jobs: std.sync.Channel<EvenJob>, mut busy: bool, by_hand: bool) needs { std.sys.Fs } {
+    if d.to == "" || busy { return }
+    let e = app_ui.PendingFileEdit { part_idx: 0u64, part_id: d.part.clone(), param_key: "", is_word: true, num_val: 0.0, word_val: "", off_mask: 0u32 }
+    let job = EvenJob { json: sess.history.current_json(), edit: move e, share: d.to.clone(), song: sess.path.clone() }
+    if by_hand { app.notice_text = fits(share_to(job.json, job.song, d.part, d.to), NOTICE_MOST) }
+    else if jobs.try_send(move job) is .Ok(_) { busy = true; app.notice_text = said_of("Trying ", part_read(app.song, d.part), " before saving: this can take 20 seconds or more") }
+    else { return }
+    d = ShareDesk {}
+}
+
+/// A sound came from a file: into the song, and what is known of it beside the song.
+fn sound_comes_from(mut app: app_ui.StudioState, it: OpenedSound, song: str) needs { std.sys.Fs } {
+    sound_comes(mut app, it)
+    if !app.pending_commits.is_empty() { remember_origin(song, it) }
+}

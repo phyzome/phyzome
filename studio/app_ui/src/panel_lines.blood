@@ -1,0 +1,35 @@
+namespace app_ui
+
+priv fn told(w: ui.Scene<StudioMsg>, section: str, name: str, id: ui.Id, mut to: Vec<str>) { if w.rect_of(id).is_some() { to.push("panel part\t$section\t$name\t${box_of(w, id)}") } }
+
+/// For checks: whether the panel is there, and every line and control in it, as left, top, width and height on screen.
+pub fn panel_lines(s: StudioState, w: ui.Scene<StudioMsg>) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("panel\t${if s.panel_open() { "open" } else { "closed" }}\t${box_of(w, panel_id())}")
+    let bar = ui.key("window").child("root").child("chassis").child("header").child("controls").child("panel")
+    told(w, "bar", "panel key", bar, mut out)
+    told(w, "heads", "new track", new_track_id(), mut out)
+    for name in ["pick", "top", "fader"] { out.push("master part\t$name\t${box_of(w, master_part(name))}") }
+    if !s.panel_open() { return out }
+    told(w, "head", "close", panel_id().child("head").child("close"), mut out)
+    for (section, line, thing) in [("input", "band", "choice"), ("input", "coming", "meter"), ("input", "coming", "seen"), ("input", "loud", "slider"), ("effects", "band", "plus"), ("level", "band", "more"), ("level", "pan", "slider"), ("level", "volume", "slider"), ("loudness", "finish", "key"), ("loudness", "both", "before"), ("loudness", "both", "after"), ("loudness", "both", "undo"), ("export", "line", "key")] {
+        told(w, section, if thing == "slider" { line } else { thing }, panel_part(section, line).child(thing), mut out)
+    }
+    for i in 0..3u64 { told(w, "input", "way $i", panel_part("input", "ways").child("three").child("way$i"), mut out); told(w, "loudness", "word $i", panel_part("loudness", "three").child("w$i"), mut out) }
+    let i = selected_index(s)
+    if i >= s.song.parts.len() { return out }
+    told(w, "sound", "window", panel_part("sound", "window"), mut out)
+    told(w, "sound", "choose", sound_name_id(), mut out)
+    let knobs = own_main(s.song.parts[i])
+    for k in 0..std.num.min(PANEL_KNOBS, knobs.len()) { told(w, "sound", "knob ${knobs[k].param_key}", panel_part("sound", "knob$k").child("slider"), mut out) }
+    for section in ["sound", "effects", "level"] { told(w, section, "fold", panel_part(section, "band").child("fold"), mut out) }
+    for k in 0..s.song.parts[i].effects.len() { told(w, "effects", s.song.parts[i].effects[k].id, panel_part("effects", "effect$k"), mut out) }
+    out
+}
+
+/// A button by what it is, for a written hand: its words are another each moment, and it stands elsewhere with the panel closed.
+pub fn place_called(s: StudioState, name: str) -> Option<ui.Id> {
+    if name == "the record button" { return .Some(ui.key("window").child("root").child("chassis").child("header").child("record")) }
+    if name == "the input button" { return .Some(if s.panel_open() { panel_part("input", "band").child("choice") } else { cards_id().child("row").child("input") }) }
+    .None
+}

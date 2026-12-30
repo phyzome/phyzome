@@ -1,0 +1,198 @@
+namespace app
+
+// Every effect has a page with all it can be told, also what its sound has as a fixed number. Such a number is a knob
+// that only the window knows, "fix." and the name it will have. Nothing of it stands in the song before the first turn:
+// that writes the knob into the sound, standing where the number was, and this part's own value for it. So another part
+// with the same sound goes on as it was.
+
+/// How the inputs of the effects are shown, in the order of the page: the block, the input, its name, between which ends
+/// a hand turns it, its unit, and whether it goes in even steps to the ear. The ends lie within those of the engine's
+/// table; a number of the song beyond them moves the end out to itself.
+priv const TURNS: [(str, str, str, f64, f64, str, bool); 89] = [
+    ("room", "add", "Amount", 0.0, 1.0, "", false), ("room", "time", "Length", 0.1, 12.0, "s", true), ("room", "damp", "Soft walls", 0.0, 1.0, "", false),
+    ("room", "low", "Low cut", 20.0, 2000.0, "Hz", true), ("room", "high", "High cut", 1000.0, 20000.0, "Hz", true),
+    ("echo", "add", "Amount", 0.0, 1.0, "", false), ("echo", "beats", "Every", 0.125, 4.0, "beats", true), ("echo", "again", "Repeats", 0.0, 0.95, "", false),
+    ("echo", "cutoff", "Brightness", 200.0, 16000.0, "Hz", true), ("echo", "cross", "Side to side", 0.0, 1.0, "", false),
+    ("echo", "low", "Low cut", 20.0, 2000.0, "Hz", true), ("echo", "high", "High cut", 1000.0, 20000.0, "Hz", true),
+    ("space", "add", "Amount", 0.0, 1.0, "", false), ("chorus", "add", "Amount", 0.0, 1.0, "", false),
+    ("cut", "from", "Low cut", 20.0, 2000.0, "Hz", true), ("cut", "to", "High cut", 200.0, 20000.0, "Hz", true),
+    ("center", "below", "Mono below", 20.0, 500.0, "Hz", true),
+    ("bell_eq", "hz", "Where", 20.0, 16000.0, "Hz", true), ("bell_eq", "db", "How much", -24.0, 24.0, "dB", false), ("bell_eq", "q", "Narrow", 0.1, 12.0, "", true),
+    ("press", "over", "From", -60.0, 0.0, "dB", false), ("press", "ratio", "Ratio", 1.0, 20.0, "", true), ("press", "attack", "Attack", 0.1, 200.0, "ms", true),
+    ("press", "release", "Release", 5.0, 1000.0, "ms", true), ("press", "up", "Louder", 0.0, 24.0, "dB", false), ("press", "mix", "Mix", 0.0, 1.0, "", false),
+    ("squeeze", "over", "From", -60.0, 0.0, "dB", false), ("squeeze", "ratio", "Ratio", 1.0, 20.0, "", true), ("squeeze", "attack", "Attack", 0.1, 200.0, "ms", true),
+    ("squeeze", "release", "Release", 5.0, 1000.0, "ms", true), ("squeeze", "up", "Louder", 0.0, 24.0, "dB", false), ("squeeze", "mix", "Mix", 0.0, 1.0, "", false),
+    ("squeeze", "knee", "Softness", 0.0, 24.0, "dB", false),
+    ("color", "amount", "Amount", 0.0, 1.0, "", false), ("crush", "amount", "Amount", 0.0, 1.0, "", false), ("fold", "amount", "Amount", 0.0, 1.0, "", false),
+    ("clip", "amount", "Amount", 0.0, 1.0, "", false),
+    ("push", "amount", "Amount", 0.0, 1.0, "", false), ("push", "hardness", "Hardness", 0.0, 1.0, "", false), ("push", "lean", "Uneven", 0.0, 1.0, "", false),
+    ("push", "give", "Gives way", 0.0, 1.0, "", false), ("push", "mix", "Mix", 0.0, 1.0, "", false),
+    ("worn_tape", "mix", "Mix", 0.0, 1.0, "", false), ("worn_tape", "wobble", "Wobble", 0.0, 1.0, "", false), ("worn_tape", "rate", "Speed", 0.0, 20.0, "Hz", false),
+    ("worn_tape", "drive", "Drive", 0.0, 1.0, "", false),
+    ("tamer", "over", "From", -80.0, 0.0, "dB", false), ("tamer", "amount", "Softer", 0.0, 1.0, "", false),
+    ("opening", "usual", "Usual level", -60.0, 0.0, "dB", false), ("opening", "soft", "Quiet opens to", 80.0, 8000.0, "Hz", true),
+    ("opening", "hard", "Loud opens to", 200.0, 16000.0, "Hz", true), ("opening", "peak", "Peak", 0.0, 1.0, "", false),
+    ("doubles", "add", "Amount", 0.0, 1.0, "", false), ("doubles", "low", "Low cut", 20.0, 1000.0, "Hz", true),
+    ("retune", "amount", "Amount", 0.0, 1.0, "", false), ("retune", "to", "Key", 0.0, 127.0, "", false),
+    ("tone", "low", "Low", -15.0, 15.0, "dB", false), ("tone", "middle", "Middle", -15.0, 15.0, "dB", false), ("tone", "high", "High", -15.0, 15.0, "dB", false),
+    ("tone", "at", "Middle at", 200.0, 3000.0, "Hz", true),
+    ("lift", "db", "Level", -40.0, 24.0, "dB", false),
+    ("touch", "sense", "Sensitivity", 0.0, 1.0, "", false), ("touch", "low", "Closed", 80.0, 4000.0, "Hz", true), ("touch", "high", "Opens to", 80.0, 8000.0, "Hz", true),
+    ("touch", "peak", "Peak", 0.0, 1.0, "", false), ("touch", "mix", "Mix", 0.0, 1.0, "", false),
+    ("tremble", "hz", "Speed", 0.0, 20.0, "Hz", false), ("tremble", "depth", "Depth", 0.0, 1.0, "", false), ("tremble", "square", "Shape", 0.0, 1.0, "", false),
+    ("hush", "below", "Closes under", -90.0, -10.0, "dB", false), ("hush", "by", "How far", 0.0, 90.0, "dB", false), ("hush", "release", "Release", 5.0, 2000.0, "ms", true),
+    ("worn_echo", "add", "Amount", 0.0, 1.0, "", false), ("worn_echo", "seconds", "Every", 0.02, 2.5, "s", true), ("worn_echo", "again", "Repeats", 0.0, 0.95, "", false),
+    ("worn_echo", "dark", "Brightness", 500.0, 12000.0, "Hz", true), ("worn_echo", "drive", "Drive", 0.0, 1.0, "", false), ("worn_echo", "wobble", "Wobble", 0.0, 1.0, "", false),
+    ("highs", "hz", "From", 40.0, 4000.0, "Hz", true), ("lows", "hz", "Up to", 40.0, 4000.0, "Hz", true), ("lows", "add", "Amount", 0.0, 2.0, "", false),
+    ("speaker", "from", "Low end", 30.0, 400.0, "Hz", true), ("speaker", "to", "High end", 1000.0, 16000.0, "Hz", true), ("speaker", "body", "Body", -12.0, 12.0, "dB", false),
+    ("speaker", "bite", "Bite", -12.0, 12.0, "dB", false), ("speaker", "middle", "Middle", -12.0, 12.0, "dB", false),
+    ("warm", "amount", "Amount", 0.0, 1.0, "", false), ("drive", "amount", "Amount", 0.0, 1.0, "", false), ("mild", "cutoff", "Brightness", 20.0, 16000.0, "Hz", true),
+]
+
+/// The window's own knobs begin so.
+pub const FIXED: str = "fix."
+
+/// One thing an effect can be told. `knobs`: those of the sound that steer it; without any, `value` is a fixed number
+/// and `name` what its knob will be called; `text` is what
+/// stands there, the number or the sum.
+struct Told { block: u64, input: str, name: str, title: str, low: f64, high: f64, unit: str, log: bool, value: Option<f64>, text: str, knobs: Vec<str> }
+
+fn turn_of(what: str, input: str) -> Option<(str, f64, f64, str, bool)> {
+    for i in 0..TURNS.len { let (b, n, title, low, high, unit, log) = TURNS[i]; if b == what && n == input { return .Some((title.clone(), low, high, unit.clone(), log)) } }
+    .None
+}
+
+/// All that the effects of a sound can be told, one after the other, in the order of their pages.
+fn all_told(sound: std.json.Value) -> Vec<Told> {
+    let out: Vec<Told> = []
+    let .Some(list) = sound.get_view("after") else { return out }
+    let .List { items } = list else { return out }
+    let ids = keys_at(sound, "knobs")
+    let taken = names_taken(sound)
+    let table = one.blocks()
+    for n in 0..items.len() {
+        let what = word_in(items[n], "do")
+        // Inside a card made of several the numbers are its maker's; it has knobs for what is to be turned.
+        let whole = word_in(items[n], "piece") != ""
+        for b in 0..table.len() {
+            if table[b].name != what { continue }
+            // First those the page has an order for; one the engine has learned since comes last, as the engine has it.
+            let inputs: Vec<u64> = []
+            for t in 0..TURNS.len { if TURNS[t].0 == what { for i in 0..table[b].inputs.len() { if table[b].inputs[i].name == TURNS[t].1 { inputs.push(i) } } } }
+            for i in 0..table[b].inputs.len() { if !inputs.contains(i) { inputs.push(i) } }
+            for i in inputs {
+                let q = table[b].inputs[i]
+                if q.name == "in" { continue }
+                let (title, low, high, unit, log) = turn_of(what, q.name) ?? (q.name.clone(), q.low.to_f64(), q.high.to_f64(), "", false)
+                let knobs: Vec<str> = []
+                let (value, text): (Option<f64>, str) = (.None, "")
+                if items[n].get_view(q.name) is .Some(v) {
+                    if v.as_f64() is .Some(x) { value = .Some(x); text = v.encode() }
+                    else { text = v.as_str() ?? ""; for w in names_in(v.as_str() ?? "") { if holds(ids, w) && !holds(knobs, w) { knobs.push(w.clone()) } } }
+                } else if q.default is .Some(d) { value = .Some(d.to_f64()); text = plain_number((d.to_f64() * 1000000.0).round() / 1000000.0) }
+                let name = ""
+                if whole && value.is_some() { continue }
+                if value is .Some(x) {
+                    low = std.f64.min(low, x)
+                    high = std.f64.max(high, x)
+                    if low <= 0.0 { log = false }
+                    name = free_knob(word_in(items[n], "as"), q.name, taken)
+                    taken.push(name.clone())
+                }
+                if value.is_none() && knobs.is_empty() { continue }
+                out.push(Told { block: n, input: q.name.clone(), name: move name, title: move title, low, high, unit: move unit, log, value, text: move text, knobs: move knobs })
+            }
+        }
+    }
+    out
+}
+
+// A name for a knob that nothing in the sound has yet, at most 24 letters long.
+priv fn free_knob(block: str, input: str, taken: Vec<str>) -> str {
+    let nth = 1u64
+    while true {
+        let end = if nth == 1 { "_$input" } else { "_$input$nth" }
+        let name = "${block[0..std.num.min(block.len(), 24u64 - end.len())]}$end"
+        if !holds(taken, name) { return name }
+        nth = nth + 1
+    }
+    ""
+}
+
+/// What a card made of several blocks is called.
+fn piece_title(sound: std.json.Value, piece: str) -> str {
+    let title = name_at(sound, ["pieces", piece.clone(), "title"])
+    if title == "" { piece.clone() } else { title }
+}
+
+/// The page of each effect, by its title; the second of a kind is "Room 2".
+fn effect_pages(sound: std.json.Value) -> Vec<str> {
+    let (out, titles): (Vec<str>, Vec<str>) = ([], [])
+    let last = ""
+    if sound.get_view("after") is .Some(list) && list is .List { items } {
+        for i in 0..items.len() {
+            // One made of several blocks has one page for all of them.
+            let piece = word_in(items[i], "piece")
+            if piece != "" && piece == last { out.push(out[i - 1].clone()); continue }
+            last = piece.clone()
+            let title = if piece == "" { effect_title(items[i]).0 } else { piece_title(sound, piece) }
+            let nth = 1u64
+            for t in titles { if t == title { nth = nth + 1 } }
+            out.push(if nth == 1 { title.clone() } else { "$title $nth" })
+            titles.push(move title)
+        }
+    }
+    out
+}
+
+/// On which page a knob of the sound stands: that of the first effect it steers. "": the sound itself uses it too, or no
+/// effect does.
+fn pages_of_knobs(sound: std.json.Value, ids: Vec<str>) -> Vec<str> {
+    let pages = effect_pages(sound)
+    let out: Vec<str> = []
+    for _ in ids { out.push("") }
+    if sound.get_view("after") is .Some(list) && list is .List { items } {
+        for i in 0..items.len() { for n in names_of_block(items[i]) { for k in 0..ids.len() { if ids[k] == n && out[k] == "" { out[k] = pages[i].clone() } } } }
+    }
+    let own: Vec<str> = []
+    if sound.get_view("voice") is .Some(list) && list is .List { items } { for i in 0..items.len() { for n in names_of_block(items[i]) { own.push(n.clone()) } } }
+    if sound.get_view("kit") is .Some(kit) && kit is .Object { keys: _, values } { for n in 0..values.len() {
+        let d = values[n]
+        for part in ["voice", "after"] { if d.get_view(part) is .Some(list) && list is .List { items } { for i in 0..items.len() { for n in names_of_block(items[i]) { own.push(n.clone()) } } } }
+        for n in names_in(word_in(d, "out")) { own.push(n.clone()) }
+    } }
+    for key in ["out", "glide"] { for n in names_in(word_in(sound, key)) { own.push(n.clone()) } }
+    for k in keys_at(sound, "words") { own.push(k.clone()) }
+    for k in 0..ids.len() { if holds(own, ids[k]) { out[k] = "" } }
+    out
+}
+
+/// The fixed numbers of the effects as knobs of the window.
+fn fixed_knobs(sound: std.json.Value) -> Vec<live.KnobInfo> {
+    let out: Vec<live.KnobInfo> = []
+    let pages = effect_pages(sound)
+    for t in all_told(sound) {
+        let .Some(x) = t.value else { continue }
+        out.push(live.KnobInfo { id: "$FIXED${t.name}", name: t.title.clone(), unit: t.unit.clone(), low: t.low, high: t.high, log: t.log, start: x, now: x, main: 0u64, group: pages[t.block].clone(), ends: ("", ""), hand: true })
+    }
+    out
+}
+
+/// The first turn of a fixed number: a knob in the sound, standing where the number was, and where this part has it now.
+fn fixed_changes(song: std.json.Value, p: live.PartInfo, id: str, to: f64, mut out: NewEdit) fails { live.LiveError } {
+    let name = name_at(song, ["parts", p.id.clone(), "sound"])
+    let sound: std.json.Value = match song.get_view("sounds") { .Some(all) => match all.get_view(name) { .Some(x) => x.to_owned(), .None => .Null }, .None => .Null }
+    for t in all_told(sound) {
+        if "$FIXED${t.name}" != id { continue }
+        let .Some(was) = t.value else { continue }
+        let v = short(to.clamp(t.low, t.high), t.low, t.high)
+        if v == short(was, t.low, t.high) { return }
+        if keys_at(sound, "knobs").len() >= 40 { fail live.LiveError { why: "a sound has room for 40 knobs" } }
+        let knob = "{\"name\":${std.json.encode(t.title)},\"low\":${plain_number(t.low)},\"high\":${plain_number(t.high)},\"start\":${t.text}${if t.unit == "" { "" } else { ",\"unit\":\"${t.unit}\"" }}${if t.log { ",\"scale\":\"log\"" } else { "" }}}"
+        out.changes.push(if sound.get_view("knobs").is_some() { "{\"set\":\"=sounds.$name.knobs.${t.name}\",\"to\":$knob}" } else { "{\"set\":\"=sounds.$name.knobs\",\"to\":{\"${t.name}\":$knob}}" })
+        out.changes.push("{\"set\":\"=sounds.$name.after.${t.block}.${t.input}\",\"to\":\"${t.name}\"}")
+        out.changes.push("{\"set\":\"=parts.${p.id}.set.${t.name}\",\"to\":$v}")
+        return
+    }
+    fail live.LiveError { why: "there is no such effect any more" }
+}

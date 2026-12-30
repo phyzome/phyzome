@@ -1,0 +1,46 @@
+namespace app_ui
+
+// The tempo typed: by the item in the menu Song or a double click on the number. It is a name being typed like that of a track, so the
+// menus and the keys wait in the same way: Return takes it, Escape leaves it as it was.
+
+const MENU_TEMPO: u64 = 69
+
+fn tempo_row(s: StudioState, free: bool, mut out: Vec<MenuRow>) {
+    out.push(MenuRow { menu: "Song", id: MENU_TEMPO, title: "Tempo\u{2026}", key: "", mods: "", on: free, tick: false, why: "" })
+    menu_line("Song", mut out)
+}
+
+pub fn StudioState.types_tempo(s: StudioState) -> bool { match s.naming { .Some(n) => n.id == TEMPO_KEY, .None => false } }
+
+fn begin_tempo(mut s: StudioState) {
+    if s.hand_holds() || !hands_off(mut s) { return }
+    s.show_keys_sheet = false
+    s.tempo.was = s.song.bpm
+    s.naming = .Some(Naming { id: TEMPO_KEY, text: fmt_bpm(s.song.bpm) })
+}
+
+/// The number in these words, a comma for a point and BPM behind it too. None: there is none, or not one the hand could reach.
+fn tempo_in(s: StudioState, text: str) -> Option<f64> {
+    let n = std.num.parse_f64(text.lower().replace("bpm", "").replace(",", ".").trim()) catch { _ => return .None }
+    if !std.f64.is_finite(n) { return .None }
+    let to = (n * 10.0).round() / 10.0
+    if to < std.f64.min(TEMPO_LEAST, s.song.bpm) || to > std.f64.max(TEMPO_MOST, s.song.bpm) { .None } else { .Some(to) }
+}
+
+fn end_tempo(mut s: StudioState, text: str) {
+    // Untouched it stays the song's own number, also where that has more places than are shown or came from another program meanwhile.
+    if text.trim() == "" || text.trim() == fmt_bpm(s.tempo.was) { return }
+    let .Some(to) = tempo_in(s, text) else { s.notice_text = "The tempo is a number from ${TEMPO_LEAST.to_u64()} to ${TEMPO_MOST.to_u64()}"; return }
+    if to == s.song.bpm { return }
+    s.put_tempo(to)
+    ask_tempo(mut s)
+}
+
+fn tempo_field_at() -> ui.Id { tempo_place().child("typed") }
+
+fn draw_tempo_field(n: Naming, mut v: ui.View<StudioMsg>) {
+    let cream = ui.Color.from_rgb(GLASS_CREAM, 1.0)
+    let font = ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(GLASS_CREAM, 0.16)), border_w: 1.0, border: .Some(cream), radius: 4.0, corners: .Rounded, pad: ui.Insets.xy(5.0, 3.0), color: .Some(cream), font })
+    v.field("typed", "Tempo", n.text, ui.FieldSpec { w: .Fixed(58.0), h: .Fixed(24.0), font: .Some(font), style: st }, |move text: str| -> StudioMsg { StudioMsg.PartTyped { text: text } })
+}

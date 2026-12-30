@@ -1,0 +1,118 @@
+namespace app
+
+// The song's file read and written: never half, and never over what somebody else wrote.
+
+pub fn read_song_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError } { read_raw(path)?.to_str()? }
+const SONG_FILE_MOST: u64 = 16777216
+// How long the file is, if it is an ordinary one and too long for a song; else 0.
+priv fn too_long(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let s = std.sys.Fs.stat(path)?
+        if s.kind is .File && s.len > SONG_FILE_MOST { s.len } else { 0u64 }
+    } catch { std.sys.IoError { .. } => 0u64 }
+}
+// What is in the file, song or not.
+priv fn read_raw(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, live.LiveError } {
+    // A pipe would keep us waiting for its other end, and a device may never end.
+    let input = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move input)
+    if std.sys.Fs.stat_fd(input)?.kind is .Other { fail live.LiveError { why: "it is not an ordinary file" } }
+    let limit = SONG_FILE_MOST
+    let buf = std.bytes.Bytes.new()
+    while buf.len() <= limit {
+        let count = std.sys.Fs.read_at(input, buf.len(), limit + 1 - buf.len(), mut buf)?
+        if count == 0 { break }
+    }
+    if buf.len() > limit { fail live.LiveError { why: "score exceeds 16777216 bytes" } }
+    buf
+}
+
+pub fn atomic_write_text(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = write_over(path, content, .None)?
+}
+
+priv fn is_still(path: str, was: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { read_song_file(path)? == was } catch { std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }, _ => false }
+}
+
+/// Writes the song whole or not at all. With `still`: only while the file is still that; false when it is not.
+priv fn write_over(path: str, content: str, still: Option<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A name of its own for each window: two never write into one file.
+    let tmp_path = "${path}.${std.os.current_pid()}.phyzome_tmp"
+    let res: Result<bool, std.sys.IoError> = try {
+        // Begun as a copy, so that the song keeps its rights.
+        if std.sys.Fs.exists(path)? { let _ = std.sys.Fs.copy_file_with(path, tmp_path, std.sys.CopyOptions {})? }
+        let fd = std.sys.Fs.open(tmp_path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, content)?
+        // On the disk before it takes the song's place.
+        std.sys.Fs.sync(fd, .Ordered)?
+        // Looked at once more in the last moment.
+        let same = match still { .Some(was) => is_still(path, was)?, .None => true }
+        if same { std.sys.Fs.rename(tmp_path, path)? } else { std.sys.Fs.remove(tmp_path)? }
+        .Ok(same)
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(same) => same,
+        .Err(err) => {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => () }
+            fail err
+        },
+    }
+}
+
+/// Which file is changed when the song is a link out of its folder, by the last two names of its path; else empty.
+priv fn leads_out(given: str, path: str) -> str needs { std.sys.Fs } {
+    let is_link = try { std.sys.Fs.lstat(given)?.kind is .Symlink } catch { std.sys.IoError { .. } => false }
+    if !is_link { return "" }
+    let home = try { std.sys.Fs.resolve(next_to(given, "."))? } catch { std.sys.IoError { .. } => "" }
+    let names: Vec<str> = path.split("/")
+    let n = names.len()
+    if n < 2u64 || path == "$home/${names[n - 1u64]}" { return "" }
+    let two = "${names[n - 2u64]}/${names[n - 1u64]}"
+    let said = "A link: changes are saved in "
+    // Too long: the end of it, on whole letters.
+    let b: [u8] = two
+    let from = 0u64
+    if said.len() + two.len() > NOTICE_MOST {
+        from = two.len() - (NOTICE_MOST - said.len() - 3u64)
+        while from < b.len() && (b[from] & 192u8) == 128u8 { from = from + 1u64 }
+    }
+    let shown = if from == 0u64 { move two } else { "...${two[from..two.len()]}" }
+    "$said${shown.replace("\n", " ")}"
+}
+priv fn next_to(path: str, name: str) -> str {
+    let at = try { std.text.rfind(path, "/")? } catch { std.NotFound { .. } => return name.clone() }
+    "${path[0..at]}/$name"
+}
+
+pub fn save_failed(kind: std.sys.IoKind) -> str {
+    if kind is .NotFound { return "save failed: the song was moved or renamed. Open it again" }
+    if kind is .Denied { "save failed: the song or its folder is write-protected" } else { "save failed: I/O error" }
+}
+
+// Asked before a version is kept. A song someone has protected or locked is left alone, without a trace beside it.
+fn may_write(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    let fd = std.sys.Fs.open(path, .WriteOnly)?
+    std.sys.Fs.close_quiet(move fd)
+}
+
+// Too long to be copied: the file itself goes aside, and comes back if the song cannot be written.
+priv fn swap_long(path: str, to: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode = std.sys.Fs.stat(path)?.mode & 511u16
+    std.sys.Fs.rename(path, to)?
+    try {
+        write_new(path, text)?
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, mode.to_u32())?
+    } catch { err =>
+        {
+            std.sys.Fs.rename(to, path)?
+            fail err
+        }
+    }
+}

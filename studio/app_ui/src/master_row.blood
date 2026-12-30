@@ -1,0 +1,144 @@
+namespace app_ui
+
+// The row of the Master, the whole song: how loud it is, its highest point, and its volume. It stands over the cards at the
+// foot of the window and never scrolls away. It has no M, S and pan: everything runs through it, it is always heard.
+
+pub const MASTER_KEY: str = "__master_gain__"
+/// What stands on the Master's cards: the changes themselves, one in a line, all of them one Undo.
+pub const MASTER_CARD_KEY: str = "__master_cards__"
+const MASTER_H: f32 = 58.0
+/// Puts the volume back to 0.0.
+const MASTER_HOME: u8 = 4
+/// Goes to where it was too loud first, and forgets the highest point.
+const MASTER_SHOW: u8 = 5
+pub const MASTER_FADER_W: f32 = 100.0
+
+@derive(Copy)
+pub struct MasterRow {
+    pub held: bool = false,
+    /// The hand is down on its name or on the highest point; `bring_chosen_row` looks before each picture.
+    pressed: bool = false,
+    moved: bool = false,
+    grip: bool = false,
+    x: f32 = 0.0,
+    at: f32 = 1.0,
+    left: f32 = 0.0,
+    right: f32 = 0.0,
+    /// The highest sample since the field was pressed; above 1 it is cut off in a sound file.
+    pub high: f32 = 0.0,
+    /// The beat where it first went over since then.
+    pub over: Option<f64> = .None,
+    /// The sound is to forget the highest point; until it has, what it says of it is old.
+    pub forgets: bool = false,
+    waits: u8 = 0,
+}
+
+/// How high the row is.
+pub fn master_height(s: StudioState) -> f32 { if !s.song.parts.is_empty() { MASTER_H } else { 0.0 } }
+
+/// The least height of the list in which one sound's window, with its small values, fits over or under the row of its track.
+const SOUND_ROOM: f32 = WIN_PAD * 2.0 + WIN_HEAD + 18.0 + WIN_KNOBS + 40.0 + LOW_PICTURE + ROW_H + ROW_GAP + 8.0
+
+/// How high it is in a window `vh` high. While a sound is open in a low one it gives its place to the list, or the sound's
+/// window would lie over the row of its own track. As long as the hand is on it, it stays.
+pub fn master_in(s: StudioState, vh: f32) -> f32 {
+    let high = master_height(s)
+    if !s.instrument_open || s.notes.open || s.master.held || s.master.pressed { return high }
+    let list = vh - foot_air(s) - cards_height(s, vh) - high - banner_h(s) - HEAD_H - STRIP_H - RULER_H
+    if list < SOUND_ROOM { 0.0 } else { high }
+}
+
+fn StudioState.master_touched(mut s: StudioState, on: ui.Id) { s.master.pressed = on == master_part("pick") || on == master_part("top") }
+
+pub fn master_id() -> ui.Id { ui.key("window").child("root").child("chassis").child("master") }
+
+/// The volume of the whole song as the hand has it, or as the song says.
+pub fn StudioState.master_gain(s: StudioState) -> Option<f32> { if s.master.held && s.song.master_gain.is_some() { .Some(s.master.at) } else { s.song.master_gain } }
+
+/// What the sound says of the whole song, once a picture. `over`: the frame where it first was above full level.
+pub fn StudioState.master_hears(mut s: StudioState, left: f32, right: f32, high: f32, over: Option<u64>) {
+    // What is heard while Before is on is not the song: its highest point says nothing about the file.
+    s.master.left = left
+    s.master.right = right
+    if s.loudness.before { return }
+    if s.master.waits > 0u8 {
+        s.master.waits = s.master.waits - 1u8
+        // Louder than nothing it is new already only when the sound has begun again from there.
+        if high > 0.0 && s.master.waits > 0u8 { return }
+        s.master.waits = 0u8
+    }
+    s.master.high = high
+    // Kept as a beat: with another tempo the frame is somewhere else.
+    if over is .Some(f) { if s.master.over.is_none() { s.master.over = .Some(live.song_beat_at_frame(s.song, f)) } } else { s.master.over = .None }
+}
+
+fn master_hand(mut s: StudioState, phase: u8, x: f32, width: f32, fine: bool) {
+    if phase == MASTER_SHOW {
+        if s.master.over is .Some(beat) { StudioState.seek_to(mut s, beat) }
+        s.master.high = 0.0
+        s.master.over = .None
+        s.master.forgets = true
+        s.master.waits = 12u8
+        return
+    }
+    let .Some(now) = s.song.master_gain else { s.master.held = false; return }
+    // Beside the handle the Master is meant, as on its name.
+    if (phase == 0u8 || phase == MASTER_HOME) && !on_handle(x, width, now) { s.master.held = false; loud_step(mut s, .Pick); return }
+    if phase == MASTER_HOME { s.master.held = false; master_done(mut s, now, 1.0); return }
+    if phase == 0u8 {
+        s.master.held = true
+        s.master.moved = false
+        s.master.x = x
+        s.master.at = now
+        s.master.grip = true
+        return
+    }
+    if !s.master.held { return }
+    if phase == 1u8 {
+        if s.master.grip && !s.master.moved {
+            if (x - s.master.x).abs() <= HANDLE_STILL { return }
+            s.master.x = s.master.x + if x > s.master.x { HANDLE_STILL } else { -HANDLE_STILL }
+        }
+        let by = (x - s.master.x) / (std.f32.max(width, 10.0) - if s.master.grip { 8.0 } else { 0.0 }) * if fine { MIX_FINE } else { 1.0 }
+        if by == 0.0 { return }
+        s.master.x = x
+        s.master.moved = true
+        s.master.at = turn_to_gain((gain_to_turn(s.master.at.to_f64()) + by.to_f64()).clamp(0.0, 1.0)).to_f32()
+        return
+    }
+    let to = s.master.at
+    s.master.held = false
+    if phase == 2u8 && s.master.moved { master_done(mut s, now, to) }
+}
+
+priv fn master_done(mut s: StudioState, was: f32, to: f32) {
+    if to == was { return }
+    s.song.master_gain = .Some(to)
+    s.pending_commits.push(PendingFileEdit { part_idx: std.u64.MAX, part_id: "", param_key: MASTER_KEY, is_word: false, num_val: to.to_f64(), word_val: "", off_mask: 0u32 })
+}
+
+/// A volume in words: 0.0 dB.
+pub fn gain_words(gain: f64) -> str { let n = format_decibels(gain); if n == "−∞" { "silent" } else { "$n dB" } }
+
+/// What the field says: the highest point, over full level always with a plus.
+fn top_words(high: f32) -> str {
+    if !(high > 0.00001) { return "–" }
+    let db = (20.0 * std.f64.log10(high.to_f64()) * 10.0)
+    if high > 1.0 { let n = std.f64.max(1.0, db.round()); return "+${fmt_tenths(n)}" }
+    // A song just under full level is not at it.
+    let n = std.f64.max(0.0, (-db).round())
+    if n == 0.0 { "0.0" } else { "−${fmt_tenths(n)}" }
+}
+
+fn fmt_tenths(n: f64) -> str { let k = n.to_u64(); "${k / 10u64}.${k % 10u64}" }
+
+// By the ear, as a part's light: from 48 dB under full to 6 over it.
+priv fn meter_place(level: f32) -> f32 { if !(level > 0.004) { 0.0 } else { ((20.0 * std.f32.log10(level) + 48.0) / 54.0).clamp(0.0, 1.0) } }
+
+priv fn middle_at(w: ui.Scene<StudioMsg>, id: ui.Id) -> str { match w.rect_of(id) { .Some(r) => "${fmt_f64_6((r.x + r.w * 0.5).to_f64())} ${fmt_f64_6((r.y + r.h * 0.5).to_f64())}", .None => "-" } }
+
+/// For checks: the volume, how loud each side is, the highest point and where; then the middle of the level and of the field.
+pub fn master_line(s: StudioState, w: ui.Scene<StudioMsg>) -> str {
+    let m = s.master
+    "master\t${if s.master_gain() is .Some(g) { fmt_f64_6(g.to_f64()) } else { "-" }}\t${fmt_f64_6(m.left.to_f64())}\t${fmt_f64_6(m.right.to_f64())}\t${fmt_f64_6(m.high.to_f64())}\t${if m.over is .Some(b) { fmt_f64_6(b) } else { "-" }}\t${middle_at(w, master_part("fader"))}\t${middle_at(w, master_part("top"))}"
+}

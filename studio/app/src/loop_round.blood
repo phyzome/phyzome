@@ -1,0 +1,107 @@
+namespace app
+
+// The loop as it sounds going round: the same engine turns it, so what rings from its end lies over its beginning, and the Master's
+// effects and its loudness step have gone round with it. One time round goes into the file, as soon as two begin alike.
+
+/// So long may a tail be. Where two times round are never alike, as with noise, the last one that fits into this is taken.
+const ROUND_TAIL: u64 = 1440000
+/// Below half of the smallest step of the file.
+const ROUND_ALIKE: f32 = 0.00000006
+/// What comes behind the end goes over into the beginning in 10 ms. Where both are alike nothing changes.
+const ROUND_JOIN: u64 = 480
+
+/// The most times round before one is taken: enough for the longest tail, and always a second one.
+fn rounds_most(long: u64) -> u64 { std.num.max(2u64, 1u64 + (ROUND_TAIL + long - 1u64) / long) }
+
+/// The song goes round between two frames from now on.
+fn Band.goes_round(mut b: Band, from: u64, to: u64) -> bool {
+    one.go_round(mut b.player[0], b.plan[0], true, from, to)
+}
+
+fn write_round(job: AudioJob, mut band: Band, from: u64, to: u64, way: AudioWay, lacks: str) -> AudioEnd needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError } {
+    let long = to - from
+    if !band.goes_round(from, to) { return .No { why: "the loop is too short" } }
+    let most = rounds_most(long)
+    way.all.store(from + most * long, .Release)
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(PIECE, 0.0f32), Vec.filled(PIECE, 0.0f32))
+    let done = 0u64
+    while done < from {
+        if way.stopped.load(.Acquire) >= job.number { return .Stopped }
+        let n = std.num.min(PIECE, from - done)
+        band.fill(mut l[0..n], mut r[0..n])
+        done = done + n
+        way.done.store(done, .Release)
+    }
+    // The beginning of the time before and of this one: only so much is kept.
+    let head = std.num.min(long, ROUND_TAIL)
+    let (was_l, was_r): (Vec<f32>, Vec<f32>) = ([], [])
+    for turn in 1..most + 1u64 {
+        let (now_l, now_r): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(head), Vec.with_capacity(head))
+        let at = 0u64
+        while at < head {
+            if way.stopped.load(.Acquire) >= job.number { return .Stopped }
+            let n = std.num.min(PIECE, head - at)
+            band.fill(mut l[0..n], mut r[0..n])
+            for i in 0..n { now_l.push(l[i]); now_r.push(r[i]) }
+            at = at + n
+            way.done.store(done + at, .Release)
+        }
+        let alike = was_l.len() == head
+        for i in 0..was_l.len() { if (was_l[i] - now_l[i]).abs() > ROUND_ALIKE || (was_r[i] - now_r[i]).abs() > ROUND_ALIKE { alike = false; break } }
+        if alike || turn == most {
+            way.all.store(done + long, .Release)
+            return round_into(job, mut band, move now_l, move now_r, long, done, way, lacks)?
+        }
+        while at < long {
+            if way.stopped.load(.Acquire) >= job.number { return .Stopped }
+            let n = std.num.min(PIECE, long - at)
+            band.fill(mut l[0..n], mut r[0..n])
+            at = at + n
+            way.done.store(done + at, .Release)
+        }
+        was_l = move now_l
+        was_r = move now_r
+        done = done + long
+    }
+    .No { why: "the loop could not be made" }
+}
+
+// This time round is the one: its beginning is there, the rest is played now, and 10 ms more.
+priv fn round_into(job: AudioJob, mut band: Band, move head_l: Vec<f32>, move head_r: Vec<f32>, long: u64, before: u64, way: AudioWay, lacks: str) -> AudioEnd needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(job.to, 0o644u32)?
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(PIECE, 0.0f32), Vec.filled(PIECE, 0.0f32))
+    let (left, right) = (peak_new(), peak_new())
+    let (at, wrong): (u64, Option<std.sys.IoError>) = (0u64, .None)
+    let data = one.audio_head(long)
+    while at < long {
+        if way.stopped.load(.Acquire) >= job.number { std.sys.AtomicFile.abort(move file); return .Stopped }
+        let n = std.num.min(PIECE, (if at < head_l.len() { head_l.len() } else { long }) - at)
+        if at < head_l.len() { for i in 0..n { l[i] = head_l[at + i]; r[i] = head_r[at + i] } } else { band.fill(mut l[0..n], mut r[0..n]) }
+        left.hear(l[0..n])
+        right.hear(r[0..n])
+        one.audio_frames(mut data, l[0..n], r[0..n])
+        try { file.write_all(data.view_of())? } catch { std.sys.IoError { kind, path } => { wrong = .Some(std.sys.IoError { kind, path }) } }
+        if wrong.is_some() { std.sys.AtomicFile.abort(move file); fail (move wrong) ?? std.sys.IoError { kind: .Invalid, path: "" } }
+        data.clear()
+        at = at + n
+        way.done.store(before + at, .Release)
+    }
+    let n = std.num.min(ROUND_JOIN, long / 2u64)
+    band.fill(mut l[0..n], mut r[0..n])
+    for i in 0..n {
+        let w = 0.5 + 0.5 * std.f32.cos(std.f32.PI * i.to_f32() / n.to_f32())
+        l[i] = head_l[i] + (l[i] - head_l[i]) * w
+        r[i] = head_r[i] + (r[i] - head_r[i]) * w
+    }
+    // As it goes on behind the end.
+    left.hear(l[0..n])
+    right.hear(r[0..n])
+    let first = one.audio_head(long)
+    one.audio_frames(mut first, l[0..n], r[0..n])
+    try { head_again(file, first.view_of())? } catch { std.sys.IoError { kind, path } => { wrong = .Some(std.sys.IoError { kind, path }) } }
+    if wrong.is_some() { std.sys.AtomicFile.abort(move file); fail (move wrong) ?? std.sys.IoError { kind: .Invalid, path: "" } }
+    let top = std.f32.max(left.end(), right.end())
+    if top < AUDIO_QUIET { std.sys.AtomicFile.abort(move file); return .No { why: "nothing sounds in the loop" } }
+    into_place(move file)?
+    .Whole { over: over_db(top), faded: false, lacks: lacks.clone(), silent: false }
+}

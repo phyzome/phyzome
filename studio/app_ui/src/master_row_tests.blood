@@ -1,0 +1,255 @@
+namespace app_ui
+
+priv fn mr_app(width: f32, height: f32) -> (StudioState, ui.Scene<StudioMsg>, ui.Window) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let app = new_window(.Light)?
+    app.settling = false
+    let sh = ui.Window.headless(.Light)
+    let w = ui.Scene.open<StudioMsg>(4096u64, width, height)
+    w.prefer(.Instant)
+    let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+    (move app, move w, move sh)
+}
+
+// Where the handle of the Master stands.
+priv fn mr_at(s: StudioState, w: f32) -> f32 { 4.0 + gain_to_turn((s.master_gain() ?? 1.0).to_f64()).to_f32() * (w - 8.0) }
+
+test "the Master's volume: a click beside the handle does nothing, a pull is one step, two clicks bring 0.0 back, Esc gives up" {
+    provide { std.sys.Host } {
+        let (app, w, sh) = mr_app(1440.0, 900.0)?
+        let .Some(f) = w.rect_of(master_part("fader")) else { assert false; return }
+        assert f.w == TRACK_FADER_W
+        let y = f.y + f.h * 0.5
+        let k = f.x + mr_at(app, f.w)
+        let first = app.master_gain()
+        w.input(mut app, ui.Input.Move { x: k - 40.0, y })
+        w.input(mut app, ui.Input.Down { x: k - 40.0, y })
+        w.input(mut app, ui.Input.Move { x: k - 20.0, y })
+        w.input(mut app, ui.Input.Up { x: k - 20.0, y })
+        assert app.master_gain() == first && app.pending_commits.is_empty() && app.master_picked()
+        w.input(mut app, ui.Input.Move { x: k, y })
+        w.input(mut app, ui.Input.Down { x: k, y })
+        w.input(mut app, ui.Input.Move { x: k - 32.0, y })
+        let half = app.master_gain() ?? 0.0
+        assert (gain_to_turn((first ?? 0.0).to_f64()) - gain_to_turn(half.to_f64()) - 30.0 / 92.0).abs() < 0.01 && app.pending_commits.is_empty()
+        // Another song state that comes meanwhile does not take it out of the hand.
+        app.song.master_gain = .Some(0.25)
+        assert app.master_gain() == Option<f32>.Some(half)
+        w.input(mut app, ui.Input.Up { x: k - 32.0, y })
+        assert app.pending_commits.len() == 1 && app.pending_commits[0].param_key == MASTER_KEY && !app.master.held
+        app.pending_commits.clear()
+        let at = mr_at(app, FADER_W)
+        master_hand(mut app, 0u8, at, FADER_W, false)
+        master_hand(mut app, 1u8, at + 20.0, FADER_W, false)
+        master_hand(mut app, 3u8, at + 20.0, FADER_W, false)
+        assert app.master_gain() == Option<f32>.Some(half) && app.pending_commits.is_empty()
+        master_hand(mut app, MASTER_HOME, at, FADER_W, false)
+        assert app.master_gain() == Option<f32>.Some(1.0) && app.pending_commits.len() == 1
+        let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+    }
+}
+
+test "a hold on the Master ends when the song changes from outside, when the row is gone, and with Esc" {
+    provide { std.sys.Host } {
+        let (app, _w, _sh) = mr_app(1440.0, 900.0)?
+        for gone in [false, true] {
+            master_hand(mut app, 0u8, mr_at(app, FADER_W), FADER_W, false)
+            assert app.master.held
+            let info = new_song()?
+            let now: Option<f32> = if gone { .None } else { .Some(0.5) }
+            info.master_gain = now
+            app.apply_reloaded_song(move info, [false; 32], [], [], "")
+            assert !app.master.held
+            // The hand lets go only now: what the other program wrote stays.
+            master_hand(mut app, 2u8, 10.0, FADER_W, false)
+            assert app.pending_commits.is_empty() && app.master_gain() == now
+            app.song.master_gain = .Some(0.5)
+        }
+        master_hand(mut app, 0u8, mr_at(app, FADER_W), FADER_W, false)
+        ui.App.on(mut app, StudioMsg.HandleEscape, mut ui.Cmds.new<StudioMsg>())
+        master_hand(mut app, 2u8, 10.0, FADER_W, false)
+        assert !app.master.held && app.pending_commits.is_empty() && app.master_gain() == Option<f32>.Some(0.5)
+        // The song may lose its Master while the hand is on it.
+        master_hand(mut app, 0u8, mr_at(app, FADER_W), FADER_W, false)
+        app.song.master_gain = .None
+        master_hand(mut app, 2u8, 10.0, FADER_W, false)
+        assert !app.master.held
+    }
+}
+
+test "too loud: the field says by how much until it is pressed, and the press goes there" {
+    provide { std.sys.Host } {
+        let (app, w, sh) = mr_app(1440.0, 900.0)?
+        assert top_words(app.master.high) == "–" && top_words(1.175) == "+1.4" && top_words(1.001) == "+0.1" && top_words(1.0) == "0.0" && top_words(0.5) == "−6.0"
+        let frame = live.song_frame_at_beat(app.song, 32.0)
+        app.master_hears(0.4, 0.5, 1.175, .Some(frame))
+        // Softer again: it stays.
+        app.master_hears(0.1, 0.1, 1.175, .Some(frame))
+        assert ((app.master.over ?? 0.0) - 32.0).abs() < 0.001
+        let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+        let .Some(r) = w.rect_of(master_part("top")) else { assert false; return }
+        let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+        w.input(mut app, ui.Input.Move { x, y })
+        w.input(mut app, ui.Input.Down { x, y })
+        w.input(mut app, ui.Input.Up { x, y })
+        assert ((app.seek_requested ?? 0.0) - 32.0).abs() < 0.001 && app.master.high == 0.0 && app.master.over is .None && app.master.forgets
+        // What the sound said before it was told is not taken.
+        app.master_hears(0.1, 0.1, 1.175, .Some(frame))
+        assert app.master.high == 0.0
+        app.master_hears(0.0, 0.0, 0.0, .None)
+        app.master_hears(0.1, 0.1, 0.2, .None)
+        assert app.master.high == 0.2
+    }
+}
+
+test "the Master's row stands over the cards at every size, whatever is open, and the notes and the window end above it" {
+    provide { std.sys.Host } {
+        for (width, height) in [(1440.0f32, 900.0f32), (900.0, 600.0), (1100.0, 700.0)] {
+            for notes in [false, true] {
+                let (app, w, sh) = mr_app(width, height)?
+                if notes { app.notes.open = true }
+                rows_come(mut app, mut w, mut sh)
+                let .Some(m) = w.rect_of(master_id()) else { assert false; return }
+                let foot = height - 8.0 - cards_height(app, height)
+                std.test.assert_eq("foot at $width $notes: ${m.y + m.h} $foot", (m.y + m.h - foot).abs() < 1.0, true)
+                let .Some(l) = w.rect_of(ui.key("window").child("root").child("chassis").child("tracks")) else { assert false; return }
+                std.test.assert_eq("the list keeps two rows at $width $height $notes: ${l.h}", l.h >= 82.0 && l.y + l.h <= m.y, true)
+                app.notes.open = false
+                app.open_sound(0u64, "Main")
+                rows_come(mut app, mut w, mut sh)
+                if w.rect_of(window_id()) is .Some(q) { 
+                    // In a low window the Master has gone for it.
+                    let end = if w.rect_of(master_id()) is .Some(now) { now.y } else { foot }
+                    std.test.assert_eq("the window at $width $height: ${q.y + q.h} $end", q.y + q.h <= end, true)
+                } else { assert false }
+            }
+        }
+    }
+}
+
+test "the Master is picked by its name, and what stands below the song then fits at every size, in every state" {
+    provide { std.sys.Host } {
+        for (width, height) in [(900.0f32, 600.0f32), (1000.0f32, 700.0f32), (1440.0f32, 900.0f32), (2200.0f32, 1300.0f32)] {
+            let (app, w, sh) = mr_app(width, height)?
+            let .Some(f) = w.rect_of(master_part("pick")) else { assert false; return }
+            w.input(mut app, ui.Input.Move { x: f.x + 30.0, y: f.y + 10.0 })
+            w.input(mut app, ui.Input.Down { x: f.x + 30.0, y: f.y + 10.0 })
+            w.input(mut app, ui.Input.Up { x: f.x + 30.0, y: f.y + 10.0 })
+            assert app.master_picked()
+            for state in 0..3u64 {
+                app.loudness.lufs = .Some(-8.6)
+                app.loudness.was = .Some(-15.7)
+                app.loudness.finds = if state == 1u64 { Option<u64>.Some(2u64) } else { Option<u64>.None }
+                app.song.master_loud = if state == 2u64 { Option<f32>.Some(-12.5) } else { Option<f32>.None }
+                w.invalidate()
+                let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+                let foot = master_foot_id()
+                let .Some(read) = w.rect_of(foot.child("read")) else { std.test.assert_eq("read $width $state", false, true); return }
+                assert read.x + read.w <= width - 8.0 && read.y + read.h <= height
+                let key = if state == 2u64 { foot.child("words") } else { foot.child("finish") }
+                let .Some(k) = w.rect_of(key) else { std.test.assert_eq("key $width $state", false, true); return }
+                assert k.x > 70.0 && k.x + k.w <= read.x
+            }
+        }
+    }
+}
+
+test "a touch on the handle of a volume changes nothing; pulled it keeps its distance, and beside it nothing moves" {
+    provide { std.sys.Host } {
+        let (app, _w, _sh) = mr_app(1440.0, 900.0)?
+        app.song.master_gain = .Some(1.0)
+        app.part_gain[4] = 1.0
+        let k = 4.0 + gain_to_turn(1.0).to_f32() * (FADER_W - 8.0)
+        for by in [-7.5f32, 0.0, 5.0, 7.5] {
+            for (phase, x) in [(0u8, k + by), (1u8, k + by + 1.5), (2u8, k + by + 1.5)] {
+                master_hand(mut app, phase, x, FADER_W, false)
+                rc_send(mut app, StudioMsg.MixDrag { index: 4u64, is_pan: false, phase, x, width: FADER_W, fine: false })
+            }
+            assert app.pending_commits.is_empty() && app.part_gain[4] == 1.0 && app.master_gain() == Option<f32>.Some(1.0)
+        }
+        for (phase, x) in [(0u8, k + 5.0), (1u8, k - 25.0)] {
+            master_hand(mut app, phase, x, FADER_W, false)
+            rc_send(mut app, StudioMsg.MixDrag { index: 4u64, is_pan: false, phase, x, width: FADER_W, fine: false })
+        }
+        for g in [app.part_gain[4], app.master_gain() ?? 0.0] { assert (4.0 + gain_to_turn(g.to_f64()).to_f32() * (FADER_W - 8.0) - (k - 30.0 + HANDLE_STILL)).abs() < 0.05 }
+        master_hand(mut app, 3u8, 0.0, FADER_W, false)
+        rc_send(mut app, StudioMsg.MixDrag { index: 4u64, is_pan: false, phase: 2u8, x: k - 25.0, width: FADER_W, fine: false })
+        assert app.pending_commits.len() == 1u64
+        app.pending_commits.clear()
+        let was = app.part_gain[4]
+        for fine in [false, true] { for (phase, x) in [(0u8, 10.0f32), (1u8, 60.0f32), (2u8, 60.0f32)] {
+            rc_send(mut app, StudioMsg.MixDrag { index: 4u64, is_pan: false, phase, x, width: FADER_W, fine })
+            master_hand(mut app, phase, x, FADER_W, fine)
+        } }
+        assert app.part_gain[4] == was && app.master_gain() == Option<f32>.Some(1.0) && app.pending_commits.is_empty() && app.master_picked()
+    }
+}
+
+test "in a low window the Master gives its place to the list while a sound is open, and comes back after it" {
+    provide { std.sys.Host } {
+        for (vw, vh, goes) in [(900.0f32, 600.0f32, true), (1440.0, 600.0, true), (900.0, 700.0, false), (1440.0, 900.0, false)] {
+            let app = new_window(.Light)?
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+            w.prefer(.Instant)
+            rows_come(mut app, mut w, mut sh)
+            assert w.rect_of(master_id()) is .Some(_)
+            ui.App.on(mut app, StudioMsg.OpenInstrument { index: iv_find_part(app.song, "lead") }, mut ui.Cmds.new<StudioMsg>())
+            rows_come(mut app, mut w, mut sh)
+            assert (w.rect_of(master_id()) is .None) == goes
+            // The last row lies lowest: with the Master back it is still seen whole.
+            let last = app.song.parts.len() - 1u64
+            ui.App.on(mut app, StudioMsg.OpenInstrument { index: last }, mut ui.Cmds.new<StudioMsg>())
+            rows_come(mut app, mut w, mut sh)
+            ui.App.on(mut app, StudioMsg.CloseInstrument, mut ui.Cmds.new<StudioMsg>())
+            rows_come(mut app, mut w, mut sh)
+            assert w.rect_of(master_id()) is .Some(_)
+            let row = w.rect_of(chassis().child("tracks").index(last)) ?? ui.Rect.zero()
+            let m = w.rect_of(master_id()) ?? ui.Rect.zero()
+            assert row.h > 10.0 && row.y + row.h <= m.y + 0.5
+        }
+    }
+}
+
+test "a sound opened while the hand is on the Master leaves its row there until the hand lets go, and the pulled volume is kept" {
+    provide { std.sys.Host } {
+        let bad = ""
+        for (vw, vh) in [(900.0f32, 600.0f32), (1440.0, 600.0)] {
+            for on in ["fader", "top", "pick"] {
+                let app = new_window(.Light)?
+                app.settling = false
+                let sh = ui.Window.headless(.Light)
+                let w = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+                w.prefer(.Instant)
+                ui.App.on(mut app, StudioMsg.SelectPart { index: iv_find_part(app.song, "lead") }, mut ui.Cmds.new<StudioMsg>())
+                rows_come(mut app, mut w, mut sh)
+                let .Some(f) = w.rect_of(master_part(on)) else { assert false; return }
+                let first = app.master_gain() ?? 0.0
+                let x = f.x + if on == "fader" { mr_at(app, f.w) } else { std.f32.min(30.0, f.w * 0.5) }
+                let y = f.y + f.h * 0.5
+                w.input(mut app, ui.Input.Move { x, y })
+                w.input(mut app, ui.Input.Down { x, y })
+                if on == "fader" { w.input(mut app, ui.Input.Move { x: x - 20.0, y }) } else {
+                    // The program shows a picture after every input; from it the row knows of this press.
+                    app.bring_chosen_row(mut w, 0u64)
+                    w.invalidate()
+                    let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+                }
+                w.input(mut app, ui.Input.Key { key: .Enter, mods: ui.Mods {} })
+                rows_come(mut app, mut w, mut sh)
+                if !app.instrument_open { bad = "$bad$vw $on: no sound opened; " }
+                let there = w.rect_of(master_part(on)) ?? ui.Rect.zero()
+                if there.x != f.x || there.y != f.y { bad = "$bad$vw $on: gone from under the hand; " }
+                let at = if on == "fader" { x - 32.0 } else { x }
+                if on == "fader" { w.input(mut app, ui.Input.Move { x: at, y }) }
+                w.input(mut app, ui.Input.Up { x: at, y })
+                if on == "fader" && (app.master.held || app.pending_commits.len() != 1u64 || app.pending_commits[0].param_key != MASTER_KEY || !((app.song.master_gain ?? 0.0) < first)) { bad = "$bad$vw: let go, ${app.pending_commits.len()} edits, held ${app.master.held}; " }
+                rows_come(mut app, mut w, mut sh)
+                // Its name picks the Master, whose own cards then stand below.
+                if on == "pick" { if !app.master_picked() { bad = "$bad$vw: a press on the name is lost; " }; continue }
+                if w.rect_of(master_id()) is .Some(_) { bad = "$bad$vw $on: still there after the hand; " }
+                if !row_is_free(app, w, song_foot(app, vh)) { bad = "$bad$vw $on: the row is not free after the hand; " }
+            }
+        }
+        std.test.assert_eq(bad, bad == "", true)
+    }
+}

@@ -1,0 +1,54 @@
+namespace app
+
+// The song longer or shorter at its end, and a fade over its last bars. What lies behind a new end is never cut off without
+// a word: the song stays as it is, and the bar says what is there.
+
+const FADE_AT: str = "parts.master.drawn.mix.gain"
+
+fn song_changes(song: std.json.Value, info: live.SongInfo, edit: app_ui.PendingFileEdit, mut out: NewEdit) fails { live.LiveError } {
+    let words: Vec<str> = edit.word_val.split("|")
+    let to = if words.len() == 2 { std.num.parse_f64(words[1]) catch { _ => -1.0 } } else { -1.0 }
+    if to < 0.0 { fail live.LiveError { why: "a step that cannot be read" } }
+    if words[0] == "fade" {
+        if to == 0.0 { if info.fades { out.changes.push("{\"drop\":\"=$FADE_AT\"}") }; return }
+        if info.fades { return }
+        if word_at(song, ["parts", one.MASTER.clone(), "drawn", "mix.gain"]) != "" { fail live.LiveError { why: "a line moves the Master's volume already" } }
+        if info.master_gain.is_none() { fail live.LiveError { why: "this song can have no Master" } }
+        if !info.master_written { out.changes.push("{\"set\":\"=parts.${one.MASTER}\",\"to\":{\"sum\":true}}") }
+        out.changes.push(fade_to(info.beats))
+        return
+    }
+    if words[0] != "beats" { fail live.LiveError { why: "a step that cannot be read" } }
+    if to < info.beats { if behind(info, to) is .Some(what) { fail live.LiveError { why: what } } }
+    // The fade first goes with the end: with a longer song it is changed after it, with a shorter one before.
+    let longer = "{\"set\":\"beats\",\"to\":${plain_number(to)}}"
+    if to != info.beats { out.changes.push(longer) }
+    if info.fades { out.changes.push(fade_to(to)) }
+}
+
+priv fn fade_to(beats: f64) -> str {
+    let from = beats - std.f64.min(app_ui.FADE_BARS * one.BAR.to_f64(), beats * 0.5)
+    "{\"set\":\"=$FADE_AT\",\"to\":[[${plain_number(from)},1],[${plain_number(beats)},0]]}"
+}
+
+/// Whether the Master's volume is moved by the fade this window draws, and by nothing else.
+fn fades_out(v: std.json.Value, beats: f64) -> bool {
+    word_at(v, ["parts", one.MASTER.clone(), "drawn", "mix.gain"]) == word_at(std.json.Value.parse(fade_to(beats)) catch { _ => .Null }, ["to"])
+}
+
+/// What a song that ends here would lose, the latest first: a note, a take, a section.
+priv fn behind(info: live.SongInfo, beats: f64) -> Option<str> {
+    let (last, what) = (beats, "")
+    for p in info.parts {
+        for n in p.notes { if n.beat.to_f64() >= last - 0.0001 { last = n.beat.to_f64() + 0.001; what = "${live.said_name(p)} has notes in bar ${bar_of(n.beat.to_f64())}" } }
+        for x in p.pieces { let end = x.at + x.beats; if end > last + 0.01 { last = end; what = "${live.said_name(p)} has a take up to bar ${bar_of(end - 0.02)}" } }
+    }
+    if what == "" { for c in info.sections { if c.end_beat > beats + 0.01 { what = "The section ${c.id} goes on to bar ${bar_of(c.end_beat - 0.02)}" } } }
+    if what == "" { .None } else { .Some(what) }
+}
+/// A note that is held over the end stays whole in the song and is only not heard further: that is said, and not refused.
+fn held_over(info: live.SongInfo) -> str {
+    for p in info.parts { for n in p.notes { if n.beat.to_f64() < info.beats && (n.beat + n.len).to_f64() > info.beats + 0.05 { return ". ${live.said_name(p)} holds a note longer: it stops there" } } }
+    ""
+}
+priv fn bar_of(beat: f64) -> u64 { (std.f64.max(0.0, beat) / one.BAR.to_f64()).floor().to_u64() + 1u64 }

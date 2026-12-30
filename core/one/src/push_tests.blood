@@ -1,0 +1,65 @@
+namespace one
+
+// `push`, the drive for chains, in the engine: in a part and in a group.
+priv const GRIT: str = "{\"set\":\"sounds.growl.after\",\"to\":[{\"as\":\"grit\",\"do\":\"push\",\"amount\":\"resonance\",\"hardness\":0.3,\"give\":0.5,\"mix\":\"drive\"},{\"as\":\"hall\",\"do\":\"room\",\"add\":0.2,\"time\":0.3}]}"
+priv const DRAWN: str = "{\"set\":\"bass.drawn.resonance\",\"to\":[[0,0.1],[1.5,0.9],[3,0.3]]}"
+priv const DRAWN_TOO: str = "{\"set\":\"bass.drawn.drive\",\"to\":[[0,1],[2,0.2],[3,1]]}"
+priv fn gritty() -> std.json.Value fails { Wrong } { after(bare_song()?, [GRIT, DRAWN, DRAWN_TOO])? }
+
+test "a push: blocks of any size give the same samples, while its amount and mix are drawn" {
+    let p = plan(gritty()?)?
+    let a = player_new(p, false)
+    let x = play(mut a, p, 100000, 256)
+    assert(loudest_of(x) > 0.05)
+    for block in [1u64, 7, 97, 1000] { let b = player_new(p, false); std.test.assert_eq("$block", x == play(mut b, p, 100000, block), true) }
+    // It drives: with nothing mixed in it is another sound.
+    assert(far(x, heard(plan(after(gritty()?, ["{\"set\":\"sounds.growl.after.grit.mix\",\"to\":0}"])?)?, 256)) > 0.01)
+}
+
+test "a push takes no memory while it plays, comes to rest, and wakes" {
+    let p = plan(gritty()?)?
+    let a = player_new(p, false)
+    let (l, r) = ([0.0f32; 256], [0.0f32; 256])
+    let took = std.perf.heap_allocs()
+    for _ in 0..160u64 { l = [0.0; 256]; r = [0.0; 256]; fill(mut a, p, mut l[0..256], mut r[0..256]) }
+    std.test.assert_eq("memory", std.perf.heap_allocs() - took, 0u64)
+    stand(mut a)
+    assert(rings(mut a, p) < 200000)
+    assert(push_drive.push_rests(a.parts[0].pushes[0]))
+    seek(mut a, p, 0)
+    go(mut a, p)
+    assert(loudest_of(play(mut a, p, 24000, 256)) > 0.05)
+}
+
+test "a push that comes, goes, changes or stands in a group makes no click" {
+    let soft = after(bare_song()?, ["{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp * level\"}"])?
+    let with_it = after(soft, ["{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"grit\",\"do\":\"push\",\"amount\":0.2}}"])?
+    for (first, text) in [
+        (soft.clone(), "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"grit\",\"do\":\"push\",\"amount\":0.2}}"), (with_it.clone(), "{\"drop\":\"sounds.growl.after.grit\"}"),
+        (with_it.clone(), "{\"set\":\"sounds.growl.after.grit.amount\",\"to\":0.6}"), (with_it.clone(), "{\"set\":\"sounds.growl.after.grit.mix\",\"to\":0}"), (with_it.clone(), "{\"set\":\"title\",\"to\":\"x\"}"),
+    ] {
+        let p = plan(first)?
+        let calm = player_new(p, false)
+        let own = step(play(mut calm, p, 30000, 256))
+        let (_, _, q) = changed(first, change(text))?
+        let after_ = player_new(q, false)
+        let its = step(play(mut after_, q, 30000, 256))
+        let a = player_new(p, false)
+        let out = play(mut a, p, 9999, 256)
+        let b = player_bare(q, false)
+        take_over(mut b, q, mut a, p)
+        for x in play(mut b, q, 20001, 256) { out.push(x) }
+        std.test.assert_eq("$text: ${step(out)}, own $own and $its", step(out) < 1.5 * std.f32.max(own, its) + 0.005, true)
+    }
+}
+
+test "a push in a group, and one in a voice, which is refused" {
+    let v = grouped(["{\"set\":\"sounds.glue.after\",\"to\":[{\"as\":\"grit\",\"do\":\"push\",\"amount\":\"dirt\"}]}", "{\"set\":\"both.drawn.dirt\",\"to\":[[0,0.1],[3,1]]}"])?
+    let p = plan(v)?
+    let a = player_new(p, false)
+    let x = play(mut a, p, 90000, 256)
+    let b = player_new(p, false)
+    assert(loudest_of(x) > 0.05 && x == play(mut b, p, 90000, 97))
+    std.test.assert_eq("told why", refused("{\"add\":\"sounds.growl.voice\",\"item\":{\"as\":\"g\",\"do\":\"push\",\"amount\":0.5}}") != "taken", true)
+    std.test.assert_eq("beyond its end", refused("{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"g\",\"do\":\"push\",\"amount\":1.5}}") != "taken", true)
+}

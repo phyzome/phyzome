@@ -1,0 +1,291 @@
+namespace one
+
+// A chain that stands ready must never make a part louder than the bare sound: a jump in loudness can hurt ears. So the part
+// is played with its cards and with all of them switched off, unheard and faster than time, and the factor `even` of the
+// part, behind its last effect, turns it down by as much as it is louder or its highest sample is higher. It never turns up:
+// a chain that comes out softer stays softer, and Gain is there for whoever wants more.
+//
+// The factor is worked out anew each time from the chain as it stands, so nothing adds up, and without cards it is 1 again.
+// A factor somebody else wrote is left alone, and so is the part then; see `even_says`.
+//
+// What is played: a part with a voice plays the four seconds of its own line with the loudest note, and those with the most
+// notes. Into a take goes made-up sound as high as the file says it is, through the gain its session asks for: plucked
+// strings, low and high, or for a voice chain a sung vowel 6 dB under that, for hardly anybody sings at their highest. Into a
+// group goes it at -12 and at -20 dB. No recording is opened. So it holds for the loud passages of what is like these. A
+// softer passage comes out louder than bare where the chain has a compressor or a drive, by up to about 10 dB, though not
+// louder than the loud ones; and other sound than strings and voices may come out some dB louder. The highest sample of a synth
+// may rise by 3 to 4 dB on other keys than those in the two windows.
+//
+// It is worked out at the moment a card goes in, out, moves or is switched, for the song as it is then, and not again: a new take, new notes, a
+// take's gain or the level of a session changes nothing here, for loudness that changes by itself surprises more than it helps. Where nothing is there to
+// play yet, made-up sound at -12 and -20 dB counts. It turns down by 40 dB and no more. In both cases a part may be louder than bare, and
+// `even_says` tells it.
+
+priv const EVEN_LONG: u64 = 192000
+// By this end, 0.0000137, one knows a factor that was written here.
+priv const EVEN_MARK: f64 = 0.0000137
+priv fn e_ours(x: f64) -> bool { let y = x * 10000.0 - EVEN_MARK * 10000.0; x == 1.0 || (y - y.round()).abs() < 0.001 }
+
+/// The change of `even` that a part needs in `next`, or none. To be made in one step with the changes that led from `was` to
+/// `next`; a card put in, taken away, moved or switched. Not for a knob that a hand turns: louder is then what the hand wants. A drawn knob is taken as it moves
+/// in the seconds that are played here, and then it only ever goes further down.
+/// Takes a tenth of a second for a take and up to a second for a thick synth: not on the thread that draws the window.
+pub fn evened(was: std.json.Value, next: std.json.Value, part: str) -> Option<str> fails { Wrong } {
+    let b = e_part(next, part)?
+    let now = e_now(b, part)?
+    if !e_ours(now) || (now == 1.0 && !e_carded(next, b)?) { return .None }
+    let .Some(by) = e_factor(next, b) catch { _ => Option<f64>.None } else { return .None }
+    let to = e_to(by)
+    if c_keys(b, "drawn").len() > 0 && c_keys(was, "parts").contains(part) && e_carded(next, b)? { if e_carded(was, e_part(was, part)?)? { to = std.f64.min(to, now) } }
+    if to == now { return .None }
+    .Some("{\"set\":${c_quoted("parts.$part.even")},\"to\":$to}")
+}
+priv const EVEN_MOST: f64 = -40.0
+priv fn e_to(by: f64) -> f64 { if by > -0.05 { 1.0 } else { std.f64.max((std.f64.pow(10.0, by / 20.0) * 10000.0).floor(), 100.0) / 10000.0 + EVEN_MARK } }
+priv fn e_now(p: std.json.Value, part: str) -> f64 fails { Wrong } { if p.get_view("even").is_some() { number_of(p, "parts.$part", "even")? } else { 1.0 } }
+/// For the window: why a part may be louder with its chain than without all the same, in a sentence, or "". It plays the part to know, so it takes as
+/// long as `evened`.
+pub fn even_says(song: std.json.Value, part: str) -> str fails { Wrong } {
+    let p = e_part(song, part)?
+    if !e_carded(song, p)? { return "" }
+    let now = e_now(p, part)?
+    if !e_ours(now) { return "The loudness of this part was set elsewhere, so its chain is not turned down." }
+    let told = e_factor(song, p) catch { _ => Option<f64>.None }
+    let .Some(by) = told else { return "How loud this chain is could not be told, so it may be louder than the bare sound." }
+    if by < EVEN_MOST { return "This chain is louder than can be turned down, so it is louder than the bare sound." }
+    if now > e_to(by) + 0.0002 { return "This chain is louder than the bare sound: something was changed after it was turned down." }
+    if c_keys(p, "drawn").len() > 0 { return "A knob is drawn here, so the chain may get louder than the bare sound later on." }
+    ""
+}
+
+priv fn e_part(song: std.json.Value, part: str) -> std.json.Value fails { Wrong } {
+    if song.get_view("parts") is .Some(all) { if all.get_view(part) is .Some(p) { return p.to_owned() } }
+    fail Wrong { at: "parts.$part", why: "is not a part of this song" }
+}
+priv fn e_carded(song: std.json.Value, p: std.json.Value) -> bool fails { Wrong } {
+    for b in c_items(c_sound(song, c_text(p, "sound"))?) { if c_text(b, "piece") != "" { return true } }
+    false
+}
+// By how much the cards of this part have to be turned down, in dB: 0 or less. None if it cannot be told.
+priv fn e_factor(song: std.json.Value, p: std.json.Value) -> Option<f64> fails { Wrong } {
+    let name = c_text(p, "sound")
+    let v = c_sound(song, name)?
+    let (cards, sings): (Vec<str>, bool) = ([], false)
+    for b in c_items(v) { if c_text(b, "piece") != "" { cards.push(c_text(b, "as")) } }
+    if cards.is_empty() { return .Some(0.0) }
+    for n in c_keys(v, "pieces") { if c_text(c_piece(v, n), "kind") == "voice" { sings = true } }
+    let bare = e_bare(v)
+    let off = c_names(p, "off")
+    for c in cards { if !off.contains(c) { off.push(c.clone()) } }
+    let quoted: Vec<str> = []
+    for o in off { quoted.push(c_quoted(o)) }
+    let set = ""
+    for key in ["set", "drawn"] { if p.get_view(key) is .Some(x) { set.push(",\"$key\":${x.encode()}") } }
+    let (with, none) = (if p.get_view("off") is .Some(x) { "$set,\"off\":${x.encode()}" } else { set.clone() }, "$set,\"off\":${c_list(quoted)}")
+    let by = Option<f64>.None
+    if plays_notes(v) {
+        for most in [true, false] { by = e_less(by, e_between(e_line(song, p, name, bare, none, most)?, e_line(song, p, name, v.encode(), with, most)?)) }
+    } else {
+        let (cases, at) = e_cases(song, p)?
+        for (peak, level) in cases {
+            for hz in [110.0f64, 440.0] {
+                if sings && hz > 200.0 { continue }
+                let one = e_into(song, bare, none, v.encode(), with, sings, hz, peak, level, at)?
+                // Shut for this: is it louder when somebody plays as loud as can be?
+                if one is .None { one = e_into(song, bare, none, v.encode(), with, sings, hz, 0.0, level, at)? }
+                by = e_less(by, one)
+            }
+        }
+    }
+    by
+}
+priv fn e_less(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.f64.min(x, y))
+}
+// The sound without the level its cards ask for in front.
+priv fn e_bare(v: std.json.Value) -> str {
+    if v.get_view("made_for").is_none() || c_level(v, "") == "" { return v.encode() }
+    let .Object { keys, values } = v else { return v.encode() }
+    let t = "{"
+    for i in 0..keys.len() { if keys[i] == "made_for" { continue }; if t.len > 1 { t.push(",") }; t.push("${c_quoted(keys[i])}:${values[i].encode()}") }
+    "$t}"
+}
+// How high what comes in is, with the level of its session, one for each level there is in this take; and the frame it begins at.
+priv fn e_cases(song: std.json.Value, p: std.json.Value) -> (Vec<(f64, Option<f64>)>, u64) fails { Wrong } {
+    let (all, first): (Vec<(f64, Option<f64>)>, f64) = ([], 1000000.0)
+    if song.get_view("lines") is .Some(lines) { if lines.get_view(c_text(p, "line")) is .Some(line) { if line is .List { items } {
+        for i in 0..items.len() {
+            let of = c_text(items[i], "of")
+            if of == "" { continue }
+            let (peak, level) = (0.0f64, Option<f64>.None)
+            if song.get_view("recordings") is .Some(r) { if r.get_view(of) is .Some(one) { peak = number_of(one, of, "peak")? } }
+            if items[i].get_view("gain").is_some() { peak = peak + 20.0 * std.f64.log10(std.f64.max(number_of(items[i], of, "gain")?, 0.001)) }
+            if song.get_view("takes") is .Some(t) { if t.get_view(of) is .Some(one) { if song.get_view("sessions") is .Some(s) { if s.get_view(c_text(one, "session")) is .Some(its) { if its.get_view("level").is_some() { level = .Some(number_of(its, of, "level")?) } } } } }
+            first = std.f64.min(first, number_of(items[i], of, "at")?)
+            peak = std.num.clamp(peak, -60.0, 0.0)
+            let there = false
+            for n in 0..all.len() { if all[n].1 == level { there = true; all[n] = (std.f64.max(all[n].0, peak), level) } }
+            if !there { all.push((peak, level)) }
+        }
+    } } }
+    if all.is_empty() { return ([(-12.0, Option<f64>.None), (-20.0, Option<f64>.None)], 0) }
+    (move all, frame_of(first, number_of(song, "", "bpm")?) / 16 * 16)
+}
+// By how much the one with cards has to be turned to be like the bare one; none if one of them is silent.
+priv fn e_between(bare: Option<(f64, f64)>, with: Option<(f64, f64)>) -> Option<f64> {
+    let (.Some(a), .Some(b)) = (bare, with) else { return .None }
+    .Some(std.num.clamp(std.f64.min(a.0 - b.0, a.1 - b.1), -200.0, 0.0))
+}
+priv fn e_into(song: std.json.Value, bare: str, none: str, sound: str, with: str, sings: bool, hz: f64, peak: f64, level: Option<f64>, at: u64) -> Option<f64> fails { Wrong } {
+    let x = if sings { e_to_top(e_sung(220.0, READY_VOICE), peak - 6.0) } else { e_plucked(hz, peak) }
+    let front = if level is .Some(l) { ",\"level\":$l" } else { "" }
+    let head = "{\"bpm\":${number_of(song, "", "bpm")?},\"beats\":${number_of(song, "", "beats")?}$front"
+    e_between(e_strip("$head,\"sound\":$bare$none}", x, at)?, e_strip("$head,\"sound\":$sound$with}", x, at)?)
+}
+priv fn e_to_top(x: Vec<f32>, peak: f64) -> Vec<f32> {
+    let top = 0.0f32
+    for v in x { top = std.f32.max(top, v.abs()) }
+    let much = (std.f64.pow(10.0, peak / 20.0) / top.to_f64()).to_f32()
+    let out: Vec<f32> = Vec.with_capacity(x.len())
+    for v in x { out.push(v * much) }
+    out
+}
+// Loudness in LUFS and highest sample in dB. What is over full scale is turned down for the meter, which cuts there.
+priv fn e_judge(l: Vec<f32>, r: Vec<f32>) -> Option<(f64, f64)> {
+    let top = 0.0f32
+    for i in 0..l.len() { top = std.f32.max(top, std.f32.max(l[i].abs(), r[i].abs())) }
+    if !(top > 0.0 && top < 100000.0) { return .None }
+    let (less, meter) = (if top > 1.0 { 1.0 / top } else { 1.0 }, loudness_new())
+    let (a, b): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(l.len()), Vec.with_capacity(l.len()))
+    for i in 0..l.len() { a.push(l[i] * less); b.push(r[i] * less) }
+    loudness_hears(mut meter, a[..], b[..])
+    loudness_ends(mut meter)
+    let .Some(is) = loudness_all(meter) else { return .None }
+    .Some((is - 20.0 * std.f64.log10(less.to_f64()), 20.0 * std.f64.log10(top.to_f64())))
+}
+priv fn e_strip(text: str, x: Vec<f32>, at: u64) -> Option<(f64, f64)> fails { Wrong } {
+    let s = strip_of(r_json(text)?)?
+    let (a, b): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(x.len()), Vec.with_capacity(x.len()))
+    for row in 0..x.len() / 16 {
+        let (y, l, r) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
+        for n in 0..16u64 { y[n] = x[16 * row + n] }
+        strip_row(mut s, y, .Some(at + 16 * row), mut l, mut r)
+        for n in 0..16u64 { a.push(l[n]); b.push(r[n]) }
+    }
+    e_judge(a, b)
+}
+// A part with a voice, alone, with its own notes or, without any, with three.
+priv fn e_line(song: std.json.Value, p: std.json.Value, name: str, sound: str, set: str, most: bool) -> Option<(f64, f64)> fails { Wrong } {
+    let line = c_text(p, "line")
+    let (always, beats) = (line == "always", number_of(song, "", "beats")?)
+    let notes = "[]"
+    if song.get_view("lines") is .Some(all) { if all.get_view(line) is .Some(x) { notes = x.encode() } }
+    let made = "[[0,1,45,100],[1,1,57,100],[2,1,64,100]]"
+    let q = plan_of(r_json(e_alone(song, name, sound, set, if always { "" } else { notes }, beats)?)?)?
+    if !always && q.parts[0].hits.is_empty() { q = plan_of(r_json(e_alone(song, name, sound, set, made, std.f64.max(beats, 4.0))?)?)? }
+    let from = if always { 0 } else { e_strongest(q, most) }
+    let player = player_new(q, false)
+    if from > 0 { seek(mut player, q, from) }
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(EVEN_LONG, 0.0f32), Vec.filled(EVEN_LONG, 0.0f32))
+    for n in 0..EVEN_LONG / 256 { fill(mut player, q, mut l[256 * n..256 * n + 256], mut r[256 * n..256 * n + 256]) }
+    e_judge(l, r)
+}
+priv fn e_alone(song: std.json.Value, name: str, sound: str, set: str, notes: str, beats: f64) -> str fails { Wrong } {
+    let (lines, line) = if notes == "" { ("{}", "always") } else { ("{\"own\":$notes}", "own") }
+    "{\"one\":1,\"title\":\"t\",\"bpm\":${number_of(song, "", "bpm")?},\"beats\":$beats,\"sounds\":{${c_quoted(name)}:$sound},\"lines\":$lines,\"parts\":{\"alone\":{\"sound\":${c_quoted(name)},\"line\":\"$line\"$set}}}"
+}
+// Where the four seconds begin that hold the most, or else the loudest note and what comes with it.
+priv fn e_strongest(p: Plan, most: bool) -> u64 {
+    let hits = p.parts[0].hits
+    let (best, at, sum, end) = (-1.0f64, 0u64, 0.0f64, 0u64)
+    for i in 0..hits.len() {
+        while end < hits.len() && hits[end].start < hits[i].start + EVEN_LONG { let x = hits[end].vel.to_f64(); sum = sum + x * x; end = end + 1 }
+        let x = hits[i].vel.to_f64()
+        let is = if most { sum } else { x * 1000000.0 + sum }
+        if is > best + 0.000001 { best = is; at = hits[i].start }
+        sum = sum - x * x
+    }
+    at
+}
+
+// A sine that is turned on step by step, so that hundreds of them cost little.
+@derive(Copy) priv struct ETurn { c: f64, s: f64, x: f64, y: f64 }
+priv fn e_turn(hz: f64) -> ETurn { let w = 6.283185307179586 * hz / 48000.0; ETurn { c: std.f64.cos(w), s: std.f64.sin(w), x: 1.0, y: 0.0 } }
+priv fn e_next(mut t: ETurn) -> f64 { let (x, y) = (t.x * t.c - t.y * t.s, t.x * t.s + t.y * t.c); t.x = x; t.y = y; y }
+
+/// Plucked strings, made up: three notes and a chord of them in four seconds, the lowest at `hz`, their top at `peak` dB.
+fn e_plucked(hz: f64, peak: f64) -> Vec<f32> {
+    let x: Vec<f64> = Vec.filled(EVEN_LONG, 0.0f64)
+    for (at, times, long) in [(0u64, 1.0f64, 40000u64), (40000, 1.5, 24000), (64000, 2.0, 32000), (96000, 1.0, 96000), (96000, 1.5, 96000), (96000, 2.0, 96000)] {
+        for h in 1..13u64 {
+            let f = hz * times * h.to_f64()
+            if f > 16000.0 { break }
+            let (t, now, less) = (e_turn(f), 1.0 / h.to_f64(), std.f64.exp(-(1.2 + 0.5 * h.to_f64()) / 48000.0))
+            for n in 0..long { let ends = std.f64.min(1.0, std.f64.min(n.to_f64() / 120.0, (long - n).to_f64() / 800.0)); x[at + n] = x[at + n] + now * ends * e_next(mut t); now = now * less }
+        }
+    }
+    let top = 0.0f64
+    for v in x { top = std.f64.max(top, v.abs()) }
+    let much = std.f64.pow(10.0, peak / 20.0) / top
+    let out: Vec<f32> = Vec.with_capacity(EVEN_LONG)
+    for v in x { out.push((v * much).to_f32()) }
+    out
+}
+/// A sung vowel, made up: four tones of a second each, their overtones raised where an `ah` has them. `level` is that of
+/// a tone while it stands, in dB.
+fn e_sung(hz: f64, level: f64) -> Vec<f32> {
+    let x: Vec<f64> = Vec.filled(EVEN_LONG, 0.0f64)
+    let (sum, count) = (0.0f64, 0u64)
+    for (i, times) in [(0u64, 1.0f64), (1, 1.125), (2, 1.25), (3, 1.0)] {
+        for h in 1..40u64 {
+            let f = hz * times * h.to_f64()
+            if f > 9000.0 { break }
+            let much = 0.0f64
+            for (at, wide, high) in [(700.0f64, 130.0f64, 1.0f64), (1200.0, 160.0, 0.5), (2700.0, 240.0, 0.25), (3500.0, 300.0, 0.15)] { let d = (f - at) / wide; much = much + high / (1.0 + d * d) }
+            much = (much + 0.02) / std.f64.sqrt(h.to_f64())
+            let t = e_turn(f)
+            for n in 0..44000u64 { let ends = std.f64.min(1.0, std.f64.min(n.to_f64(), (44000 - n).to_f64()) / 2400.0); x[48000 * i + n] = x[48000 * i + n] + much * ends * e_next(mut t) }
+        }
+        for n in 4800..38400u64 { let v = x[48000 * i + n]; sum = sum + v * v; count = count + 1 }
+    }
+    let much = std.f64.pow(10.0, level / 20.0) / std.f64.sqrt(sum / count.to_f64())
+    let out: Vec<f32> = Vec.with_capacity(EVEN_LONG)
+    for v in x { out.push((v * much).to_f32()) }
+    out
+}
+
+/// What each of the fifteen costs and how it changes the loudness, as a text: microseconds for 64 frames, alone in a strip,
+/// less what an empty strip takes (the middle one of 3000, and the one that 1 in 100 is over), and how much louder it is than the
+/// bare sound without `evened`, in dB. The times are the best of five runs ; on a busy Mac it takes up to twice as long.
+pub fn ready_costs() -> str fails { Wrong } {
+    let (sung, plucked) = (e_sung(220.0, READY_VOICE), e_plucked(110.0, -12.0))
+    let (none, _, _) = e_cost("{\"title\":\"\",\"knobs\":{},\"after\":[]}", plucked)?
+    let t = "an empty strip ${e_tenth(none)} us for 64 frames, which last 1333\nchain, us in the middle, 1 in 100 over, dB louder than bare, highest sample dB, frames late\n"
+    for r in ready_all()? {
+        let x = if r.recorded { sung[..] } else { plucked[..] }
+        let (some, most) = (1000000.0f64, 1000000.0f64)
+        for _ in 0..5u64 { let (one, two, _) = e_cost(r.recipe, x)?; some = std.f64.min(some, one); most = std.f64.min(most, two) }
+        let (_, _, (was, _)) = e_cost("{\"title\":\"\",\"knobs\":{},\"after\":[]}", x)?
+        let (_, _, (now, top)) = e_cost(r.recipe, x)?
+        t.push("${r.id} ${e_tenth(some - none)} ${e_tenth(most - none)} ${e_tenth(now - was)} ${e_tenth(top)} ${r.late}\n")
+    }
+    t
+}
+priv fn e_tenth(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+priv fn e_cost(recipe: str, x: [f32]) -> (f64, f64, (f64, f64)) fails { Wrong } {
+    let s = strip_of(r_json("{\"bpm\":120,\"sound\":$recipe}")?)?
+    let (m, top, took) = (loudness_new(), 0.0f32, Vec<u64>.with_capacity(3000))
+    for block in 0..3000u64 {
+        let (y, l, r) = ([[0.0f32; 16]; 4], [[0.0f32; 16]; 4], [[0.0f32; 16]; 4])
+        for k in 0..4u64 { for n in 0..16u64 { y[k][n] = x[64 * block + 16 * k + n] } }
+        let from = std.perf.now_ns()
+        for k in 0..4u64 { strip_row(mut s, y[k], .Some(64 * block + 16 * k), mut l[k], mut r[k]) }
+        took.push(std.perf.now_ns() - from)
+        for k in 0..4u64 { loudness_hears(mut m, l[k][..], r[k][..]); for n in 0..16u64 { top = std.f32.max(top, std.f32.max(l[k][n].abs(), r[k][n].abs())) } }
+    }
+    loudness_ends(mut m)
+    took.sort()
+    (took[1500].to_f64() / 1000.0, took[2970].to_f64() / 1000.0, (loudness_all(m) ?? -99.0, 20.0 * std.f64.log10(top.to_f64() + 0.000001)))
+}

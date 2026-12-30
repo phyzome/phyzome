@@ -1,0 +1,260 @@
+namespace input
+
+// The engine's own cards on a card of memory: what one hears of oneself, and that the take will sound like it. Made-up sound; nothing is played.
+
+priv struct Room { h: u64, c: Chain, n: u64, x: Vec<f32>, l: Vec<f32>, r: Vec<f32>, refused: f64, hushes: f64, states: str }
+priv const B: u64 = 64
+priv fn must(good: bool, what: str) needs { std.test.Asserts } { std.test.assert_eq(what, good, true) }
+priv fn room_new() -> Room needs { Input } {
+    let h = Input.new()
+    with_chains(h, .None)
+    let r = Room { h, c: Chain.new(), n: 0, x: [], l: [], r: [], refused: 0.0, hushes: 0.0, states: "" }
+    r.opens()
+    move r
+}
+priv fn Room.opens(mut r: Room) needs { Input } {
+    let _ = Input.start_memory(r.h, 48000.0, 1, 0, B.to_u32(), 0.006, 0, .None, 0, 0, .None, 0)
+    Input.way(r.h, 2); Input.listen(r.h, 1); Input.level(r.h, 0.0)
+}
+priv fn Room.ends(mut r: Room) needs { Input } { r.c.shuts(); Input.stop(r.h); Input.free(r.h); r.h = 0 }
+// Plucked tones, each a little different, so that nothing takes them for a howl; `loud` is their top.
+priv fn plucks(n: u64, loud: f64) -> f32 {
+    let (k, t) = (n / 14400, (n % 14400).to_f64() / 48000.0)
+    let tones: [f64; 5] = [110.0, 146.83, 196.0, 130.81, 164.81]
+    let hz = tones[k % 5]
+    let y = 0.0f64
+    for m in 1..6u64 { y = y + std.f64.sin(6.283185307179586 * hz * m.to_f64() * t) / m.to_f64() * std.f64.exp(-(3.0 + m.to_f64()) * t) }
+    (0.5 * loud * y * std.f64.min(1.0, t * 500.0)).to_f32()
+}
+// So many blocks, with the maker as quick as the window; `slow`: it takes ten rounds.
+priv fn Room.goes(mut r: Room, seconds: f64, loud: f64, slow: bool = false) needs { Input } {
+    let out: Vec<f32> = Vec.filled(2 * B, 0.0f32)
+    let (job, since): (Option<ChainJob>, u64) = (.None, 0u64)
+    for k in 0..(seconds * 48000.0 / B.to_f64()).to_u64() {
+        if job.is_none() { job = r.c.job(); since = k }
+        if job.is_some() && (!slow || k - since >= 10) { if std.mem.replace(mut job, .None) is .Some(j) { r.c.comes(make_chain(j)) } }
+        if k % 12 == 0 { r.c.goes(r.h) }
+        let x: Vec<f32> = []
+        for i in 0..B { x.push(plucks(r.n + i, loud)) }
+        let _ = Input.turn(r.h, x[..], mut out[..], 0)
+        for i in 0..B { r.x.push(x[i]); r.l.push(out[2 * i]); r.r.push(out[2 * i + 1]) }
+        r.n = r.n + B
+    }
+    if std.mem.replace(mut job, .None) is .Some(j) { r.c.comes(make_chain(j)) }
+    let v: [f64; 37] = [0.0; 37]
+    Input.look(r.h, mut v[0..37])
+    r.refused = v[18]
+    r.hushes = v[36]
+}
+priv fn power(x: Vec<f32>, from: u64, to: u64) -> f64 { let s = 0.0f64; for i in from..to { s = s + x[i].to_f64() * x[i].to_f64() }; s / (to - from).to_f64() }
+priv fn top_of(x: Vec<f32>, from: u64, to: u64) -> f32 { let s: f32 = 0.0; for i in from..to { s = std.f32.max(s, x[i].abs()) }; s }
+priv fn bend(x: Vec<f32>, from: u64, to: u64) -> f32 { let s: f32 = 0.0; for i in from + 2..to { s = std.f32.max(s, (x[i] - 2.0 * x[i - 1] + x[i - 2]).abs()) }; s }
+priv fn js(t: str) -> std.json.Value { std.json.Value.parse(t) catch { _ => .Null } }
+priv fn is_(s: ChainState) -> str { match s { .None => "none", .GettingReady => "getting ready", .On => "on", .TooLate => "too late", .TooHeavy => "too heavy", .Refused => "refused" } }
+// How far `y` is from `z`, as a share of `z`, at the best of some ways apart and at one factor; and that way and factor.
+priv fn apart(y: Vec<f32>, z: Vec<f32>, from: u64, to: u64, most: u64) -> (f64, u64, f64) {
+    let best = (9.0f64, 0u64, 0.0f64)
+    for d in 0..most {
+        let (a, b, c) = (0.0f64, 0.0f64, 0.0f64)
+        for i in from..to { let (p, q) = (y[i + d].to_f64(), z[i].to_f64()); a = a + p * q; b = b + q * q; c = c + p * p }
+        let g = a / std.f64.max(b, 1e-30)
+        let e = std.f64.sqrt(std.f64.max(0.0, (c - g * a) / std.f64.max(c, 1e-30)))
+        if e < best.0 { best = (e, d, g) }
+    }
+    best
+}
+// A song with one part to record into, and these ready cards in it one after the other.
+priv fn song_with(cards: Vec<str>, more: str = "") -> std.json.Value needs { std.test.Asserts } {
+    try { song_of(cards, more)? } catch { one.Wrong { at, why } => { must(false, "$at $why"); .Null } }
+}
+priv fn song_of(cards: Vec<str>, more: str) -> std.json.Value fails { one.Wrong } {
+    let v = js("{\"one\":1,\"title\":\"T\",\"bpm\":120,\"beats\":64,\"sounds\":{\"s\":{\"title\":\"S\",\"knobs\":{},\"after\":[]}},\"lines\":{\"in\":[]},\"parts\":{\"me\":{\"sound\":\"s\",\"line\":\"in\"}}$more}")
+    for id in cards { let (changes, _) = one.ready_put(v, "me", id, "")?; let (next, _) = one.changed_all(v, changes[..])?; v = move next }
+    move v
+}
+priv fn set_(song: std.json.Value, change: str) -> std.json.Value fails { one.Wrong } { let (v, _) = one.changed_all(song, [change.clone()][..])?; move v }
+priv fn knob_of(song: std.json.Value, ends: str) -> str {
+    if song.get_view("sounds") is .Some(all) { if all.get_view("s") is .Some(s) { if s.get_view("knobs") is .Some(k) { if k is .Object { keys, .. } { for i in 0..keys.len() { if keys[i].ends_with(ends) { return keys[i].clone() } } } } } }
+    ""
+}
+
+test "live: every ready card is heard as the engine plays it to a take, and none is refused, too late or too heavy" {
+    provide { Input } {
+        for id in ["gate", "compressor", "auto_wah", "boost", "drive", "no_amp", "clean", "crunch", "heavy", "bass_amp", "tremolo", "tape_echo", "near", "wide", "raw"] {
+            let song = song_with([id.clone()])
+            let r = room_new()
+            r.c.wants(song, "me")
+            r.goes(2.6, 0.08)
+            // The card looks at the real clock: where this test was held up it was silent for a moment. Then once more, 20 times at most: on a busy Mac more than half are.
+            for _ in 1..20u64 {
+                if r.hushes == 0.0 { break }
+                r.ends()
+                r = room_new()
+                r.c.wants(song, "me")
+                r.goes(2.6, 0.08)
+            }
+            let s = one.strip_of(js(one.strip_text(song, "me", "")?))?
+            let z: Vec<f32> = []
+            let (a, b, c) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
+            for n in 0..r.x.len() / 16 { for i in 0..16u64 { a[i] = r.x[16 * n + i] }; one.strip_row(mut s, a, .None, mut b, mut c); for i in 0..16u64 { z.push(b[i]) } }
+            let (e, d, g) = apart(r.l, z, 76800, 105600, 400)
+            // What sways by a clock of its own, and doubles, begin elsewhere here.
+            let most = match id { "wide" => 0.6, "tape_echo" | "tremolo" => 0.2, _ => 0.02 }
+            must(r.c.state() is .On, "$id is ${is_(r.c.state())}, silent for ${r.hushes} pieces")
+            assert r.refused == 0.0 && r.c.why() == "" && r.c.without().is_empty()
+            must(e < most, "$id: $e apart, $d frames later, times $g, silent for ${r.hushes} pieces")
+            r.ends()
+        }
+    }
+}
+
+test "live: a card more, one moved out, one switched off: no crack, no hole, and nothing louder than the louder of the two" {
+    provide { Input } {
+        let steps: Vec<Vec<str>> = [["clean"], ["clean", "tape_echo"], ["drive", "clean"], ["heavy"], ["near"], [], ["crunch"]]
+        let r = room_new()
+        r.c.wants(song_with(steps[0].clone()), "me")
+        r.goes(1.8, 0.08)
+        for k in 1..steps.len() {
+            let t = r.n
+            r.c.wants(song_with(steps[k].clone()), "me")
+            assert is_(r.c.state()) == (if steps[k].is_empty() { "none" } else { "getting ready" })
+            r.goes(1.8, 0.08, true)
+            // The same five plucks before and after.
+            let (was, now) = (top_of(r.l, t - 72000, t), top_of(r.l, r.n - 72000, r.n))
+            must(top_of(r.l, t, r.n) <= 1.12 * std.f32.max(was, now), "$k: ${top_of(r.l, t, r.n)} of $was and $now")
+            must(bend(r.l, t, r.n) <= 1.1 * std.f32.max(bend(r.l, t - 72000, t), bend(r.l, r.n - 72000, r.n)), "$k: a crack")
+            for q in 0..5u64 { let from = t + q * 14400; must(power(r.l, from, from + 7200) > 0.05 * std.f64.min(power(r.l, from - 72000, from - 64800), power(r.l, r.n - 72000 + (from - t) % 14400, r.n - 64800 + (from - t) % 14400)), "$k: a hole at $q") }
+            assert r.refused == 0.0
+        }
+        r.ends()
+    }
+}
+
+test "live: a knob is turned while it plays, by hand and by the song, without another strip; what is turned meanwhile is not lost" {
+    provide { Input } {
+        let song = song_with(["boost"])
+        let id = knob_of(song, "_much")
+        must(id != "", "${song.encode()}")
+        let r = room_new()
+        r.c.wants(song, "me")
+        r.goes(1.8, 0.02)
+        let (made, soft) = (r.c.handle, power(r.l, r.n - 72000, r.n))
+        for k in 0..100u64 { r.c.turns(id, 0.2 * k.to_f32()); r.goes(0.0162, 0.02) }
+        r.c.turns("mix.gain", 0.0)
+        r.c.turns(id, 20.0)
+        r.goes(1.8, 0.02)
+        let loud = power(r.l, r.n - 72000, r.n)
+        assert loud > 4.0 * soft && r.refused == 0.0 && bend(r.l, r.n - 72000 - 86400, r.n) <= 1.1 * bend(r.l, r.n - 72000, r.n)
+        // The hand is off: the song has it now, and nothing is made anew. And undone.
+        let turned = set_(song, "{\"set\":\"parts.me.set\",\"to\":{\"$id\":20}}")?
+        r.c.wants(turned, "me")
+        // The first time the song has a knob it had not: that may take another strip.
+        r.goes(1.8, 0.02)
+        let again = r.c.handle
+        assert is_(r.c.state()) == "on" && (power(r.l, r.n - 72000, r.n) / loud - 1.0).abs() < 0.05
+        r.c.wants(set_(song, "{\"set\":\"parts.me.set\",\"to\":{\"$id\":0}}")?, "me")
+        // So large a step comes in softly, over another strip.
+        assert is_(r.c.state()) == "getting ready"
+        r.goes(1.8, 0.02)
+        assert r.c.handle != again && power(r.l, r.n - 72000, r.n) < 0.3 * loud
+        again = r.c.handle
+        let from = r.n
+        r.c.wants(set_(song, "{\"set\":\"parts.me.set\",\"to\":{\"$id\":2}}")?, "me")
+        r.goes(1.8, 0.02)
+        assert r.c.handle == again && is_(r.c.state()) == "on"
+        r.c.wants(set_(song, "{\"set\":\"parts.me.set\",\"to\":{\"$id\":20}}")?, "me")
+        from = r.n
+        r.goes(1.8, 0.02)
+        // One pluck like the one before the step is hardly louder yet.
+        must(top_of(r.l, from, from + 4000) < 1.3 * top_of(r.l, from - 72000, from - 68000), "${top_of(r.l, from, from + 4000)} after ${top_of(r.l, from - 72000, from - 68000)}")
+        r.c.wants(set_(song, "{\"set\":\"parts.me.set\",\"to\":{\"$id\":0}}")?, "me")
+        r.goes(1.8, 0.02)
+        again = r.c.handle
+        // Another card is on its way, and a knob is turned meanwhile.
+        r.c.wants(set_(song_with(["boost", "gate"]), "{\"set\":\"parts.me.set\",\"to\":{\"$id\":0}}")?, "me")
+        r.goes(0.004, 0.02, true)
+        r.c.turns(id, 20.0)
+        assert is_(r.c.state()) == "getting ready"
+        r.goes(2.0, 0.02, true)
+        must(r.c.handle != again && power(r.l, r.n - 72000, r.n) > 0.7 * loud, "${power(r.l, r.n - 72000, r.n)} of $loud")
+        // Given up: back to what the song says.
+        r.c.lets_go()
+        r.goes(1.8, 0.02)
+        assert power(r.l, r.n - 72000, r.n) < 0.3 * loud && made != 0
+        r.ends()
+    }
+}
+
+test "live: the input is closed and opened again, another part is picked, none is; nothing is heard of a part that cannot be" {
+    provide { Input } {
+        let song = song_with(["heavy"])
+        let r = room_new()
+        r.c.wants(song, "me")
+        r.goes(1.0, 0.05)
+        let first = r.c.handle
+        Input.stop(r.h)
+        r.c.goes(r.h)
+        assert is_(r.c.state()) == "getting ready"
+        r.opens()
+        r.goes(1.0, 0.05)
+        assert is_(r.c.state()) == "on" && r.c.handle != 0 && r.c.handle != first
+        let song_heavy = power(r.l, r.n - 14400, r.n)
+        r.c.wants(song, "")
+        assert is_(r.c.state()) == "none"
+        r.goes(1.8, 0.05)
+        // The bare sound, as it came.
+        let (e, _, g) = apart(r.l, r.x, r.n - 30000, r.n - 1000, 200)
+        must(e < 0.001 && (g - 1.0).abs() < 0.01 && song_heavy > 0.0, "$e $g")
+        // From one with cards straight to one that cannot be heard: the reason stays.
+        r.c.wants(song, "me"); r.goes(1.0, 0.05)
+        assert is_(r.c.state()) == "on"
+        r.c.wants(song, "nobody")
+        assert is_(r.c.state()) == "refused" && r.c.why() != ""
+        r.goes(0.5, 0.05)
+        assert is_(r.c.state()) == "refused"
+        r.c.wants(song, "me")
+        r.goes(0.5, 0.05)
+        assert is_(r.c.state()) == "on" && r.c.why() == ""
+        // Closed and opened between two rounds.
+        Input.stop(r.h); r.opens(); r.goes(1.0, 0.05)
+        assert is_(r.c.state()) == "on" && r.c.handle != 0 && Input.chained(r.h) == 2
+        r.ends()
+    }
+}
+
+test "live: the amp hears one as loud as the last take of the part went into it" {
+    let take = ",\"recordings\":{\"a\":{\"file\":\"a.wav\",\"sha256\":\"98df2b12cba95d8402e1dd8462c1ceb0ef707888cd4330339e19c6c9a04d7090\",\"rate\":48000,\"channels\":1,\"frames\":480000,\"peak\":-12},\"b\":{\"file\":\"b.wav\",\"sha256\":\"98df2b12cba95d8402e1dd8462c1ceb0ef707888cd4330339e19c6c9a04d7091\",\"rate\":48000,\"channels\":1,\"frames\":480000,\"peak\":-12}},\"sessions\":{\"x\":{\"late_ms\":0,\"late_from\":\"card\",\"level\":-20},\"y\":{\"late_ms\":0,\"late_from\":\"card\"}},\"takes\":{\"a\":{\"session\":\"x\",\"beat\":0,\"bpm\":120},\"b\":{\"session\":\"y\",\"beat\":16,\"bpm\":120}}"
+    let song = song_with(["crunch"], take)
+    let (none, no) = last_take(song, "me")
+    assert none == 1.0 && no is .None
+    let first = set_(song, "{\"set\":\"lines.in\",\"to\":[{\"as\":\"p\",\"at\":0,\"of\":\"a\",\"from\":0,\"to\":4,\"gain\":2}]}")?
+    let (g, level) = last_take(first, "me")
+    assert g == 2.0 && level is .Some(x) && x == -20.0
+    let both = set_(song, "{\"set\":\"lines.in\",\"to\":[{\"as\":\"q\",\"at\":16,\"of\":\"b\",\"from\":0,\"to\":4,\"gain\":3},{\"as\":\"p\",\"at\":0,\"of\":\"a\",\"from\":0,\"to\":4,\"gain\":2}]}")?
+    let (h, none_) = last_take(both, "me")
+    assert h == 3.0 && none_ is .None
+    let (text, _) = wanted(both, "me")?
+    assert text.contains("\"gain\":3") && (one.strip_of(js(text))?).late < 240
+}
+
+test "live: too late, too heavy and refused say so, are not tried again by themselves, and another card is" {
+    let c = Chain.new()
+    c.wants(song_with(["clean"]), "me")
+    let .Some(j) = c.job() else { assert false; return }
+    assert c.job() is .None && is_(c.state()) == "getting ready"
+    c.comes(ChainMade { stamp: j.stamp, handle: 0, late: 0, knobs: [], state: .TooHeavy, why: "W", without: [] })
+    c.wants(song_with(["clean"]), "me")
+    assert c.job() is .None
+    c.is = .TooHeavy
+    c.turns(knob_of(song_with(["clean"]), "_gain"), 0.9)
+    c.waits = .None
+    c.wants(set_(song_with(["clean"]), "{\"set\":\"parts.me.set\",\"to\":{\"${knob_of(song_with(["clean"]), "_gain")}\":0.2}}")?, "me")
+    must(c.job() is .None, "a knob is no reason to try again")
+    must(c.turned.is_empty(), "what the hand did before does not come back over what the song says now")
+    // One that was asked for before the song changed again is let go.
+    c.wants(song_with(["heavy"]), "me")
+    let .Some(k) = c.job() else { assert false; return }
+    c.wants(song_with(["crunch"]), "me")
+    c.comes(ChainMade { stamp: k.stamp, handle: 0, late: 0, knobs: [], state: .On, why: "", without: [] })
+    assert is_(c.state()) == "getting ready" && c.job() is .Some(_)
+}

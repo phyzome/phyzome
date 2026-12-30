@@ -1,0 +1,158 @@
+namespace app
+
+// The seam between the window and the sound. Everything the hand did since the
+// last picture goes to the player here, with a sound card and without: one way.
+
+/// Where the sound goes: nowhere (the window plays it to itself), to the
+/// loudspeaker, or as silence to a clock of
+/// memory: then no card is opened at all.
+@derive(Copy)
+priv enum SoundTo { Nowhere, Loudspeaker, Silence }
+
+// What the window has already asked for, so that only changes are sent.
+@derive(Copy)
+priv struct UiSide { playing: bool, clicks: bool }
+
+// Sends what the hand asked for since last time, and clears the requests.
+priv fn apply_commands(
+    mut app: app_ui.StudioState,
+    mut p: player.Player,
+    settings: live.SettingsBus,
+    mixer: live.MixerBus,
+    mut spec: visuals.SpectrumAnalyzer,
+    mut side: UiSide,
+) needs { player.Desk } {
+    app.flush_settings(settings, mixer)
+    // While Before is held the sound has the song as it was: its own Master, and with other tracks no number of the window's fits.
+    let held = app.held_before.on
+    if !held || p.has_parts(app.song) { p.follow(settings, mixer) }
+    if app.metronome != side.clicks { side.clicks = app.metronome; p.metronome(side.clicks) }
+    if !held && app.master_gain() is .Some(g) { p.sum_at(g) }
+    if app.master.forgets { app.master.forgets = false; p.sum_forget() }
+    if app.tempo_asked is .Some(bpm) { app.tempo_asked = .None; p.tempo(bpm) }
+    // Stop first: a Play that came after it in the same picture then starts again.
+    if app.stop_requested {
+        app.stop_requested = false
+        side.playing = false
+        p.stop()
+        spec.reset()
+    }
+    // A jump goes before a start: nothing of the old place sounds, and what still rang from there is gone.
+    let starts = app.playing && !side.playing
+    if !app.playing && side.playing {
+        side.playing = false
+        p.play(false)
+    }
+    app.target_dirty = false
+    // Off before a jump behind it, on after a jump to before its end: in between it would throw the sound back.
+    let turns = app.loop_turns()
+    if app.loop_dirty && !app.loop_held() && !turns { send_loop(mut app, mut p) }
+    // Changed and started in the same picture: the old loop must not throw the start back into itself.
+    if app.loop_dirty && turns && starts && app.seek_requested.is_some() { p.loop_range(false, 0, 0) }
+    if app.seek_requested is .Some(beat) {
+        app.seek_requested = .None
+        p.seek(p.counted(live.song_frame_at_beat(app.song, beat), per_beat(app)))
+        spec.reset()
+    }
+    if starts {
+        side.playing = true
+        p.play(true)
+    }
+    // Not while it still fades out where it was: there it would be thrown to the loop's beginning first.
+    if app.loop_dirty && !app.loop_held() && p.at_its_place() { send_loop(mut app, mut p) }
+    if app.key_asked is .Some(k) { app.key_asked = .None; app.sight_key = .Some(k); p.key(k.part, k.key, k.vel, k.beat, k.length) }
+}
+
+// While the tempo is dragged the sound is one song behind the hand: the two count their frames differently, and meet by the beat.
+fn per_beat(app: app_ui.StudioState) -> f64 { 60.0 * 48000.0 / app.song.bpm }
+
+priv fn send_loop(mut app: app_ui.StudioState, mut p: player.Player) needs { player.Desk } {
+    app.loop_dirty = false
+    let per = per_beat(app)
+    p.loop_range(app.loop_turns(), p.counted(live.song_frame_at_beat(app.song, app.loop_start_beat), per), p.counted(live.song_frame_at_beat(app.song, app.loop_end_beat), per))
+}
+
+// Reads where the sound is. The song at its end stops the window's playhead too.
+priv fn hear(mut app: app_ui.StudioState, mut p: player.Player, mut spec: visuals.SpectrumAnalyzer, mut side: UiSide) needs { player.Desk } {
+    if !p.look() { return }
+    if p.sum_heard() is .Some(m) { app.master_hears(m.left, m.right, m.high, m.over) }
+    if p.broke() > 0 { app.notice_text = "A sound broke. If it stays silent: Undo, or Stop and Play" }
+    if app.playing && side.playing && p.caught_up() && !p.playing {
+        app.playing = false
+        side.playing = false
+    }
+    if p.playing && p.steps > 0 {
+        let mono: [f32; 4096] = [0.0; 4096]
+        p.recent(mut mono[0..4096])
+        for _ in 0..p.steps { spec.update(mono[3584..4096]) }
+        let loud: [f32; 32] = [0.0; 32]
+        for i in 0..std.num.min(32u64, app.song.parts.len()) { loud[i] = p.level(i) }
+        app.sync_loud(loud[0..32], p.steps.to_f32() * 256.0 / 48000.0)
+        if side.playing { let _ = app.music_is_over(p.steps.to_f64() * 256.0 / 48000.0) }
+    } else if !p.playing { app.rest_loud() }
+}
+
+// Without a sound card: the next piece of the song, made on this thread.
+priv fn advance(mut app: app_ui.StudioState, mut p: player.Player, mut spec: visuals.SpectrumAnalyzer, frames: u64) needs { player.Desk } {
+    let side = UiSide { playing: app.playing, clicks: false }
+    let left = frames
+    while left > 0 {
+        let n = std.num.min(256u64, left)
+        p.pull(n)
+        hear(mut app, mut p, mut spec, mut side)
+        left = left - n
+    }
+}
+
+// The song is made anew where it was changed: here and now when nothing plays to
+// a loudspeaker, otherwise by the maker beside this thread.
+priv fn make_here(mut app: app_ui.StudioState, mut p: player.Player, tapes: std.sync.Shared<std.sync.Mutex<Tapes>>, path: str) needs { player.Desk, std.sys.Fs } {
+    if p.key_job() is .Some(k) { take_key(mut app, mut p, player.make_key(k)) }
+    let .Some(job) = p.job() else { return }
+    take_song(mut app, mut p, make_whole(job, tapes, path))
+}
+
+// Every key was asked for by a hand, so one that cannot sound says why.
+priv fn take_key(mut app: app_ui.StudioState, mut p: player.Player, made: player.KeyMade) needs { player.Desk } {
+    let why = p.take_key(made)
+    if why != "" { app.notice_text = "Not heard: $why" }
+}
+
+priv fn take_song(mut app: app_ui.StudioState, mut p: player.Player, made: player.Made) needs { player.Desk } {
+    let heard = made.song != 0
+    let why = p.take(made)
+    if why != "" { app.notice_text = fits("Not heard yet: $why", NOTICE_MOST) }
+    if !heard { return }
+    // At another tempo the engine moves the loop with the song. One told while the song was being made was
+    // counted in the new tempo already, so it is told once more, behind the song.
+    app.loop_dirty = true
+}
+
+// The window shows the place and the knobs of the open part as the sound has them.
+priv fn sync_sound(mut app: app_ui.StudioState, mut p: player.Player, spec: visuals.SpectrumAnalyzer) needs { player.Desk } {
+    // After a click on the bars the head waits for the sound to get there; until then its old place would show once more.
+    if p.at_its_place() { app.sync_audio(p.place(per_beat(app)), spec) }
+    let sel = app.selected_part
+    if sel >= app.song.parts.len() { return }
+    let q = app.song.parts[sel]
+    app.sync_own_knobs(sel, own_values(p, sel, q))
+    // Only the picked sound is asked for its notes: for its open window, or for the card of its envelope.
+    let shown = app.instrument_open || app.cards_follow_notes()
+    let found: [f32; 32] = [0.0; 32]
+    p.watch(0, if shown { .Some(sel) } else { .None })
+    // What the hand has made silent does not move either.
+    let n = if shown && app.is_heard(sel) { p.notes(0, mut found[0..32]) } else { 0u64 }
+    app.sync_notes(sel, n, found[0..32])
+}
+
+// The bus after an undo, a redo or a change from outside: what can be turned is heard at once, before the new song is made.
+fn bus_after(mut settings: live.SettingsBus, mut p: player.Player) {
+    p.no_hand()
+    fresh_bus(mut settings, mut p)
+}
+
+// Nothing the hand did before counts any more: the song says where each knob stands.
+priv fn fresh_bus(mut settings: live.SettingsBus, mut p: player.Player) {
+    settings = live.SettingsBus.new()
+    p.bus_emptied()
+}

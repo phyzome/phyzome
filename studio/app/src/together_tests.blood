@@ -1,0 +1,663 @@
+namespace app
+
+// Studio and another program on one song: a step of the hand that came second is made on the other's song.
+
+priv struct Both { sess: SongSession, app: app_ui.StudioState }
+priv fn both_open(path: str) -> Both needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let sess = SongSession.open(path, .None)?
+    let app = app_ui.StudioState.new(clone_song_info(sess.current_info), .Light, false)
+    Both { sess, app }
+}
+priv fn at_part(info: live.SongInfo, id: str) -> u64 { for i in 0..info.parts.len() { if info.parts[i].id == id { return i } }; assert false; 0u64 }
+
+/// Looks until every step had its turn, and what the last look said.
+priv fn all_in(mut sess: SongSession, mut app: app_ui.StudioState) -> DrainCommitOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let done = drain_pending_commits(mut sess, mut app)
+    for _ in 0..50u64 { if app.pending_commits.is_empty() { break }; done = drain_pending_commits(mut sess, mut app) }
+    assert app.pending_commits.is_empty()
+    done
+}
+
+test "a knob turned while another program wrote the song is in it, with the other's change, and each has its own version" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("step-again-knob", json)?
+        defer away(path)
+        let b = both_open(path)?
+        let (kick, pad) = (at_part(b.sess.current_info, "kick"), at_part(b.sess.current_info, "pad"))
+        // The other one draws nothing here: it adds a word to one part and takes the tempo up.
+        let theirs = with_changes(json, ["{\"set\":\"=parts.pad.mix.pan\",\"to\":0.25}", "{\"set\":\"bpm\",\"to\":99}"])?
+        atomic_write_text(path, theirs)?
+        b.app.pending_commits.push(step(kick, "kick", "pan", -0.5, ""))
+        let done = all_in(mut b.sess, mut b.app)
+        assert done.failed_parts.is_empty() && !done.force_poll && done.needs_engine_rebuild
+        let now = read_song_file(path)?
+        assert now == b.sess.history.current_json()
+        let info = read_song(now)?
+        assert info.bpm == 99.0 && (info.parts[pad].pan - 0.25f32).abs() < 0.001f32 && (info.parts[kick].pan + 0.5f32).abs() < 0.001f32
+        // The window shows both, and still asks about the other's.
+        assert (b.app.part_pan[kick] + 0.5f32).abs() < 0.001f32 && (b.app.part_pan[pad] - 0.25f32).abs() < 0.001f32
+        assert b.sess.has_external_changes
+        still_asked(mut b.app, mut b.sess)
+        assert b.app.has_external_changes && b.app.change_summary != "" && b.app.change_summary != STILL_ASKED
+        // Undo takes back the hand's step only.
+        assert b.sess.undo().is_some()
+        assert read_song_file(path)? == theirs
+        assert b.sess.redo().is_some() && read_song_file(path)? == now
+        // Refuse takes back only the other's.
+        assert b.sess.refuse_external().is_some()
+        let left = read_song(read_song_file(path)?)?
+        assert left.bpm != 99.0 && (left.parts[kick].pan + 0.5f32).abs() < 0.001f32 && (left.parts[pad].pan - 0.25f32).abs() > 0.1f32
+    }
+}
+
+test "both on the very same thing: the other's change stays and the hand's step is said not to be saved" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("step-again-same", json)?
+        defer away(path)
+        let b = both_open(path)?
+        let kick = at_part(b.sess.current_info, "kick")
+        let theirs = with_changes(json, ["{\"set\":\"=parts.kick.mix.pan\",\"to\":0.75}"])?
+        atomic_write_text(path, theirs)?
+        b.app.pending_commits.push(step(kick, "kick", "pan", -0.5, ""))
+        let done = all_in(mut b.sess, mut b.app)
+        assert done.force_poll && done.failed_parts.len() == 1u64 && b.app.notice_text.contains("file changed externally")
+        assert read_song_file(path)? == theirs
+        // The track is gone in the other's song: nothing of the hand comes back.
+        let c = both_open(path)?
+        let gone = with_changes(theirs, ["{\"drop\":\"=parts.kick\"}"]) catch { live.LiveError { .. } => theirs.clone() }
+        if gone != theirs {
+            atomic_write_text(path, gone)?
+            c.app.pending_commits.push(step(kick, "kick", "pan", 0.1, ""))
+            assert all_in(mut c.sess, mut c.app).force_poll && read_song_file(path)? == gone
+        }
+    }
+}
+
+test "the other one wrote something that is no whole song: the step does not wait for ever, and the file stays as it is" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("step-again-broken", json)?
+        defer away(path)
+        let broken = json.replace("\"parts\": {", "\"parts\":{\"ghost\":{\"sound\":\"nowhere\",\"line\":\"nowhere\"},")
+        assert broken != json
+        for key in ["pan", app_ui.NOTES_EDIT_KEY] {
+            atomic_write_text(path, json)?
+            let b = both_open(path)?
+            let kick = at_part(b.sess.current_info, "kick")
+            let n = b.sess.current_info.parts[kick].notes[0]
+            atomic_write_text(path, broken)?
+            b.app.pending_commits.push(if key == "pan" { step(kick, "kick", "pan", -0.5, "") } else { step(kick, "kick", key, 0.0, note_word("del", n, n)) })
+            assert !all_in(mut b.sess, mut b.app).failed_parts.is_empty() && !b.sess.together.put_off
+            assert read_song_file(path)? == broken
+            // Whole again: the next step is made.
+            atomic_write_text(path, json)?
+            b.app.pending_commits.push(step(kick, "kick", "pan", -0.25, ""))
+            assert all_in(mut b.sess, mut b.app).failed_parts.is_empty()
+        }
+    }
+}
+
+// One look while another program holds the versions of the song at `path`. Whether nothing was refused.
+priv fn look_while_held(path: str, mut sess: SongSession, mut app: app_ui.StudioState) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("${path[0..path.len() - 10]}/song versions/versions.jsonl", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    let done = drain_pending_commits(mut sess, mut app)
+    still_asked(mut app, mut sess)
+    done.failed_parts.is_empty()
+}
+
+test "while another program has the versions for longer than the store waits, a step waits too and is not refused" {
+    provide { std.sys.Host } {
+        let path = saved_as("step-again-busy", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let b = both_open(path)?
+        let kick = at_part(b.sess.current_info, "kick")
+        b.app.pending_commits.push(step(kick, "kick", "pan", 0.25, ""))
+        let _ = all_in(mut b.sess, mut b.app)
+        b.app.pending_commits.push(step(kick, "kick", "pan", -0.5, ""))
+        assert look_while_held(path, mut b.sess, mut b.app)? && b.app.pending_commits.len() == 1u64
+        assert all_in(mut b.sess, mut b.app).failed_parts.is_empty()
+        assert (read_song(read_song_file(path)?)?.parts[kick].pan + 0.5f32).abs() < 0.001f32
+    }
+}
+
+test "a take is pasted while another program has the versions: it comes in at the next look" {
+    provide { std.sys.Host } {
+        let path = tc_song("step-again-paste")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        tc_pick(mut d, 4.0)
+        d.does(app_ui.StudioMsg.ClipCopy)
+        d.app.head_beat = 12.0
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert tc_goes(mut sess, mut d)
+        d.app.head_beat = 20.0
+        d.does(app_ui.StudioMsg.ClipPaste)
+        for _ in 0..2u64 { assert look_while_held(path, mut sess, mut d.app)? && d.app.pending_commits.len() == 1u64 }
+        let good = tc_goes(mut sess, mut d)
+        std.test.assert_eq("said", d.app.notice_text, "Paste take")
+        assert good
+        std.test.assert_eq("the line", tc_line(path)?, "[{\"as\":\"p1\",\"at\":4,$TC_ONE,{\"as\":\"p1_2\",\"at\":12,$TC_ONE,{\"as\":\"p1_3\",\"at\":20,$TC_ONE]")
+    }
+}
+
+test "another program holds the song and hangs: the bar says so, and after some looks that the step is not saved" {
+    provide { std.sys.Host } {
+        let path = saved_as("step-again-hangs", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let b = both_open(path)?
+        let kick = at_part(b.sess.current_info, "kick")
+        b.app.pending_commits.push(step(kick, "kick", "pan", 0.25, ""))
+        let _ = all_in(mut b.sess, mut b.app)
+        let was = read_song_file(path)?
+        // Two steps: the second one does not wait all over again.
+        b.app.pending_commits.push(step(kick, "kick", "pan", -0.5, ""))
+        b.app.pending_commits.push(step(kick, "kick", "gain", 0.25, ""))
+        assert look_while_held(path, mut b.sess, mut b.app)?
+        std.test.assert_eq("waits", b.app.notice_text, "Another program is writing this song. Your step waits for it")
+        let (looks, good) = (1u64, true)
+        while good && looks < 8u64 { good = look_while_held(path, mut b.sess, mut b.app)?; looks = looks + 1u64 }
+        std.test.assert_eq("looks", looks, 5u64)
+        std.test.assert_eq("given up", b.app.notice_text, "Not saved: another program holds this song")
+        assert b.app.pending_commits.is_empty() && read_song_file(path)? == was
+        // Before Studio closes there is one longer look, for all of them together.
+        for x in [-0.5f64, 0.5f64, 0.1f64] { b.app.pending_commits.push(step(kick, "kick", "pan", x, "")) }
+        b.sess.together.last_look = true
+        let began = std.perf.now_ns()
+        assert !look_while_held(path, mut b.sess, mut b.app)? && b.app.pending_commits.is_empty()
+        let took = std.perf.now_ns() - began
+        assert took < 2000000000u64
+        b.sess.together.last_look = false
+        std.test.assert_eq("leaving", stays_open(b.sess.unsaved, "Close"), "The last step is not saved. Close again to go. Another program holds this song")
+        // It lets go: the next step is made, and one that has to wait then waits as long as the first.
+        b.app.pending_commits.push(step(kick, "kick", "pan", -0.25, ""))
+        assert all_in(mut b.sess, mut b.app).failed_parts.is_empty() && (read_song(read_song_file(path)?)?.parts[kick].pan + 0.25f32).abs() < 0.001f32
+        b.app.pending_commits.push(step(kick, "kick", "pan", 0.75, ""))
+        assert look_while_held(path, mut b.sess, mut b.app)? && all_in(mut b.sess, mut b.app).failed_parts.is_empty()
+    }
+}
+
+test "steps that were put off are one Undo with their own movement, and not with the next one" {
+    provide { std.sys.Host } {
+        let first = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("step-again-undo", first)?
+        defer away(path)
+        let b = both_open(path)?
+        let kick = at_part(b.sess.current_info, "kick")
+        b.app.pending_commits.push(step(kick, "kick", "pan", 0.25, ""))
+        let _ = all_in(mut b.sess, mut b.app)
+        let one_ = read_song_file(path)?
+        // One movement, two steps, put off; and then the hand does something else.
+        b.app.pending_commits.push(step(kick, "kick", "pan", -0.5, ""))
+        b.app.pending_commits.push(step(kick, "kick", "gain", 0.25, ""))
+        assert look_while_held(path, mut b.sess, mut b.app)? && b.app.pending_commits.len() == 2u64
+        b.app.pending_commits.push(step(kick, "kick", "mute", 1.0, ""))
+        // The second one gets in a look later than the first, as when the other one comes back in between.
+        let behind = [b.app.pending_commits[1].clone(), b.app.pending_commits[2].clone()]
+        let _ = b.app.pending_commits.pop()?
+        let _ = b.app.pending_commits.pop()?
+        assert drain_pending_commits(mut b.sess, mut b.app).failed_parts.is_empty()
+        for e in behind { b.app.pending_commits.push(e.clone()) }
+        assert drain_pending_commits(mut b.sess, mut b.app).failed_parts.is_empty() && b.app.pending_commits.is_empty()
+        assert b.sess.undo().is_some()
+        let two = read_song(read_song_file(path)?)?.parts[kick].clone()
+        assert !two.mute_in_song && (two.gain - 0.25f32).abs() < 0.001f32 && (two.pan + 0.5f32).abs() < 0.001f32
+        assert b.sess.undo().is_some() && read_song_file(path)? == one_
+    }
+}
+
+test "whatever the hand pulls when the other's song comes in all the same, the bar says that it was let go" {
+    provide { std.sys.Host } {
+        let path = saved_as("step-again-let-go", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let b = both_open(path)?
+        for what in ["nothing", "knob", "volume", "tempo", "master"] {
+            for summary in ["", "1 note added"] {
+                match what { "knob" => { b.app.inst_drag_on = true }, "volume" => { b.app.mix_drag_on = true }, "tempo" => { b.app.tempo.held = true }, "master" => { b.app.master.held = true }, _ => {} }
+                assert b.app.hand_holds() == (what != "nothing")
+                apply_session_reload_to_app(mut b.app, b.sess, clone_song_info(b.sess.current_info), [false; 32], Vec.new(), Vec.new(), summary, "")
+                let bar = if summary == "" { b.app.notice_text } else { b.app.change_summary }
+                let said = "Your pull was let go: the song changed."
+                std.test.assert_eq(what, bar, if what == "nothing" { summary } else if summary == "" { said } else { "$said $summary" })
+                assert !b.app.hand_holds()
+            }
+        }
+    }
+}
+
+test "notes of both have room in one line" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("step-again-notes", json)?
+        defer away(path)
+        let b = both_open(path)?
+        let k = at_part(b.sess.current_info, "kick")
+        let line = b.sess.current_info.parts[k].notes.len()
+        assert line > 2u64
+        let a = b.sess.current_info.parts[k].notes[0]
+        let theirs = with_changes(json, ["{\"add\":\"=lines.kick_line\",\"note\":[1.37,0.2,40,77]}"])?
+        atomic_write_text(path, theirs)?
+        b.app.pending_commits.push(step(k, "kick", app_ui.NOTES_EDIT_KEY, 0.0, note_word("del", a, a)))
+        let done = all_in(mut b.sess, mut b.app)
+        assert done.failed_parts.is_empty() && !done.force_poll
+        let now = read_song(read_song_file(path)?)?.parts[k].notes.len()
+        assert now == line
+    }
+}
+
+test "while the hand holds something the other's change waits; it comes when it lets go, and also when it never does" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("step-again-held", json)?
+        defer away(path)
+        let s = 1_000_000_000u64
+        let b = both_open(path)?
+        b.app.inst_drag_on = true
+        still_asked(mut b.app, mut b.sess)
+        atomic_write_text(path, with_changes(json, ["{\"set\":\"bpm\",\"to\":99}"])?)?
+        assert b.sess.poll_external(9u64 * s, false).is_none() && b.sess.poll_external(38u64 * s, false).is_none() && b.sess.current_info.bpm != 99.0
+        b.app.inst_drag_on = false
+        still_asked(mut b.app, mut b.sess)
+        assert b.sess.poll_external(38u64 * s + s / 5u64, false).is_some() && b.sess.current_info.bpm == 99.0
+        // The mouse was let go where nobody saw it: another program in front, a window that lost the hand.
+        b.app.inst_drag_on = true
+        still_asked(mut b.app, mut b.sess)
+        atomic_write_text(path, with_changes(json, ["{\"set\":\"bpm\",\"to\":98}"])?)?
+        assert b.sess.poll_external(50u64 * s, false).is_none()
+        still_asked(mut b.app, mut b.sess)
+        assert b.sess.poll_external(50u64 * s + HOLD_MOST_NS, false).is_some() && b.sess.current_info.bpm == 98.0
+        // And a step that comes later is made as always.
+        let kick = at_part(b.sess.current_info, "kick")
+        b.app.pending_commits.push(step(kick, "kick", "pan", -0.5, ""))
+        assert drain_pending_commits(mut b.sess, mut b.app).failed_parts.is_empty() && read_song(read_song_file(path)?)?.bpm == 98.0
+    }
+}
+
+test "a take and a knob in one look, and another program was faster: both are in at once, nothing is lost" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = pr_open("together-take")?
+        defer away(path)
+        let m = Pretend { on: true }
+        defer m.close()
+        assert pr_sung(mut m, mut app, sess) == "" && app.pending_commits.len() == 1u64
+        let kick = at_part(sess.current_info, "kick")
+        app.pending_commits.push(step(kick, "kick", "pan", -0.5, ""))
+        atomic_write_text(path, with_changes(read_song_file(path)?, ["{\"set\":\"bpm\",\"to\":101}"])?)?
+        // The hand holds something meanwhile: neither waits for it.
+        app.inst_drag_on = true
+        still_asked(mut app, mut sess)
+        assert all_in(mut sess, mut app).failed_parts.is_empty()
+        assert m.after_the_save(mut app, sess, 1u64) == "" && !m.at_work() && !m.missed
+        let now = read_song(read_song_file(path)?)?
+        assert pr_takes(path)? == (1u64, 1u64) && now.bpm == 101.0 && (now.parts[kick].pan + 0.5f32).abs() < 0.001f32
+    }
+}
+
+// Writes a note into the song as the command line does, as fast as it can, until it is told to stop. How many got in.
+fn writes_without_rest(path: str, stop: std.sync.Atomic<u64>, rest_ms: i64, most: u64) -> Vec<f64> needs { std.sys.Fs, std.sys.Clock } {
+    let made: Vec<f64> = []
+    let v = versions.Versions.of(path)
+    let n = 0u64
+    while stop.load(.Acquire) == 0u64 && n < most {
+        let beat = 0.01 + n.to_f64() * 0.05
+        let ok = try {
+            let was = read_song_file(path)?
+            let next = with_changes(was, ["{\"add\":\"=lines.pad_line\",\"note\":[$beat,0.01,99,1]}"])?
+            v.save(.Some(was), next, versions.Edit { who: "command", what: "note", changes: [], hand: 0u64 })? is .Done { .. }
+        } catch { _ => false }
+        if ok { made.push(beat); n = n + 1u64; if rest_ms > 0 { std.time.sleep(std.time.millis(rest_ms)) } }
+    }
+    made
+}
+
+test "every kind of step under load: knob, note, mute, pan, volume, name and tempo are in the song, and so is all of the other's" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for rest_ms in [0i64, 20i64] {
+            let path = saved_as("together-load-$rest_ms", read_song_file("studio/tests/studio/new-song.json")?)?
+            defer away(path)
+            let b = both_open(path)?
+            let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let (kick, snare, sub) = (at_part(b.sess.current_info, "kick"), at_part(b.sess.current_info, "snare"), at_part(b.sess.current_info, "sub"))
+            let knobs = b.sess.current_info.parts[sub].knobs.clone()
+            let first = b.sess.current_info.parts[kick].notes[0]
+            let before = b.sess.current_info.parts[kick].notes.len()
+            let steps: Vec<app_ui.PendingFileEdit> = [
+                step(sub, "sub", "one.${knobs[0].id}", knobs[0].high, ""), step(kick, "kick", app_ui.NOTES_EDIT_KEY, 0.0, note_word("del", first, first)),
+                step(snare, "snare", "mute", 1.0, ""), step(kick, "kick", "pan", -0.5, ""), step(kick, "kick", "gain", 0.25, ""),
+                step(std.u64.MAX, "", app_ui.TEMPO_KEY, 97.0, ""), step(snare, "snare", app_ui.PART_EDIT_KEY, 0.0, "name|Clack")]
+            let (worst, looks, most_looks, failed) = (0u64, 0u64, 0u64, "")
+            let made = scope {
+                let other = fork { writes_without_rest(path, stop, rest_ms, 400u64) }
+                for e in steps {
+                    b.app.pending_commits.push(e.clone())
+                    let here = 0u64
+                    while !b.app.pending_commits.is_empty() && here < 2000u64 {
+                        let t = std.perf.now_ns()
+                        let done = drain_pending_commits(mut b.sess, mut b.app)
+                        worst = std.num.max(worst, std.perf.now_ns() - t)
+                        if !done.failed_parts.is_empty() { failed.push(" ${e.param_key}: ${b.app.notice_text}") }
+                        still_asked(mut b.app, mut b.sess)
+                        let _ = b.sess.poll_external(std.perf.now_ns(), done.force_poll)
+                        here = here + 1u64
+                        std.time.sleep(std.time.millis(4))
+                    }
+                    looks = looks + here
+                    most_looks = std.num.max(most_looks, here)
+                }
+                stop.store(1u64, .Release)
+                std.tasks.Task.join_ok(move other)
+            }
+            std.sys.Stdio.eprintln("rest $rest_ms ms: ${steps.len()} steps in $looks looks, at most $most_looks for one; the longest look ${worst / 1000u64} us; the other wrote ${made.len()}")
+            std.test.assert_eq("failed:$failed", failed, "")
+            let now = read_song(read_song_file(path)?)?
+            let clack = at_part(now, b.sess.part_now)
+            assert (now.bpm - 97.0).abs() < 0.001 && now.parts[clack].mute_in_song && (now.parts[kick].pan + 0.5f32).abs() < 0.001f32 && (now.parts[kick].gain - 0.25f32).abs() < 0.001f32
+            assert now.parts[kick].notes.len() + 1u64 == before && (now.parts[sub].knobs[0].now / knobs[0].high - 1.0).abs() < 0.001
+            let pad = at_part(now, "pad")
+            let theirs = 0u64
+            for n in now.parts[pad].notes { if n.key == 99 { theirs = theirs + 1u64 } }
+            std.test.assert_eq("the other's notes", theirs, made.len())
+        }
+    }
+}
+
+test "with a big song one look stays short, and what the other writes without a rest does not hold it up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Twelve thousand notes more than the song has: 28 tracks, about 400 kB.
+        let changes: Vec<str> = []
+        let first = read_song(read_song_file("studio/tests/studio/new-song.json")?)?
+        let notes = ""
+        for i in 0..12000u64 { if i > 0u64 { notes.push(",") }; notes.push("[${(i.to_f64() * 0.01)},0.01,${40u64 + i % 30u64},90]") }
+        changes.push("{\"set\":\"=lines.more\",\"to\":[$notes]}")
+        let json = with_changes(read_song_file("studio/tests/studio/new-song.json")?, changes)?
+        let path = saved_as("together-big", json)?
+        defer away(path)
+        let b = both_open(path)?
+        let kick = at_part(b.sess.current_info, "kick")
+        let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let took: Vec<u64> = []
+        let alone: Vec<u64> = []
+        let off = 0u64
+        for i in 0..10u64 {
+            b.app.pending_commits.push(step(kick, "kick", "pan", 0.05 + i.to_f64() * 0.01, ""))
+            let t = std.perf.now_ns()
+            let _ = drain_pending_commits(mut b.sess, mut b.app)
+            alone.push(std.perf.now_ns() - t)
+        }
+        // What each piece of a look costs, with nobody else at work.
+        let pieces = ""
+        for i in 0..3u64 {
+            atomic_write_text(path, with_changes(read_song_file(path)?, ["{\"set\":\"bpm\",\"to\":${100u64 + i}}"])?)?
+            let e = step(kick, "kick", "pan", -0.3 - i.to_f64() * 0.01, "")
+            let a = std.perf.now_ns()
+            assert goes_on_theirs(mut b.sess, e)
+            let c = std.perf.now_ns()
+            assert b.sess.poll_external(c, true).is_some()
+            let d = std.perf.now_ns()
+            let _ = committed(mut b.sess, e)
+            pieces.push(" may it ${(c - a) / 1000u64}, taken in ${(d - c) / 1000u64}, made ${(std.perf.now_ns() - d) / 1000u64};")
+            b.sess.together.mine = .None
+        }
+        std.sys.Stdio.eprintln("big song, us:$pieces")
+        apply_session_reload_to_app(mut b.app, b.sess, clone_song_info(b.sess.current_info), [false; 32], Vec.new(), Vec.new(), "", "")
+        for rest_ms in [0i64, 100i64] {
+        let steps = if rest_ms == 0 { 1u64 } else { 6u64 }
+        took.clear()
+        off = 0u64
+        stop.store(0u64, .Release)
+        scope {
+            let other = fork { writes_without_rest(path, stop, rest_ms, 100000u64) }
+            for i in 0..steps {
+                b.app.pending_commits.push(step(kick, "kick", "pan", 0.5 - i.to_f64() * 0.01, ""))
+                let here = 0u64
+                while !b.app.pending_commits.is_empty() && here < 15u64 {
+                    let t = std.perf.now_ns()
+                    let done = drain_pending_commits(mut b.sess, mut b.app)
+                    took.push(std.perf.now_ns() - t)
+                    if !done.failed_parts.is_empty() { std.test.assert_eq("refused", b.app.notice_text, "") }
+                    if !b.app.pending_commits.is_empty() { off = off + 1u64 }
+                    still_asked(mut b.app, mut b.sess)
+                    let _ = b.sess.poll_external(std.perf.now_ns(), false)
+                    here = here + 1u64
+                    std.time.sleep(std.time.millis(4))
+                }
+            }
+            stop.store(1u64, .Release)
+            let _ = std.tasks.Task.join_ok(move other)
+        }
+        took.sort_by { a, b => if a < b { std.Ordering.Less } else { std.Ordering.Greater } }
+        alone.sort_by { a, b => if a < b { std.Ordering.Less } else { std.Ordering.Greater } }
+        std.sys.Stdio.eprintln("big song ${json.len()} bytes, rest $rest_ms ms: a look alone half within ${alone[5] / 1000u64} us, at most ${alone[9] / 1000u64}; with the other ${took.len()} looks for $steps steps, $off put off, half within ${took[took.len() / 2] / 1000u64} us, at most ${took[took.len() - 1u64] / 1000u64}")
+        // Beside other tests a look takes as long as the Mac lets it: measured by one that nobody is in the way of. One who never rests may
+        // have the versions all the time, and a look then waits a second for them.
+        if rest_ms > 0 { assert took[took.len() / 2] < alone[5] * 8u64 }
+        // Whoever never rests has to pause once: a step waits for that, and is not lost. One who works as an agent does is no hindrance.
+        if rest_ms > 0 { assert b.app.pending_commits.is_empty() }
+        assert all_in(mut b.sess, mut b.app).failed_parts.is_empty()
+        let now = read_song(read_song_file(path)?)?
+        assert (now.parts[kick].pan - (0.51 - steps.to_f64() * 0.01).to_f32()).abs() < 0.001f32
+        }
+    }
+}
+
+test "two programs that keep the first version of a song at the same moment: neither is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bad = ""
+        for round in 0..300u64 {
+            let path = saved_as("together-first", "{\"n\":0}")?
+            defer away(path)
+            let go: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            scope {
+                let other = fork { first_version(path, go, "command") }
+                bad.push(first_version(path, go, "Studio"))
+                bad.push(std.tasks.Task.join_ok(move other))
+            }
+        }
+        if bad != "" { std.sys.Stdio.eprintln(bad) }
+        assert bad == ""
+    }
+}
+priv fn first_version(path: str, go: std.sync.Atomic<u64>, who: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let v = versions.Versions.of(path)
+    let _ = go.fetch_add(1u64, .AcqRel)
+    while go.load(.Acquire) < 2u64 {}
+    try { let _ = v.save(.Some("{\"n\":0}"), "{\"n\":\"$who\"}", versions.Edit { who: who.clone(), what: "x", changes: [], hand: 0u64 })?; "" } catch {
+        std.sys.IoError { kind, path } => if kind is .Exists { " there already: $path" } else { " another: $path" },
+    }
+}
+
+test "a program that writes all the time does not keep the steps of the window out, and loses nothing itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = saved_as("together-starved", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let b = both_open(path)?
+        b.sess.begins_beside()
+        let (jobs, back) = (std.sync.Channel.new<KeepJob>(0u64), std.sync.Channel.new<KeepBack>(0u64))
+        let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let kick = at_part(b.sess.current_info, "kick")
+        let (rounds, longest) = (0u64, 0u64)
+        let made = scope {
+            let one = fork { writes_without_rest(path, stop, 0i64, 100000u64) }
+            let keeper = fork { keeps(jobs, back) }
+            for i in 0..6u64 {
+                b.app.pending_commits.push(if i % 2u64 == 0u64 { step(std.u64.MAX, "", app_ui.TEMPO_KEY, 97.0 + i.to_f64(), "") } else { step(kick, "kick", "gain", 0.25 + i.to_f64() * 0.01, "") })
+                let _ = drain_pending_commits(mut b.sess, mut b.app)
+                rounds = 0u64
+                // As the window goes: a look for each picture.
+                while (b.sess.writes_on() || b.sess.desk.other.is_some()) && rounds < 300u64 {
+                    b.sess.sends(jobs)
+                    while back.try_recv() is .Ok(m) { let _ = b.sess.hears(mut b.app, move m, std.perf.now_ns()) }
+                    let _ = b.sess.from_outside(mut b.app, std.perf.now_ns())
+                    b.sess.sends(jobs)
+                    std.time.sleep(std.time.millis(16))
+                    rounds = rounds + 1u64
+                }
+                longest = std.num.max(longest, rounds)
+            }
+            stop.store(1u64, .Release)
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move keeper)
+            std.tasks.Task.join_ok(move one)
+        }
+        std.sync.Channel.close_drain(move jobs) { move j => { let _ = move j } }
+        std.sync.Channel.close_drain(move back) { move m => { let _ = move m } }
+        std.sys.Stdio.eprintln("the longest step $longest rounds; the other wrote ${made.len()}; ${b.app.notice_text}")
+        assert longest < 100u64 && b.sess.desk.waiting.is_empty() && made.len() > 6u64
+        let now = read_song(read_song_file(path)?)?
+        assert now.bpm == 101.0 && (now.parts[at_part(now, "kick")].gain - 0.30f32).abs() < 0.001f32
+        let pad = now.parts[at_part(now, "pad")]
+        for beat in made { let there = false; for n in pad.notes { if (n.beat.to_f64() - beat).abs() < 0.002 { there = true } }; assert there }
+    }
+}
+
+// One round of a window beside its writer.
+priv fn one_round(mut b: Both, jobs: std.sync.Channel<KeepJob>, back: std.sync.Channel<KeepBack>) needs { std.sys.Fs, std.sys.Clock } {
+    b.sess.sends(jobs)
+    while back.try_recv() is .Ok(m) { let _ = b.sess.hears(mut b.app, move m, std.perf.now_ns()) }
+    let _ = b.sess.from_outside(mut b.app, std.perf.now_ns())
+    b.sess.sends(jobs)
+}
+priv fn writes_once(path: str, beat: f64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let v = versions.Versions.of(path)
+    let from = std.perf.now_ns()
+    let ok = try {
+        let was = read_song_file(path)?
+        v.save(.Some(was.clone()), with_changes(was, ["{\"add\":\"=lines.pad_line\",\"note\":[$beat,0.01,99,1]}"])?, versions.Edit { who: "command", what: "note", changes: [], hand: 0u64 })? is .Done { .. }
+    } catch { _ => false }
+    if ok { (std.perf.now_ns() - from) / 1000000u64 } else { std.u64.MAX }
+}
+test "the window never answers while its writer keeps the others out: they are let in again in less than a second" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = saved_as("together-silent", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let b = both_open(path)?
+        b.sess.begins_beside()
+        let (jobs, back) = (std.sync.Channel.new<KeepJob>(0u64), std.sync.Channel.new<KeepBack>(0u64))
+        let took: Vec<u64> = []
+        let held = false
+        scope {
+            let keeper = fork { keeps(jobs, back) }
+            b.app.pending_commits.push(step(std.u64.MAX, "", app_ui.TEMPO_KEY, 98.0, ""))
+            let _ = drain_pending_commits(mut b.sess, mut b.app)
+            // Twice another program is faster: its song is there before the step is sent.
+            for k in 0..2u64 {
+                took.push(writes_once(path, 1.0 + k.to_f64()))
+                b.sess.sends(jobs)
+                for _ in 0..2000u64 { if back.try_recv() is .Ok(m) { let _ = b.sess.hears(mut b.app, move m, std.perf.now_ns()) }; if b.sess.desk.other.is_some() { break }; std.time.sleep(std.time.millis(1)) }
+                assert b.sess.desk.other.is_some()
+                if k == 0u64 { let _ = b.sess.from_outside(mut b.app, std.perf.now_ns()) }
+            }
+            // Now the window stands still. Three write, one after the other.
+            for k in 0..3u64 { took.push(writes_once(path, 10.0 + k.to_f64())) }
+            held = took[2] >= 100u64
+            // It comes round again, much later.
+            for _ in 0..400u64 { one_round(mut b, jobs, back); if !b.sess.writes_on() && b.sess.desk.other.is_none() { break }; std.time.sleep(std.time.millis(5)) }
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move keeper)
+        }
+        std.sync.Channel.close_drain(move jobs) { move j => { let _ = move j } }
+        std.sync.Channel.close_drain(move back) { move m => { let _ = move m } }
+        std.sys.Stdio.eprintln("the others took $took ms")
+        assert held && took[2] < 900u64 && took[3] < 300u64 && took[4] < 300u64
+        let now = read_song(read_song_file(path)?)?
+        let there = 0u64
+        for n in now.parts[at_part(now, "pad")].notes { if n.len < 0.02 { there = there + 1u64 } }
+        assert now.bpm == 98.0 && there == 5u64
+    }
+}
+
+// A second window with its own writer: `n` steps on one track, each as soon as the last is on the disk. How long the longest took, in ms.
+priv fn window_of_its_own(path: str, track: str, n: u64, ready: std.sync.Atomic<u64>) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let b = both_open(path) catch { _ => { let _ = ready.fetch_add(1u64, .AcqRel); return std.u64.MAX } }
+    b.sess.begins_beside()
+    let (jobs, back) = (std.sync.Channel.new<KeepJob>(0u64), std.sync.Channel.new<KeepBack>(0u64))
+    let longest = 0u64
+    let _ = ready.fetch_add(1u64, .AcqRel)
+    while ready.load(.Acquire) < 2u64 { std.time.sleep(std.time.millis(1)) }
+    scope {
+        let keeper = fork { keeps(jobs, back) }
+        for i in 0..n {
+            let from = std.perf.now_ns()
+            b.app.pending_commits.push(step(at_part(b.sess.current_info, track), track, "gain", 0.2 + i.to_f64() * 0.01, ""))
+            let _ = drain_pending_commits(mut b.sess, mut b.app)
+            for _ in 0..3000u64 { one_round(mut b, jobs, back); if !b.sess.writes_on() && b.sess.desk.other.is_none() { break }; std.time.sleep(std.time.millis(4)) }
+            if b.sess.writes_on() || !b.sess.desk.waiting.is_empty() { longest = std.u64.MAX; break }
+            longest = std.num.max(longest, (std.perf.now_ns() - from) / 1000000u64)
+        }
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move keeper)
+    }
+    std.sync.Channel.close_drain(move jobs) { move j => { let _ = move j } }
+    std.sync.Channel.close_drain(move back) { move m => { let _ = move m } }
+    longest
+}
+test "two Studios on one song, both with steps without a rest: neither keeps the other out, and every step is in the song" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = saved_as("together-two-windows", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        // The versions begin with the first song, whoever is first.
+        assert writes_once(path, 3.0) < 2000u64
+        let ready: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let (one, two) = scope {
+            let other = fork { window_of_its_own(path, "pad", 25u64, ready) }
+            let here = window_of_its_own(path, "kick", 25u64, ready)
+            (here, std.tasks.Task.join_ok(move other))
+        }
+        std.sys.Stdio.eprintln("the longest step $one ms here, $two ms there")
+        assert one < 5000u64 && two < 5000u64
+        let now = read_song(read_song_file(path)?)?
+        assert (now.parts[at_part(now, "kick")].gain - 0.44f32).abs() < 0.001f32 && (now.parts[at_part(now, "pad")].gain - 0.44f32).abs() < 0.001f32
+        let edits = 0u64
+        let again = both_open(path)?
+        if again.sess.log is .Some(v) { for e in v.list() { if e.made == "edit" { edits = edits + 1u64 } } }
+        assert edits == 51u64
+    }
+}
+
+test "a named version while the others are kept out: it is written at once, and not said to be another program's fault" {
+    provide { std.sys.Host } {
+        let path = saved_as("together-mark-held", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let b = both_open(path)?
+        b.sess.begins_beside()
+        let k = nobody_yet()
+        assert does_step(mut b.sess, tempo(101.0))
+        let _ = works(mut b.sess, mut b.app, mut k, ALL)
+        // Beaten before, and now another program lays the same song out anew.
+        k.beaten = 1u64
+        atomic_write_text(path, std.json.Value.parse(read_song_file(path)?)?.encode())?
+        b.app.notice_text = b.sess.save_version("mine")
+        let from = std.perf.now_ns()
+        let _ = works(mut b.sess, mut b.app, mut k, ALL)
+        std.sys.Stdio.eprintln("says ${b.app.notice_text}; beaten ${k.beaten}, failed ${b.sess.desk.failed}, waits ${b.sess.desk.waiting.len()}")
+        assert b.app.notice_text.ends_with(": mine") && b.app.notice_text.starts_with("Saved as version ")
+        assert std.perf.now_ns() - from < 900000000u64
+    }
+}
+test "older sounds from another program while the versions are held: they are written for the engine of now" {
+    provide { std.sys.Host } {
+        let path = saved_as("together-old-held", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let b = both_open(path)?
+        b.sess.begins_beside()
+        let k = nobody_yet()
+        assert does_step(mut b.sess, tempo(101.0))
+        let _ = works(mut b.sess, mut b.app, mut k, ALL)
+        k.beaten = 1u64
+        let now = one.song_text(std.json.Value.parse(read_song_file(path)?)?)
+        let old = now.replace("\"rules\": 2", "\"rules\": 1")
+        assert old != now
+        atomic_write_text(path, old)?
+        assert does_step(mut b.sess, tempo(102.0))
+        let from = std.perf.now_ns()
+        let _ = works(mut b.sess, mut b.app, mut k, ALL)
+        assert std.perf.now_ns() - from < 900000000u64
+        let _ = b.sess.from_outside(mut b.app, std.perf.now_ns())
+        let _ = works(mut b.sess, mut b.app, mut k, ALL)
+        assert b.sess.brought_from == "" && !read_song_file(path)?.contains("\"rules\": 1") && read_song(read_song_file(path)?)?.bpm == 102.0
+    }
+}

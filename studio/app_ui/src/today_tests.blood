@@ -1,0 +1,128 @@
+namespace app_ui
+
+// What every song of today has, over all tracks and sides of the song of the tests.
+
+test "every track has knobs, and every side of it at most six of them and six small values" {
+    provide { std.sys.Host } {
+        let song = new_song()?
+        let sides = 0u64
+        for p in song.parts {
+            std.test.assert_eq("${p.id}: ${p.knobs.len()} knobs", p.knobs.len() >= 4u64 && !own_main(p).is_empty(), true)
+            // The four of the mix are there in a sound and in a group alike.
+            for id in ["mix.gain", "mix.pan"] { std.test.assert_eq("${p.id} has $id", p.knob_slot(id).is_some(), true) }
+            for c in own_cards(p, 0u64) {
+                let set = stage_controls_for_part(p, c.title)
+                std.test.assert_eq("${p.id} ${c.title}: ${set.knobs.len()} and ${set.small_vals.len()}", set.knobs.len() <= 6u64 && set.small_vals.len() <= 6u64, true)
+                std.test.assert_eq("${p.id} ${c.title} has something to turn or to switch", !set.knobs.is_empty() || own_effects(p, c.title) != 0u32, true)
+                sides = sides + 1u64
+            }
+        }
+        assert song.parts.len() == 29u64 && sides > 100u64
+    }
+}
+
+test "every side of every track draws whole while the song plays, alone and with the next one beside it, in both sizes and looks" {
+    provide { std.sys.Host } {
+        let bad = ""
+        let pills = 0u64
+        for (theme, vw, vh) in [(ui.tokens.Theme.Light, 1440.0f32, 900.0f32), (ui.tokens.Theme.Dark, 900.0, 600.0), (ui.tokens.Theme.Dark, 1440.0, 900.0), (ui.tokens.Theme.Light, 900.0, 600.0)] {
+            let app = new_window(theme)?
+            let (w, sh, text) = (nv_scene(vw, vh), ui.Window.headless(theme), ui.OutlineText { advance: 7.5 })
+            let cm = ui.Cmds.new<StudioMsg>()
+            app.head_beat = 287.0
+            app.playing = true
+            for i in 0..app.song.parts.len() {
+                ui.App.on(mut app, StudioMsg.OpenInstrument { index: i }, mut cm)
+                app.settling = false
+                let sides = nv_sides(app)
+                for n in 0..sides.len() {
+                    for two in [false, true] {
+                        assert app.set_active_stage(sides[n])
+                        if two && !app.set_beside_stage(sides[(n + 1u64) % sides.len()]) { continue }
+                        w.invalidate()
+                        let k = w.step(app, mut sh, text)
+                        assert !(k is ui.engine.FrameKind.Idle)
+                        no_dropped(w)
+                        // The number under a knob ends above the small values.
+                        let under = if two { sound_body(app).child("two_stage_ctrls").child("left_side") } else { knobs_at(app) }
+                        let .Some(v) = w.rect_of(under.child("knobs_row").index(0u64).child("val")) else { continue }
+                        let .Some(p) = w.rect_of(under.child("small_vals_row").index(0u64).child("pill")) else { continue }
+                        pills = pills + 1u64
+                        if v.y + v.h > p.y { bad = "$bad${app.song.parts[i].id} ${sides[n]} $two at $vw; " }
+                    }
+                }
+            }
+        }
+        assert bad == "" && pills > 4u64
+    }
+}
+
+test "of two sides beside each other each x closes its own" {
+    provide { std.sys.Host } {
+        let app = new_open("growl", .Light)?
+        let (w, sh, text) = (nv_scene(STUDIO_W, STUDIO_H), ui.Window.headless(.Light), ui.OutlineText { advance: 7.5 })
+        let cm = ui.Cmds.new<StudioMsg>()
+        ui.App.on(mut app, StudioMsg.OpenInstrument { index: app.selected_part }, mut cm)
+        app.settling = false
+        for (side, stays) in [("left", "Drive"), ("right", "Filter")] {
+            assert app.set_active_stage("Filter") && app.set_beside_stage("Drive")
+            app.settling = false
+            w.invalidate()
+            let _ = w.step(app, mut sh, text)
+            // The two of them, from left to right.
+            let xs: Vec<ui.Rect> = []
+            let ids = w.slab.v.decl.id.clone()
+            for i in 0..ids.len() {
+                if !(w.slab.v.decl.kind[i] is ui.engine.Kind.Button) || !w.a11y.speak(ids[i]).contains("Close this side") { continue }
+                if w.rect_of(ids[i]) is .Some(r) && r.w > 0.0 { xs.push(r) }
+            }
+            std.test.assert_eq("an x at each of the two: ${xs.len()}", xs.len() == 2u64 && xs[0].x < xs[1].x, true)
+            let x = if side == "left" { xs[0] } else { xs[1] }
+            w.input(mut app, ui.Input.Down { x: x.x + x.w * 0.5, y: x.y + x.h * 0.5 })
+            w.input(mut app, ui.Input.Up { x: x.x + x.w * 0.5, y: x.y + x.h * 0.5 })
+            assert app.active_stage == stays && app.second_stage == ""
+        }
+    }
+}
+
+test "a double click puts back what the song had, a knob and a small value, and only what was touched is saved" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        let cm = ui.Cmds.new<StudioMsg>()
+        let tried = 0u64
+        for i in 0..app.song.parts.len() {
+            app.selected_part = i
+            // What stands on Main stands on its own side too.
+            let touched: Vec<str> = []
+            for side in nv_sides(app) {
+                let all = stage_controls_for_part(app.song.parts[i], side)
+                ui.App.on(mut app, StudioMsg.OpenInstrument { index: i }, mut cm)
+                app.settling = false
+                assert app.set_active_stage(side)
+                for n in 0..all.knobs.len() + all.small_vals.len() {
+                    let small = n >= all.knobs.len()
+                    let at = if small { n - all.knobs.len() } else { n }
+                    if if small { all.small_vals[at].disabled } else { all.knobs[at].disabled } { continue }
+                    let key = if small { all.small_vals[at].param_key.clone() } else { all.knobs[at].param_key.clone() }
+                    let was = own_value(app, i, key)
+                    let back = if small { StudioMsg.InstSmallValReset { idx: at } } else { StudioMsg.InstKnobReset { slot: at } }
+                    // A pan near the middle goes to the middle: there it holds.
+                    if touched.contains(key) || key == "one.mix.pan" { continue }
+                    touched.push(key.clone())
+                    app.pending_commits = Vec.new()
+                    ui.App.on(mut app, back.clone(), mut cm)
+                    std.test.assert_eq("${app.song.parts[i].id} $side $key was never touched", app.pending_commits.is_empty(), true)
+                    for way in [40.0f32, -90.0] {
+                        if !small { nv_pull(mut app, at, way, 2u8); continue }
+                        for (phase, x) in [(0u8, 200.0f32), (1u8, 200.0 + way), (2u8, 200.0 + way)] { ui.App.on(mut app, StudioMsg.InstSmallValDrag { idx: at, phase, x, fine: false }, mut cm) }
+                    }
+                    if app.pending_commits.is_empty() { continue }
+                    ui.App.on(mut app, back, mut cm)
+                    std.test.assert_eq("${app.song.parts[i].id} $side $key: ${own_value(app, i, key)} for $was", (own_value(app, i, key) - was).abs() < 0.0001 * std.f64.max(1.0, was.abs()), true)
+                    tried = tried + 1u64
+                }
+            }
+        }
+        assert tried > 100u64
+    }
+}

@@ -1,0 +1,51 @@
+namespace app
+
+const PC_SONG: str = "{\"bpm\":120,\"lines\":{\"words\":[{\"as\":\"one\",\"at\":16,\"of\":\"voice\",\"from\":2.0,\"to\":6.0,\"gain\":0.9},{\"as\":\"two\",\"at\":32,\"of\":\"voice_2\",\"from\":0.5,\"to\":1}]},\"parts\":{\"voice\":{\"sound\":\"near\",\"line\":\"words\"}}}"
+
+fn pc_do(info: live.SongInfo, word: str) -> str {
+    let song = std.json.Value.parse(PC_SONG) catch { _ => return "no text" }
+    let out = NewEdit { json: "", changes: [], part: "voice", also: "" }
+    let edit = app_ui.PendingFileEdit { part_idx: 0, part_id: "voice", param_key: app_ui.PIECE_EDIT_KEY, is_word: true, num_val: 0.0, word_val: word.clone(), off_mask: 0u32 }
+    piece_changes(song, info, edit, mut out) catch { live.LiveError { why } => return why.clone() }
+    out.changes[0].clone()
+}
+
+test "moved, cut and taken out; the rest of the line stays, and nobody is said to have chosen" {
+    provide { std.sys.Host } {
+        let info = read_song(read_song_file("studio/tests/studio/new-song.json")?)?
+        info.parts[0].id = "voice"
+        assert pc_do(info, "move|one|18") == "{\"set\":\"=lines.words\",\"to\":[{\"as\":\"one\",\"at\":18,\"of\":\"voice\",\"from\":2.0,\"to\":6.0,\"gain\":0.9},{\"as\":\"two\",\"at\":32,\"of\":\"voice_2\",\"from\":0.5,\"to\":1}]}"
+        let cut = pc_do(info, "trim|one|15|1.5|5.25")
+        assert cut.contains("{\"as\":\"one\",\"at\":15,\"of\":\"voice\",\"from\":1.5,\"to\":5.25,\"gain\":0.9}") && !cut.contains("who")
+        let away = pc_do(info, "delete|one")
+        assert !away.contains("one\"") && away.contains("\"two\"")
+        assert pc_do(info, "move|three|1") == "this take is no longer there"
+        assert pc_do(info, "move|one") == "a take that cannot be read"
+        assert pc_do(info, "fold|one|1") == "a take that cannot be read"
+        assert pc_do(info, "move|one|much") == "a take that cannot be read"
+    }
+}
+
+test "the card's delay goes along with a take, for its wave; without a session there is none" {
+    let v = std.json.Value.parse("{\"takes\":{\"voice\":{\"session\":\"one\"},\"voice_2\":{\"session\":\"two\"}},\"sessions\":{\"one\":{\"late_ms\":25,\"late_from\":\"card\"}}}")?
+    assert late_of(v, "voice") == 0.025 && late_of(v, "voice_2") == 0.0 && late_of(v, "other") == 0.0
+}
+
+test "a take in two: the same sound from both, with all it says, under a name of its own" {
+    provide { std.sys.Host } {
+        let info = read_song(read_song_file("studio/tests/studio/new-song.json")?)?
+        info.parts[0].id = "voice"
+        info.bpm = 120.0
+        let two = pc_do(info, "cut|one|20")
+        std.test.assert_eq(two, two.contains("{\"as\":\"one\",\"at\":16,\"of\":\"voice\",\"from\":2,\"to\":4.003,\"gain\":0.9},{\"as\":\"one_2\",\"at\":20,\"of\":\"voice\",\"from\":4,\"to\":6,\"gain\":0.9}") && two.contains("\"as\":\"two\""), true)
+        // A half of a half counts on, and long fades stay at the outer sides.
+        let list = std.json.Value.parse("[{\"as\":\"one_2\"},{\"as\":\"one_3\"},{\"as\":\"a_name_of_twenty_four_ab\"},{\"as\":\"x\",\"at\":0,\"from\":0,\"to\":9,\"fades\":[200,2000]}]")?
+        if list is .List { items } {
+            assert free_name(items, "one_3") == "one_4" && free_name(items, "one") == "one_4" && free_name(items, "take7") == "take7_2"
+            let long = free_name(items, "a_name_of_twenty_four_ab")
+            std.test.assert_eq(long, long == "a_name_of_twenty_four__2" || long.len() == 24, true)
+            assert piece_put(items[3], 0.0, .Some((0.0, 4.0)), "", 1u64).contains("\"fades\":[200,3]") && piece_put(items[3], 8.0, .Some((4.0, 9.0)), "x_2", 2u64).contains("\"fades\":[3,2000]")
+        }
+        assert pc_do(info, "cut|one|24") == "the line is not inside this take" && pc_do(info, "cut|one|16") == "the line is not inside this take"
+    }
+}

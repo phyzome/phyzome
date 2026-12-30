@@ -1,0 +1,263 @@
+namespace space
+
+// A little space around a sound: two soft echoes, three quarters of a beat and
+// one beat later, each feeding the other, and a small room of eight lines that
+// hears the sound and both. The first echo is heard on the left, the second on
+// the right. Made to be cheap, as most parts of a song have one.
+//
+// It works in cells of 64 frames. Nothing in it is shorter than that, so what
+// it gives in a cell is known when the cell begins.
+priv const BEATS: u64 = 131072
+priv const HALLS: u64 = 4096
+// Behind the end of each ring stand its first frames once more.
+priv const MORE: u64 = 128
+priv const LINES: [u64; 8] = [1301, 1553, 1759, 1987, 2203, 2557, 2917, 3301]
+// Cells in which the echoes go over to another tempo: 21 ms.
+priv const MOVES: u32 = 16
+// The line goes round this loud: 60 dB down after about 0.8 s.
+priv const ROUND_AGAIN: f32 = 0.7
+// The top is taken off each time round: a filter over four frames, 1 in sum.
+priv const DULLS: [f32; 4] = [0.5037, 0.2996, -0.004, 0.2007]
+
+pub struct Air {
+    priv beats: Vec<f32>, priv halls: Vec<f32>, priv at: u64,
+    // How far back each echo is, and on the way to another tempo where it was.
+    priv back: [u64; 2], priv was: [u64; 2], priv turn: u32,
+    // What came in in this cell, both sides as one, with three frames of the
+    // cell before; and what its deepest tones are at.
+    priv heard: [f32; 68], priv deep: simd<f32, 4>,
+    priv inside: u64,
+    // What it gives in this cell; and what goes back into the lines and echoes.
+    priv out_l: [f32; 64], priv out_r: [f32; 64], priv echo_a: [f32; 64], priv echo_b: [f32; 64], priv rows: Vec<f32>,
+    // Cells without a sound, in and inside.
+    priv quiet: u64,
+}
+
+/// Makes `to` the same as `from`. Takes no memory.
+pub fn air_into(from: Air, mut to: Air) {
+    let _ = std.slice.copy_from(mut to.beats[..], from.beats[..])
+    let _ = std.slice.copy_from(mut to.halls[..], from.halls[..])
+    let _ = std.slice.copy_from(mut to.rows[..], from.rows[..])
+    to.at = from.at; to.back = from.back; to.was = from.was; to.turn = from.turn; to.heard = from.heard; to.deep = from.deep
+    to.inside = from.inside; to.out_l = from.out_l; to.out_r = from.out_r; to.echo_a = from.echo_a; to.echo_b = from.echo_b; to.quiet = from.quiet
+}
+
+pub fn air_new() -> Air {
+    Air { beats: lanes.zeros(2 * (BEATS + MORE)), halls: lanes.zeros(8 * (HALLS + MORE)), at: 0, back: [0, 0], was: [0, 0], turn: 0,
+        heard: [0.0; 68], deep: std.simd.f32x4.splat(0.0), inside: 0, out_l: [0.0; 64], out_r: [0.0; 64], echo_a: [0.0; 64], echo_b: [0.0; 64], rows: lanes.zeros(512), quiet: QUIET }
+}
+
+priv const QUIET: u64 = (BEATS + HALLS) / CELL
+
+/// Whether nothing sounds in it any more.
+pub fn air_rests(a: Air) -> bool { a.quiet >= QUIET }
+/// Silences one that still sounds, at once, as if it had never been played.
+pub fn air_hush(mut a: Air) {
+    if !air_rests(a) { for n in 0..a.beats.len() { a.beats[n] = 0.0 }; for n in 0..a.halls.len() { a.halls[n] = 0.0 } }
+    air_fresh(mut a)
+}
+/// An empty one as if it had never been played.
+pub fn air_fresh(mut a: Air) {
+    a.at = 0; a.back = [0, 0]; a.was = [0, 0]; a.turn = 0; a.inside = 0
+    a.heard = [0.0; 68]; a.deep = std.simd.f32x4.splat(0.0)
+    a.out_l = [0.0; 64]; a.out_r = [0.0; 64]; a.echo_a = [0.0; 64]; a.echo_b = [0.0; 64]
+    a.quiet = QUIET
+}
+
+/// Adds `add` times the space of what is heard to `left` and `right`. `tempo`
+/// in beats a second; a beat longer than 2.7 s counts as that.
+pub fn air_play(mut a: Air, hear_l: [f32], hear_r: [f32], add: [f32], tempo: f32, mut left: [f32], mut right: [f32]) {
+    let done = 0u64
+    while done < left.len {
+        if a.inside == 0 && !air_rests(a) { air_aim(mut a, tempo); air_gives(mut a) }
+        let count = std.num.min(CELL - a.inside, left.len - done)
+        let (from, to) = (a.inside, done + count)
+        hears_both(hear_l[done..to], hear_r[done..to], mut a.heard[from + 4..from + 4 + count])
+        if !air_rests(a) { add_rows(add[done..to], a.out_l[from..from + count], a.out_r[from..from + count], mut left[done..to], mut right[done..to]) }
+        a.inside = from + count
+        done = to
+        if a.inside == CELL { a.inside = 0; air_keeps(mut a, tempo) }
+    }
+}
+
+@inline(always)
+priv fn hears_both(l: [f32], r: [f32], mut out: [f32]) {
+    let count = std.num.min(std.num.min(l.len, r.len), out.len)
+    for n in 0..count { let x = 0.5 * (l[n] + r[n]); out[n] = if x.abs() < 64.0 { x } else { 0.0 } }
+}
+
+// Where the echoes are at this tempo.
+priv fn air_aim(mut a: Air, tempo: f32) {
+    if a.turn > 0 { a.turn = a.turn - 1; if a.turn > 0 { return } }
+    let beat = std.f32.min(48000.0 / tempo, 130816.0)
+    if !(beat > 200.0) { beat = 200.0 }
+    let (one, two) = ((0.75 * beat).round().to_u64(), beat.round().to_u64())
+    a.was = a.back
+    if one == a.back[0] && two == a.back[1] { return }
+    if a.back[0] == 0 { a.was = [one, two] } else { a.turn = MOVES }
+    a.back = [one, two]
+}
+
+@inline(always)
+priv fn soft8(x: [f32], n: u64) -> simd<f32, 8> { all(DULLS[0]) * at8(x, n + 3) + all(DULLS[1]) * at8(x, n + 2) + (all(DULLS[2]) * at8(x, n + 1) + all(DULLS[3]) * at8(x, n)) }
+
+// One cell of an echo, its top taken off.
+@inline(always)
+@overflow(wrap)
+priv fn echo_cell(ring: [f32], at: u64, back: u64, was: u64, turn: u32, mut out: [f32; 64]) {
+    let p = (at - back - 3) & (BEATS - 1)
+    let x = ring[p..p + 67]
+    for k in 0..8u64 { std.simd.f32x8.store_slice(soft8(x, 8 * k), mut out, 8 * k) }
+    if turn == 0 { return }
+    let q = (at - was - 3) & (BEATS - 1)
+    let y = ring[q..q + 67]
+    for n in 0..64u64 {
+        let old = DULLS[0] * y[n + 3] + DULLS[1] * y[n + 2] + DULLS[2] * y[n + 1] + DULLS[3] * y[n]
+        let u = ((MOVES - turn).to_f32() + (n + 1).to_f32() / 64.0) / MOVES.to_f32()
+        out[n] = old + (out[n] - old) * u * u * (3.0 - 2.0 * u)
+    }
+}
+
+// What it gives in the cell that begins, from what lies in its lines.
+@overflow(wrap)
+priv fn air_gives(mut a: Air) {
+    let (at, turn) = (a.at, a.turn)
+    let ring = a.beats.view_of()
+    echo_cell(ring[0..BEATS + MORE], at, a.back[0], a.was[0], turn, mut a.echo_a)
+    echo_cell(ring[BEATS + MORE..2 * (BEATS + MORE)], at, a.back[1], a.was[1], turn, mut a.echo_b)
+    let halls = a.halls.view_of()
+    let p: [u64; 8] = [0; 8]
+    for i in 0..8u64 { p[i] = i * (HALLS + MORE) + ((at - LINES[i] - 3) & (HALLS - 1)) }
+    let (r0, r1, r2, r3) = (halls[p[0]..p[0] + 67], halls[p[1]..p[1] + 67], halls[p[2]..p[2] + 67], halls[p[3]..p[3] + 67])
+    let (r4, r5, r6, r7) = (halls[p[4]..p[4] + 67], halls[p[5]..p[5] + 67], halls[p[6]..p[6] + 67], halls[p[7]..p[7] + 67])
+    let rows = a.rows.view_of_mut()
+    if rows.len != 512 { return }
+    let keep = all(ROUND_AGAIN)
+    for k in 0..8u64 {
+        let n = 8 * k
+        let (t0, t1, t2, t3) = (soft8(r0, n), soft8(r1, n), soft8(r2, n), soft8(r3, n))
+        let (t4, t5, t6, t7) = (soft8(r4, n), soft8(r5, n), soft8(r6, n), soft8(r7, n))
+        let (u, v) = (t0 + t1 + (t2 + t3), t4 + t5 + (t6 + t7))
+        // Each line hears itself less a quarter of all: nothing is lost or won.
+        let shared = all(0.25) * (u + v)
+        let (x, y) = (at8(a.echo_a[..], n), at8(a.echo_b[..], n))
+        std.simd.f32x8.store_slice(all(0.3) * x + all(0.32) * (u - (t1 + t1)), mut a.out_l[..], n)
+        std.simd.f32x8.store_slice(all(0.25) * y + all(0.32) * (v - (t7 + t7)), mut a.out_r[..], n)
+        std.simd.f32x8.store_slice(keep * (t0 - shared), mut rows, n)
+        std.simd.f32x8.store_slice(keep * (t1 - shared), mut rows, 64 + n)
+        std.simd.f32x8.store_slice(keep * (t2 - shared), mut rows, 128 + n)
+        std.simd.f32x8.store_slice(keep * (t3 - shared), mut rows, 192 + n)
+        std.simd.f32x8.store_slice(keep * (t4 - shared), mut rows, 256 + n)
+        std.simd.f32x8.store_slice(keep * (t5 - shared), mut rows, 320 + n)
+        std.simd.f32x8.store_slice(keep * (t6 - shared), mut rows, 384 + n)
+        std.simd.f32x8.store_slice(keep * (t7 - shared), mut rows, 448 + n)
+    }
+}
+
+// The cell is over: what came in goes into the lines, with what goes round.
+priv fn air_keeps(mut a: Air, tempo: f32) {
+    let silent = loudest(a.heard[4..68]) == 0.0
+    if air_rests(a) {
+        if silent { return }
+        // It was empty: the echoes are where this tempo has them.
+        a.back = [0, 0]
+        a.turn = 0
+        air_aim(mut a, tempo)
+        for n in 0..64u64 { a.echo_a[n] = 0.0; a.echo_b[n] = 0.0 }
+        for n in 0..a.rows.len() { a.rows[n] = 0.0 }
+        a.heard[1] = 0.0
+        a.heard[2] = 0.0
+        a.heard[3] = 0.0
+        a.deep = std.simd.f32x4.splat(0.0)
+    }
+    let most = if silent { keeps_work(mut a, true) } else { keeps_work(mut a, false) }
+    a.quiet = if silent && most == 0.0 { a.quiet + 1 } else { 0 }
+    a.at = (a.at + CELL) & (BEATS - 1)
+    // Never seen, but what is no number would stay for ever.
+    if !(a.out_l[0].abs() + a.out_r[0].abs() + most < 1.0e6) {
+        for n in 0..a.beats.len() { a.beats[n] = 0.0 }
+        for n in 0..a.halls.len() { a.halls[n] = 0.0 }
+        a.quiet = QUIET
+    }
+}
+
+@inline(always)
+priv fn none8(x: simd<f32, 8>, dying: bool) -> simd<f32, 8> { if dying { std.simd.f32x8.select(std.simd.f32x8.abs(x) < all(NOTHING), all(0.0), x) } else { x } }
+
+@inline(always)
+priv fn keeps_work(mut a: Air, dying: bool) -> f32 {
+    // Below 150 Hz nothing goes in. What lies there follows the sound by a
+    // fiftieth each frame, worked out four frames at a time.
+    let (by, c) = (0.02f32, 0.98f32)
+    let sends: [f32; 64] = [0.0; 64]
+    let deep = a.deep
+    for k in 0..16u64 {
+        let n = 4 * k
+        let x = std.simd.f32x4.load_slice(a.heard[..], n + 4)
+        let near = x + std.simd.f32x4.splat(c) * std.simd.f32x4.load_slice(a.heard[..], n + 3) + (std.simd.f32x4.splat(c * c) * std.simd.f32x4.load_slice(a.heard[..], n + 2) + std.simd.f32x4.splat(c * c * c) * std.simd.f32x4.load_slice(a.heard[..], n + 1))
+        deep = std.simd.f32x4.splat(c * c * c * c) * deep + std.simd.f32x4.splat(by) * near
+        std.simd.f32x4.store_slice(x - deep, mut sends[..], n)
+    }
+    if dying && std.simd.f32x4.reduce_max(std.simd.f32x4.abs(deep)) < NOTHING { deep = std.simd.f32x4.splat(0.0) }
+    a.deep = deep
+    for n in 1..4u64 { a.heard[n] = a.heard[64 + n] }
+    let rows = a.rows.view_of()
+    let most = all(0.0)
+    let beats = a.beats.view_of_mut()
+    let halls = a.halls.view_of_mut()
+    if rows.len != 512 { return 0.0 }
+    let (at, to) = (a.at & (BEATS - CELL), a.at & (HALLS - CELL))
+    for k in 0..8u64 {
+        let n = 8 * k
+        let (s, x, y) = (at8(sends[..], n), at8(a.echo_a[..], n), at8(a.echo_b[..], n))
+        let (p, q) = (none8(s + all(0.36) * y, dying), none8(s + all(0.36) * x, dying))
+        std.simd.f32x8.store_slice(p, mut beats, at + n)
+        std.simd.f32x8.store_slice(q, mut beats, BEATS + MORE + at + n)
+        if dying { most = std.simd.f32x8.max(most, std.simd.f32x8.max(std.simd.f32x8.abs(p), std.simd.f32x8.abs(q))) }
+        let feed = all(0.33) * (s + all(0.3) * (x + y))
+        for i in 0..4u64 {
+            let u = none8(at8(rows, 128 * i + n) + feed, dying)
+            let v = none8(at8(rows, 128 * i + 64 + n) - feed, dying)
+            std.simd.f32x8.store_slice(u, mut halls, 2 * i * (HALLS + MORE) + to + n)
+            std.simd.f32x8.store_slice(v, mut halls, (2 * i + 1) * (HALLS + MORE) + to + n)
+            if dying { most = std.simd.f32x8.max(most, std.simd.f32x8.max(std.simd.f32x8.abs(u), std.simd.f32x8.abs(v))) }
+        }
+    }
+    mirror(mut beats, 2, BEATS + MORE, BEATS, at)
+    mirror(mut halls, 8, HALLS + MORE, HALLS, to)
+    std.simd.f32x8.reduce_max(most)
+}
+
+/// `to`, which is empty, becomes what `from` is, in the memory it has.
+pub fn air_over(mut to: Air, from: Air) {
+    air_stands(mut to, from)
+    if air_rests(from) { return }
+    over(mut to.beats[..], from.beats[..])
+    over(mut to.halls[..], from.halls[..])
+}
+// All but the lines. Every field has to stand here.
+priv fn air_stands(mut to: Air, from: Air) {
+    over(mut to.rows[..], from.rows[..])
+    to.at = from.at; to.back = from.back; to.was = from.was; to.turn = from.turn; to.heard = from.heard; to.deep = from.deep; to.inside = from.inside
+    to.out_l = from.out_l; to.out_r = from.out_r; to.echo_a = from.echo_a; to.echo_b = from.echo_b; to.quiet = from.quiet
+}
+/// How much room it needs in a store.
+pub const AIR_STORES: u64 = 2 + 10 * (STRETCH + MORE)
+priv fn air_lent(a: Air) -> bool { a.quiet + 8 < QUIET }
+/// Lending, as with a room.
+pub fn air_stood(mut to: Air, from: Air) { if air_lent(from) { air_stands(mut to, from) } else { air_over(mut to, from) } }
+pub fn air_lends(mut from: Air, mut s: Store) {
+    notes(mut s, if air_lent(from) { from.at + 1 } else { 0 })
+    let at = from.at
+    if air_lent(from) { air_stretch(mut from, at, mut s, false) }
+}
+pub fn air_fetches(mut from: Air, mut s: Store) { let at = noted(mut s); if at > 0 { air_stretch(mut from, at - 1, mut s, true) } }
+pub fn air_back(mut to: Air, mut from: Air) {
+    if !air_lent(to) { return }
+    std.mem.swap(mut to.beats, mut from.beats)
+    std.mem.swap(mut to.halls, mut from.halls)
+}
+priv fn air_stretch(mut a: Air, at: u64, mut s: Store, out: bool) {
+    stretch(mut s, mut a.beats[..], 2, BEATS + MORE, BEATS, at, STRETCH, out)
+    stretch(mut s, mut a.halls[..], 8, HALLS + MORE, HALLS, at & (HALLS - CELL), STRETCH, out)
+}

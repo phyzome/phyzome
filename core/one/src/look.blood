@@ -1,0 +1,34 @@
+namespace one
+
+// How a sound wants to look in a window: the field `look` of a sound. The engine reads it, keeps it and does nothing
+// with it. What may stand in it, a window checks. It changes no sample, and a sound that plays goes on when it changes.
+
+/// So many bytes a look may have, written without spaces.
+pub const LOOK_MOST: u64 = 4096
+
+fn look_is_right(sound: std.json.Value, at: str) fails { Wrong } {
+    let .Some(look) = sound.get_view("look") else { return }
+    if !(look is .Object { .. }) { fail Wrong { at: under(at, "look"), why: "must be written as { }" } }
+    let long = look.encode().len()
+    if long > LOOK_MOST { fail Wrong { at: under(at, "look"), why: "has $long bytes, and may have $LOOK_MOST" } }
+}
+/// Under this name a look keeps what a person typed as the names of the tracks that play the sound.
+pub const LOOK_NAMES: str = "names"
+/// A sound as it leaves its song: what tracks are called there is nobody else's.
+fn without_track_names(sound: std.json.Value) -> str {
+    let .Some(look) = sound.get_view("look") else { return sound.encode() }
+    if look.get_view(LOOK_NAMES).is_none() { return sound.encode() }
+    let rest: Vec<str> = []
+    if look is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != LOOK_NAMES { rest.push("${std.json.encode(keys[i])}:${values[i].encode()}") } } }
+    if rest.is_empty() { return without_look(sound) }
+    c_with(sound, "look", "{${std.text.join(rest, ",")}}")
+}
+/// A sound as it goes from a preset into a song: without its look, since older versions refuse a song that has one.
+fn without_look(sound: std.json.Value) -> str {
+    if sound.get_view("look").is_none() { return sound.encode() }
+    let .Object { keys, values } = sound else { return sound.encode() }
+    let t = "{"
+    for i in 0..keys.len() { if keys[i] != "look" { t.push("${if t == "{" { "" } else { "," }}${std.json.encode(keys[i])}:${values[i].encode()}") } }
+    t.push("}")
+    t
+}

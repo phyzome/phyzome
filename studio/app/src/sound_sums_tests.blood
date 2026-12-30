@@ -1,0 +1,125 @@
+namespace app
+
+// What the cards of the Filter and the Envelope are drawn from, against the engine itself: its own silent sound.
+
+// A song of one held note (the first half of a second of quiet is not there), with each word of `turns` put over a knob.
+fn sm_song(name: str, key: i64, bare: bool, set: str) -> str needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError, std.Malformed } {
+    // Those of New lie in tests/begin, the ready ones in sounds/.
+    let fresh = name.contains("-")
+    let text = if fresh { "{\"sound\":${read_song_file("studio/tests/begin/$name.json")?}}" } else { read_song_file("sounds/$name.json")? }
+    let file = std.json.Value.parse(text) catch { _ => .Null }
+    let .Some(sound) = file.get_view("sound") else { return "" }
+    let .Some(list) = sound.get_view("voice") else { return "" }
+    let voice = ""
+    if list is .List { items } { for i in 0..items.len() {
+        let b = items[i]
+        let kind = word_in(b, "do")
+        if voice != "" { voice.push(",") }
+        // Without its filters: what goes in comes out, as from a drive of nothing.
+        if bare && (kind == "low" || kind == "high" || kind == "mild" || kind == "band") {
+            // What is only there to be taken away from the sound takes nothing.
+            let into = if word_in(b, "as") == "unheard" { "0 * (${word_in(b, "in")})" } else { word_in(b, "in") }
+            voice.push("{\"as\":\"${word_in(b, "as")}\",\"do\":\"warm\",\"in\":\"$into\",\"amount\":0}")
+        } else { voice.push(b.encode()) }
+    } }
+    let knobs = if sound.get_view("knobs") is .Some(k) { k.encode() } else { "{}" }
+    "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":16,\"sounds\":{\"x\":{\"title\":\"x\",\"rules\":2,\"knobs\":$knobs,\"voice\":[$voice],\"out\":\"${word_in(sound, "out")}\",\"ends\":\"${word_in(sound, "ends")}\"}},\"lines\":{\"l\":[[0,12,$key,100]]},\"parts\":{\"p\":{\"sound\":\"x\",\"line\":\"l\",\"set\":{$set}}}}"
+}
+
+// The left side of the first `blocks` pieces of 256.
+fn sm_heard(text: str, blocks: u64) -> Vec<f32> fails { one.Wrong } {
+    let value = std.json.Value.parse(text) catch { _ => std.json.Value.Null }
+    let plan = one.plan_of(value)?
+    let song = one.player_new(plan, false)
+    let (l, r) = (Vec.filled<f32>(256, 0.0), Vec.filled<f32>(256, 0.0))
+    let out: Vec<f32> = Vec.with_capacity(blocks * 256u64)
+    for _n in 0..blocks { one.fill(mut song, plan, mut l[0..256u64], mut r[0..256u64]); for x in l { out.push(x) } }
+    out
+}
+
+// How strong the tones around `hz` are in the 8192 samples from `from` on.
+fn sm_tone(x: Vec<f32>, from: u64, hz: f64) -> f64 {
+    let sum: f64 = 0.0
+    for off in [-1.0f64, 0.0, 1.0] {
+        let (re, im) = (0.0f64, 0.0f64)
+        let w = (hz + off * 5.0) * 6.283185307179586 / 48000.0
+        for i in 0..8192u64 {
+            let a = w * i.to_f64()
+            let y = x[from + i].to_f64() * (0.5 - 0.5 * std.f64.cos(i.to_f64() * 6.283185307179586 / 8192.0))
+            re = re + y * std.f64.cos(a)
+            im = im + y * std.f64.sin(a)
+        }
+        sum = sum + re * re + im * im
+    }
+    sum
+}
+
+fn sm_now(p: live.PartInfo) -> Vec<f32> { let out: Vec<f32> = []; for k in p.knobs { out.push(k.now.to_f32()) }; out }
+
+test "the picture of a Filter is what all the filters of a sound do in the engine, tone by tone" {
+    provide { std.sys.Host } {
+        // Its one knob names the first low filter; there are two, and a side voice with a high one that is not the sound.
+        for (name, key, turns) in [
+            ("round_bass", 36i64, "\"finger\":0,\"growl\":0,\"weight\":0,\"wide\":0,\"ring\":3000"),
+            ("sunrise_pad", 48, "\"wide\":0,\"motion\":0,\"air\":0,\"room\":0,\"rise\":40"),
+            ("silver_voice", 48, "\"vibrato\":0,\"breath\":0,\"edge\":0,\"below\":0,\"glide\":0"),
+            ("small_choir", 48, "\"vibrato\":0,\"breath\":0,\"singers\":0,\"rise\":40"),
+            ("lead-saws", 48, "\"sides\":0,\"drift\":0,\"drive\":0,\"cutoff\":900"),
+            ("sub-sine", 36, "\"push\":0,\"drive\":0"),
+        ] {
+            let text = sm_song(name, key, false, turns)?
+            let info = try { read_song(text)? } catch { live.LiveError { why } => { std.test.assert_eq(name, why.clone(), ""); return } }
+            let p = info.parts[0]
+            let .Some(sums) = p.sums else { std.test.assert_eq(name, "not followed", ""); return }
+            let with = sm_heard(sm_song(name, key, false, turns)?, 128u64)?
+            let bare = try { sm_heard(sm_song(name, key, true, turns)?, 128u64)? } catch { one.Wrong { at, why } => { std.test.assert_eq("$name $at", why.clone(), ""); return }, live.LiveError { .. } => return, std.sys.IoError { .. } => return, std.Malformed { .. } => return }
+            let f0 = 440.0 * std.f64.pow(2.0, (key.to_f64() - 69.0) / 12.0)
+            // Around the middle of what is listened to, 16384 samples in: 341 ms.
+            let m = sums.at(sm_now(p), live.SumNote { key: key.to_f32(), vel: 100.0 / 127.0, ms: 341.0, tempo: 2.0 }, -1.0)
+            let (sum, worst, base) = (0.0f64, 0.0f64, 0.0f64)
+            // Two sines have two tones.
+            let few = name == "sub-sine"
+            for pass in 0..2u64 { for k in [1.0f64, 2.0, 3.0, 5.0, 7.0, 9.0, 13.0, 17.0] {
+                if few && k > 2.0 { break }
+                let heard = 10.0 * std.f64.log10(sm_tone(with, 12288u64, f0 * k) / sm_tone(bare, 12288u64, f0 * k))
+                let drawn = m.filter_db((f0 * k).to_f32()).to_f64()
+                if heard < -45.0 { continue }
+                if pass == 0u64 { sum = sum + heard - drawn; base = base + 1.0 } else { worst = std.f64.max(worst, (heard - drawn).abs()) }
+            } }
+            assert base >= if few { 2.0 } else { 4.0 }
+            std.test.assert_eq("$name: at most $worst dB off", worst < 1.5, true)
+        }
+    }
+}
+
+// How loud it is around a time: over ten milliseconds, or over some turns of a deep tone.
+fn sm_loud(x: Vec<f32>, ms: f32, key: i64) -> f32 {
+    let half: u64 = if key < 50 && ms > 90.0 { 1200u64 } else { 480u64 }
+    let (from, sum) = (std.num.max((ms * 48.0).to_u64(), half) - half, 0.0f32)
+    for i in 0..2u64 * half { sum = sum + x[from + i] * x[from + i] }
+    std.f32.sqrt(sum / (2.0 * half.to_f32()))
+}
+fn sm_drawn(sums: live.SoundSums, p: live.PartInfo, key: i64, ms: f32) -> f32 { sums.at(sm_now(p), live.SumNote { key: key.to_f32(), vel: 100.0 / 127.0, ms, tempo: 2.0 }, -1.0).strength() }
+
+test "the picture of an Envelope falls as the held sound falls in the engine, and a sound that stays keeps its four numbers" {
+    provide { std.sys.Host } {
+        for (name, key, at, falls) in [("wood_kick", 36i64, [100.0f32, 200.0, 400.0], true), ("wood_snare", 48, [60.0f32, 120.0, 250.0], true), ("thin_hat", 60, [20.0f32, 40.0, 80.0], true),
+            ("round_bass", 36, [400.0f32, 900.0, 1700.0], true), ("evening_keys", 60, [400.0f32, 900.0, 1700.0], true), ("paper_harp", 60, [400.0f32, 900.0, 1700.0], true),
+            ("kick-deep", 36, [60.0f32, 120.0, 200.0], true), ("snare-wood", 48, [40.0f32, 80.0, 140.0], true), ("lead-saws", 48, [900.0f32, 1700.0, 2500.0], false), ("sub-sine", 36, [900.0f32, 1700.0, 2500.0], false),
+            ("sunrise_pad", 48, [900.0f32, 1700.0, 2500.0], false), ("small_choir", 48, [900.0f32, 1700.0, 2500.0], false)] {
+            // Its two outer saws beat against the middle one: loud and soft by turns, which no picture shows.
+            let still = if name == "lead-saws" { "\"sides\":0,\"drift\":0" } else { "" }
+            let info = read_song(sm_song(name, key, false, still)?)?
+            let p = info.parts[0]
+            let .Some(sums) = p.sums else { std.test.assert_eq(name, "not followed", ""); return }
+            let x = sm_heard(sm_song(name, key, false, still)?, 560u64)?
+            let first: f32 = if falls { at[0] } else { 700.0 }
+            for ms in at {
+                let heard = 20.0 * std.f32.log10(sm_loud(x, ms, key) / sm_loud(x, first, key))
+                let seen = 20.0 * std.f32.log10(sm_drawn(sums, p, key, ms) / sm_drawn(sums, p, key, first))
+                std.test.assert_eq("$name at $ms ms: heard $heard dB, drawn $seen dB", (heard - seen).abs() < if heard < -30.0 { 6.0 } else { 3.0 }, true)
+            }
+            assert falls == (sm_drawn(sums, p, key, 4000.0) < 0.5 * sm_drawn(sums, p, key, first))
+        }
+    }
+}

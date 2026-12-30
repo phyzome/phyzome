@@ -1,0 +1,220 @@
+namespace app_ui
+
+// The hand on a block of the song: pulled it moves by whole bars, with Option held a copy stays behind, Delete takes it out.
+// Notes and movements go along; the app writes it, one Undo each.
+
+/// `over|from|to|by|track`, `lend|from|to|by|track`: moved or copied onto another track. Or on their own: `move|from|to|by`, `copy|from|to|by`, `delete|from|to|0` or `cut|from|to|at`, in beats of the song.
+pub const BLOCK_EDIT_KEY: str = "__block__"
+
+/// The bars that were pressed last. Delete is about them until the hand is on notes again.
+pub struct BlockPick { pub id: str, pub from: f64, pub to: f64 }
+
+pub struct BlockHold {
+    pub on: bool,
+    /// The hand has left the place it pressed: no click any more.
+    pub moved: bool,
+    pub part: u64,
+    pub id: str,
+    pub from: f64,
+    pub to: f64,
+    pub grab: f64,
+    pub by: f64,
+    pub copy: bool,
+    /// Notes that would give way, and notes that would be cut short.
+    pub away: u64,
+    pub short: u64,
+    /// The other track they land on; empty: they stay on their own. And why they cannot lie under the hand.
+    pub onto: str = "",
+    pub why: str = "",
+}
+
+fn no_block() -> BlockHold { BlockHold { on: false, moved: false, part: 0u64, id: "", from: 0.0, to: 0.0, grab: 0.0, by: 0.0, copy: false, away: 0u64, short: 0u64 } }
+
+/// Whether a block is being pulled.
+pub fn StudioState.block_held(s: StudioState) -> bool { s.block.on && s.block.moved }
+
+fn begins_in(p: live.PartInfo, from: f64, to: f64) -> bool {
+    for n in p.notes { if n.beat.to_f64() >= from - 1.0 / 960.0 && n.beat.to_f64() < to - 1.0 / 960.0 { return true } }
+    false
+}
+
+/// The bars that go together at this beat: the block, and beside it those where its notes only ring on.
+pub fn StudioState.block_at(s: StudioState, part: u64, beat: f64) -> Option<(f64, f64)> {
+    if part >= s.lane_blocks.len() || part >= s.song.parts.len() { return .None }
+    let blocks = s.lane_blocks[part]
+    let p = s.song.parts[part]
+    for k in 0..blocks.len() {
+        if beat < blocks[k].from_beat.to_f64() || beat >= blocks[k].to_beat.to_f64() { continue }
+        let (a, z) = (k, k)
+        while a > 0 && !begins_in(p, blocks[a].from_beat.to_f64(), blocks[a].to_beat.to_f64()) && blocks[a - 1].to_beat == blocks[a].from_beat { a = a - 1 }
+        while z + 1 < blocks.len() && blocks[z + 1].from_beat == blocks[z].to_beat && !begins_in(p, blocks[z + 1].from_beat.to_f64(), blocks[z + 1].to_beat.to_f64()) { z = z + 1 }
+        // The blocks are kept in fewer digits than the length of the song.
+        return .Some((blocks[a].from_beat.to_f64(), std.f64.min(blocks[z].to_beat.to_f64(), StudioState.total_beats(s))))
+    }
+    .None
+}
+
+/// The button goes down on a part's bars. A block under it is picked, and held until the button comes up.
+fn StudioState.press_block(mut s: StudioState, part: u64, ratio: f32) {
+    s.block = no_block()
+    if part < s.song.parts.len() && s.song.parts[part].records { s.block_pick = .None; return }
+    let beat = s.view.from_beat + ratio.to_f64() * s.view.span_beats
+    // Bars with the line round them stay together, also where they now lie against others.
+    let own = s.picked_block()
+    s.block_pick = .None
+    if part >= s.song.parts.len() { return }
+    let whole = if own is .Some((a, b)) { if part == selected_index(s) && beat >= a && beat < b { own } else { s.block_at(part, beat) } } else { s.block_at(part, beat) }
+    let .Some((from, to)) = whole else { return }
+    let id = s.song.parts[part].id.clone()
+    // Of a locked part too: Delete says then that it is locked.
+    if !note_part_readonly(s.song.parts[part]) || s.song.parts[part].locked { s.block_pick = .Some(BlockPick { id: id.clone(), from, to }) }
+    s.block = BlockHold { on: true, moved: false, part, id, from, to, grab: beat, by: 0.0, copy: false, away: 0u64, short: 0u64 }
+}
+
+/// The hand moves, `far` once it is no click any more.
+fn StudioState.pull_block(mut s: StudioState, ratio: f32, far: bool) {
+    if !s.block.on { return }
+    let part = s.block.part
+    if part >= s.song.parts.len() || s.song.parts[part].id != s.block.id { s.block = no_block(); return }
+    if !s.block.moved {
+        if !far { return }
+        if refuse_notes(mut s, part) { s.block = no_block(); return }
+        s.block.moved = true
+    }
+    let beat = s.view.from_beat + ratio.to_f64() * s.view.span_beats
+    let most = ((StudioState.total_beats(s) - s.block.to) / BAR_BEATS + 0.000001).floor() * BAR_BEATS
+    let by = (((beat - s.block.grab) / BAR_BEATS).round() * BAR_BEATS).clamp(-(s.block.from / BAR_BEATS).floor() * BAR_BEATS, std.f64.max(0.0, most))
+    s.count_block(by, s.keys_down & KEY_OPTION != 0u32)
+}
+
+// What would give way there; counted again only when the place or the key is another.
+fn StudioState.count_block(mut s: StudioState, by: f64, copy: bool) {
+    let part = s.block.part
+    let (onto, why) = ("", "")
+    if part < s.song.parts.len() && s.row_over(part) is .Some(t) {
+        why = no_notes_on(s.song.parts[t])
+        if why == "" { onto = s.song.parts[t].id.clone(); if notes_lie_there(s.song.parts[part], s.song.parts[t], s.block.from, s.block.to, by) { why = "Notes lie there" } }
+    }
+    if by == s.block.by && copy == s.block.copy && onto == s.block.onto && why == s.block.why { return }
+    let aside = onto != "" || why != ""
+    s.block.by = by
+    s.block.copy = copy
+    s.block.onto = move onto
+    s.block.why = move why
+    if aside { s.block.away = 0u64; s.block.short = 0u64; return }
+    let (away, short) = if by == 0.0 { (0u64, 0u64) } else { live.notes_in_the_way(s.song, [live.BlockAt { part: s.block.id.clone(), from: s.block.from, to: s.block.to }], by, copy) }
+    s.block.away = away
+    s.block.short = short
+}
+
+/// Let go: written if it lies somewhere else than before.
+fn StudioState.drop_block(mut s: StudioState) {
+    let h = move s.block
+    s.block = no_block()
+    if !h.on || !h.moved || h.part >= s.song.parts.len() || s.song.parts[h.part].id != h.id { return }
+    if h.why != "" { s.notice_text = h.why.clone(); return }
+    if h.onto != "" {
+        ask_block(mut s, h.part, "${if h.copy { "lend" } else { "over" }}|${h.from}|${h.to}|${h.by}|${h.onto}", "${if h.copy { "Copy" } else { "Move" }} notes to ${h.onto}")
+        return
+    }
+    if h.by == 0.0 { return }
+    s.block_pick = .Some(BlockPick { id: h.id.clone(), from: h.from + h.by, to: h.to + h.by })
+    ask_block(mut s, h.part, "${if h.copy { "copy" } else { "move" }}|${h.from}|${h.to}|${h.by}", if h.copy { "Copy bars" } else { "Move bars" })
+}
+
+fn ask_block(mut s: StudioState, i: u64, word: str, called: str) {
+    s.pending_commits.push(PendingFileEdit { part_idx: i, part_id: s.song.parts[i].id.clone(), param_key: BLOCK_EDIT_KEY, is_word: true, num_val: 0.0, word_val: word.clone(), off_mask: 0u32, called: called.clone() })
+}
+
+/// The picked bars, if they are those of the picked part and something begins in them.
+pub fn StudioState.picked_block(s: StudioState) -> Option<(f64, f64)> {
+    let .Some(b) = s.block_pick else { return .None }
+    let i = selected_index(s)
+    if i >= s.song.parts.len() || s.song.parts[i].id != b.id || !begins_in(s.song.parts[i], b.from, b.to) { return .None }
+    .Some((b.from, b.to))
+}
+
+/// The step was not written: the bars are not where the hand let go.
+pub fn StudioState.block_not_moved(mut s: StudioState) { s.block_pick = .None }
+
+/// Delete is about the picked bars. False: it is about notes.
+fn StudioState.delete_block(mut s: StudioState) -> bool {
+    let .Some((from, to)) = s.picked_block() else { return false }
+    let i = selected_index(s)
+    if s.block_held() || !hands_off(mut s) || refuse_notes(mut s, i) { return true }
+    s.block_pick = .None
+    ask_block(mut s, i, "delete|${from}|${to}|0", "Delete bars")
+    true
+}
+
+/// What the line of the pulled block says: where it lands and what gives way there.
+pub fn block_words(h: BlockHold) -> str {
+    if h.why != "" { return h.why.clone() }
+    let bar = "${if h.onto == "" { "" } else { "${h.onto}, " }}bar ${((h.from + h.by) / BAR_BEATS).round().to_u64() + 1u64}"
+    let out = if h.by == 0.0 && h.onto == "" { "Stays at ${bar}" } else if h.copy { "Copy to ${bar}" } else { "To ${bar}" }
+    if h.away == 1u64 { out = "${out}, 1 note gives way" } else if h.away > 1u64 { out = "${out}, ${h.away} notes give way" }
+    if h.short == 1u64 { out = "${out}, 1 is cut short" } else if h.short > 1u64 { out = "${out}, ${h.short} are cut short" }
+    out
+}
+
+// A line round some bars. Filled, not stroked: the strokes of a row belong to its notes.
+fn frame_bars(s: StudioState, mut c: ui.canvas.Ctx, from: f64, to: f64, thick: f32, ink: ui.Color) {
+    let (w, h) = (c.bounds.w, c.bounds.h)
+    let (a, b) = (s.view.beat_to_x(from, w), s.view.beat_to_x(to, w))
+    if b <= 0.0 || a >= w { return }
+    let (x0, x1) = (std.f32.max(a, 0.0), std.f32.min(b, w))
+    let (y0, y1) = (1.0f32, h - 1.0)
+    fill_rect_seamless(mut c, x0, y0, x1, y0 + thick, ink)
+    fill_rect_seamless(mut c, x0, y1 - thick, x1, y1, ink)
+    if a >= 0.0 { fill_rect_seamless(mut c, x0, y0, std.f32.min(x1, x0 + thick), y1, ink) }
+    if b <= w { fill_rect_seamless(mut c, std.f32.max(x0, x1 - thick), y0, x1, y1, ink) }
+}
+
+/// Over the notes of its row: the picked block with a line round it, and the pulled one, pale, where it would land.
+fn draw_block_hand(s: StudioState, i: u64, mut c: ui.canvas.Ctx) {
+    let ink = b3_ink(s.theme)
+    if s.block_held() && (if s.block.onto == "" { s.block.part == i } else { s.block.onto == s.song.parts[i].id }) {
+        let (w, h) = (c.bounds.w, c.bounds.h)
+        let (from, to) = (s.block.from + s.block.by, s.block.to + s.block.by)
+        let (x0, x1) = (std.f32.max(0.0, s.view.beat_to_x(from, w)), std.f32.min(w, s.view.beat_to_x(to, w)))
+        if x1 > x0 { fill_rect_seamless(mut c, x0, 1.0, x1, h - 1.0, ui.Color.from_rgb(GLASS_CREAM, if s.theme is .Light { 0.6 } else { 0.35 })) }
+        frame_bars(s, mut c, from, to, 2.0, if s.block.why != "" { ui.Color.from_rgb(ACCENT, 1.0) } else { ink })
+    } else if i == s.selected_part && s.picked_block() is .Some((from, to)) { frame_bars(s, mut c, from, to, 1.5, ink) }
+}
+
+/// What stands beside the pulled block or take, with the tracks called as a person reads them.
+fn hand_words(s: StudioState, take: bool) -> str { live.line_read(if take { piece_words(s.piece, s.song.bpm) } else { block_words(s.block) }, s.song.parts) }
+
+/// The words of the pulled block, beside it where there is room; they take no hand.
+fn draw_block_words(s: StudioState, i: u64, mut v: ui.View<StudioMsg>, lane_w: f32, row_h: f32) {
+    let id = s.song.parts[i].id.clone()
+    let take = s.piece_held() && id == (if s.piece.onto == "" { s.piece.part.clone() } else { s.piece.onto.clone() })
+    if !take && (!s.block_held() || (if s.block.onto == "" { s.block.part != i } else { s.block.onto != id })) { return }
+    let th = s.theme
+    let words = hand_words(s, take)
+    let (from, to) = if take { (s.piece.at, s.piece.at + s.piece.beats) } else { (s.block.from + s.block.by, s.block.to + s.block.by) }
+    let wide = std.f32.min(lane_w, words.len().to_f32() * 6.6 + 16.0)
+    let (a, b) = (s.view.beat_to_x(from, lane_w), s.view.beat_to_x(to, lane_w))
+    let x = if b + 6.0 + wide <= lane_w { std.f32.max(0.0, b + 6.0) } else if a - 6.0 - wide >= 0.0 { std.f32.min(a - 6.0, lane_w) - wide } else { (std.f32.max(a, 0.0) + 8.0).clamp(0.0, lane_w - wide) }
+    v.row("block_row", ui.Box { w: .Fixed(lane_w), h: .Fixed(row_h), align: .Center }) { mut v =>
+        v.rect("gap", ui.Box { w: .Fixed(x), h: .Fixed(1.0) })
+        let card = v.style(ui.Style { bg: .Some(b3_card(th)), border_w: 1.0, border: .Some(b3_ink(th)), radius: 4.0, corners: .Rounded, clip_children: true })
+        v.row("block_card", ui.Box { style: card, w: .Fixed(wide), h: .Fixed(20.0), align: .Center }) { mut v =>
+            v.text_box("block_words", words, .Fixed(wide), .Fixed(15.0), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center), color: .Some(b3_ink(th)) }))
+        }
+    }
+}
+
+/// The blocks of the picked part and the pulled one, for a test by a written hand.
+pub fn block_lines(s: StudioState, w: ui.Scene<StudioMsg>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = selected_index(s)
+    if i >= s.lane_blocks.len() { return out }
+    let .Some(r) = w.rect_of(ui.key("window").child("root").child("chassis").child("tracks").index(i).child("lanebox")) else { return out }
+    let pick = if s.picked_block() is .Some((a, b)) { "${fmt_f64_6(a)} ${fmt_f64_6(b)}" } else { "-" }
+    let held = if s.block_held() || s.piece_held() { hand_words(s, !s.block_held()) } else { "-" }
+    for q in shape_lines(s, i, r) { out.push(q.clone()) }
+    out.push("blocks\t${fmt_f64_6(r.x.to_f64())}\t${fmt_f64_6((r.y + r.h * 0.5).to_f64())}\t${fmt_f64_6(r.w.to_f64())}\t${pick}\t${held}")
+    for b in s.lane_blocks[i] { out.push("block\t${fmt_f64_6(b.from_beat.to_f64())}\t${fmt_f64_6(b.to_beat.to_f64())}") }
+    out
+}

@@ -1,0 +1,71 @@
+namespace worn_tape
+
+// What is no number must not stay on the tape, and mending that may change no sample of a healthy sound.
+
+/// One frame in which something is wrong: which of left, wobble, rate, drive and mix it is, and what stands there.
+priv struct Wrong { at: u64, what: u64, is: f32 }
+priv fn bad() -> [f32; 4] { [std.f32.from_bits(0x7fc00000u32), std.f32.from_bits(0x7f800000u32), std.f32.from_bits(0xff800000u32), 3.0e38] }
+
+// 12000 frames of two tones, every knob on its way, in rows of 16. Before the row at `winds` it is wound back.
+priv fn played(mut s: State, wrong: Option<Wrong>, winds: Option<u64>) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(24000)
+    for row in 0..750u64 {
+        let from = 16 * row
+        if winds == .Some(from) { wind_back(mut s, 1500, 200, 192, [0; 6], 0, false, false) }
+        let k: [[f32; 16]; 6] = [[0.0; 16]; 6]
+        for n in 0..16u64 {
+            let t = (from + n).to_f64()
+            let way = (t / 12000.0).to_f32()
+            k[0][n] = (0.5 * std.f64.sin(0.021 * t) + 0.3 * std.f64.sin(0.37 * t)).to_f32()
+            k[1][n] = way
+            k[2][n] = 20.0 * way
+            k[3][n] = 1.0 - way
+            k[4][n] = 0.4 + 0.6 * way
+            k[5][n] = (0.6 * std.f64.sin(0.05 * t)).to_f32()
+        }
+        if wrong is .Some(w) { if w.at >= from && w.at < from + 16 { k[w.what][w.at - from] = w.is } }
+        let (l, r) = (k[0], k[5])
+        play(mut s, k[1][..], k[2][..], k[3][..], k[4][..], mut l[..], mut r[..])
+        for n in 0..16u64 { out.push(l[n]); out.push(r[n]) }
+    }
+    out
+}
+priv fn no_numbers(x: Vec<f32>, from: u64) -> u64 {
+    let many = 0u64
+    for n in from..x.len() { if !std.f32.is_finite(x[n]) { many = many + 1 } }
+    many
+}
+
+test "a sample or a knob that is no number counts as 0 in that frame, and nothing of it stays" {
+    // The second time while what comes in is added to what is there.
+    for i in 0..2u64 { for what in 0..5u64 { for is in bad() {
+        let winds: Option<u64> = if i == 0 { .None } else { .Some(4800) }
+        let whole = played(mut new(), .Some(Wrong { at: 5003, what: what, is: 0.0 }), winds)
+        let broken = played(mut new(), .Some(Wrong { at: 5003, what: what, is: is }), winds)
+        std.test.assert_eq("$i $what $is: no numbers", no_numbers(broken, 0), 0u64)
+        std.test.assert_eq("$i $what $is: not as with 0", broken == whole, true)
+    } } }
+}
+
+test "made louder without end, it sounds as it should again once that has gone round" {
+    for much in bad() {
+        let s = new()
+        let _ = played(mut s, .None, .None)
+        let t = new()
+        over_by(mut t, s, much)
+        let (is, want) = (played(mut t, .None, .None), played(mut s, .None, .None))
+        std.test.assert_eq("$much: no numbers", no_numbers(is, 0), 0u64)
+        std.test.assert_eq("$much", is[2 * LINE + 128..] == want[2 * LINE + 128..], true)
+        let (still, all) = ([0.0f32; 16], [1.0f32; 16])
+        for _ in 0..512u64 { let (l, r) = ([0.0f32; 16], [0.0f32; 16]); play(mut t, still[..], still[..], still[..], all[..], mut l[..], mut r[..]) }
+        std.test.assert_eq("$much: comes to rest", rests(t), true)
+    }
+}
+
+// The sums of the tape as it was before what is no number was kept out.
+@overflow(wrap)
+priv fn sum_of(x: Vec<f32>) -> u64 { let h = 14695981039346656037u64; for v in x { h = (h ^ v.to_bits().to_u64()) * 1099511628211 }; h }
+test "a healthy sound keeps every sample" {
+    let (on, back) = (sum_of(played(mut new(), .None, .None)), sum_of(played(mut new(), .None, .Some(4800))))
+    std.test.assert_eq("healthy $on $back", on == 8405968447102080283u64 && back == 3790901891140654403u64, true)
+}

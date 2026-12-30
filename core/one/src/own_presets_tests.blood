@@ -1,0 +1,139 @@
+namespace one
+
+// The presets that come with the engine, as they lie in one/presets.
+
+priv fn own_preset(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Wrong } {
+    for folder in ["one/presets", "presets", "../presets", "../one/presets", "../../one/presets", "../../../one/presets"] {
+        let file = try { std.sys.Fs.open("$folder/$name.json", .Read)? } catch { std.sys.IoError { .. } => continue }
+        defer std.sys.Fs.close_quiet(move file)
+        let all = std.bytes.Bytes.new()
+        while std.sys.Fs.read_at(file, all.len(), 65536, mut all)? > 0 {}
+        return json(all.to_str()?)
+    }
+    fail Wrong { at: "$name", why: "is not there" }
+}
+priv fn own_names() -> Vec<str> { ["deep-kit", "punch-kit", "dusty-kit"] }
+
+test "each kit plays its own beat as its drums do in parts of their own, to the bit" {
+    provide { std.sys.Host } {
+        for name in ["deep-kit", "punch-kit", "dusty-kit"] {
+            let preset = own_preset(name)?
+            let song = phrase_song(preset)?
+            let (.Some(sound), .Some(phrase)) = (preset.get_view("sound"), preset.get_view("phrase")) else { assert false; return }
+            let (.Some(knobs), .Some(kit), .Some(notes)) = (sound.get_view("knobs"), sound.get_view("kit"), phrase.get_view("notes")) else { assert false; return }
+            let (.Object { keys, values }, .List { items }) = (kit, notes) else { assert false; return }
+            let (sounds, lines, parts) = ("", "", "")
+            for i in 0..keys.len() {
+                // The stroke on this drum ends where the next one that cuts it begins: written into its line by hand.
+                let line = ""
+                for n in 0..items.len() {
+                    let .List { items: x } = items[n] else { continue }
+                    if x[2].encode() != keys[i] { continue }
+                    let long = part_number(x[1])
+                    for m in 0..items.len() {
+                        let .List { items: y } = items[m] else { continue }
+                        if kit_cuts(kit, y[2].encode(), keys[i]) && part_number(y[0]) > part_number(x[0]) { long = std.f64.min(long, part_number(y[0]) - part_number(x[0])) }
+                    }
+                    line.push("${if line == "" { "" } else { "," }}[${x[0].encode()},$long,${keys[i]},${x[3].encode()}]")
+                }
+                if line == "" { continue }
+                let .Object { keys: fields, values: what } = values[i] else { continue }
+                let own = "{\"rules\":2,\"knobs\":${knobs.encode()}"
+                for f in 0..fields.len() { if fields[f] != "cuts" { own.push(",${std.json.encode(fields[f])}:${what[f].encode()}") } }
+                let c = if sounds == "" { "" } else { "," }
+                sounds.push("$c\"s${keys[i]}\":$own}")
+                lines.push("$c\"l${keys[i]}\":[$line]")
+                parts.push("$c\"${name.replace("-", "_")}${keys[i]}\":{\"sound\":\"s${keys[i]}\",\"line\":\"l${keys[i]}\"}")
+            }
+            let (.Some(bpm), .Some(beats)) = (phrase.get_view("bpm"), phrase.get_view("beats")) else { assert false; return }
+            let (p, q) = (plan_of(song)?, plan_of(json("{\"one\":1,\"title\":\"t\",\"bpm\":${bpm.encode()},\"beats\":${beats.encode()},\"sounds\":{$sounds},\"lines\":{$lines},\"parts\":{$parts}}"))?)
+            let (a, b) = (player_ready(p, false), player_ready(q, false))
+            let long = frame_of(part_number(beats), p.bpm)
+            let (x, y) = (play(mut a, p, long, 64), play(mut b, q, long, 64))
+            assert loudest_of(x) > 0.1
+            let differ = 0u64
+            for n in 0..x.len() { if x[n] != y[n] { differ = differ + 1 } }
+            std.test.assert_eq("$name: $differ samples differ", differ, 0)
+        }
+    }
+}
+priv fn part_number(v: std.json.Value) -> f64 { try { number(v, "")? } catch { Wrong { .. } => 0.0 } }
+priv fn kit_cuts(kit: std.json.Value, key: str, other: str) -> bool {
+    let .Some(drum) = kit.get_view(key) else { return false }
+    let .Some(.List { items }) = drum.get_view("cuts") else { return false }
+    for i in 0..items.len() { if items[i].encode() == other { return true } }
+    false
+}
+
+test "a knob that was set stays in the song and in a saved preset, and gives the same bits again" {
+    provide { std.sys.Host } {
+        for name in own_names() {
+            let song = phrase_song(own_preset(name)?)?
+            let p = plan_of(song)?
+            let id = p.parts[0].id.clone()
+            let s = p.sounds[p.parts[0].sound]
+            assert s.mains.len() >= 4 && s.knobs.len() >= s.mains.len()
+            let long = 480000u64
+            let plain = player_ready(p, false)
+            let first = play(mut plain, p, long, 64)
+            for k in s.knobs {
+                assert k.name != "" && k.low < k.high
+                // Somewhere else than where it starts.
+                let to = (if k.start < (k.low + k.high) * 0.5 { k.low + (k.high - k.low) * 0.875 } else { k.low + (k.high - k.low) * 0.125 }).to_f64()
+                let (with, _, q) = changed(song, json("{\"set\":\"parts.$id.set.${k.id}\",\"to\":$to}"))?
+                let a = player_ready(q, false)
+                let x = play(mut a, q, long, 64)
+                std.test.assert_eq("$name ${k.id} is heard", x != first, true)
+                // As a file and back, as a preset into an empty song and back.
+                let again = plan_of(json(with.encode()))?
+                let b = player_ready(again, false)
+                assert x == play(mut b, again, long, 256)
+                let kept = json(preset_of(with, id)?)
+                std.test.assert_eq("$name ${k.id} kept", kept.encode().contains("\"set\":{\"${k.id}\":"), true)
+                // The noise goes by the part's name, so it comes back under that.
+                let (two, _, _) = changed(song, json("{\"set\":\"parts.other\",\"to\":{\"sound\":\"${own_sound(song)}\",\"line\":\"${own_line(song)}\"}}"))?
+                let (empty, _, _) = changed(two, json("{\"drop\":\"parts.$id\"}"))?
+                for text in taken(empty, kept, id, own_line(song))? { let (next, _, _) = changed(empty, json(text))?; empty = next }
+                let (alone, _, _) = changed(empty, json("{\"drop\":\"parts.other\"}"))?
+                let r = plan_of(alone)?
+                let c = player_ready(r, false)
+                std.test.assert_eq("$name ${k.id} the same bits", x == play(mut c, r, long, 64), true)
+            }
+        }
+    }
+}
+priv fn own_sound(song: std.json.Value) -> str { if song.get_view("sounds") is .Some(.Object { keys, .. }) { keys[0].clone() } else { "" } }
+priv fn own_line(song: std.json.Value) -> str { if song.get_view("lines") is .Some(.Object { keys, .. }) { keys[0].clone() } else { "" } }
+
+// The loudest of one stroke at full strength, and of forty, one each 60 ms.
+priv fn full_strokes(p: Plan, key: u64) -> (f32, f32) {
+    let (a, b) = (player_ready(p, true), player_ready(p, true))
+    // Not at the very first frame: there the player fades in, and the blow itself would not be heard.
+    let _ = play(mut a, p, 9600, 64)
+    let _ = play(mut b, p, 9600, 64)
+    let _ = press(mut a, p, 0, key.to_f32(), 127.0)
+    let one = loudest_of(play(mut a, p, 48000, 64))
+    let many = 0.0f32
+    for _ in 0..40u64 { let _ = press(mut b, p, 0, key.to_f32(), 127.0); many = std.f32.max(many, loudest_of(play(mut b, p, 2880, 64))) }
+    (one, many)
+}
+test "a look given to any preset while it plays changes no bit" {
+    provide { std.sys.Host } {
+        let wrong = ""
+        for name in own_names() {
+            let song = phrase_song(own_preset(name)?)?
+            let p = plan_of(song)?
+            // A part made from a preset is called as its sound.
+            let id = p.parts[0].id.clone()
+            let (_, _, q) = changed(song, json("{\"set\":\"sounds.$id.look\",\"to\":{\"a\":1}}"))?
+            let (a, c, d) = (player_ready(p, false), player_ready(p, false), player_ready(q, false))
+            let x = play(mut a, p, 144000, 64)
+            let y = play(mut c, p, 60032, 64)
+            take_over(mut d, q, mut c, p)
+            for z in play(mut d, q, 144000 - 60032, 64) { y.push(z) }
+            assert loudest_of(x) > 0.01
+            if x != y { wrong = "$wrong $name" }
+        }
+        std.test.assert_eq(wrong, wrong == "", true)
+    }
+}

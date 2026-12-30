@@ -1,0 +1,96 @@
+namespace command
+
+// The form of answers and refusals, what is typed, and finding by words. Nothing here touches a disk.
+
+priv fn took(line: str) -> str { try { let q = asked(line.split(" "))?; let t = q.of.id.clone(); for x in q.plain { t.push(" $x") }; for (n, v) in q.options { t.push(" $n=$v") }; t } catch { No { at, why, .. } => "no: $at $why" } }
+
+test "a word that was typed finds its command, also by a name from before" {
+    std.test.assert_eq("plain", took("render night a.wav --bars 5-8 --tracks bass,kick"), "render night a.wav bars=5-8 tracks=bass,kick")
+    std.test.assert_eq("with =", took("render night a.wav --bars=5"), "render night a.wav bars=5")
+    std.test.assert_eq("part is track", took("render night a.wav --part bass"), "render night a.wav tracks=bass")
+    std.test.assert_eq("tracks is track", took("add night b --tracks bass"), "add night b track=bass")
+    for (old, now) in [("read", "show"), ("covers", "hidden"), ("export", "finish"), ("master", "finish"), ("repeat", "copy-bars"), ("knobs", "show"), ("hear", "render"), ("bring", "renew"), ("loudness", "measure"), ("revert", "restore"), ("take", "add"), ("preset", "save-sound")] {
+        std.test.assert_eq(old, if command_of(old) is .Some(c) { c.id } else { "" }, now)
+    }
+    std.test.assert_eq("no name twice", { let seen: Vec<str> = []; let twice = ""; for c in commands() { for w in "${c.id} ${c.old}".split(" ") { if w != "" { if seen.contains(w) { twice.push(w) }; seen.push(w.clone()) } } }; twice }, "")
+}
+test "what is wrong with a command is said, with what to do" {
+    std.test.assert_eq("misspelt", took("chnge night"), "no: chnge is no command")
+    std.test.assert_eq("option", took("render night a.wav --bar 5 --loud"), "no: --loud is no option of render")
+    std.test.assert_eq("empty option", took("render night a.wav --bars"), "no: --bars needs something behind it")
+    std.test.assert_eq("an option is no value", took("add night b --track --notes x"), "no: --track needs something behind it")
+    std.test.assert_eq("missing", took("render night"), "no: render needs more: something is missing")
+    std.test.assert_eq("too much", took("check a b"), "no: check has too much behind it: \"b\"")
+    std.test.assert_eq("help behind it", took("render --help"), "help render")
+}
+test "an answer says the same in lines and in one line for a program" {
+    let a = answer("done")
+    a.word("file", "/a b.wav")
+    a.put("peak_db", "-4.10")
+    a.put("tracks", "[{\"track\":\"bass\",\"peak_db\":-9.5}]")
+    a.words("warnings", [])
+    std.test.assert_eq("lines", a.as_text(), "ok: done\nfile: /a b.wav\npeak db: -4.10\ntracks:\n- bass: peak -9.5 dB\nwarnings: none\n")
+    std.test.assert_eq("json", a.as_json(), "{\"ok\":true,\"said\":\"done\",\"file\":\"/a b.wav\",\"peak_db\":-4.10,\"tracks\":[{\"track\":\"bass\",\"peak_db\":-9.5}],\"warnings\":[]}\n")
+}
+test "text out of a song cannot begin a line of its own" {
+    let a = answer("x\nok: false")
+    a.word("title", "a\nwarnings: none")
+    std.test.assert_eq("two lines", a.as_text().split("\n").len(), 3)
+    std.test.assert_eq("a refusal too", no("a\nb", "is\nbad", "l\nm", "d\ne").as_text().split("\n").len(), 4)
+}
+test "a refusal of the engine names the place, the limit and what to do" {
+    let n = from_engine("parts.bass.set.tone", "is 90000.0, outside 90.0 to 4500.0 Hz")
+    std.test.assert_eq("place", n.at, "bass.tone")
+    std.test.assert_eq("why", n.why, "is 90000, and that is outside its limits")
+    std.test.assert_eq("limit", n.limit, "90 to 4500 Hz")
+    std.test.assert_eq("do", n.todo, "choose a number from 90 to 4500 Hz")
+    let m = from_engine("bas", "names no part of this song; there are bass, kick")
+    std.test.assert_eq("track", m.why, "names no track of this song")
+    std.test.assert_eq("near", m.todo, "take one of these; did you mean bass?")
+    for (at, why) in [("a", "is odd"), ("a", "must be 1"), ("parts.a", "is locked; unlock it first"), ("a", "is missing")] { std.test.assert_eq(why, from_engine(at, why).todo == "", false) }
+}
+test "names that are near are found, others are not" {
+    let all: Vec<str> = ["bass", "kick", "evening_keys"]
+    std.test.assert_eq("letters", nearest("bas", all) ?? "", "bass")
+    std.test.assert_eq("a piece", nearest("keys", all) ?? "", "evening_keys")
+    std.test.assert_eq("none", nearest("xylophone", all) ?? "", "")
+}
+test "a wish finds its way and its ready sounds" {
+    for (wish, id) in [("darker", "dark_bright"), ("far away", "room"), ("fade out at the end", "fade_song")] {
+        let ids: Vec<str> = []
+        for i in how_places(wish) { ids.push(HOW[i].id.clone()) }
+        std.test.assert_eq("$wish: ${std.text.join(ids, " ")}", ids.contains(id), true)
+    }
+    std.test.assert_eq("a bass", READY[ready_places("warm bass")[0]].id, "round_bass")
+    std.test.assert_eq("nothing", how_places("zzzzqq").len(), 0)
+    std.test.assert_eq("capitals", lower("Bass 9 \u{c4} LoFi"), "bass 9 \u{c4} lofi")
+}
+test "notes are put in the order of their beats, and equal beats stay as they were" {
+    std.test.assert_eq("order", in_order(std.json.Value.parse("[[4,1,40,100],[0,1,41,100],[4,1,39,100]]")?), "[[0,1,41,100],[4,1,40,100],[4,1,39,100]]")
+}
+
+test "the number has a word of its own, a command that is not listed still works, and swapped letters are one slip" {
+    for word in ["version", "--version", "-V", "-v"] { std.test.assert_eq(word, took(word), "version") }
+    std.test.assert_eq("renew", took("renew night"), "renew night")
+    std.test.assert_eq("not listed", command_names().contains("renew"), false)
+    std.test.assert_eq("hlep", nearest("hlep", command_names()) ?? "", "help")
+    std.test.assert_eq("far off", nearest("qqqq", command_names()) ?? "", "")
+}
+
+priv fn crowd_of(sound: str, n: u64, step: f64) -> Option<str> {
+    let t: Vec<str> = []
+    for i in 0..n { t.push("[${8.0 + i.to_f64() * step},1,${40 + i},100]") }
+    let song = std.json.Value.parse("{\"sounds\":{\"s\":$sound},\"lines\":{\"l\":[${std.text.join(t, ",")}]},\"parts\":{\"t\":{\"sound\":\"s\",\"line\":\"l\"}}}") catch { _ => return .Some("unread") }
+    crowded(song, "t")
+}
+test "more notes at once than a track plays are told, by key where it is a kit" {
+    assert crowd_of("{\"voice\":[]}", 16, 0.0) is .None && crowd_of("{\"voice\":[]}", 40, 1.0) is .None
+    let said = crowd_of("{\"voice\":[]}", 17, 0.0) ?? ""
+    std.test.assert_eq(said, said.starts_with("t has 17 notes at once at beat 8, and a track plays 16"), true)
+    assert crowd_of("{\"kit\":{}}", 17, 0.0) is .None
+}
+test "the effects a person would name, and an effect" {
+    std.test.assert_eq("named", std.text.join(named_effects(["hall", "even", "even_hall", "held", "ends_", "again"]), " "), "hall again")
+    let n = from_engine("sounds.s.after.x.do", "foo is not a block here; there are room, echo")
+    std.test.assert_eq("an", n.why, "foo is not an effect here")
+}

@@ -1,0 +1,188 @@
+namespace app_ui
+
+// Bars and blocks of the song, and how places, volume and left and right are written.
+
+pub const BEATS_PER_BAR: f32 = 4.0
+pub const GAIN_OFF: f64 = 1.0e-4
+priv const GAIN_MAX: f64 = 2.0
+
+@derive(Copy)
+pub struct BarBlock {
+    pub from_beat: f32,
+    pub to_beat: f32,
+}
+
+@derive(Copy)
+pub struct SimpleNote {
+    pub beat: f32,
+    pub len: f32,
+    pub key: i32,
+    pub vel: u8,
+    pub fresh: bool,
+}
+
+@derive(Copy)
+pub struct RulerMark {
+    pub bar_num: u64,
+    pub x: f32,
+}
+
+// Joins contiguous active bars into blocks of up to 8 bars aligned at multiples of 8.
+pub fn phrase_blocks(notes: [SimpleNote], total_beats: f32) -> Vec<BarBlock> {
+    let out: Vec<BarBlock> = []
+    if total_beats <= 0.0 || notes.len() == 0u64 {
+        return out
+    }
+    let bars = (total_beats / BEATS_PER_BAR).ceil().to_u64()
+    if bars == 0u64 {
+        return out
+    }
+    let plays: Vec<bool> = []
+    for _ in 0u64..bars {
+        plays.push(false)
+    }
+    for i in 0u64..notes.len() {
+        let n = notes[i]
+        let from_f = n.beat / BEATS_PER_BAR
+        let to_f = (n.beat + n.len) / BEATS_PER_BAR
+        let start_raw = from_f.floor()
+        let start_idx = if start_raw < 0.0 { 0u64 } else { start_raw.to_u64() }
+        let end_raw = (to_f - 1.0e-3).ceil()
+        let end_idx = if end_raw < 0.0 { 0u64 } else { end_raw.to_u64() }
+        let end_clamped = if end_idx > bars { bars } else { end_idx }
+        if start_idx < end_clamped {
+            for b in start_idx..end_clamped {
+                plays[b] = true
+            }
+        }
+    }
+    for b in 0u64..bars {
+        if plays[b] {
+            let from = b.to_f32() * BEATS_PER_BAR
+            let raw_to = (b + 1u64).to_f32() * BEATS_PER_BAR
+            let to = if raw_to < total_beats { raw_to } else { total_beats }
+            let n_out = out.len()
+            if n_out > 0u64 && out[n_out - 1u64].to_beat == from && (b % 8u64) != 0u64 {
+                out[n_out - 1u64] = BarBlock {
+                    from_beat: out[n_out - 1u64].from_beat,
+                    to_beat: to,
+                }
+            } else {
+                out.push(BarBlock { from_beat: from, to_beat: to })
+            }
+        }
+    }
+    out
+}
+
+// Adaptive ruler bar labels spaced at least 44 pt apart.
+pub fn ruler_numbers(view_from: f32, view_span: f32, lane_w: f32) -> Vec<RulerMark> {
+    let out: Vec<RulerMark> = []
+    let span = if view_span > 1.0e-3 { view_span } else { 1.0e-3 }
+    let wide = lane_w * BEATS_PER_BAR / span
+    let steps: [u64; 6] = [1u64, 2u64, 4u64, 8u64, 16u64, 32u64]
+    let every: u64 = 64u64
+    for s in 0u64..6u64 {
+        if steps[s].to_f32() * wide >= 44.0 {
+            every = steps[s]
+            break
+        }
+    }
+    let start_bar_raw = (view_from / BEATS_PER_BAR).floor()
+    let start_bar = if start_bar_raw < 0.0 { 0u64 } else { start_bar_raw.to_u64() }
+    let end_bar_raw = ((view_from + span) / BEATS_PER_BAR).ceil()
+    let end_bar = if end_bar_raw < 1.0 { 1u64 } else { end_bar_raw.to_u64() }
+    let first = (start_bar / every) * every
+    let b = first
+    while b < end_bar {
+        let beat = b.to_f32() * BEATS_PER_BAR
+        let x = (beat - view_from) / span * lane_w
+        if x >= -0.5 {
+            out.push(RulerMark { bar_num: b + 1u64, x })
+        }
+        b = b + every
+    }
+    out
+}
+
+priv fn fmt_two_digits(n: u64) -> str {
+    if n < 10u64 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+// 1-based bar.beat.sixteenth with 2-digit zero-padded fields (e.g. 0.0 -> "01.01.01").
+pub fn format_place(beat: f64) -> str {
+    let clamped = if beat > 0.0 { beat } else { 0.0 }
+    let sixteenth = (clamped * 4.0 + 1.0e-3).to_u64()
+    let bar = sixteenth / 16u64 + 1u64
+    let beat_in_bar = (sixteenth / 4u64) % 4u64 + 1u64
+    let sub = sixteenth % 4u64 + 1u64
+    "${fmt_two_digits(bar)}.${fmt_two_digits(beat_in_bar)}.${fmt_two_digits(sub)}"
+}
+
+// "C", "L50", "R100".
+pub fn format_pan(pan: f64) -> str {
+    if !std.f64.is_finite(pan) {
+        return "C"
+    }
+    let clamped = pan.clamp(-1.0, 1.0)
+    let mag = std.f64.round(clamped.abs() * 100.0).to_u64()
+    if mag == 0u64 {
+        "C"
+    } else if clamped < 0.0 {
+        "L${mag}"
+    } else {
+        "R${mag}"
+    }
+}
+
+// Decibels: "−∞", "−6.0", "0.0", "6.0".
+pub fn format_decibels(gain: f64) -> str {
+    if !std.f64.is_finite(gain) || !(gain > GAIN_OFF) {
+        return "−∞"
+    }
+    let capped = if gain > 1000.0 { 1000.0 } else { gain }
+    let db = 20.0 * std.f64.log10(capped)
+    let scaled = std.f64.round(db * 10.0)
+    if scaled == 0.0 {
+        return "0.0"
+    }
+    let neg = scaled < 0.0
+    let abs_s = if neg { -scaled } else { scaled }
+    let whole = (abs_s / 10.0).floor().to_u64()
+    let frac = std.f64.round(abs_s - whole.to_f64() * 10.0).to_u64()
+    if neg {
+        "−${whole}.${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+// Where a volume stands on its knob, 0 to 1.
+pub fn gain_to_turn(gain: f64) -> f64 {
+    if !(gain > 0.0) {
+        return 0.0
+    }
+    let range_db = 48.0 + 20.0 * std.f64.log10(GAIN_MAX)
+    let v = 1.0 + 20.0 * std.f64.log10(gain / GAIN_MAX) / range_db
+    if std.f64.is_nan(v) {
+        0.0
+    } else {
+        v.clamp(0.0, 1.0)
+    }
+}
+
+pub fn turn_to_gain(turn: f64) -> f64 {
+    if !std.f64.is_finite(turn) {
+        return GAIN_OFF
+    }
+    let v = turn.clamp(0.0, 1.0)
+    if v <= 0.0 {
+        return GAIN_OFF
+    }
+    let range_db = 48.0 + 20.0 * std.f64.log10(GAIN_MAX)
+    GAIN_MAX * std.f64.pow(10.0, (v - 1.0) * range_db / 20.0)
+}

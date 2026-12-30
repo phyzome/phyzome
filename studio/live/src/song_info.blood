@@ -1,0 +1,215 @@
+namespace live
+
+@derive(Copy)
+pub struct NoteInfo {
+    pub beat: f32,
+    pub len: f32,
+    pub key: i32,
+    pub vel: u8,
+}
+
+/// The word that stands with one note.
+pub struct NoteSay { pub beat: f32, pub key: i32, pub say: str }
+
+@derive(Copy)
+pub struct LanePointInfo {
+    pub beat: f64,
+    pub value: f64,
+    pub curve: u8,
+}
+
+pub struct LaneInfo {
+    pub param: str,
+    pub points: Vec<LanePointInfo>,
+    pub min_val: f64,
+    pub max_val: f64,
+    pub is_moving: bool,
+    /// Which knob the line moves and how.
+    pub line: Option<KnobLine> = .None,
+}
+
+/// One knob of a sound that is written down as a description. Its place in `PartInfo.knobs`
+/// is its slot on the SettingsBus, and the bus has its value in the knob's own unit.
+pub struct KnobInfo {
+    pub id: str,
+    pub name: str,
+    pub unit: str,
+    pub low: f64,
+    pub high: f64,
+    pub log: bool,
+    pub start: f64,
+    /// Where the song has it.
+    pub now: f64,
+    /// 1 to 6: its place on Main. 0: it is not there.
+    pub main: u64,
+    /// The tab it stands on.
+    pub group: str,
+    pub ends: (str, str),
+    /// Whether a hand may turn it.
+    pub hand: bool,
+}
+
+/// How a line moves its knob. A knob that is turned takes the whole line with it.
+pub struct KnobLine {
+    pub knob: u64,
+    /// The knob that says how far the line goes, 0 to 2 times.
+    pub depth: Option<u64>,
+    pub log: bool,
+    /// The line is times the knob and not beside it.
+    pub times: bool,
+    /// For each point how far it lies from the knob, between 0 and 1 of its way; with `times` the number itself.
+    pub ways: Vec<f64>,
+    /// Its points stand in the song; false: words at the notes make it.
+    pub drawn: bool = true,
+}
+
+pub struct PartInfo {
+    pub index: u64,
+    pub id: str,
+    /// "always" for a sound that plays without notes.
+    pub voice: str,
+    pub is_group: bool,
+    pub group: Option<str>,
+    pub gain: f32,
+    pub pan: f32,
+    pub mute_in_song: bool,
+    pub locked: bool,
+    /// All knobs of its sound, those of the mix last.
+    pub knobs: Vec<KnobInfo> = [],
+    /// The effects of its sound in their order. In `off_mask` the first one is bit 0.
+    pub effects: Vec<EffectInfo> = [],
+    /// What the small pictures of its sound are drawn from.
+    pub look: Option<SoundLook> = .None, pub sums: Option<SoundSums> = .None, pub drums: Vec<DrumInfo> = [],
+    /// Its notes are strokes that die away by themselves; told by the sound and never by a name.
+    pub strikes: bool = false,
+    /// The notes that have a word.
+    pub says: Vec<NoteSay> = [],
+    /// Its line holds pieces of recordings and not notes.
+    pub records: bool = false,
+    pub pieces: Vec<PieceInfo> = [],
+    pub key_min: i32,
+    pub key_max: i32,
+    pub notes: Vec<NoteInfo>,
+    /// The track it steps back for.
+    pub duck_layer: Option<str>,
+    /// The name a person typed for it; empty: none, and the short name is read.
+    pub typed: str = "",
+    pub called: str = "", pub line: str = "", pub colour: u64 = 0u64,
+    pub off_mask: u32,
+    pub lanes: Vec<LaneInfo>,
+}
+
+pub struct SectionInfo {
+    pub id: str,
+    pub start_beat: f64,
+    pub end_beat: f64,
+}
+
+pub struct SongInfo {
+    pub title: str,
+    pub bpm: f64,
+    pub beats: f64,
+    pub score_frames: u64,
+    pub sections: Vec<SectionInfo>,
+    pub parts: Vec<PartInfo>,
+    /// The volume of the whole song, also while the file does not write one; none: the song can have no Master.
+    pub master_gain: Option<f32> = .None,
+    /// Whether the file writes a Master.
+    pub master_written: bool = false,
+    /// The gain that Calm, Normal or Loud put at its end, in dB; none: they are not in the song.
+    pub master_loud: Option<f32> = .None,
+    /// The song fades out over its last bars. `master`: its sound, for the pictures of what stands at its end.
+    pub fades: bool = false, pub master: Option<PartInfo> = .None,
+}
+
+/// The slot of the knob with this name, if the part has it.
+pub fn PartInfo.knob_slot(p: PartInfo, id: str) -> Option<u64> {
+    for i in 0..p.knobs.len() { if p.knobs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Where a value lies on the way of its knob, 0 to 1.
+pub fn KnobInfo.place(k: KnobInfo, value: f64) -> f64 {
+    let x = value.clamp(k.low, k.high)
+    if k.log { std.f64.ln(x / k.low) / std.f64.ln(k.high / k.low) } else { (x - k.low) / (k.high - k.low) }
+}
+
+pub fn KnobInfo.value(k: KnobInfo, place: f64) -> f64 {
+    let x = place.clamp(0.0, 1.0)
+    (if k.log { k.low * std.f64.pow(k.high / k.low, x) } else { k.low + x * (k.high - k.low) }).clamp(k.low, k.high)
+}
+
+/// Where a point of line `l` stands that the file has at `way`.
+pub fn PartInfo.line_value(p: PartInfo, l: u64, way: f64, now: [f64]) -> f64 {
+    let .Some(line) = p.lanes[l].line else { return way }
+    if line.knob >= now.len { return way }
+    let k = p.knobs[line.knob]
+    let far = if line.depth is .Some(d) && d < now.len { now[d] } else { 1.0 }
+    if line.times { (now[line.knob] * way).clamp(k.low, k.high) } else { k.value(k.place(now[line.knob]) + far * way) }
+}
+
+/// Puts every line of the part where its knob has it. `now`: where each knob stands. The same sum as in the engine.
+pub fn PartInfo.put_lines(mut p: PartInfo, now: [f64]) {
+    for l in 0..p.lanes.len() {
+        let .Some(way) = p.lanes[l].line else { continue }
+        if way.knob >= now.len || way.ways.len() != p.lanes[l].points.len() { continue }
+        let k = p.knobs[way.knob]
+        let from = k.place(now[way.knob])
+        let far = if way.depth is .Some(d) && d < now.len { now[d] } else { 1.0 }
+        let (least, most): (f64, f64) = (0.0, 0.0)
+        for i in 0..way.ways.len() {
+            let v = if way.times { (now[way.knob] * way.ways[i]).clamp(k.low, k.high) } else { k.value(from + far * way.ways[i]) }
+            p.lanes[l].points[i].value = v
+            if i == 0u64 || v < least { least = v }
+            if i == 0u64 || v > most { most = v }
+        }
+        p.lanes[l].min_val = least
+        p.lanes[l].max_val = most
+        p.lanes[l].is_moving = way.ways.len() > 1u64 && most - least > 1.0e-6
+    }
+}
+
+/// The same song counted at another tempo.
+pub fn put_song_tempo(mut info: SongInfo, bpm: f64) {
+    if !(bpm > 0.0) { return }
+    info.bpm = bpm
+    info.score_frames = whole_frames(info, info.beats)
+}
+
+// A song has one tempo from its first beat to its last.
+priv fn frames_a_beat(info: SongInfo) -> f64 { 60.0 * 48000.0 / info.bpm }
+priv fn whole_frames(info: SongInfo, beat: f64) -> u64 {
+    let f = beat * frames_a_beat(info)
+    if f <= 0.0 { 0u64 } else { std.f64.round(f).to_u64() }
+}
+
+pub fn song_beat_at_frame(info: SongInfo, frame: u64) -> f64 {
+    if frame == 0 || info.score_frames == 0 { return 0.0 }
+    if frame >= info.score_frames { return info.beats }
+    (frame.to_f64() / frames_a_beat(info)).clamp(0.0, info.beats)
+}
+
+pub fn song_frame_at_beat(info: SongInfo, beat: f64) -> u64 {
+    if !std.f64.is_finite(beat) || beat <= 0.0 { return 0u64 }
+    if beat >= info.beats { return info.score_frames }
+    whole_frames(info, beat)
+}
+
+priv fn replace_underscores_with_spaces(s: str) -> str {
+    let sb = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(sb.len())
+    for b in sb {
+        out.push_byte(if b == 95u8 { 32u8 } else { b })
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn song_section_at_beat(info: SongInfo, beat: f64) -> str {
+    if !std.f64.is_finite(beat) { return "" }
+    for sec in info.sections {
+        if beat >= sec.start_beat && beat < sec.end_beat {
+            return replace_underscores_with_spaces(sec.id)
+        }
+    }
+    ""
+}

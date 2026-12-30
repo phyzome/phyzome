@@ -1,0 +1,42 @@
+namespace app_ui
+
+priv fn pv_key(mut w: ui.Scene<StudioMsg>, mut app: StudioState, key: ui.KeyIn) {
+    w.input(mut app, ui.Input.Key { key, mods: ui.Mods {} })
+}
+
+test "two sounds draw whole: kick and sub, growl and talk1, wide and small, light and dark" {
+    provide { std.sys.Host } {
+        let text = ui.OutlineText { advance: 7.5 }
+        for round in 0..16u64 {
+            let th: ui.tokens.Theme = if round % 2u64 == 0u64 { .Light } else { .Dark }
+            let small = (round / 2u64) % 2u64 == 1u64
+            let kind = round / 4u64
+            let vw: f32 = if small { 900.0 } else { 1440.0 }
+            let vh: f32 = if small { 600.0 } else { 900.0 }
+            let info = new_song()?
+            let a = iv_find_part(info, if kind < 2u64 { "kick" } else { "growl" })
+            let b = iv_find_part(info, if kind < 2u64 { "sub" } else { "talk1" })
+            let app = StudioState.new(move info, th, false)
+            let cmds = ui.Cmds.new<StudioMsg>()
+            app.head_beat = 287.0
+            app.playing = true
+            ui.App.on(mut app, StudioMsg.OpenInstrument { index: a }, mut cmds)
+            app.settling = false
+            assert app.open_beside_part(b)
+            if kind == 3u64 { app.beside_picking = true }
+            let sh = ui.Window.headless(th)
+            let w = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+            w.prefer(.Instant)
+            let _ = w.step(app, mut sh, text)
+            no_dropped(w)
+            let .Some(sr) = w.rect_of(names_at(app, 900.0)) else { assert false; return }
+            assert sr.y + sr.h <= vh - 8.0
+            // The choice stands where the knobs were.
+            if kind == 3u64 { assert w.rect_of(sound_body(app).child("beside_bar")) is .Some(b) && b.y + b.h <= sr.y; continue }
+            let side = sound_body(app).child("pair_ctrls").child("right_side")
+            let .Some(vr) = w.rect_of(side.child("knobs_row").index(0u64).child("val")) else { assert false; return }
+            let .Some(pr) = w.rect_of(side.child("small_vals_row").index(0u64).child("pill")) else { assert false; return }
+            assert vr.y + vr.h <= pr.y
+        }
+    }
+}

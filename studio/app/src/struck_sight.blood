@@ -1,0 +1,50 @@
+namespace app
+
+// The kits, played once in silence for their pictures: each drum struck once. By the helper of note_sight.blood, beside the window and only while such a page is open.
+
+/// One drum after the other, so far apart: longer than what is shown of each, so that little of one is left under the next.
+const DRUM_EVERY: u64 = 150
+
+fn drum_keys(p: live.PartInfo) -> Vec<i32> { let out: Vec<i32> = []; for d in p.drums { out.push(d.key) }; out }
+
+/// The song of one note with a stroke for each drum in its place.
+priv fn drums_song(text: str, drums: Vec<i32>) -> str {
+    let v = std.json.Value.parse(text) catch { _ => return "" }
+    let bpm = match v.get_view("bpm") { .Some(b) => b.as_f64() ?? 120.0, .None => 120.0 }
+    let every = (DRUM_EVERY * 256u64).to_f64() / 48000.0 * bpm / 60.0
+    let line = ""
+    for k in 0..drums.len() { line.push("${if k == 0u64 { "" } else { "," }}[${every * k.to_f64()},${every * 0.5},${drums[k]},100]") }
+    let more = std.json.Value.parse(sight_with(v, "lines", "{\"sight_note\":[$line]}")) catch { _ => return "" }
+    sight_with(more, "beats", "${(every * drums.len().to_f64()).ceil().to_i64() + 4i64}")
+}
+
+/// The song with these knobs where the hand holds them: a stroke at the very beginning would still have them on their way.
+fn turned_song(text: str, part: str, turned: Vec<(str, f32)>) -> str {
+    let steps: Vec<str> = []
+    for (id, x) in turned { if !id.contains(".") { steps.push("{\"set\":\"=parts.$part.set.$id\",\"to\":$x}") } }
+    if steps.is_empty() { return text.clone() }
+    let v = std.json.Value.parse(text) catch { _ => return text.clone() }
+    let (now, _) = one.changed_all(v, steps[..]) catch { one.Wrong { .. } => return text.clone() }
+    now.encode()
+}
+
+fn drums_played(text: str, drums: Vec<i32>, turned: Vec<(str, f32)>, shelf: takes.Shelf, from: u64, mut out: app_ui.NoteSeen) {
+    let .Some(b) = sight_band(drums_song(turned_song(text, out.part, turned), drums), out.part, shelf) else { return }
+    let band = move b
+    for (id, x) in turned { band.stands_at(id, x) }
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32))
+    for key in drums {
+        let loud: Vec<f32> = []
+        let top: f32 = 0.0
+        for n in 0..DRUM_EVERY {
+            if std.perf.now_ns() - from > NOTE_MOST_NS { break }
+            band.go(shelf, mut l[..], mut r[..])
+            for k in 0..256u64 { top = std.f32.max(top, 0.5 * (l[k].abs() + r[k].abs())) }
+            if n % app_ui.DRUM_BLOCKS == app_ui.DRUM_BLOCKS - 1u64 { if loud.len() < app_ui.DRUM_BARS { loud.push(top) }; top = 0.0 }
+        }
+        out.drums.push(app_ui.DrumSeen { key, loud: move loud })
+    }
+    out.bars = 1u64
+    out.loud = [0.0f32]
+}
+

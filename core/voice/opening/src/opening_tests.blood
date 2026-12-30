@@ -1,0 +1,154 @@
+namespace opening
+
+priv fn tone(hz: f64, level: f64, count: u64) -> Vec<f32> {
+    let x: Vec<f32> = Vec.with_capacity(count)
+    for n in 0..count { x.push((level * std.f64.sin(2.0 * std.f64.PI * hz * n.to_f64() / 48000.0)).to_f32()) }
+    x
+}
+priv fn power_db(x: [f32]) -> f64 {
+    let p = 0.0f64
+    for v in x { p = p + v.to_f64() * v.to_f64() / x.len.to_f64() }
+    10.0 * std.f64.log10(p + 1e-30)
+}
+priv fn run(mut s: State, ear: Vec<f32>, usual: f32, peak: f32, x: Vec<f32>) -> Vec<f32> {
+    let n = x.len()
+    let (l, r) = (x.clone(), x.clone())
+    play(mut s, ear, ear, Vec.filled(n, usual), Vec.filled(n, 900.0f32), Vec.filled(n, 9000.0f32), Vec.filled(n, peak), mut l, mut r)
+    for i in 0..n { assert l[i] == r[i] }
+    l
+}
+// What two filters of 12 dB take from a tone, by their formula.
+priv fn formula(hz: f64, cut: f64, peak: f64) -> f64 {
+    let w = std.f64.tan(std.f64.PI * hz / 48000.0) / std.f64.tan(std.f64.PI * cut / 48000.0)
+    let k = 1.4142135623730951 / std.f64.exp2(4.0849625 * peak)
+    let a = (1.0 - w * w) * (1.0 - w * w);
+    0.0 - 10.0 * std.f64.log10((a + 2.0 * w * w) * (a + k * k * w * w))
+}
+
+test "it stands where the voice says" {
+    // The ear settles between the tops of a tone; a voice that stands still at 1 has none.
+    let ear = Vec.filled(48000, 0.1f32)
+    for t in [(-20.0f32, 2846.0498941515414f64), (-14.0, 900.0), (-26.0, 9000.0), (0.0, 900.0), (-23.0, 5061.01967)] {
+        for peak in [0.0f32, 0.25, 0.6] {
+            let y = run(mut new(), ear, t.0, peak, tone(3000.0, 0.1, 48000))
+            assert (power_db(y[24000..48000]) + 23.0103 - formula(3000.0, t.1, peak.to_f64())).abs() < 0.05
+        }
+    }
+}
+
+test "rows of any length, the same samples" {
+    let (x, ear) = (tone(500.0, 0.2, 48000), tone(3.0, 0.3, 48000))
+    let whole = run(mut new(), ear, -20.0, 0.25, x)
+    let s = new()
+    let (l, r) = (x.clone(), x.clone())
+    let k: [f32; 700] = [-20.0; 700]
+    let i = 0u64
+    let size = 1u64
+    while i < 48000 {
+        let n = std.num.min(size, 48000 - i)
+        play(mut s, ear[i..i + n], ear[i..i + n], k[0..n], [900.0f32; 700][0..n], [9000.0f32; 700][0..n], [0.25f32; 700][0..n], mut l[i..i + n], mut r[i..i + n])
+        i = i + n
+        size = size * 7 % 613 + 1
+    }
+    for n in 0..48000u64 { assert l[n] == whole[n] }
+}
+
+test "it comes to rest, and then begins as new" {
+    let (x, ear) = (tone(500.0, 0.2, 9600), tone(200.0, 0.3, 9600))
+    let s = new()
+    let first = run(mut s, ear, -20.0, 0.25, x)
+    assert !rests(s)
+    let none = Vec.filled(144000, 0.0f32)
+    let _ = run(mut s, none, -20.0, 0.25, none)
+    assert rests(s)
+    let again = run(mut s, ear, -20.0, 0.25, x)
+    for n in 0..9600u64 { assert first[n] == again[n] }
+}
+
+test "a bad sample does not stay, and full resonance stays bounded" {
+    let (x, ear) = (tone(2846.0, 0.5, 48000), Vec.filled(48000, 0.1f32))
+    x[10] = 0.0 / 0.0
+    ear[20] = 1.0 / 0.0
+    let l = x.clone()
+    let r = x.clone()
+    let n = 48000u64
+    play(mut new(), ear, ear, Vec.filled(n, -20.0f32), Vec.filled(n, 900.0f32), Vec.filled(n, 9000.0f32), Vec.filled(n, 1.0f32), mut l, mut r)
+    for v in l { assert v.abs() < 12.0 }
+}
+
+test "each side of what it hears counts, opposite ones too, and `peak` alone changes the sound" {
+    let ear = Vec.filled(48000, 0.1f32)
+    let (none, other) = (Vec.filled(48000, 0.0f32), Vec.filled(48000, -0.1f32))
+    let k: [f32; 1] = [0.0]
+    let wanted = run(mut new(), ear, -20.0, 0.25, tone(3000.0, 0.1, 48000))
+    let half = run(mut new(), Vec.filled(48000, 0.05f32), -20.0, 0.25, tone(3000.0, 0.1, 48000))
+    for t in [0u64, 1, 2] {
+        let (l, r) = (tone(3000.0, 0.1, 48000), tone(3000.0, 0.1, 48000))
+        let (a, b) = if t == 0 { (ear.clone(), other.clone()) } else if t == 1 { (ear.clone(), none.clone()) } else { (none.clone(), ear.clone()) }
+        play(mut new(), a, b, Vec.filled(48000, -20.0f32), Vec.filled(48000, 900.0f32), Vec.filled(48000, 9000.0f32), Vec.filled(48000, 0.25f32), mut l, mut r)
+        for n in 0..48000u64 { assert (l[n] - (if t == 0 { wanted[n] } else { half[n] })).abs() < 0.000001 }
+    }
+    let s = new()
+    let _ = run(mut s, ear, -20.0, 0.0, tone(3000.0, 0.1, 48000))
+    let y = run(mut s, ear, -20.0, 0.6, tone(3000.0, 0.1, 48000))
+    assert (power_db(y[24000..48000]) + 23.0103 - formula(3000.0, 2846.05, 0.6)).abs() < 0.05
+}
+
+test "fresh in the middle of a sound, and rest within two seconds even at 20 Hz" {
+    let s = new()
+    let ear = tone(200.0, 0.3, 9600)
+    let first = run(mut s, ear, -20.0, 0.25, tone(500.0, 0.2, 9600))
+    fresh(mut s)
+    let again = run(mut s, ear, -20.0, 0.25, tone(500.0, 0.2, 9600))
+    for n in 0..9600u64 { assert first[n] == again[n] }
+    let none = Vec.filled(480000, 0.0f32)
+    let (l, r) = (none.clone(), none.clone())
+    play(mut s, none, none, Vec.filled(480000, -20.0f32), Vec.filled(480000, 20.0f32), Vec.filled(480000, 20.0f32), Vec.filled(480000, 1.0f32), mut l, mut r)
+    assert rests(s)
+}
+
+test "whoever stops playing it as soon as it rests finds it as new" {
+    // In the engine a part at rest is not played at all: nothing may stand in it that the next note would hear.
+    // A soft sound, whose ear is at rest before the second after which everything is let go.
+    // Three lengths: at every sixteenth place a row begins anyway.
+    for more in 0..3u64 {
+        let s = new()
+        let x = tone(300.0, 0.0005, 2005 + more)
+        let _ = run(mut s, x.clone(), -70.0, 0.5, x)
+        let frames = 0u64
+        while !rests(s) { let none = [0.0f32].to_vec(); let _ = run(mut s, none.clone(), -70.0, 0.5, none); frames = frames + 1; assert frames < 47000 }
+        // Without the 0 a tone begins with: one silent frame alone would tidy up.
+        let next = tone(500.0, 0.2, 3001)[1..].to_vec()
+        let first = new()
+        assert run(mut s, next.clone(), -30.0, 0.2, next.clone()) == run(mut first, next.clone(), -30.0, 0.2, next.clone())
+    }
+}
+
+test "a voice that has become later: what it hears waits for it, at every row, and at rest nothing of it is left" {
+    let ear = tone(200.0, 0.3, 24000)
+    for n in 0..24000u64 { ear[n] = if n < 3000 || (n > 9000 && n < 11000) { 0.0 } else if n > 15000 { 0.0 } else { ear[n] * (0.2 + 0.8 * ((n / 1700) % 2).to_f32()) } }
+    let x = tone(3000.0, 0.2, 24000)
+    let (usual, soft, hard, peak) = (Vec.filled(24000, -30.0f32), Vec.filled(24000, 900.0f32), Vec.filled(24000, 9000.0f32), Vec.filled(24000, 0.3f32))
+    for late in [31u64, 1951, 4095] {
+        // Shifted by hand.
+        let moved = Vec.filled(24000, 0.0f32)
+        for n in late..24000 { moved[n] = ear[n - late] }
+        let (l, r) = (x.clone(), x.clone())
+        play(mut new(), moved, moved, usual, soft, hard, peak, mut l, mut r)
+        for row in [1u64, 16, 700] {
+            let s = new()
+            let (a, b) = (x.clone(), x.clone())
+            let i = 0u64
+            while i < 24000 { let n = std.num.min(row, 24000 - i); play_late(mut s, late, ear[i..i + n], ear[i..i + n], usual[i..i + n], soft[i..i + n], hard[i..i + n], peak[i..i + n], mut a[i..i + n], mut b[i..i + n]); i = i + n }
+            assert(a == l && b == r)
+            // Two seconds of nothing: at rest, and then as new.
+            let none = Vec.filled(700, 0.0f32)
+            for _ in 0..140u64 { let (y, z) = (none.clone(), none.clone()); play_late(mut s, late, none, none, usual[0..700], soft[0..700], hard[0..700], peak[0..700], mut y, mut z) }
+            assert(rests(s))
+            for k in 0..4096u64 { assert(s.line[k] == 0.0) }
+            let (c, d) = (x.clone(), x.clone())
+            play_late(mut s, late, ear, ear, usual, soft, hard, peak, mut c, mut d)
+            assert(c == a && d == b)
+        }
+    }
+}

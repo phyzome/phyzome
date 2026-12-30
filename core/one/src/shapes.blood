@@ -1,0 +1,444 @@
+namespace one
+
+// The effects that shape a group or a part: `cut`, `bell_eq`, `press`, `color`,
+// `crush`, `fold`, `clip` and `chorus`. Their curves are those of PHYZOME 0.7.
+// Each works on one row, up to 16 frames, both sides. A knob that moves is read
+// at both ends of the row: gains go straight on in between, and a filter goes
+// over from its last setting to the new one within the row.
+
+/// A filter with two memories, as what its next four samples are made of: the
+/// two memories, and the four that come in. So it goes four frames at a time.
+@derive(Copy)
+priv struct Two { a: f32, b: f32, c: f32, d: f32, p: f32, q: f32, u: f32, v: f32, k: f32,
+    from_b: simd<f32, 4>, from_l: simd<f32, 4>, y0: simd<f32, 4>, y1: simd<f32, 4>, y2: simd<f32, 4>, y3: simd<f32, 4>,
+    next_b: simd<f32, 4>, next_l: simd<f32, 4>, n0: simd<f32, 4>, n1: simd<f32, 4>, n2: simd<f32, 4>, n3: simd<f32, 4> }
+
+// The memories go on as `b, l = [a b; c d] (b, l) + (p, q) x`, and the filter
+// gives `u b + v l + k x`.
+priv fn filter_of(a: f32, b: f32, c: f32, d: f32, p: f32, q: f32, u: f32, v: f32, k: f32) -> Two {
+    // What the memories of four frames ago, and each frame since, still give.
+    let (ob, ol, h) = ([u, 0.0, 0.0, 0.0], [v, 0.0, 0.0, 0.0], [k, 0.0f32, 0.0, 0.0])
+    for n in 1..4u64 { ob[n] = ob[n - 1] * a + ol[n - 1] * c; ol[n] = ob[n - 1] * b + ol[n - 1] * d; h[n] = ob[n - 1] * p + ol[n - 1] * q }
+    // And in the memories: one more frame each time.
+    let (pb, pl) = ([p, 0.0, 0.0, 0.0], [q, 0.0f32, 0.0, 0.0])
+    for n in 1..4u64 { pb[n] = a * pb[n - 1] + b * pl[n - 1]; pl[n] = c * pb[n - 1] + d * pl[n - 1] }
+    let (e, f, g, i) = (a * a + b * c, a * b + b * d, c * a + d * c, c * b + d * d)
+    let z = lanes.k4(0.0)
+    Two { a: a, b: b, c: c, d: d, p: p, q: q, u: u, v: v, k: k,
+        from_b: std.simd.f32x4.from_array(ob), from_l: std.simd.f32x4.from_array(ol),
+        y0: std.simd.f32x4.from_array(h), y1: std.simd.f32x4.from_array([0.0, h[0], h[1], h[2]]), y2: std.simd.f32x4.from_array([0.0, 0.0, h[0], h[1]]), y3: std.simd.f32x4.from_array([0.0, 0.0, 0.0, h[0]]),
+        next_b: std.simd.f32x4.from_array([e * e + f * g, g * e + i * g, 0.0, 0.0]), next_l: std.simd.f32x4.from_array([e * f + f * i, g * f + i * i, 0.0, 0.0]),
+        n0: std.simd.f32x4.from_array([pb[3], pl[3], 0.0, 0.0]), n1: std.simd.f32x4.from_array([pb[2], pl[2], 0.0, 0.0]), n2: std.simd.f32x4.from_array([pb[1], pl[1], 0.0, 0.0]), n3: std.simd.f32x4.from_array([pb[0], pl[0], 0.0, 0.0]) }
+}
+priv enum Way { Deep, High, Bell }
+// `damp` is 1 / q. For a bell `gain` is what the middle has more than 1.
+priv fn filter_at(way: Way, hz: f32, damp: f32, gain: f32) -> Two {
+    let g = lanes.fast_tan_scalar(3.1415927 * bounded(hz, 10.0, 20500.0) / RATE)
+    let a1 = 1.0 / (1.0 + g * (g + damp))
+    let (a2, a3) = (g * a1, g * g * a1)
+    let (u, v, k) = match way {
+        .Deep => (0.0 - damp * a1 - a2, damp * a2 + a3 - 1.0, 1.0 - damp * a2 - a3),
+        .High => (a2, 1.0 - a3, a3),
+        .Bell => (gain * a1, 0.0 - gain * a2, 1.0 + gain * a2),
+    }
+    filter_of(2.0 * a1 - 1.0, 0.0 - 2.0 * a2, 2.0 * a2, 1.0 - 2.0 * a3, 2.0 * a2, 2.0 * a3, u, v, k)
+}
+@inline(always)
+priv fn two_side(t: Two, mut b: f32, mut l: f32, x: [f32; 16], count: u64, mut out: [f32; 16]) {
+    let n = 0u64
+    while n + 4 <= count {
+        let (vb, vl) = (lanes.k4(b), lanes.k4(l))
+        let (x0, x1, x2, x3) = (lanes.k4(x[n]), lanes.k4(x[n + 1]), lanes.k4(x[n + 2]), lanes.k4(x[n + 3]))
+        let y = lanes.fma4(vb, t.from_b, lanes.fma4(vl, t.from_l, lanes.fma4(x0, t.y0, lanes.fma4(x1, t.y1, lanes.fma4(x2, t.y2, x3 * t.y3)))))
+        let s = lanes.fma4(vb, t.next_b, lanes.fma4(vl, t.next_l, lanes.fma4(x0, t.n0, lanes.fma4(x1, t.n1, lanes.fma4(x2, t.n2, x3 * t.n3)))))
+        std.simd.f32x4.store_slice(y, mut out[..], n)
+        b = s.lane(0)
+        l = s.lane(1)
+        n = n + 4
+    }
+    for n in n..count {
+        out[n] = t.u * b + t.v * l + t.k * x[n]
+        let next = t.a * b + t.b * l + t.p * x[n]
+        l = t.c * b + t.d * l + t.q * x[n]
+        b = next
+    }
+    // Far below anything heard it is nothing, so that it can rest. And what is no number would stay.
+    let size = b.abs() + l.abs()
+    if !(size >= 0.000000001 && size <= 1000000000000000000000000000000.0) { b = 0.0; l = 0.0 }
+}
+// A filter over both sides. `much` goes to 1 while it is `on` and back to 0 in
+// 10 ms, so one that comes or goes is not heard to; where nothing sounds, at
+// once. `was` is its last setting, if it has a new one (`turns`).
+priv fn two_row(was: Two, t: Two, turns: bool, mut s: [f32; 4], mut much: f32, on: bool, count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    if !on && much == 0.0 { return }
+    let empty = s[0] == 0.0 && s[1] == 0.0 && s[2] == 0.0 && s[3] == 0.0
+    if empty && much != (if on { 1.0 } else { 0.0 }) && is_silent(left, right, count) { much = if on { 1.0 } else { 0.0 }; return }
+    let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+    let (b0, l0, b1, l1) = (s[0], s[1], s[2], s[3])
+    // Both settings begin at the same memories, and the new one goes on.
+    let (x, y) = ([0.0f32; 16], [0.0f32; 16])
+    let over = turns && !empty
+    if over {
+        let (b2, l2, b3, l3) = (b0, l0, b1, l1)
+        two_side(was, mut b2, mut l2, left, count, mut x)
+        two_side(was, mut b3, mut l3, right, count, mut y)
+    }
+    two_side(t, mut b0, mut l0, left, count, mut l)
+    two_side(t, mut b1, mut l1, right, count, mut r)
+    s = [b0, l0, b1, l1]
+    if over { for n in 0..count { let w = n.to_f32() / count.to_f32(); l[n] = x[n] + w * (l[n] - x[n]); r[n] = y[n] + w * (r[n] - y[n]) } }
+    if on && much == 1.0 { left = l; right = r; return }
+    let by = (if on { 1.0f32 } else { -1.0 }) / 480.0
+    for n in 0..count {
+        let w = bounded(much + by * (n + 1).to_f32(), 0.0, 1.0)
+        left[n] = left[n] + w * (l[n] - left[n])
+        right[n] = right[n] + w * (r[n] - right[n])
+    }
+    much = bounded(much + by * count.to_f32(), 0.0, 1.0)
+    if much == 0.0 { s = [0.0; 4] }
+}
+
+priv fn is_silent(left: [f32; 16], right: [f32; 16], count: u64) -> bool {
+    for n in 0..count { if left[n] != 0.0 || right[n] != 0.0 { return false } }
+    true
+}
+
+/// What one of these effects remembers. `at`: the knobs its numbers were worked
+/// out for.
+@derive(Copy)
+pub struct Shape { fresh: bool,
+    /// Nothing has sounded in it since it last had its say: what is turned is done at once.
+    hush: bool, damp: f32, at: [f32; 6], one: Two, two: Two, s: [f32; 4], z: [f32; 4], much: [f32; 2],
+    env: f32, rise: f32, fall: f32, quiet: f32, drive: f32, bend: f32, due: f64, held: [f32; 2], step: f32, rate: f64 }
+pub fn shape_new() -> Shape {
+    let t = filter_of(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    Shape { fresh: true, hush: true, damp: 0.0, at: [-1000.0; 6], one: t, two: t, s: [0.0; 4], z: [0.0; 4], much: [0.0; 2], env: 0.0, rise: 0.0, fall: 0.0, quiet: 0.0, drive: 1.0, bend: 0.0, due: 0.0, held: [0.0; 2], step: 0.0, rate: 1.0 }
+}
+/// Whether nothing is left in it.
+pub fn shape_rests(q: Shape) -> bool {
+    q.env < 0.00001 && q.held[0] == 0.0 && q.held[1] == 0.0 && q.s[0] == 0.0 && q.s[1] == 0.0 && q.s[2] == 0.0 && q.s[3] == 0.0 && q.z[0] == 0.0 && q.z[1] == 0.0 && q.z[2] == 0.0 && q.z[3] == 0.0
+}
+
+/// A silent row it was not asked to play: the next one begins afresh.
+pub fn shape_hushed(mut q: Shape) { q.hush = true }
+
+/// Takes away what is below `from` and above `to`, 12 dB an octave each. At its
+/// start each end is off.
+priv fn cut_row(mut q: Shape, from: f32, to: f32, count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    // A log knob at its end is a hair away from it.
+    let (low, high) = (from > 20.001, to < 19999.9)
+    if q.fresh || q.hush { q.fresh = false; q.much = [if low { 1.0 } else { 0.0 }, if high { 1.0 } else { 0.0 }] }
+    let (one, two, turns_one, turns_two) = (q.one, q.two, low && q.at[0] != from, high && q.at[1] != to)
+    if low && q.at[0] != from { q.at[0] = from; q.one = filter_at(.Deep, from, 1.4142135, 0.0) }
+    if high && q.at[1] != to { q.at[1] = to; q.two = filter_at(.High, to, 1.4142135, 0.0) }
+    let (a, b) = (q.much[0], q.much[1])
+    two_row(one, q.one, turns_one, mut q.s, mut a, low, count, mut left, mut right)
+    two_row(two, q.two, turns_two, mut q.z, mut b, high, count, mut left, mut right)
+    q.much = [a, b]
+}
+
+/// What lies below `below` Hz comes from the middle: the difference of the two
+/// sides goes away there, 6 dB an octave. Heard in mono nothing changes. At its
+/// start it is off.
+priv fn center_row(mut q: Shape, from: f32, by: f32, count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    let on = from > 20.001
+    let goal = if on { 1.0f32 } else { 0.0 }
+    if q.fresh || q.hush { q.fresh = false; q.much[0] = goal }
+    if !on && q.much[0] == 0.0 { q.s[0] = 0.0; return }
+    let low = q.s[0]
+    // Goes there in 10 ms.
+    let step = (if on { 1.0f32 } else { -1.0 }) / 480.0
+    let (c0, c1) = (1.0 - lanes.exp2_d4_scalar(from * -0.00018884842), 1.0 - lanes.exp2_d4_scalar((from + by * count.to_f32()) * -0.00018884842))
+    let turn = (c1 - c0) / count.to_f32()
+    for n in 0..count {
+        let (l, r) = (left[n], right[n])
+        low = low + (c0 + turn * n.to_f32()) * (0.5 * (l - r) - low)
+        let away = low * bounded(q.much[0] + step * (n + 1).to_f32(), 0.0, 1.0)
+        left[n] = l - away
+        right[n] = r + away
+    }
+    q.much[0] = bounded(q.much[0] + step * count.to_f32(), 0.0, 1.0)
+    // Tiny numbers are slow, and what is no number would stay.
+    q.s[0] = if low.abs() > 1.0e-9 && low.abs() < 1.0e6 { low } else { 0.0 }
+}
+
+/// `db` more or less around `hz`; a small `q` is wide.
+priv fn bell_row(mut q: Shape, hz: f32, db: f32, wide: f32, count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    let on = db != 0.0
+    if q.fresh || q.hush { q.fresh = false; q.much[0] = if on { 1.0 } else { 0.0 }; q.damp = 0.0 }
+    let a = lanes.exp2_d4_scalar(db * 0.083048202)
+    // A narrow one has rung up high. Made wide it would let all that out at
+    // once, so it goes wide four times slower than what rings in it dies away:
+    // the note goes on feeding it.
+    let most = q.damp * (1.0 + q.damp * bounded(hz, 10.0, 20500.0) * count.to_f32() * 0.0000163624625)
+    let damp = if q.damp == 0.0 { 1.0 / (wide * a) } else { std.f32.min(1.0 / (wide * a), most) }
+    let (was, turns) = (q.one, on && (q.at[0] != hz || q.at[1] != db || q.at[2] != wide || q.damp != damp))
+    if on { q.damp = damp }
+    if turns {
+        q.at[0] = hz; q.at[1] = db; q.at[2] = wide
+        q.one = filter_at(.Bell, hz, damp, damp * (a * a - 1.0))
+    }
+    let a = q.much[0]
+    two_row(was, q.one, turns, mut q.s, mut a, on, count, mut left, mut right)
+    q.much[0] = a
+    // Turned off it rings on for 10 ms, and may come back before that.
+    if a == 0.0 { q.damp = 0.0 }
+}
+
+// What `press_row` takes away in dB after its last row, and how loud it hears the sound. `up` is not in it.
+fn press_tells(q: Shape) -> (f32, f32) {
+    let level = 6.0206 * std.f64.log2(std.f32.max(q.env, 0.000001).to_f64()).to_f32()
+    let over = level - q.at[2];
+    (if q.env == 0.0 || q.at[2] < -200.0 { 0.0 } else { amps.taken(std.f32.max(over, 0.0) * -q.drive, q.at[3]) }, level)
+}
+/// A compressor: what is louder than `over` dB rises only by 1 / `ratio`. `mix`
+/// is how much of it is heard beside the sound as it came; `up` in dB. `by`:
+/// how far each knob goes from frame to frame.
+priv fn press_row(mut q: Shape, k: [f32; 6], by: [f32; 6], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    let (mix, over, ratio, up) = (k[0], k[1], k[2], k[5])
+    if q.at[0] != k[3] { q.at[0] = k[3]; q.rise = 0.0 - std.f64.expm1(-1.0 / (48.0 * std.num.max(k[3].to_f64(), 0.01))).to_f32() }
+    q.at[3] = mix + by[0] * count.to_f32()
+    if q.at[1] != k[4] { q.at[1] = k[4]; q.fall = 0.0 - std.f64.expm1(-1.0 / (48.0 * std.num.max(k[4].to_f64(), 0.01))).to_f32() }
+    if q.at[2] != over { q.at[2] = over; q.quiet = lanes.exp2_d4_scalar((over - 0.01) * 0.1660964) }
+    let (env, most) = (q.env, 0.0f32)
+    let envs = [0.0f32; 16]
+    let (rise, fall) = (q.rise, q.fall)
+    for n in 0..count {
+        let x = std.f32.max(left[n].abs(), right[n].abs())
+        // What is no number, or far too loud, would keep all that follows down.
+        if !(x < 1000000.0) { x = 0.0 }
+        env = env + (if x > env { rise } else { fall }) * (x - env)
+        envs[n] = env
+        most = std.f32.max(most, env)
+    }
+    if env < 0.0000001 { env = 0.0 }
+    q.env = env
+    // Near 1 a small step of `ratio` does a lot: its work goes all the way in
+    // 10 ms at the soonest, and at once where nothing sounds. `drive` holds it.
+    let goal = 1.0 / (ratio + by[2] * count.to_f32()) - 1.0
+    if q.fresh || q.hush || most < 0.00001 { q.fresh = false; q.drive = goal }
+    let slope = bounded((goal - q.drive) / count.to_f32(), -1.0 / 480.0, 1.0 / 480.0)
+    let less0 = q.drive
+    q.drive = if (goal - less0).abs() <= count.to_f32() / 480.0 { goal } else { less0 + slope * count.to_f32() }
+    let turns = by[1] != 0.0 || slope != 0.0 || by[5] != 0.0
+    if (mix == 0.0 && by[0] == 0.0) || (most < q.quiet && up == 0.0 && !turns) { return }
+    let less = lanes.k4(less0)
+    let (overs, ups) = (lanes.k4(over), lanes.k4(up))
+    let n = 0u64
+    while n < count {
+        if turns {
+            overs = goes_4(over, by[1], n)
+            ups = goes_4(up, by[5], n)
+            less = goes_4(less0, slope, n)
+        }
+        let e = std.simd.f32x4.load_slice(envs[..], n)
+        let db = lanes.k4(6.0206) * log2_4(std.simd.f32x4.max(e, lanes.k4(0.0000000001))) - overs
+        let wet = lanes.exp2_d4_4(lanes.fma4(std.simd.f32x4.max(db, lanes.k4(0.0)), less, ups) * lanes.k4(0.1660964))
+        let m = lanes.fma4(std.simd.f32x4.from_array([n.to_f32(), n.to_f32() + 1.0, n.to_f32() + 2.0, n.to_f32() + 3.0]), lanes.k4(by[0]), lanes.k4(mix))
+        let g = lanes.fma4(m, wet - lanes.k4(1.0), lanes.k4(1.0))
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(left[..], n) * g, mut left[..], n)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(right[..], n) * g, mut right[..], n)
+        n = n + 4
+    }
+}
+@inline(always)
+priv fn log2_4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let buf: [u8; 16] = [0u8; 16]
+    std.simd.f32x4.store(x, mut buf[..], 0)
+    let bits = std.simd.i32x4.load(buf[..], 0)
+    // The power of two, put into the last bits of 2 to the 23rd and that taken
+    // off again: exact, and a plain conversion does not compile for every target.
+    std.simd.i32x4.store((bits >> std.simd.i32x4.splat(23)) | std.simd.i32x4.splat(0x4b000000), mut buf[..], 0)
+    let whole = std.simd.f32x4.load(buf[..], 0) - lanes.k4(8388735.0)
+    std.simd.i32x4.store((bits & std.simd.i32x4.splat(0x007fffff)) | std.simd.i32x4.splat(0x3f800000), mut buf[..], 0)
+    let m = std.simd.f32x4.load(buf[..], 0) - lanes.k4(1.0)
+    whole + m * lanes.fma4(m, lanes.fma4(m, lanes.k4(0.2786525), lanes.k4(-0.7213475)), lanes.k4(1.442695))
+}
+
+/// Soft clipping mixed in, as tape or a tube colours it.
+priv fn color_row(from: f32, by: f32, count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    if from == 0.0 && by == 0.0 { return }
+    let n = 0u64
+    let gain = lanes.k4(3.5)
+    while n < count {
+        let m = goes_4(from, by, n)
+        let (l, r) = (std.simd.f32x4.load_slice(left[..], n), std.simd.f32x4.load_slice(right[..], n))
+        std.simd.f32x4.store_slice(lanes.fma4(m, lanes.tanh_r33_4(l * gain) * lanes.k4(1.0 / 3.5) - l, l), mut left[..], n)
+        std.simd.f32x4.store_slice(lanes.fma4(m, lanes.tanh_r33_4(r * gain) * lanes.k4(1.0 / 3.5) - r, r), mut right[..], n)
+        n = n + 4
+    }
+}
+@inline(always)
+priv fn goes_4(from: f32, by: f32, n: u64) -> simd<f32, 4> { lanes.fma4(std.simd.f32x4.from_array([n.to_f32(), n.to_f32() + 1.0, n.to_f32() + 2.0, n.to_f32() + 3.0]), lanes.k4(by), lanes.k4(from)) }
+
+/// Louder, and cut off hard at full scale.
+priv fn clip_row(mut q: Shape, from: f32, to: f32, count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    if q.at[0] != from { q.at[0] = from; q.drive = clip_drive(from) }
+    let next = if to == from { q.drive } else { clip_drive(to) }
+    let by = (next - q.drive) / count.to_f32()
+    let n = 0u64
+    while n < count {
+        let g = goes_4(q.drive, by, n)
+        std.simd.f32x4.store_slice(std.simd.f32x4.clamp(std.simd.f32x4.load_slice(left[..], n) * g, -1.0, 1.0), mut left[..], n)
+        std.simd.f32x4.store_slice(std.simd.f32x4.clamp(std.simd.f32x4.load_slice(right[..], n) * g, -1.0, 1.0), mut right[..], n)
+        n = n + 4
+    }
+    q.at[0] = to
+    q.drive = next
+}
+priv fn clip_drive(x: f32) -> f32 { lanes.exp2_d4_scalar(0.6 * x * (3.0 - x) * 3.321928) }
+
+/// Louder, and what goes over full scale is folded back.
+priv fn fold_row(mut q: Shape, from: f32, to: f32, count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    if q.at[0] != from { q.at[0] = from; let (a, b) = fold_drive(from); q.drive = a; q.bend = b }
+    let (drive, bend) = if to == from { (q.drive, q.bend) } else { fold_drive(to) }
+    let (by, turns) = ((drive - q.drive) / count.to_f32(), (bend - q.bend) / count.to_f32())
+    let n = 0u64
+    while n < count {
+        let (g, b) = (goes_4(q.drive, by, n), goes_4(q.bend, turns, n))
+        std.simd.f32x4.store_slice(folded(std.simd.f32x4.load_slice(left[..], n), g, b), mut left[..], n)
+        std.simd.f32x4.store_slice(folded(std.simd.f32x4.load_slice(right[..], n), g, b), mut right[..], n)
+        n = n + 4
+    }
+    q.at[0] = to
+    q.drive = drive
+    q.bend = bend
+}
+priv fn fold_drive(x: f32) -> (f32, f32) { (lanes.exp2_d4_scalar(1.5 * x * (1.0 + x)), 1.0 - (1.0 - x) * (1.0 - x) * (1.0 - x)) }
+@inline(always)
+priv fn folded(x: simd<f32, 4>, g: simd<f32, 4>, bend: simd<f32, 4>) -> simd<f32, 4> {
+    let (one, four, quarter) = (lanes.k4(1.0), lanes.k4(4.0), lanes.k4(0.25))
+    let v = g * std.simd.f32x4.abs(x)
+    let p = v + one
+    let rest = p - four * lanes.floor4(p * quarter)
+    let t = one - std.simd.f32x4.abs(rest - lanes.k4(2.0))
+    let y = lanes.fma4(bend, lanes.sin7_4(v * quarter) - t, t)
+    std.simd.f32x4.select(x < lanes.k4(0.0), std.simd.f32x4.neg(y), y)
+}
+
+/// Fewer steps and fewer frames a second.
+priv fn crush_row(mut q: Shape, amount: f32, count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    if amount <= 0.0 { q.due = 0.0; q.held = [0.0; 2]; return }
+    if q.at[0] != amount {
+        q.at[0] = amount
+        q.step = std.f64.exp2((12.0 * amount - 15.0).to_f64()).to_f32()
+        q.rate = std.f64.exp2((-4.0 * amount).to_f64())
+    }
+    let (l, r, due, step, rate) = (q.held[0], q.held[1], q.due, q.step, q.rate)
+    let back = 1.0 / step
+    for n in 0..count {
+        if due <= 0.0 { l = (left[n] * back).round() * step; r = (right[n] * back).round() * step; due = due + 1.0 }
+        due = due - rate
+        left[n] = l
+        right[n] = r
+    }
+    q.held = [l, r]
+    q.due = due
+}
+
+/// Two copies, each a little later than the sound and swaying, on the other
+/// side. `at` is where the next frame goes; `sway` and `other` count in turns.
+pub struct Chorus { ring: Vec<f32>, at: u64, sway: f64, other: f64, quiet: u64 }
+
+/// Makes `to` the same as `from`. Takes no memory.
+pub fn chorus_into(from: Chorus, mut to: Chorus) {
+    let _ = std.slice.copy_from(mut to.ring[..], from.ring[..])
+    to.at = from.at; to.sway = from.sway; to.other = from.other; to.quiet = from.quiet
+}
+priv const RING: u64 = 1024
+// Behind the end of each ring its first frames once more.
+priv const AGAIN: u64 = 32
+pub fn chorus_new() -> Chorus { Chorus { ring: lanes.zeros(2 * (RING + AGAIN)), at: 0, sway: 0.0, other: 0.25, quiet: RING } }
+pub fn chorus_rests(q: Chorus) -> bool { q.quiet >= RING }
+/// As if it had never been played, when nothing sounds in it any more.
+pub fn chorus_fresh(mut q: Chorus) { for n in 0..q.ring.len() { q.ring[n] = 0.0 }; q.at = 0; q.sway = 0.0; q.other = 0.25; q.quiet = RING }
+// How many ms behind the left and the right are heard, as `chorus_row` has it.
+fn chorus_tells(q: Chorus) -> (f32, f32) { ((640.0 + 88.0 * lanes.sin7_scalar(q.sway.to_f32())) / 48.0, (797.0 + 110.0 * lanes.sin7_scalar(q.other.to_f32())) / 48.0) }
+pub fn chorus_row(mut q: Chorus, l: [f32; 16], r: [f32; 16], add: f32, by: f32, count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    let sum = 0.0f32
+    for n in 0..count { sum = sum + l[n].abs() + r[n].abs() }
+    if sum > 0.0 { q.quiet = 0 } else if q.quiet >= RING { return } else { q.quiet = q.quiet + count }
+    let at = q.at
+    if count == 16 && at >= AGAIN && at + 16 <= RING {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(l[..], 0), mut q.ring[..], at)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(l[..], 8), mut q.ring[..], at + 8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(r[..], 0), mut q.ring[..], RING + AGAIN + at)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(r[..], 8), mut q.ring[..], RING + AGAIN + at + 8)
+    } else { for n in 0..count {
+        let i = (at + n) % RING
+        q.ring[i] = l[n]
+        q.ring[RING + AGAIN + i] = r[n]
+        if i < AGAIN { q.ring[RING + i] = l[n]; q.ring[2 * RING + AGAIN + i] = r[n] }
+    } }
+    let (sway, other) = (q.sway + 2.61 / 6.283185307179586 / 48000.0 * count.to_f64(), q.other + 2.07 / 6.283185307179586 / 48000.0 * count.to_f64())
+    let (a0, a1) = (640.0 + 88.0 * lanes.sin7_scalar(q.sway.to_f32()), 640.0 + 88.0 * lanes.sin7_scalar(sway.to_f32()))
+    let (b0, b1) = (797.0 + 110.0 * lanes.sin7_scalar(q.other.to_f32()), 797.0 + 110.0 * lanes.sin7_scalar(other.to_f32()))
+    later(q.ring[RING + AGAIN..2 * (RING + AGAIN)], at, a0, (a1 - a0) / count.to_f32(), add, by, count, mut left)
+    later(q.ring[0..RING + AGAIN], at, b0, (b1 - b0) / count.to_f32(), add, by, count, mut right)
+    q.sway = if sway >= 1.0 { sway - 1.0 } else { sway }
+    q.other = if other >= 1.0 { other - 1.0 } else { other }
+    q.at = (at + count) % RING
+}
+// Adds what the ring heard `back` frames ago. It moves by less than a hundredth
+// of a frame in each, so mostly the whole row lies side by side.
+@inline(always)
+priv fn later(ring: [f32], at: u64, back: f32, moves: f32, add: f32, by: f32, count: u64, mut out: [f32; 16]) {
+    let whole = back.to_u64()
+    let part = back - whole.to_f32()
+    let last = part + moves * 15.0
+    if last >= 0.0 && last < 1.0 {
+        let from = (at + 2 * RING - whole - 1) % RING
+        let n = 0u64
+        while n < count {
+            let (b, a) = (std.simd.f32x4.load_slice(ring, from + n), std.simd.f32x4.load_slice(ring, from + n + 1))
+            let y = lanes.fma4(goes_4(part, moves, n), b - a, a)
+            std.simd.f32x4.store_slice(lanes.fma4(goes_4(add, by, n), y, std.simd.f32x4.load_slice(out[..], n)), mut out[..], n)
+            n = n + 4
+        }
+        return
+    }
+    for n in 0..count {
+        let far = back + moves * n.to_f32()
+        let i = (at + n + 2 * RING - far.to_u64()) % RING
+        let (a, b) = (ring[i], ring[(i + RING - 1) % RING])
+        out[n] = out[n] + (add + by * n.to_f32()) * (a + (b - a) * (far - far.to_u64().to_f32()))
+    }
+}
+
+/// One row through the effect `kind`. `k` holds its knobs, frame by frame.
+@inline(never)
+pub fn shape_row(kind: Kind, mut q: Shape, k: [[f32; 16]], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    if kind == .Ceiling { ceiling_row(mut q, k, count); return }
+    let (from, by) = (k[0][0], k[0][1] - k[0][0])
+    let to = if by == 0.0 { from } else { from + by * count.to_f32() }
+    let hush = is_silent(left, right, count)
+    // Where nothing sounded before, a filter begins with the knobs as the row
+    // ends: a step drawn on the beat of a note lies inside the row.
+    let last = if q.fresh || q.hush { count.to_f32() } else { 0.0 }
+    if kind == .Cut { cut_row(mut q, from + by * last, k[1][0] + (k[1][1] - k[1][0]) * last, count, mut left, mut right) }
+    else if kind == .Center { center_row(mut q, from, by, count, mut left, mut right) }
+    else if kind == .BellEq { bell_row(mut q, from + by * last, k[1][0] + (k[1][1] - k[1][0]) * last, k[2][0] + (k[2][1] - k[2][0]) * last, count, mut left, mut right) }
+    else if kind == .Press { press_row(mut q, [from, k[1][0], k[2][0], k[3][0], k[4][0], k[5][0]], [by, k[1][1] - k[1][0], k[2][1] - k[2][0], 0.0, 0.0, k[5][1] - k[5][0]], count, mut left, mut right) }
+    else if kind == .Color { color_row(from, by, count, mut left, mut right) }
+    else if kind == .Clip || kind == .Fold {
+        // At 0 the sound is left as it is, above that nothing goes over full
+        // scale: from one to the other in 10 ms.
+        let on = from != 0.0 || to != 0.0
+        let goal = if on { 1.0f32 } else { 0.0 }
+        if q.fresh || q.hush || (q.much[0] != goal && hush) { q.fresh = false; q.much[0] = goal }
+        q.hush = hush
+        if !on && q.much[0] == 0.0 { return }
+        let (l, r) = (left, right)
+        if kind == .Clip { clip_row(mut q, from, to, count, mut left, mut right) } else { fold_row(mut q, from, to, count, mut left, mut right) }
+        if on && q.much[0] == 1.0 { return }
+        let step = (if on { 1.0f32 } else { -1.0 }) / 480.0
+        for n in 0..count {
+            let w = bounded(q.much[0] + step * (n + 1).to_f32(), 0.0, 1.0)
+            left[n] = l[n] + w * (left[n] - l[n])
+            right[n] = r[n] + w * (right[n] - r[n])
+        }
+        q.much[0] = bounded(q.much[0] + step * count.to_f32(), 0.0, 1.0)
+    }
+    else { crush_row(mut q, from, count, mut left, mut right) }
+    q.hush = hush && shape_rests(q)
+}

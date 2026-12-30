@@ -1,0 +1,46 @@
+namespace app_ui
+
+// The keys beside the notes of a kit: a row for each drum with its name in it, and no black and white keys. They are wider than those
+// of a piano, so that a name can be read.
+
+const DRUM_KEYS_W: f32 = 88.0
+priv fn drums_shown(s: StudioState) -> bool { let i = selected_index(s); i < s.song.parts.len() && !s.song.parts[i].drums.is_empty() }
+/// How wide the keys beside the notes are.
+pub fn notes_keys_w(s: StudioState) -> f32 { if drums_shown(s) { DRUM_KEYS_W } else { NOTES_KEYS_W } }
+
+/// What stands at a key: the drum of a kit, or the pitch.
+fn row_word(s: StudioState, key: i32) -> str {
+    let i = selected_index(s)
+    if i < s.song.parts.len() { for d in s.song.parts[i].drums { if d.key == key { return d.name.clone() } } }
+    pitch_name(key)
+}
+
+/// A kit has each of its drums named, as many as have room; any other part the keys it uses.
+fn names_beside(s: StudioState, g: NoteGrid, lit: i32) -> Vec<KeyName> {
+    let p = s.song.parts[selected_index(s)]
+    if p.drums.is_empty() { return piano_names(g, p.notes[0..p.notes.len()], lit) }
+    let out: Vec<KeyName> = []
+    let (free, kh, i) = (NOTES_RULER_H, NoteGrid.key_h(g), p.drums.len())
+    while i > 0u64 {
+        i = i - 1u64
+        let y = NoteGrid.y_of(g, p.drums[i].key) + (kh - NAME_H) * 0.5
+        if y >= free - 1.5 && y + NAME_H <= g.h + 1.5 { out.push(KeyName { y: std.f32.max(free, y), key: p.drums[i].key }); free = std.f32.max(free, y) + NAME_H }
+    }
+    out
+}
+
+/// The keys of a kit: those with a drum are light, the others only the ground.
+fn draw_drum_keys(s: StudioState, g: NoteGrid, lit: i32, th: ui.tokens.Theme, mut c: ui.canvas.Ctx) {
+    let (w, h) = (c.bounds.w, c.bounds.h)
+    if !(w > 4.0 && h > NOTES_RULER_H + 4.0) { return }
+    push_quad(mut c, 0.0, 0.0, w, h, studio_color(ENAMEL_WELL, th))
+    let (kh, seam) = (NoteGrid.key_h(g), ui.Color.from_rgb(SEAM, 1.0))
+    let (low, high) = keys_in(g)
+    for d in s.song.parts[selected_index(s)].drums {
+        if d.key < low || d.key >= high { continue }
+        let y = NoteGrid.y_of(g, d.key)
+        line_to(mut c, 0.0, y + kh * 0.5, w, y + kh * 0.5, std.f32.max(1.0, kh - 1.0), if d.key == lit { red() } else { ui.Color.from_rgb(if th is .Light { BUTTON } else { PIANO_NIGHT }, 1.0) })
+        line_to(mut c, 0.0, y + kh, w, y + kh, 0.8, seam)
+    }
+    line_to(mut c, w - 0.5, 0.0, w - 0.5, h, 1.0, seam)
+}

@@ -1,0 +1,36 @@
+namespace app_ui
+
+// The song as it was before another program changed it, for as long as the hand holds Before: heard and not written. The window shows
+// the changed song all the while.
+
+/// Said once, at the first press; for as long as it stands there it has both lines.
+pub const HELD_EVEN: str = "Both play equally loud until you keep or refuse"
+
+/// `wants`: the hand is on the button. `on`: the song as it was is what one hears. The louder of the two is turned down, never the other
+/// one up: `gain` is for the song as it was, `after` for the changed one, from the first press on (`used`; `first`: in this round) until
+/// it is answered, stopped or recorded over. In no file. `deaf`: how loud this one is cannot be told.
+pub struct HeldBefore { pub wants: bool = false, pub on: bool = false, pub used: bool = false, pub first: bool = false, pub gain: f32 = 1.0, pub after: f32 = 1.0, pub deaf: str = "" }
+
+fn hold_before(mut s: StudioState, on: bool) {
+    s.held_before.wants = on && change_has_room(s) && !s.rec.busy()
+    if s.held_before.wants && !s.playing { s.notice_text = "Press Play first, then hold Before to hear the song as it was" }
+}
+
+/// The button: it is on as long as it is held.
+fn before_key(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h: f32, th: ui.tokens.Theme) {
+    let on = s.held_before.on
+    let (rest, hover, _, ink) = grounds(if on { .On } else { .Clear }, th)
+    let st = v.style(ui.Style {
+        bg: .Some(rest), hover_bg: .Some(if on { rest } else { hover }), pressed_bg: .Some(if on { rest } else { hover }), radius: if h < 22.0 { 6.0 } else { 9.0 }, corners: .Rounded,
+        pad: ui.Insets { left: 2.0, top: std.f32.max(0.0, (h - 16.5) * 0.5), right: 2.0, bottom: 0.0 }, font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center), color: .Some(ink),
+    })
+    v.button_box("before", "Before", .Fixed(w), .Fixed(h), st, StudioMsg.HoldBefore { on: false })
+    v.describe(0u8, "hold it to hear the song as it was")
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        match ev.kind {
+            .Down { button: .Left, .. } => ui.Reply.Send(StudioMsg.HoldBefore { on: true }),
+            .Up { .. } | .Cancel => ui.Reply.Send(StudioMsg.HoldBefore { on: false }),
+            _ => ui.Reply.Pass,
+        }
+    })
+}

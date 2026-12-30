@@ -1,0 +1,929 @@
+namespace app
+
+// Saving a song: every step of the hand goes into the file, and every one comes back.
+
+priv fn saved_as(folder: str, json: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, live.LiveError } {
+    let dir = "${ss_resolve_path(["../tmp", "../../tmp"])?}/$folder"
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.make_dir_all(dir)?
+    atomic_write_text("$dir/song.json", json)?
+    "$dir/song.json"
+}
+priv fn away(path: str) needs { std.sys.Fs } { let _ = try { std.sys.Fs.remove_tree(path[0..path.len() - 10])? } catch { std.sys.IoError { .. } => () } }
+
+priv fn step(part: u64, id: str, key: str, num: f64, word: str) -> app_ui.PendingFileEdit {
+    app_ui.PendingFileEdit { part_idx: part, part_id: id.clone(), param_key: key.clone(), is_word: word != "", num_val: num, word_val: word.clone(), off_mask: 0u32 }
+}
+priv fn put(mut sess: SongSession, e: app_ui.PendingFileEdit) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    sess.hand = sess.hand + 1u64
+    try { match sess.commit_edit(e)? { .Saved { .. } => "", .Unchanged => "unchanged", .Stale { why } => why.clone() } } catch { live.LiveError { why } => why.clone(), std.sys.IoError { .. } => "io", std.Malformed { .. } => "text" }
+}
+priv fn note_word(how: str, a: live.NoteInfo, b: live.NoteInfo) -> str { app_ui.format_note_edit_word(how, a, b) }
+
+test "a hundred changes of every kind and a hundred undos end in the same bytes, and redo in the others" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("new-hundred", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let texts: Vec<str> = [json.clone()]
+        let rng = 7u64
+        for n in 0..100u64 {
+            rng = (rng * 48271u64) % 2147483647u64
+            let count = sess.current_info.parts.len()
+            let i = rng % count
+            let p = clone_song_info(sess.current_info).parts[i].clone()
+            let some = 0.1 + (n % 9u64).to_f64() / 10.0
+            let e = match n % 10u64 {
+                0u64 => step(i, p.id, "gain", some, ""),
+                1u64 => { let k = p.knobs[rng % p.knobs.len()]; if k.hand { step(i, p.id, "one.${k.id}", k.low + (k.high - k.low) * some, "") } else { step(i, p.id, "pan", some, "") } },
+                2u64 => step(std.u64.MAX, "", app_ui.TEMPO_KEY, 90.0 + n.to_f64(), ""),
+                3u64 => step(i, p.id, "mute", if p.mute_in_song { 0.0 } else { 1.0 }, ""),
+                4u64 => step(i, p.id, app_ui.PART_EDIT_KEY, 0.0, if count > 30u64 { "delete" } else { "new|${n / 10u64 % 7u64}" }),
+                5u64 => step(i, p.id, app_ui.PART_EDIT_KEY, 0.0, "name|Part Number $n"),
+                6u64 => step(i, p.id, app_ui.PART_EDIT_KEY, 0.0, if p.is_group || count > 31u64 { "delete" } else { "copy" }),
+                7u64 => if p.lanes.is_empty() { step(i, p.id, "pan", -some, "") } else { step(i, p.id, "__lane_point__", p.lanes[0].min_val * 0.9 + 0.01, "${p.lanes[0].param}|0") },
+                _ => if p.notes.is_empty() { step(i, p.id, "pan", some, "") } else {
+                    let a = p.notes[rng % p.notes.len()]
+                    step(i, p.id, app_ui.NOTES_EDIT_KEY, 0.0, if n % 10u64 == 8u64 { note_word("move", a, live.NoteInfo { beat: a.beat + 0.25, len: a.len, key: a.key + 1, vel: a.vel }) } else { note_word("del", a, a) })
+                },
+            }
+            let said = put(mut sess, e)
+            if said != "" { std.sys.Stdio.eprintln("step $n ${e.part_id} ${e.param_key} ${e.word_val}: $said") }
+            let now = read_song_file(path)?
+            if said == "" { assert now != texts[texts.len() - 1u64]; texts.push(now) } else { assert now == texts[texts.len() - 1u64] }
+        }
+        std.sys.Stdio.eprintln("${texts.len() - 1u64} of 100 steps changed the song, ${sess.log_len()} versions")
+        assert texts.len() >= 95u64
+        // The window is closed in between, twice.
+        sess = SongSession.open(path, .None)?
+        for k in 1..texts.len() {
+            if k == 40u64 { sess = SongSession.open(path, .None)? }
+            assert sess.can_undo() && sess.undo().is_some()
+            assert read_song_file(path)? == texts[texts.len() - 1u64 - k]
+        }
+        assert !sess.can_undo() && sess.undo().is_none() && read_song_file(path)? == json
+        sess = SongSession.open(path, .None)?
+        for k in 1..texts.len() { assert sess.redo().is_some() && read_song_file(path)? == texts[k] }
+        assert !sess.can_redo()
+    }
+}
+
+test "a knob goes home to the last byte; a turned knob takes its line along in the file too" {
+    provide { std.sys.Host } {
+        let path = saved_as("new-knob", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let i = ss_find_part(sess.current_info, "growl")
+        let d = new_desk(sess.current_info)
+        for id in ["cutoff", "mix.gain"] {
+            let k = sess.current_info.parts[i].knob_slot(id) ?? 0u64
+            let q = sess.current_info.parts[i].knobs[k].clone()
+            assert put(mut sess, step(i, "growl", "one.$id", q.low * 2.0 + 0.1234567, "")) == ""
+            let p = sess.current_info.parts[i].clone()
+            assert (p.knobs[k].now - (q.low * 2.0 + 0.1234567)).abs() < 0.001
+            // What the window drew while the hand turned is what the file says afterwards.
+            d.app.song = clone_song_info(sess.baseline_info)
+            for l in p.lanes { if l.line is .Some(way) && way.knob == k { assert l.max_val <= q.high && l.points.len() > 100u64 } }
+            assert sess.undo().is_some()
+        }
+        // One point: where it is pulled to is where it lies, also when the knob stands somewhere else.
+        assert put(mut sess, step(i, "growl", "one.cutoff", 650.0, "")) == ""
+        let l = 0u64
+        for n in 0..sess.current_info.parts[i].lanes.len() { if sess.current_info.parts[i].lanes[n].param == "cutoff" { l = n } }
+        let was = sess.current_info.parts[i].lanes[l].points[5].value
+        assert put(mut sess, step(i, "growl", "__lane_point__", was * 0.8, "cutoff|5")) == ""
+        let now = sess.current_info.parts[i].lanes[l].points[5].value
+        std.sys.Stdio.eprintln("a point pulled from $was to ${was * 0.8} lies at $now")
+        assert (now / (was * 0.8) - 1.0).abs() < 0.0001
+    }
+}
+
+test "notes: what was not touched keeps its number, several are one step, and a shared line says so" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?.replace("\"line\": \"crack_line\"", "\"line\": \"snare_line\"")
+        let path = saved_as("new-notes", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let i = ss_find_part(sess.current_info, "snare")
+        let j = ss_find_part(sess.current_info, "crack")
+        let (a, b) = (sess.current_info.parts[i].notes[3], sess.current_info.parts[i].notes[4])
+        let word = "${note_word("mod", a, live.NoteInfo { beat: a.beat, len: a.len, key: a.key, vel: 55u8 })};${note_word("del", b, b)};${note_word("put", b, live.NoteInfo { beat: 1.25, len: 0.5, key: 40, vel: 90u8 })}"
+        let many = sess.current_info.parts[i].notes.len()
+        assert put(mut sess, step(i, "snare", app_ui.NOTES_EDIT_KEY, 0.0, word)) == ""
+        assert sess.adds == "crack plays the same notes"
+        assert sess.current_info.parts[i].notes.len() == many && sess.current_info.parts[j].notes.len() == many
+        let hit = 0u64
+        for n in sess.current_info.parts[j].notes { if (n.beat == a.beat && n.vel == 55u8) || (n.beat == 1.25 && n.key == 40) { hit = hit + 1u64 } }
+        assert hit == 2u64
+        assert put(mut sess, step(i, "snare", app_ui.NOTES_EDIT_KEY, 0.0, note_word("del", b, b))) == "that note is not there any more"
+        assert sess.undo().is_some() && read_song_file(path)? == json
+        // A copy has notes of its own.
+        assert put(mut sess, step(i, "snare", app_ui.PART_EDIT_KEY, 0.0, "copy")) == ""
+        assert sess.part_now == "snare2"
+        assert put(mut sess, step(i + 1u64, "snare2", app_ui.NOTES_EDIT_KEY, 0.0, note_word("del", a, a))) == "" && sess.adds == ""
+        assert sess.current_info.parts[i].notes.len() == many && sess.current_info.parts[i + 1u64].notes.len() == many - 1u64
+    }
+}
+
+test "parts: a renamed one keeps all that names it, a deleted one leaves nothing behind" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("new-parts", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let i = ss_find_part(sess.current_info, "kick")
+        assert put(mut sess, step(i, "kick", app_ui.PART_EDIT_KEY, 0.0, "name|Big Kick!")) == "" && sess.part_now == "big_kick"
+        let text = read_song_file(path)?
+        assert !text.contains("\"by\": \"kick\"") && text.contains("\"by\": \"big_kick\"") && ss_find_part(sess.current_info, "big_kick") == i
+        // What another track, a line or the song itself is called may be typed as well: the short name beside it is one that is free.
+        for (typed, id) in [("snare", "snare_2"), ("kick_line", "kick_line_2"), ("bpm", "bpm_2"), ("77", "track_77"), ("abcdefghijklmnopqrstuvwxyzz", "abcdefghijklmnopqrstuvwx")] {
+            std.test.assert_eq("$typed: ${sess.part_now}", put(mut sess, step(i, "big_kick", app_ui.PART_EDIT_KEY, 0.0, "name|$typed")), "")
+            assert sess.part_now == id && live.track_read(sess.current_info.parts[i]) == typed
+            assert sess.undo().is_some()
+        }
+        assert put(mut sess, step(i, "big_kick", app_ui.PART_EDIT_KEY, 0.0, "name| ")) == "a name needs a letter"
+        assert read_song_file(path)? == text
+        assert put(mut sess, step(i, "big_kick", app_ui.PART_EDIT_KEY, 0.0, "delete")) == ""
+        let less = read_song_file(path)?
+        assert !less.contains("big_kick") && !less.contains("kick_line") && less.contains("\"duck\"") == false
+        let g = ss_find_part(sess.current_info, "drums")
+        assert put(mut sess, step(g, "drums", app_ui.PART_EDIT_KEY, 0.0, "copy")) == "a group cannot be copied"
+        let inside = ""
+        for p in sess.current_info.parts { if inside == "" && name_at(std.json.Value.parse(read_song_file(path)?)?, ["parts", p.id.clone(), "into"]) == "drums" { inside = p.id.clone() } }
+        let member = ss_find_part(sess.current_info, inside)
+        assert put(mut sess, step(member, inside, "__lock__", 1.0, "")) == ""
+        std.test.assert_eq("locked", put(mut sess, step(g, "drums", app_ui.PART_EDIT_KEY, 0.0, "delete")), "the track $inside belongs to it and is locked")
+        assert put(mut sess, step(member, inside, "__lock__", 0.0, "")) == ""
+        assert put(mut sess, step(g, "drums", app_ui.PART_EDIT_KEY, 0.0, "delete")) == ""
+        assert sess.adds.starts_with("; its tracks stay, without its effects")
+        while sess.current_info.parts.len() > 1u64 {
+            let q = sess.current_info.parts[0].id.clone()
+            let why = put(mut sess, step(0u64, q, app_ui.PART_EDIT_KEY, 0.0, "delete"))
+            if why != "" { std.sys.Stdio.eprintln("$q: $why"); assert false }
+        }
+        let last = sess.current_info.parts[0].id.clone()
+        // Each of the sounds a new part can begin as, twice: each has a sound of its own.
+        for n in 0..7u64 { for _ in 0..2u64 {
+            let had = keys_at(std.json.Value.parse(read_song_file(path)?)?, "sounds").len()
+            assert put(mut sess, step(0u64, last, app_ui.PART_EDIT_KEY, 0.0, "new|$n")) == ""
+            assert keys_at(std.json.Value.parse(read_song_file(path)?)?, "sounds").len() == had + 1u64
+        } }
+        assert sess.current_info.parts.len() == 15u64
+        for p in sess.current_info.parts { if p.id != last { assert p.notes.is_empty() && !p.knobs.is_empty() } }
+        while sess.can_undo() { assert sess.undo().is_some() }
+        assert read_song_file(path)? == json
+    }
+}
+
+test "what a new part begins as is what its file says" {
+    provide { std.sys.Host } {
+        let files = ["sub-sine", "bell-fm", "pad-wide", "lead-saws", "kick-deep", "snare-wood", "hat-metal"]
+        assert NEW_VOICES.len() == live.NEW_SOUNDS.len()
+        for i in 0..7u64 {
+            // One sound has one name, in the menu and in the panel.
+            let title = name_at(std.json.Value.parse(NEW_VOICES[i].1)?, ["title"])
+            std.test.assert_eq("${live.NEW_SOUNDS[i]}: $title", title.starts_with("${live.NEW_SOUNDS[i]}, "), true)
+            let there = std.json.Value.parse(read_song_file("studio/tests/begin/${files[i]}.json")?)?
+            let own = "\"title\":\"${name_at(there, ["title"])}\""
+            assert there.encode().replace(own, "\"title\":\"$title\"") == std.json.Value.parse(NEW_VOICES[i].1)?.encode()
+            assert live.part_name_of(live.NEW_SOUNDS[i]) == NEW_VOICES[i].0
+        }
+        assert READY_VOICES.len() == live.READY_SOUNDS.len()
+        for i in 0..READY_VOICES.len() {
+            let title = name_at(std.json.Value.parse(READY_VOICES[i].1)?, ["title"])
+            std.test.assert_eq("${live.READY_SOUNDS[i].0}: $title", title == live.READY_SOUNDS[i].0 || title.starts_with("${live.READY_SOUNDS[i].0}, "), true)
+        }
+    }
+}
+
+test "each ready sound becomes a part with its name, can be played, and Undo takes it away" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("ready-sounds", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let last = sess.current_info.parts[0].id.clone()
+        let sounds = keys_at(std.json.Value.parse(json)?, "sounds").len()
+        assert READY_VOICES.len() == live.READY_SOUNDS.len()
+        for n in 0..READY_VOICES.len() {
+            let name = READY_VOICES[n].0.clone()
+            assert name == live.READY_SOUNDS[n].1
+            for _ in 0..2u64 { assert put(mut sess, step(0u64, last, app_ui.PART_EDIT_KEY, 0.0, "new|1")) == "" && put(mut sess, step(0u64, sess.part_now, app_ui.PART_EDIT_KEY, 0.0, "sound|ready|$n")) == "" }
+            for id in [name.clone(), "${name}2"] {
+                let p = sess.current_info.parts[ss_find_part(sess.current_info, id)]
+                let main = 0u64
+                for q in p.knobs { if q.main > 0u64 { main = main + 1u64 } }
+                std.test.assert_eq("$id: ${p.notes.len()} notes, $main", p.notes.is_empty() && main > 0u64 && main <= 6u64, true)
+            }
+            // The second has one of its own.
+            assert keys_at(std.json.Value.parse(read_song_file(path)?)?, "sounds").len() == sounds + 2
+            for _ in 0..4u64 { assert sess.undo().is_some() }
+        }
+        assert read_song_file(path)? == json
+    }
+}
+
+test "another program is faster: nothing of it is lost, it can be refused, and a version has a name" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("new-outside", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let i = ss_find_part(sess.current_info, "pad")
+        assert put(mut sess, step(i, "pad", "gain", 0.5, "")) == ""
+        let ours = read_song_file(path)?
+        let theirs = ours.replace("\"bpm\": 140", "\"bpm\": 131")
+        assert theirs != ours
+        atomic_write_text(path, theirs)?
+        // The window has not seen it yet: neither a step nor an Undo writes over it.
+        assert put(mut sess, step(i, "pad", "gain", 0.7, "")).contains("changed externally")
+        assert sess.undo().is_none() && read_song_file(path)? == theirs
+        let .Some(ext) = sess.poll_external(1u64, true) else { assert false; return }
+        assert !ext.cleared && sess.has_external_changes && ext.ui_diff.summaries.len() == 1u64 && ext.ui_diff.summaries[0].starts_with("Tempo 140 to 131")
+        assert sess.refuse_external().is_some() && read_song_file(path)? == ours
+        // Undo goes back over the refusal to the other program's song, and on to the first.
+        assert sess.undo().is_some() && read_song_file(path)? == theirs
+        assert sess.undo().is_some() && read_song_file(path)? == ours
+        assert sess.save_version(" Before the drop ").ends_with(": Before the drop")
+        assert sess.can_redo() && sess.undo().is_some() && read_song_file(path)? == json
+        assert sess.redo().is_some() && sess.redo().is_some() && read_song_file(path)? == theirs
+        // Changed while the window was closed.
+        atomic_write_text(path, json)?
+        sess = SongSession.open(path, .None)?
+        assert sess.can_undo() && sess.undo().is_some() && read_song_file(path)? == theirs
+    }
+}
+
+test "mute is in the song: lit when opened, taken back by Undo, and a failed save takes it back too" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("new-mute", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        d.does(app_ui.StudioMsg.ToggleMute { index: 4u64 })
+        let _ = drain_pending_commits(mut sess, mut d.app)
+        assert d.app.notice_text == "Saved snare muted" && read_song_file(path)?.contains("\"mute\": true")
+        sess = SongSession.open(path, .None)?
+        let e = new_desk(sess.current_info)
+        assert e.app.part_mute[4] && !e.app.is_heard(4u64)
+        let .Some(back) = sess.undo() else { assert false; return }
+        apply_session_reload_to_app(mut e.app, sess, move back.info, [false; 32], Vec.new(), Vec.new(), "", "")
+        assert !e.app.part_mute[4] && e.app.is_heard(4u64) && read_song_file(path)? == json
+        // Another program is faster than the hand, with the very same thing.
+        e.does(app_ui.StudioMsg.ToggleMute { index: 4u64 })
+        atomic_write_text(path, with_changes(json, ["{\"set\":\"=parts.snare.mute\",\"to\":false}"])?)?
+        let dc = drain_pending_commits(mut sess, mut e.app)
+        assert dc.failed_parts.len() == 1u64
+        revert_part_on_failed_commit(sess, mut e.app, e.bus, dc.failed_parts[0])
+        assert !e.app.part_mute[4]
+        // With another thing: both are in the song.
+        let _ = sess.poll_external(std.perf.now_ns(), true)
+        e.does(app_ui.StudioMsg.ToggleMute { index: 4u64 })
+        atomic_write_text(path, with_changes(read_song_file(path)?, ["{\"set\":\"bpm\",\"to\":131}"])?)?
+        assert all_in(mut sess, mut e.app).failed_parts.is_empty() && e.app.part_mute[4] && sess.current_info.bpm == 131.0 && sess.current_info.parts[4].mute_in_song
+    }
+}
+
+test "a song with older sounds is brought over when it is opened, and the one from before is kept" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let old = json.replace("\"title\": \"Growl, five saws\", \"rules\": 2", "\"title\": \"Growl, five saws\", \"rules\": 1")
+        assert old != json
+        let path = saved_as("new-rules", old)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        assert sess.adds.contains("The song from before is kept") && sess.adds.len() < 72u64
+        let now = read_song_file(path)?
+        assert now != old && !now.contains("\"rules\": 1") && now == sess.history.current_json()
+        let .Some(log) = sess.log else { assert false; return }
+        assert log.text(1u64)? == Option<str>.Some(old.clone())
+        // Undo does not lead back to a song that would sound other here, and is not offered.
+        assert !sess.can_undo() && sess.undo().is_none() && read_song_file(path)? == now
+        // Brought in by another program while the window is open.
+        atomic_write_text(path, old)?
+        assert sess.poll_external(1u64, true).is_some() && !read_song_file(path)?.contains("\"rules\": 1")
+        // A newer one is not opened at all, and nothing is written.
+        let newer = json.replace("\"rules\": 2", "\"rules\": 3")
+        let other = saved_as("new-newer", newer)?
+        defer away(other)
+        let why = try { let _ = SongSession.open(other, .None)?; "" } catch { live.LiveError { why } => why, _ => "" }
+        let folder = other[0..other.len() - 10u64].clone()
+        assert why == "a sound needs a newer PHYZOME" && all_of(folder)? == "song.json\n$newer"
+        // Without a number it is opened, and said.
+        let third = saved_as("new-untold", json.replace("\"rules\": 2, ", ""))?
+        defer away(third)
+        assert SongSession.open(third, .None)?.adds.contains("no rule number")
+    }
+}
+
+test "a peak of a drawn line is pulled by hand, saved, and lies where the hand let go" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("new-bend", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let i = ss_find_part(sess.current_info, "growl")
+        let d = new_desk(sess.current_info)
+        d.does(app_ui.StudioMsg.OpenInstrument { index: i })
+        d.does(app_ui.StudioMsg.InstSelectStage { stage: "Filter" })
+        d.app.seek_to(84.0)
+        // Somewhere on the picture there is a peak to take: the hand feels for it.
+        let (w, h) = (532.0f32, 176.0f32)
+        for x in 14..100u64 { for y in 10..28u64 {
+            if d.app.peak_drag_on { break }
+            d.does(app_ui.StudioMsg.InstPeakPointer { phase: 0u8, x: x.to_f32() * 5.0, y: y.to_f32() * 5.0, w, h })
+        } }
+        assert d.app.peak_drag_on
+        let (l, n) = (d.app.peak_drag_lane_idx, d.app.peak_drag_point_idx)
+        d.does(app_ui.StudioMsg.InstPeakPointer { phase: 1u8, x: 200.0, y: 110.0, w, h })
+        d.does(app_ui.StudioMsg.InstPeakPointer { phase: 2u8, x: 200.0, y: 110.0, w, h })
+        let pulled = d.app.song.parts[i].lanes[l].points[n].value
+        assert pulled != sess.current_info.parts[i].lanes[l].points[n].value
+        let _ = drain_pending_commits(mut sess, mut d.app)
+        assert (sess.current_info.parts[i].lanes[l].points[n].value / pulled - 1.0).abs() < 0.0001 && read_song_file(path)? != json
+        assert sess.undo().is_some() && read_song_file(path)? == json
+    }
+}
+
+priv fn protect(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 292u32)?
+}
+const GROWL_NOW: str = "\"title\": \"Growl, five saws\", \"rules\": 2"
+const GROWL_OLD: str = "\"title\": \"Growl, five saws\", \"rules\": 1"
+
+test "Undo goes over what another program left that cannot be played, and nothing broken gets a name" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("new-over", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let i = ss_find_part(sess.current_info, "pad")
+        let texts: Vec<str> = [json.clone()]
+        for g in 1..5u64 { assert put(mut sess, step(i, "pad", "gain", g.to_f64() / 10.0, "")) == ""; texts.push(read_song_file(path)?) }
+        // Older sounds: brought over at once, and Undo goes on behind them.
+        atomic_write_text(path, json.replace(GROWL_NOW, GROWL_OLD))?
+        assert sess.poll_external(1u64, true).is_some() && sess.adds.len() <= NOTICE_MOST
+        let theirs = read_song_file(path)?
+        for k in 0..5u64 { assert sess.can_undo() && sess.undo().is_some() && read_song_file(path)? == texts[4u64 - k] }
+        assert !sess.can_undo()
+        for k in 1..5u64 { assert sess.can_redo() && sess.redo().is_some() && read_song_file(path)? == texts[k] }
+        assert sess.can_redo() && sess.redo().is_some() && read_song_file(path)? == theirs && !sess.can_redo()
+        for w in [outside_words(false, true), outside_words(true, true), "Undid ${app_ui.said("changed by another program")}"] { assert w.len() <= NOTICE_MOST }
+        assert app_ui.said("changed by another program") == "the change by another program"
+        // A file cut off by another program gets no name, and the song in the window is not mixed up with it.
+        atomic_write_text(path, theirs[0..500].clone())?
+        assert sess.poll_external(2u64, true).is_none()
+        let many = sess.log_len()
+        assert sess.save_version("before the drop").starts_with("Not saved: another program") && sess.log_len() == many
+        atomic_write_text(path, theirs)?
+        assert sess.can_undo() && sess.undo().is_some() && read_song_file(path)? == texts[4]
+        // Opened while the broken one is there and mended later, it is gone over too.
+        let v = versions.Versions.of(path)
+        assert v.save(.Some(texts[4].clone()), theirs[0..500].clone(), versions.Edit { who: "x", what: "broken", changes: [], hand: 0u64 })? is .Done { .. }
+        atomic_write_text(path, theirs)?
+        sess = SongSession.open(path, .None)?
+        assert sess.can_undo() && sess.undo().is_some() && read_song_file(path)? == texts[4]
+    }
+}
+
+test "a song that may not be written opens with its older sounds brought over, and is saved once it may" {
+    provide { std.sys.Host } {
+        let old = read_song_file("studio/tests/studio/new-song.json")?.replace(GROWL_NOW, GROWL_OLD)
+        let path = saved_as("new-guarded", old)?
+        defer away(path)
+        protect(path)?
+        let sess = SongSession.open(path, .None)?
+        assert sess.adds.contains("cannot be written") && sess.adds.len() <= NOTICE_MOST
+        assert read_song_file(path)? == old
+        // It is not taken for a change from outside, and no step is written over it.
+        assert sess.poll_external(1u64, true).is_none() && sess.poll_external(200000000u64, false).is_none()
+        let i = ss_find_part(sess.current_info, "pad")
+        assert put(mut sess, step(i, "pad", "gain", 0.5, "")) == "io" && read_song_file(path)? == old
+        std.sys.Fs.remove(path)?
+        atomic_write_text(path, old)?
+        assert put(mut sess, step(i, "pad", "gain", 0.5, "")) == ""
+        let now = read_song_file(path)?
+        assert now == sess.history.current_json() && !now.contains("\"rules\": 1") && now.contains("0.5")
+    }
+}
+
+test "what changes nothing is not written, and a line that cannot get there says so" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("new-nothing", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        for i in 0..sess.current_info.parts.len() {
+            let p = clone_song_info(sess.current_info).parts[i].clone()
+            for k in p.knobs { if k.hand { assert put(mut sess, step(i, p.id, "one.${k.id}", k.now, "")) == "unchanged" } }
+        }
+        assert put(mut sess, step(std.u64.MAX, "", app_ui.TEMPO_KEY, 140.0, "")) == "unchanged"
+        assert read_song_file(path)? == json && all_of(path[0..path.len() - 10u64].clone())? == "song.json\n$json"
+        let i = ss_find_part(sess.current_info, "riser")
+        assert put(mut sess, step(i, "riser", "gain", 0.0, "")) == ""
+        let quiet = read_song_file(path)?
+        assert put(mut sess, step(i, "riser", "__lane_point__", 0.5, "mix.gain|2")).contains("turn it up first") && read_song_file(path)? == quiet
+        assert put(mut sess, step(i, "riser", "gain", 0.1, "")) == ""
+        assert put(mut sess, step(i, "riser", "__lane_point__", 0.8, "mix.gain|2")) == "" && sess.adds == "as far as the line goes"
+    }
+}
+
+test "a song from outside that cannot be taken says why, once, in a line that fits" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("new-refused", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        atomic_write_text(path, json.replace("\"rules\": 2", "\"rules\": 3"))?
+        assert sess.poll_external(1u64, true).is_none() && sess.outside_why == "The file changed, but a sound needs a newer PHYZOME"
+        assert sess.poll_external(200000000u64, true).is_none() && sess.outside_why == ""
+        // Half written: no word, it may be whole in a moment.
+        atomic_write_text(path, json[0..700].clone())?
+        assert sess.poll_external(400000000u64, true).is_none() && sess.outside_why == ""
+        atomic_write_text(path, json.replace("\"bpm\": 140", "\"bpm\": 131"))?
+        assert sess.poll_external(600000000u64, true).is_some() && sess.current_info.bpm == 131.0
+        let third = saved_as("new-untold2", json.replace("\"rules\": 2, ", ""))?
+        defer away(third)
+        assert SongSession.open(third, .None)?.adds.len() <= NOTICE_MOST
+        let i = ss_find_part(sess.current_info, "lead")
+        let long = "Not done: lines.pad_line has two notes on beat 84.25, and pad has one more word than fits"
+        assert fits(long, NOTICE_MOST).len() <= NOTICE_MOST && fits(long, NOTICE_MOST).ends_with("...") && fits("short", NOTICE_MOST) == "short"
+        assert i > 0u64
+    }
+}
+
+// A song with an older sound that was opened while it could not be written, and may be written now.
+priv fn guarded(path: str, old: str) -> SongSession needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    protect(path)?
+    let sess = SongSession.open(path, .None)?
+    std.sys.Fs.remove(path)?
+    std.sys.Fs.write(path, std.bytes.of_str(old))?
+    sess
+}
+
+test "a guarded song that may be written again: Undo, a name, Refuse and other songs all work" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let old = json.replace(GROWL_NOW, GROWL_OLD)
+        let i = ss_find_part(read_song(json)?, "pad")
+        // The first step can be taken back, to what was heard.
+        let path = saved_as("new-guard1", old)?
+        defer away(path)
+        let sess = guarded(path, old)?
+        let heard = sess.history.current_json()
+        assert put(mut sess, step(i, "pad", "gain", 0.5, "")) == "" && sess.can_undo()
+        assert sess.undo().is_some() && read_song_file(path)? == heard && !sess.can_undo()
+        assert sess.redo().is_some() && read_song_file(path)? == sess.history.current_json()
+        // A name.
+        let p2 = saved_as("new-guard2", old)?
+        defer away(p2)
+        let s2 = guarded(p2, old)?
+        assert s2.save_version("mine").starts_with("Saved as version") && read_song_file(p2)? == heard
+        // An older song from outside, on a file nobody may write: refused later, taken back and done again.
+        let p3 = saved_as("new-guard3", json)?
+        defer away(p3)
+        let s3 = SongSession.open(p3, .None)?
+        assert put(mut s3, step(i, "pad", "gain", 0.5, "")) == ""
+        let mine = read_song_file(p3)?
+        let theirs = old.replace("\"bpm\": 140", "\"bpm\": 131")
+        atomic_write_text(p3, theirs)?
+        protect(p3)?
+        assert s3.poll_external(1u64, true).is_some() && s3.current_info.bpm == 131.0
+        std.sys.Fs.remove(p3)?
+        std.sys.Fs.write(p3, std.bytes.of_str(theirs))?
+        assert s3.poll_external(200000000u64, true).is_none()
+        assert s3.undo().is_some() && read_song_file(p3)? == mine
+        assert s3.can_redo() && s3.redo().is_some() && s3.current_info.bpm == 131.0
+        assert s3.undo().is_some()
+        atomic_write_text(p3, theirs)?
+        protect(p3)?
+        assert s3.poll_external(400000000u64, true).is_some() && s3.has_external_changes
+        std.sys.Fs.remove(p3)?
+        std.sys.Fs.write(p3, std.bytes.of_str(theirs))?
+        assert s3.refuse_external().is_some() && read_song_file(p3)? == mine
+        // A song from an early PHYZOME in between is not taken, and the guarded one again.
+        let p4 = saved_as("new-guard4", old)?
+        defer away(p4)
+        let s4 = guarded(p4, old)?
+        atomic_write_text(p4, read_song_file("studio/tests/studio/song.json")?)?
+        assert s4.poll_external(1u64, true).is_none()
+        atomic_write_text(p4, old)?
+        let _ = s4.poll_external(200000000u64, true)
+        assert put(mut s4, step(i, "pad", "gain", 0.5, "")) == ""
+    }
+}
+
+test "what the window knows of the versions does not outlive them" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("new-known", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let i = ss_find_part(sess.current_info, "pad")
+        for g in 1..5u64 { assert put(mut sess, step(i, "pad", "gain", g.to_f64() / 10.0, "")) == "" }
+        // Out of reach for a moment, and there again.
+        let folder = versions.versions_folder(path)
+        std.sys.Fs.rename(folder, "$folder away")?
+        sess.look_ahead()
+        std.sys.Fs.rename("$folder away", folder)?
+        sess.look_ahead()
+        assert sess.can_undo() && sess.says.over.is_empty()
+        // Numbers of a folder that is gone say nothing about the new one.
+        sess.says.over = [1u64, 2, 3]
+        sess.says.newest_is = "another"
+        sess.look_ahead()
+        assert sess.says.over.is_empty() && sess.can_undo()
+        // A line that ends where the knob ends says so, also when the knob is turned down.
+        let j = ss_find_part(sess.current_info, "drums")
+        let k = sess.current_info.parts[j].knobs[sess.current_info.parts[j].knob_slot("to") ?? 0u64].clone()
+        assert put(mut sess, step(j, "drums", "one.to", k.value(0.25), "")) == ""
+        let l = 0u64
+        for n in 0..sess.current_info.parts[j].lanes.len() { if sess.current_info.parts[j].lanes[n].param == "to" { l = n } }
+        let was = sess.current_info.parts[j].lanes[l].points[3].value
+        let said = put(mut sess, step(j, "drums", "__lane_point__", was + 200.0, "to|3"))
+        std.sys.Stdio.eprintln("LINE from $was lies ${sess.current_info.parts[j].lanes[l].points[3].value} said [$said] adds [${sess.adds}]")
+        assert sess.adds == "as far as the line goes"
+    }
+}
+
+test "effects go off and on by the switch of their card, a locked part refuses, and undo brings back the bytes" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("new-switches", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let i = ss_find_part(sess.current_info, "lead")
+        let d = new_desk(sess.current_info)
+        d.does(app_ui.StudioMsg.SelectPart { index: i })
+        let bits = app_ui.own_effects(d.app.song.parts[i], "Space")
+        assert bits != 0u32 && d.app.song.parts[i].effects.len() == 6u64
+        d.app.open_sound(i, "Space"); d.app.switch_stage()
+        assert drain_pending_commits(mut sess, mut d.app).failed_parts.is_empty()
+        let off = read_song_file(path)?
+        assert off.contains("\"off\": [\"air_\"]") && sess.current_info.parts[i].off_mask == bits && d.app.part_off[i] == bits
+        // Read again it says the same, and only the notes and knobs of the others are as before.
+        assert read_song(off)?.parts[i].off_mask == bits
+        d.app.open_sound(i, "Space"); d.app.switch_stage()
+        assert drain_pending_commits(mut sess, mut d.app).failed_parts.is_empty()
+        assert read_song_file(path)? == one.song_text(std.json.Value.parse(json)?)
+        d.does(app_ui.StudioMsg.ToggleLock { part_idx: i })
+        assert drain_pending_commits(mut sess, mut d.app).failed_parts.is_empty()
+        let locked = read_song_file(path)?
+        assert sess.current_info.parts[i].locked && locked.contains("\"locked\": true")
+        // The window says no, and so does the file for whoever asks behind its back.
+        d.app.open_sound(i, "Space"); d.app.switch_stage()
+        assert d.app.notice_text == "lead is locked" && d.app.pending_commits.is_empty()
+        let said = try { let _ = sess.commit_edit(ss_make_edit(i, "lead", "gain", 0.3))?; "" } catch { live.LiveError { why } => why, _ => "" }
+        std.test.assert_eq(said, said.contains("locked"), true)
+        assert read_song_file(path)? == locked
+        // A copy of it is free.
+        d.does(app_ui.StudioMsg.PartCopy)
+        assert drain_pending_commits(mut sess, mut d.app).failed_parts.is_empty()
+        assert sess.current_info.parts.len() == 30u64 && !sess.current_info.parts[i + 1u64].locked && sess.current_info.parts[i].locked
+        for _ in 0..4u64 { assert sess.undo().is_some() }
+        assert read_song_file(path)? == json
+        assert sess.undo().is_none()
+    }
+}
+
+test "a broken file from another program: after three seconds the window says it, and the open song goes back over it" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("new-broken", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let s: u64 = 1_000_000_000
+        for bad in [json[0..json.len() / 2].clone(), "{\"one\": 1, \"title\": 7}", ""] {
+            atomic_write_text(path, bad)?
+            // A slow writer has its time, and a file that still grows begins anew.
+            assert sess.poll_external(10 * s, true).is_none() && !sess.file_broken
+            assert sess.poll_external(12 * s, true).is_none() && !sess.file_broken
+            assert sess.poll_external(14 * s, true).is_none() && sess.file_broken
+            assert put(mut sess, step(0u64, sess.current_info.parts[0].id, "gain", 0.31, "")) != ""
+            assert sess.put_back().starts_with("Your song is back") && !sess.file_broken
+            assert read_song_file(path)? == json && sess.poll_external(16 * s, true).is_none()
+        }
+        let folder = path[0..path.len() - 10].clone()
+        assert std.sys.Fs.read_text("$folder/song broken.json")? == json[0..json.len() / 2]
+        assert std.sys.Fs.read_text("$folder/song broken 3.json")? == ""
+        // The other program mends it by itself: nothing is asked.
+        atomic_write_text(path, "{")?
+        let _ = sess.poll_external(20 * s, true)
+        let _ = sess.poll_external(24 * s, true)
+        assert sess.file_broken
+        atomic_write_text(path, json)?
+        let _ = sess.poll_external(25 * s, true)
+        assert !sess.file_broken
+        assert put(mut sess, step(0u64, sess.current_info.parts[0].id, "gain", 0.31, "")) == ""
+        assert sess.undo().is_some() && read_song(read_song_file(path)?)?.parts[0].gain == sess.current_info.parts[0].gain
+    }
+}
+
+test "another program makes the first change: Undo gives back the exact song from before, also behind a step, after Keep, and after closing" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let theirs = json.replace("\"bpm\": 140.0", "\"bpm\": 131.0")
+        assert theirs != json
+        for how in 0..5u64 {
+            let path = saved_as("new-agent-first", json)?
+            defer away(path)
+            let sess = SongSession.open(path, .None)?
+            assert sess.poll_external(1u64, true).is_none() && !std.sys.Fs.exists(versions.versions_folder(path))?
+            // A broken one before it changes nothing.
+            if how == 3u64 { atomic_write_text(path, "{")?; assert sess.poll_external(2u64, true).is_none() }
+            atomic_write_text(path, theirs)?
+            // Not seen yet: the step of the hand gives way.
+            if how == 4u64 { assert put(mut sess, step(0u64, sess.current_info.parts[0].id, "gain", 0.31, "")) != "" }
+            assert sess.poll_external(3u64, true).is_some()
+            if how == 1u64 { assert put(mut sess, step(0u64, sess.current_info.parts[0].id, "gain", 0.31, "")) == ""; assert sess.undo().is_some() && read_song_file(path)? == theirs }
+            if how == 2u64 { sess.keep_external(); sess = SongSession.open(path, .None)? }
+            assert sess.can_undo() && sess.undo().is_some() && read_song_file(path)? == json && !sess.can_undo()
+            assert sess.redo().is_some() && read_song_file(path)? == theirs
+        }
+    }
+}
+
+test "another program makes the first change, with a sound for an older engine: the song from before is kept all the same" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let theirs = json.replace("\"bpm\": 140.0", "\"bpm\": 131.0").replace(GROWL_NOW, GROWL_OLD)
+        assert theirs.contains(GROWL_OLD)
+        for refuse in [false, true] {
+            let path = saved_as("new-agent-older", json)?
+            defer away(path)
+            let sess = SongSession.open(path, .None)?
+            atomic_write_text(path, theirs)?
+            assert sess.poll_external(3u64, true).is_some() && !read_song_file(path)?.contains("\"rules\": 1")
+            if refuse { assert sess.refuse_external().is_some() && read_song_file(path)? == json; sess = SongSession.open(path, .None)?; continue }
+            sess = SongSession.open(path, .None)?
+            let texts: Vec<str> = []
+            while sess.undo().is_some() { texts.push(read_song_file(path)?) }
+            assert !texts.is_empty() && texts[texts.len() - 1] == json
+        }
+    }
+}
+
+test "a double click on a peak puts back what was pulled, wherever its knob stands, and nothing if nothing was pulled" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("new-peak-home", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let i = ss_find_part(sess.current_info, "growl")
+        let d = new_desk(sess.current_info)
+        d.does(app_ui.StudioMsg.OpenInstrument { index: i })
+        d.does(app_ui.StudioMsg.InstSelectStage { stage: "Filter" })
+        d.app.seek_to(84.0)
+        let (w, h) = (532.0f32, 176.0f32)
+        let (px, py) = (0.0f32, 0.0f32)
+        for x in 14..100u64 { for y in 10..28u64 {
+            if d.app.peak_drag_on { break }
+            px = x.to_f32() * 5.0; py = y.to_f32() * 5.0
+            d.does(app_ui.StudioMsg.InstPeakPointer { phase: 0u8, x: px, y: py, w, h })
+        } }
+        assert d.app.peak_drag_on
+        let (l, n) = (d.app.peak_drag_lane_idx, d.app.peak_drag_point_idx)
+        // Touched, not pulled; the knob goes down; a double click changes nothing in the file.
+        d.does(app_ui.StudioMsg.InstPeakPointer { phase: 2u8, x: px, y: py, w, h })
+        let knob = d.app.song.parts[i].lanes[l].param.clone()
+        let k = d.app.song.parts[i].knobs[d.app.song.parts[i].knob_slot(knob) ?? 0u64]
+        assert put(mut sess, step(i, "growl", "one.$knob", k.low + (k.now - k.low) * 0.4, "")) == ""
+        d.app.apply_reloaded_song(clone_song_info(sess.current_info), [false; 32], Vec.new(), Vec.new(), "")
+        let low = read_song_file(path)?
+        for y in 0..36u64 { d.does(app_ui.StudioMsg.InstPeakPointer { phase: 4u8, x: px, y: y.to_f32() * 5.0, w, h }) }
+        assert d.app.pending_commits.is_empty() && read_song_file(path)? == low
+        // Pulled now, and put back: the file is as before the pull, to six places.
+        let was = sess.current_info.parts[i].lanes[l].points[n].value
+        for y in 0..36u64 { if !d.app.peak_drag_on { d.does(app_ui.StudioMsg.InstPeakPointer { phase: 0u8, x: px, y: y.to_f32() * 5.0, w, h }) } }
+        assert d.app.peak_drag_on && d.app.peak_drag_point_idx == n
+        d.does(app_ui.StudioMsg.InstPeakPointer { phase: 1u8, x: px, y: 60.0, w, h })
+        d.does(app_ui.StudioMsg.InstPeakPointer { phase: 2u8, x: px, y: 60.0, w, h })
+        let _ = drain_pending_commits(mut sess, mut d.app)
+        assert (sess.current_info.parts[i].lanes[l].points[n].value / was - 1.0).abs() > 0.01
+        for y in 0..36u64 { if d.app.pending_commits.is_empty() { d.does(app_ui.StudioMsg.InstPeakPointer { phase: 4u8, x: px, y: y.to_f32() * 5.0, w, h }) } }
+        assert !d.app.pending_commits.is_empty()
+        let _ = drain_pending_commits(mut sess, mut d.app)
+        assert (sess.current_info.parts[i].lanes[l].points[n].value / was - 1.0).abs() < 0.0001
+    }
+}
+
+test "Keep while the hand pulls the tempo: it does nothing, and what was pulled is saved with the change" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("new-keep-held", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        atomic_write_text(path, json.replace("\"bpm\": 140.0", "\"bpm\": 131.0"))?
+        let .Some(ext) = sess.poll_external(3u64, true) else { assert false; return }
+        let (fresh, removed) = diff_to_fresh_marks(ext.ui_diff)
+        apply_session_reload_to_app(mut d.app, sess, move ext.info, ext.ui_diff.changed_parts, move fresh, move removed, format_diff_summary(ext.ui_diff), "")
+        assert d.app.has_external_changes && d.app.song.bpm == 131.0
+        // With an empty hand it is taken at once.
+        d.does(app_ui.StudioMsg.KeepChanges)
+        assert takes_keep(mut d.app) && !takes_keep(mut d.app)
+        // 15 points up: five beats a minute. The sound is told.
+        d.does(app_ui.StudioMsg.PullTempo { phase: 0u8, y: 100.0, fine: false })
+        d.does(app_ui.StudioMsg.PullTempo { phase: 1u8, y: 85.0, fine: false })
+        assert d.app.song.bpm == 136.0 && d.app.tempo_asked == .Some(136.0)
+        d.does(app_ui.StudioMsg.KeepChanges)
+        // Now it would show 131 while the sound goes on at 136.
+        assert d.app.keep_changes_requested && !takes_keep(mut d.app)
+        assert !d.app.keep_changes_requested && d.app.has_external_changes && d.app.tempo.held
+        d.does(app_ui.StudioMsg.PullTempo { phase: 2u8, y: 85.0, fine: false })
+        let _ = drain_pending_commits(mut sess, mut d.app)
+        still_asked(mut d.app, mut sess)
+        assert d.app.song.bpm == 136.0 && sess.current_info.bpm == 136.0
+        // Whose tempo it is decides: a step on the same thing builds on it.
+        assert d.app.has_external_changes == sess.has_external_changes
+        assert read_song(read_song_file(path)?)?.bpm == 136.0
+    }
+}
+
+test "the bar says first what became of a take: that it is not heard, and which one it covers" {
+    let most = NOTICE_MOST - 10u64
+    let ended = "The card went away in the middle of it, and what came until then is kept."
+    let chosen = "It is in the song but not heard: a piece that a person has chosen lies there."
+    let place = "In the line it covers voice-1."
+    assert take_words("", most) == ""
+    assert take_words(place, most) == "It covers voice-1. Cmd Z undoes that."
+    assert take_words(chosen, most) == "It is not heard: a piece that a person has chosen lies there."
+    assert take_words("$ended $place", most) == fits("It covers voice-1. Cmd Z undoes that. $ended", most)
+    assert take_words("$ended $chosen", most) == "It is not heard: a piece that a person has chosen lies..."
+    let part = "3.2 s of it are not heard: a piece that a person has chosen lies there."
+    assert take_words("$ended $part $place", most) == fits("3.2 s of it are not heard. It covers voice-1. Cmd Z undoes that. $ended", most)
+    let muted = "It is in the song but not heard: the part voice is muted."
+    assert take_words("$muted $place", most) == "It is not heard. It covers voice-1. Cmd Z undoes that."
+    let full = "It is in the song, but with it the recordings need more memory than there is for them: the song cannot be played like this."
+    assert take_words("$ended $full", most) == "The song cannot be played: too much memory. The card went..."
+    assert take_words("$full $place", most) == "The song cannot be played. It covers voice-1. Cmd Z..."
+    // Without either it is what it was.
+    assert take_words(ended, most) == fits(ended, most)
+    for note in ["$ended $place", "$ended $chosen", "$ended $part $place $ended", "$muted $place $ended"] { assert take_words(note, most).len() <= most }
+}
+
+test "the versions of a song are listed, and each can be written to a new file" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("new-versions-told", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        sess.hand = 7u64
+        let _ = sess.commit_edit(app_ui.PendingFileEdit { part_idx: 0u64, part_id: sess.current_info.parts[0].id.clone(), param_key: app_ui.PART_EDIT_KEY, is_word: true, num_val: 0.0, word_val: "delete", off_mask: 0u32 })?
+        let now = read_song_file(path)?
+        assert now != json
+        assert versions_command(["--versions", path.clone()]) == .Some(0u8)
+        let (first, second, none) = ("$path.one", "$path.two", "$path.none")
+        defer { away(first); away(second) }
+        assert versions_command(["--version", "1", "--out", first.clone(), path.clone()]) == .Some(0u8)
+        assert versions_command(["--version", "2", "--out", second.clone(), path.clone()]) == .Some(0u8)
+        assert read_song_file(first)? == json && read_song_file(second)? == now
+        // Never over a file that is there, and a version there is not is said.
+        assert versions_command(["--version", "1", "--out", path.clone(), path.clone()]) == .Some(2u8) && read_song_file(path)? == now
+        assert versions_command(["--version", "99", "--out", none.clone(), path.clone()]) == .Some(2u8)
+    }
+}
+
+test "that a take plays louder is not cut off behind what stands before it" {
+    let loud = "It was soft, so it plays 12 dB louder."
+    std.test.assert_eq(take_words(loud, 61), take_words(loud, 61) == loud, true)
+    let both = take_words("In the line it covers voice-1. $loud", 61)
+    std.test.assert_eq(both, both == "It covers voice-1. Cmd Z undoes that. Plays 12 dB louder.", true)
+    let long = take_words("In the line it covers a_very_long_name_of_a_take. $loud", 61)
+    std.test.assert_eq(long, long == "It covers a_very_long_name_of_a_take. Plays 12 dB louder.", true)
+}
+test "that the input went away stands first and whole, whatever else there is to say of the take" {
+    let most = NOTICE_MOST - 6u64
+    let (heard, place, loud, hole) = ("It is in the song but not heard: ", "In the line it covers voice-1.", "It was soft, so it plays 12 dB louder.", "The card left out 1 ms, 3.2 s into the take.")
+    for (note, says) in [
+        ("", "Choose it again when it is back."),
+        ("It ended by itself after 4 s: the card gave nothing any more.", "Choose it again when it is back."),
+        ("${heard}it is shorter than the count-in and the delay of the card.", "It is too short to be heard."),
+        ("${heard}the part voice is muted.", "It is not heard: the part voice is muted."),
+        ("${heard}a piece that a person has chosen lies there.", "It is not heard."),
+        ("${heard}the part voice is muted. $place", "It is not heard. It covers voice-1."),
+        ("$place", "It covers voice-1. Cmd Z undoes that."),
+        ("$loud", "$loud"),
+        ("$place $loud", "It covers voice-1. Plays 12 dB louder."),
+        ("It is in the song, but with it the recordings need more memory than there is for them: the song cannot be played like this.", "The song cannot be played: too much memory."),
+    ] {
+        let got = went_words(note, most)
+        std.test.assert_eq("$note -> $got", got == "The input went away. $says" && got.len() <= most, true)
+    }
+    for note in ["$hole", "$hole $place $loud", "It ended by itself after 32.0 s: the disk was nearly full. $place", "$heard$loud $place $hole"] {
+        let got = went_words(note, most)
+        std.test.assert_eq("$note -> $got", got.starts_with("The input went away. ") && got.len() <= most, true)
+    }
+}
+test "why it is not heard stays whole" {
+    let a = take_words("It is in the song but not heard: the part recording is muted. It was soft, so it plays 12 dB louder.", 61)
+    std.test.assert_eq(a, a.contains("muted"), true)
+}
+
+test "what the card left out stands behind why a take ended, and is cut to how much" {
+    let (one, three) = ("The card left out 1 ms, 3.2 s into the take.", "The card left out 12 ms at 3 places, first at 3.2 s.")
+    let ended = "It ended by itself after 32.0 s: the disk was nearly full."
+    std.test.assert_eq(take_words(one, 61), take_words(one, 61) == one && take_words(three, 61) == three, true)
+    std.test.assert_eq(take_words("$one $ended", 61), take_words("$one $ended", 61) == ended, true)
+    std.test.assert_eq(take_words("$three $ended", 61), take_words("$three $ended", 61) == ended, true)
+    let covers = take_words("$one In the line it covers voice-1.", 61)
+    std.test.assert_eq(covers, covers == "It covers voice-1. Cmd Z undoes that. The card left out 1 ms.", true)
+    let both = take_words("$one In the line it covers voice-1. It was soft, so it plays 12 dB louder.", 61)
+    std.test.assert_eq(both, both.starts_with("It covers voice-1.") && both.ends_with(" Plays 12 dB louder.") && both.len() <= 61, true)
+}
+
+test "what there is to say when a song opens comes one after the other, and nothing of it is lost" {
+    provide { std.sys.Host } {
+        let path = saved_as("opening-lines", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let (first, rest) = opening_lines(["", "low.wav is missing", "", "A link: changes are saved in other/mine.json", "2 versions passed over", ""])
+        assert first == "low.wav is missing"
+        sess.later = move rest
+        assert sess.next_line() == "A link: changes are saved in other/mine.json"
+        assert sess.next_line() == "2 versions passed over"
+        assert sess.next_line() == "" && sess.later == ""
+        // Never cut before the name of the file: then it stands alone.
+        sess.later = "A link: changes are saved in new album/song.json"
+        assert sess.with_next_line("Rename track: drumszebra") == "A link: changes are saved in new album/song.json"
+        sess.later = "low.wav is missing"
+        assert sess.with_next_line("Saved Gain") == "Saved Gain, low.wav is missing" && sess.with_next_line("Saved Gain") == "Saved Gain"
+    }
+}
+
+// ---------------------------------------------------------------- heard after Undo and Redo
+
+// Two bars with a drawn line (the cutoff), a movement (a swing on the pitch) and two effects.
+const HS_SONG: str = r#"{"one":1,"title":"t","bpm":120,"beats":8,"sounds":{"lead":{"title":"Lead","rules":2,"knobs":{"cutoff":{"name":"Cutoff","unit":"Hz","low":60,"high":9000,"start":700,"scale":"log"},"rate":{"name":"Rate","unit":"Hz","low":0,"high":20,"start":3},"level":{"name":"Level","low":0,"high":1,"start":0.4}},"main":["cutoff","rate","level"],"voice":[{"as":"amp","do":"gate","attack":5,"release":60},{"as":"sway","do":"swing","hz":"rate"},{"as":"wave","do":"saw","pitch":"key + sway * 0.4"},{"as":"open","do":"low","in":"wave","cutoff":"cutoff","resonance":0.5}],"out":"open * amp * vel * level","ends":"amp","after":[{"as":"hall","do":"room","add":0.2,"time":0.6},{"as":"back","do":"echo","add":0.3,"beats":0.5,"again":0.3}]}},"lines":{"l":[[0,1,45,100],[1,1,52,100],[2,1,48,100],[3,1,57,100]]},"parts":{"lead":{"sound":"lead","line":"l","drawn":{"cutoff":[[0,300,"smooth"],[4,5000]]}}}}"#
+
+// One round of the window without a loudspeaker: the sound goes over to the song the session has now.
+priv fn hs_follow(mut sess: SongSession, mut app: app_ui.StudioState, mut p: player.Player, tapes: std.sync.Shared<std.sync.Mutex<Tapes>>, settings: live.SettingsBus, mixer: live.MixerBus) needs { player.Desk, std.sys.Fs } {
+    p.follow(settings, mixer)
+    p.song(sess.history.current_json(), song_to_play(sess.history.current_json(), sess.current_info))
+    for _ in 0..200u64 {
+        make_here(mut app, mut p, tapes, sess.path)
+        p.pull(256)
+        let _ = p.look()
+    }
+    assert p.caught_up()
+}
+// The song from its beginning, as it goes to the loudspeaker.
+priv fn hs_hears(mut p: player.Player) -> Vec<f32> needs { player.Desk } {
+    p.stop()
+    for _ in 0..40u64 { p.pull(256); let _ = p.look() }
+    p.play(true)
+    let out: Vec<f32> = []
+    for _ in 0..400u64 {
+        p.pull(256)
+        for i in 0..512u64 { out.push(p.out[i]) }
+    }
+    out
+}
+priv fn hs_same(a: Vec<f32>, b: Vec<f32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+test "after a change, Undo and Redo the song also sounds as it did, sample for sample" {
+    provide { std.sys.Host, player.Desk } {
+        let path = saved_as("new-heard", HS_SONG)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let app = app_ui.StudioState.new(clone_song_info(sess.current_info), .Light, false)
+        let settings = live.SettingsBus.new()
+        let mixer = live.MixerBus.new()
+        let tapes = tapes_new()
+        defer { let _ = tapes_close(move tapes) }
+        let p = player.Player.open(sess.history.current_json(), song_to_play(sess.history.current_json(), sess.current_info))?
+        defer p.close()
+        // The drawn line, the movement's knob, and an effect taken away.
+        for (key, num, word) in [("__lane_point__", 1800.0f64, "cutoff|1"), ("one.rate", 11.0, ""), (app_ui.CHAIN_EDIT_KEY, 0.0, "away|hall")] {
+            let was = hs_hears(mut p)
+            assert hs_same(was, hs_hears(mut p))
+            app.pending_commits.push(step(0u64, "lead", key, num, word))
+            let dc = drain_pending_commits(mut sess, mut app)
+            assert dc.failed_parts.is_empty()
+            if dc.needs_engine_rebuild { fresh_bus(mut settings, mut p) }
+            hs_follow(mut sess, mut app, mut p, tapes, settings, mixer)
+            let now = hs_hears(mut p)
+            assert !hs_same(now, was)
+
+            let .Some(back) = sess.undo() else { assert false; return }
+            bus_after(mut settings, mut p)
+            apply_session_reload_to_app(mut app, sess, move back.info, [false; 32], Vec.new(), Vec.new(), "", "")
+            hs_follow(mut sess, mut app, mut p, tapes, settings, mixer)
+            assert hs_same(hs_hears(mut p), was)
+
+            let .Some(again) = sess.redo() else { assert false; return }
+            bus_after(mut settings, mut p)
+            apply_session_reload_to_app(mut app, sess, move again.info, [false; 32], Vec.new(), Vec.new(), "", "")
+            hs_follow(mut sess, mut app, mut p, tapes, settings, mixer)
+            assert hs_same(hs_hears(mut p), now)
+        }
+    }
+}

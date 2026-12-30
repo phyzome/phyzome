@@ -1,0 +1,180 @@
+namespace app
+
+// New, Save and Save a Copy. A song is a folder with song.json and its versions beside it. Nothing that is there already is written over.
+
+/// The last word of a path, without .json.
+fn name_in(path: str) -> str {
+    let words: Vec<str> = path.split("/")
+    let last = words[words.len() - 1].clone()
+    if last.ends_with(".json") { last[0..last.len() - 5].clone() } else { move last }
+}
+
+/// A file of this name in the folder where the song stands.
+fn file_beside(path: str, name: str) -> str {
+    let words: Vec<str> = path.split("/")
+    let last = if words.is_empty() { 0u64 } else { words[words.len() - 1].len() }
+    "${path[0..path.len() - last]}$name"
+}
+
+/// The folder a song's file stands in, by its name.
+fn folder_name(path: str) -> str {
+    let words: Vec<str> = path.split("/")
+    if words.len() < 2 { "" } else { words[words.len() - 2].clone() }
+}
+
+/// The files of the recordings this song names, each once.
+fn recorded_files(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let song = try { std.json.Value.parse(json)? } catch { _ => return out }
+    if song.get_view("recordings") is .Some(all) && all is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let file = match values[i].get_view("file") { .Some(f) => f.as_str() ?? "", .None => "" }
+            if file != "" && !out.contains(file) { out.push(file.clone()) }
+        }
+    }
+    out
+}
+
+/// What the recorder writes at most into one file.
+const RECORDING_MOST: u64 = 1073741824
+const RECORDINGS_MOST: u64 = 17179869184
+/// Takes the recordings a song names along into the folder of its copy. "" when they are there, else why not.
+priv fn take_recordings(from: str, folder: str, json: str) -> str needs { std.sys.Fs } {
+    let files = recorded_files(json)
+    if files.is_empty() { return "" }
+    let song = real_song(from)
+    let there = "${if song.ends_with(".json") { song[0..song.len() - 5].clone() } else { song.clone() }} audio"
+    let to = "$folder/song audio"
+    let total = 0u64
+    try {
+        if std.sys.Fs.lstat(there)?.kind != .Dir { return "its recordings lie behind a link" }
+        std.sys.Fs.make_dir_all(to)?
+        for f in files {
+            if f.contains("/") || f.starts_with(".") { return "a recording has the name $f" }
+            let was = std.sys.Fs.lstat("$there/$f")?
+            if was.kind != .File { return "$f is not an ordinary file" }
+            // A file of holes names any length and fills the disk. More than the loader of clips takes is no recording.
+            total = total + std.num.min(was.len, RECORDINGS_MOST)
+            if was.len > RECORDING_MOST || total > RECORDINGS_MOST { return "the recordings are too large" }
+            // Follows no link, also not one put there since.
+            let _ = std.sys.Fs.copy_file_with("$there/$f", "$to/$f", std.sys.CopyOptions {})?
+            let fd = std.sys.Fs.open("$to/$f", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.sync(fd, .Ordered)?
+            if std.sys.Fs.size(fd)? != was.len { return "$f did not come over whole" }
+        }
+        ""
+    } catch { std.sys.IoError { kind, path } => if kind is .NotFound { "the recording ${file_name(path)} is missing" } else { "the recordings could not be copied" } }
+}
+priv fn file_name(path: str) -> str { let words: Vec<str> = path.split("/"); words[words.len() - 1].clone() }
+
+const HALVES_MOST: u64 = 99
+/// The most letters a disk of the Mac takes as one name.
+priv const FOLDER_LETTERS: u64 = 255
+priv fn bytes_most(name: str, most: u64) -> str { let n = std.num.min(name.len(), most); while !std.text.is_char_boundary(name, n) { n = n - 1u64 }; name[0..n].clone() }
+/// Makes the folder `at` with this song in it, and with the recordings of the song at `from`. The path of its song.json, or why not. Until all of it
+/// is there the folder has another name, so that what a stop in the middle leaves is not taken for a song.
+fn song_into(at: str, json: str, from: str) -> Result<str, str> needs { std.sys.Fs } {
+    let folder = if at.ends_with(".json") { at[0..at.len() - 5].clone() } else { at.clone() }
+    let path = "${folder}/song.json"
+    let half = ""
+    if name_in(folder).char_count() > FOLDER_LETTERS { return .Err("the name is too long") }
+    try {
+        if std.sys.Fs.exists(folder)? { return .Err("there is already something called ${name_in(folder)}") }
+        let at = std.text.rfind(folder, "/") catch { std.NotFound { .. } => 0u64 }
+        if at > 0u64 { std.sys.Fs.make_dir_all(folder[0..at].clone())? }
+        // Fails if anything has come there since, also a link: what is written goes into a folder of our own.
+        // A long name is cut there, so that these words have room behind it.
+        let stem = if at > 0u64 { "${folder[0..at]}/${bytes_most(name_in(folder), 200u64)}" } else { bytes_most(folder, 200u64) }
+        for n in 1..HALVES_MOST + 1u64 {
+            let q = "$stem ${if n == 1u64 { "(not finished)" } else { "(not finished $n)" }}"
+            if try { std.sys.Fs.create_dir(q)?; true } catch { std.sys.IoError { kind, path } => if kind is .Exists { false } else { fail std.sys.IoError { kind, path } } } { half = move q; break }
+        }
+    } catch { std.sys.IoError { .. } => return .Err("the folder cannot be written") }
+    // Nothing that others made is touched.
+    if half == "" { return .Err("too many copies that were not finished lie there") }
+    // The song last: a folder with a song in it is a whole copy.
+    let why = take_recordings(from, half, json)
+    if why == "" { why = try { write_new("$half/song.json", json)?; if std.sys.Fs.exists(folder)? { "there is already something called ${name_in(folder)}" } else { std.sys.Fs.rename(half, folder)?; "" } } catch { std.sys.IoError { .. } => "the folder cannot be written" } }
+    if why == "" { take_origins(from, path); return .Ok(move path) }
+    // Only what was made here a moment ago. Asked twice, as a disk may fail once.
+    for _ in 0..2u64 { if try { std.sys.Fs.remove_tree(half)?; true } catch { std.sys.IoError { .. } => false } { break } }
+    .Err(why)
+}
+
+fn new_song_at(at: str) -> Result<str, str> needs { std.sys.Fs } {
+    song_into(at, new_song(name_in(at)), "")
+}
+
+/// Whether this file lies among the kept versions of a song. Opened, the first change would write over it.
+fn kept_version(given: str) -> bool needs { std.sys.Fs } {
+    // Where a link leads to counts.
+    let path = real_song(given)
+    let words: Vec<str> = path.split("/")
+    let folder = if words.len() < 2 { "." } else { path[0..path.len() - words[words.len() - 1].len() - 1].clone() }
+    try { std.sys.Fs.exists("${folder}/${LOG}")? } catch { std.sys.IoError { .. } => false }
+}
+
+const NO_FILE: str = "the file cannot be read"
+/// Can this file be opened as a song? Empty if so, else why not.
+fn no_song(path: str) -> str needs { std.sys.Fs } {
+    if kept_version(path) { return "it is a kept version of a song, which stays as it is" }
+    try { let _ = read_song(in_rules_of_now(read_song_file(path)?)?)?; "" } catch {
+        std.sys.IoError { .. } => NO_FILE,
+        std.Malformed { .. } => "it is not a song",
+        live.LiveError { why } => why.clone(),
+    }
+}
+
+/// The songs in this folder, each in a folder of its own: the one that was changed last stands first.
+priv fn newest_first(songs: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<(str, i64)> = []
+    let names = try { std.sys.Fs.list(songs)? } catch { std.sys.IoError { .. } => return [] }
+    for f in names {
+        let path = "$songs/${f.name}/song.json"
+        let when: Option<i64> = try { let s = std.sys.Fs.stat(path)?; if s.kind is .File { Option<i64>.Some(s.modified.ns) } else { Option<i64>.None } } catch { std.sys.IoError { .. } => Option<i64>.None }
+        if when is .Some(t) { all.push((move path, t)) }
+    }
+    let out: Vec<str> = []
+    while !all.is_empty() {
+        let at = 0u64
+        for i in 1..all.len() { if all[i].1 > all[at].1 { at = i } }
+        out.push(all[at].0.clone())
+        all[at] = all[all.len() - 1].clone()
+        let _ = try { let _ = all.pop()?; true } catch { std.NotFound { .. } => false }
+    }
+    out
+}
+
+/// What the bar says when Studio begins with another song than the last one, because that one is of the form from before. Where the Mac has
+/// forgotten the last one, it is the one that was changed last. Asked before `song_to_begin`, which goes the same way and may make a new song.
+fn passed_over(last: Option<str>, songs: str) -> str needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    if last is .Some(p) { all.push(p.clone()) }
+    for p in newest_first(songs) { all.push(p.clone()) }
+    for p in all {
+        let why = no_song(p)
+        if why == "" { return "" }
+        if is_from_early(why) { return "Not opened: ${from_early(app_ui.short_name(folder_name(p), 28))}" }
+    }
+    ""
+}
+
+/// Started without a song, as from the Finder: the last one. The Mac may have forgotten it; then the one among the person's songs
+/// that was changed last, so that nobody thinks their song is gone. A new one only where there is none.
+fn song_to_begin(last: Option<str>, songs: str) -> Result<str, str> needs { std.sys.Fs } {
+    if last is .Some(p) && no_song(p) == "" { return .Ok(p.clone()) }
+    for p in newest_first(songs) { if no_song(p) == "" { return .Ok(p.clone()) } }
+    for n in 1..1000u64 {
+        let at = if n == 1u64 { "${songs}/New Song" } else { "${songs}/New Song ${n}" }
+        let there = try { std.sys.Fs.exists(at)? } catch { std.sys.IoError { .. } => return .Err("the folder ${songs} cannot be read") }
+        if !there { return new_song_at(at) }
+    }
+    .Err("no name is free for a new song")
+}
+
+/// The song as it is, kept as a version of its own. `name` may be empty.
+fn SongSession.save_version(mut sess: SongSession, name: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let called = name.trim()
+    sess.save_named(called)
+}

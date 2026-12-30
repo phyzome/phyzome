@@ -1,0 +1,67 @@
+namespace app_ui
+
+// What Studio says goes away by itself. Why something was not done stands near the hand as well, for as long. What has to be read stays.
+
+/// `text`: the line that was seen last. `near`: beside this point; none: it is no refusal, or no longer said.
+pub struct Said { text: str = "", since: u64 = 0u64, pub near: Option<(f32, f32)> = .None }
+const SAID_NS: u64 = 5000000000
+/// A button that has just moved takes no click for so long: the hand meant something else that stood there.
+const MOVED_NS: u64 = 500000000
+/// So much longer for each letter of a long line.
+const SAID_LETTER_NS: u64 = 40000000
+
+/// Something was not kept, or cannot be: this stays until something else is said.
+pub fn must_be_read(text: str) -> bool {
+    for q in ["save failed", "The song cannot be saved", "Not saved", "Not recorded", "The end of the last take", "The file changed", "A sound broke", "Stopped before it began", "The Mac's own sound", "No sound came", "No version kept", "The earlier versions", "Cannot undo", "Cannot redo", "Not refused", "Another program", "Recording did not begin", "Kept.", "Put back.", "It began to howl", "The disk does not answer", "Studio closes when"] { if text.starts_with(q) { return true } }
+    text.contains("earlier versions were set aside") || text.contains(" before saving: ") || text.contains(" may be lost") || text.contains(" again to ") || text.contains(" not saved: ")
+}
+
+/// Why the hand did not get what it asked for.
+fn is_refusal(text: str) -> bool {
+    for q in ["Not ", "Nothing ", "No ", "Choose ", "First ", "Put the ", "Open the notes", "Put on ", "Pick ", "The Master is ", "There is ", "The song ends", "The take is still", "This song can", "To record, ", "A group cannot", "An effect cannot", "Main ", "Say first", "One moment", "Notes lie there", "Another take"] { if text.starts_with(q) { return true } }
+    text.contains(" is locked") || text.contains(" lies there") || text.contains(" lie there") || text.contains("is not a track that plays notes")
+}
+
+/// The mouse did this, here; or a key, and then it is about what is picked.
+pub fn StudioState.hand_was(mut s: StudioState, at: Option<(f32, f32)>) { s.hand_at = at }
+
+/// Once a round. The words that stood too long go.
+pub fn StudioState.said_in_time(mut s: StudioState, w: ui.Scene<StudioMsg>, now_ns: u64) {
+    if s.notice_text != s.said.text {
+        let warns = s.warning != "" && s.warning == s.notice_text
+        s.notice_text = live.line_read(s.notice_text, s.song.parts)
+        if warns { s.warning = s.notice_text.clone() }
+        s.warning_new = warns
+        let near: Option<(f32, f32)> = .None
+        if is_refusal(s.notice_text) && !must_be_read(s.notice_text) {
+            near = s.hand_at
+            // By a key or the menu: at the picked track, where its bars begin.
+            if near.is_none() && s.selected_part < s.song.parts.len() && w.rect_of(ui.key("window").child("root").child("chassis").child("tracks").index(selected_index(s)).child("lanebox")) is .Some(r) { near = .Some((r.x + 12.0, r.y + r.h)) }
+        }
+        s.said = Said { text: s.notice_text.clone(), since: now_ns, near }
+        return
+    }
+    if s.warning_new && now_ns >= s.said.since + MOVED_NS { s.warning_new = false }
+    if s.said.text == "" || must_be_read(s.said.text) || s.has_external_changes || s.rec.stuck { return }
+    let long = SAID_NS + s.said.text.len() * SAID_LETTER_NS
+    if now_ns < s.said.since + long { return }
+    s.notice_text = ""
+    s.said = Said {}
+}
+
+/// Beside the hand, over everything, and in nobody's way.
+fn draw_said_near(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32, th: ui.tokens.Theme) {
+    let .Some((hx, hy)) = s.said.near else { return }
+    if s.said.text == "" || s.said.text != s.notice_text { return }
+    let font = ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center)
+    let w = std.f32.min(vw - 16.0, v.measure_text(s.said.text, font).ceil() + 20.0)
+    let x = (hx - 12.0).clamp(8.0, std.f32.max(8.0, vw - w - 8.0))
+    let y = if hy + 48.0 > vh { std.f32.max(4.0, hy - 38.0) } else { hy + 18.0 }
+    let over = v.style(ui.Style { blocks_input: false, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    v.col("said_near", ui.Box { style: over, w: .Fixed(vw), h: .Fixed(vh) }) { mut v =>
+        let ground = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(key_on(th), 1.0)), radius: 6.0, corners: .Rounded, blocks_input: false, pad: ui.Insets.xy(0.0, 5.0) })
+        v.col("ground", ui.Box { style: ground, w: .Fixed(w), h: .Fixed(26.0) }) { mut v =>
+            v.text_box("word", s.said.text.clone(), .Fixed(w), .Fixed(16.0), v.style(ui.Style { color: .Some(ui.Color.from_rgb(key_on_ink(th), 1.0)), font }))
+        }
+    }
+}

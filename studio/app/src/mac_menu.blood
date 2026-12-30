@@ -1,0 +1,172 @@
+namespace app
+
+// The Mac's menus on Studio's side: the table goes over when it has changed, and what was picked comes back one by one. See app/c/menu.m.
+
+const FROM_PANEL_NEW: u64 = 2
+const FROM_PANEL_COPY: u64 = 3
+const FROM_PANEL_NAME: u64 = 4
+const OPEN_THIS: u64 = 5
+const FROM_PANEL_AUDIO: u64 = 6
+const FROM_PANEL_REPORT: u64 = 7
+/// A click with the right button, or with Control; its text: where, from the upper left corner of the window.
+const SIDE_CLICK: u64 = 8
+/// As FROM_PANEL_AUDIO, for only what is heard now, with Solo and Mute.
+const FROM_PANEL_SOLO: u64 = 9
+/// The same two without the silence at the end.
+const FROM_PANEL_SHORT: u64 = 18
+const FROM_PANEL_SOLO_SHORT: u64 = 19
+/// Sound files, one by one: chosen in the panel, or let go over the window; then its text begins with where, as `X Y PATH`.
+const FROM_PANEL_BRING: u64 = 97
+const DROPPED: u64 = 98
+/// Only the loop: to its last sample, or ringing out.
+const FROM_PANEL_LOOP: u64 = 99
+const FROM_PANEL_LOOP_RINGS: u64 = 100
+/// The Mac says that there is nothing to export yet.
+const NOTHING_YET: u64 = 10
+/// Where the sound of a track goes, for others.
+const FROM_PANEL_SHARE: u64 = 33
+
+/// One thing that was picked: the number of an item, or an answer of a panel with its text and the song it was asked about.
+struct Picked { id: u64, text: str, about: str }
+
+/// `side`: the numbers of the menu that a right click asked for, one in a line, until it opens.
+/// `held`: what that menu was opened for; `shown`: its items.
+struct MacMenu { told: str, next: Vec<Picked>, asked: str, side: str, held: app_ui.SideHeld = app_ui.no_side_held(), shown: Vec<app_ui.MenuRow> = [] }
+/// An item of the menu of a right click comes back with this on top of its number.
+const BESIDE: u64 = 1000000
+
+fn MacMenu.tell(mut m: MacMenu, text: str) needs { Frame } {
+    if text == m.told { return }
+    Frame.menu_set(std.bytes.of_str("${brand.NAME}\n$text"))
+    m.told = text.clone()
+}
+
+/// As if an item had been picked, and for one with a panel, as if the panel had been answered.
+fn MacMenu.picked(mut m: MacMenu, id: u64, answer: str, about: str) {
+    let at = if answer == "" { id } else if id == app_ui.MENU_SAVE || id == app_ui.MENU_RENAME { FROM_PANEL_PLACE } else if id == app_ui.MENU_NEW { FROM_PANEL_NEW } else if id == app_ui.MENU_OPEN { OPEN_THIS } else if id == app_ui.MENU_COPY { FROM_PANEL_COPY } else if id == app_ui.MENU_SAVE_NAME { FROM_PANEL_NAME } else if id == app_ui.MENU_AUDIO { FROM_PANEL_AUDIO } else if id == app_ui.MENU_BRING { if answer.starts_with("at ") { DROPPED } else { FROM_PANEL_BRING } } else if id == app_ui.MENU_SHARE { FROM_PANEL_SHARE } else { id }
+    // `menu Export Song = only what is heard, FILE`, and `without the end, FILE`, or both in this order
+    // `menu Bring In Audio = at X Y FILE`: pulled there from the Finder
+    let text = if at == DROPPED { answer[3..answer.len()].clone() } else { answer.clone() }
+    let solo = at == FROM_PANEL_AUDIO && text.starts_with("only what is heard, ")
+    if solo { text = text[20..text.len()].clone() }
+    let short = at == FROM_PANEL_AUDIO && text.starts_with("without the end, ")
+    if short { text = text[17..text.len()].clone() }
+    // `menu Export Song = only the loop, FILE`, or `the loop ringing out, FILE`
+    if at == FROM_PANEL_AUDIO && text.starts_with("only the loop, ") { at = FROM_PANEL_LOOP; text = text[15..text.len()].clone() }
+    if at == FROM_PANEL_AUDIO && text.starts_with("the loop ringing out, ") { at = FROM_PANEL_LOOP_RINGS; text = text[22..text.len()].clone() }
+    m.next.push(Picked { id: if solo && short { FROM_PANEL_SOLO_SHORT } else if solo { FROM_PANEL_SOLO } else if short { FROM_PANEL_SHORT } else { at }, text: move text, about: about.clone() })
+}
+
+fn MacMenu.take(mut m: MacMenu, by_hand: bool, app: app_ui.StudioState) -> Option<Picked> needs { Frame } {
+    if !m.next.is_empty() { return try { .Some(m.next.remove(0u64)?) } catch { std.NotFound { .. } => .None } }
+    if by_hand { return .None }
+    let at: [u8; 4096] = [0u8; 4096]
+    let got = Frame.menu_take(mut at[0..4096])
+    if got == 0u64 { return .None }
+    let n = got >> 32u64
+    let text = try { std.bytes.to_str(at[0..n])? } catch { std.Malformed { .. } => "" }
+    let id = got & 0xffffffffu64
+    // Its name says what was meant: the devices and the tracks may be others by now, and then nothing is.
+    if app_ui.menu_changes(id) && id < BESIDE && !still_called(app, id, text) { id = 0u64 }
+    .Some(Picked { id, text: move text, about: m.asked.clone() })
+}
+
+/// Something was picked and is not done yet.
+fn MacMenu.waits(mut m: MacMenu, by_hand: bool, app: app_ui.StudioState) -> bool needs { Frame } {
+    if m.next.is_empty() { if m.take(by_hand, app) is .Some(p) { m.next.push(p) } }
+    !m.next.is_empty()
+}
+
+fn table_of(app: app_ui.StudioState, sess: SongSession) -> Vec<app_ui.MenuRow> {
+    let (undo, redo) = (app.turn_said(true), app.turn_said(false))
+    app_ui.menu_rows(app, if undo != "" { undo } else { step_words(sess, true) }, if redo != "" { redo } else { step_words(sess, false) })
+}
+
+/// The step of the song that Undo, or Redo, is about. One from before this song was opened says so.
+fn step_words(sess: SongSession, back: bool) -> str {
+    let said = app_ui.said(if back { sess.undo_label() } else { sess.redo_label() })
+    if said != "" && back && sess.undoes_older() { "$said, from last time" } else { said }
+}
+
+/// The Mac heard a right click there: the pointer is there, and the click waits to be answered.
+fn side_click_at(text: str, mut app: app_ui.StudioState, mut w: ui.Scene<app_ui.StudioMsg>) {
+    let at: Vec<str> = text.split(" ")
+    if at.len() != 2u64 { return }
+    let (x, y) = (std.num.parse_f64(at[0]) catch { _ => return }, std.num.parse_f64(at[1]) catch { _ => return })
+    w.input(mut app, ui.Input.Move { x: x.to_f32(), y: y.to_f32() })
+    app.side_asked = true
+}
+
+/// A right click is answered: the thing under the pointer is picked, and its menu waits until that is seen. By a written hand
+/// it is only told.
+fn MacMenu.side_click(mut m: MacMenu, mut app: app_ui.StudioState, w: ui.Scene<app_ui.StudioMsg>, sess: SongSession, by_hand: bool) needs { std.sys.Stdio } {
+    if !app.side_asked { return }
+    let thing = app.side_click(w)
+    m.held = app.side_held(thing)
+    let (told, ids) = ("side\t${app_ui.side_word(thing)}", "")
+    if app_ui.at_a_button(thing) { let (x, top, foot) = app_ui.button_place(app, w, thing); ids = "at ${x.to_i64()} ${top.to_i64()} ${foot.to_i64()}\n" }
+    m.shown = []
+    for r in app_ui.side_rows(app, thing, table_of(app, sess)) {
+        told = "$told\t${if r.id == 0u64 && !r.title.contains("=") { "${r.title}-" } else { r.title }}${if r.tick { " (on)" } else { "" }}${if r.id != 0u64 && !r.on { " (grey)" } else { "" }}"
+        // A line between two of a menu of its own: the name of that menu.
+        ids = "$ids${if r.id != 0u64 { "${if r.flat { "^" } else { "" }}${r.id}" } else if r.title == "" { "-" } else { r.title }}\n"
+        m.shown.push(r.clone())
+    }
+    if by_hand { let _ = try { out_line(told)?; true } catch { _ => false } } else { m.side = move ids }
+}
+
+/// Something was chosen in it. It is done to what the menu was opened for, whatever has been picked since.
+fn MacMenu.does_beside(mut m: MacMenu, mut app: app_ui.StudioState, id: u64, about: str) {
+    if !app.side_again(m.held) { app.notice_text = "Nothing was done: this ${app_ui.side_word(m.held.what).lower()} is not there any more"; return }
+    for r in app_ui.menu_rows(app, "", "") { if r.id == id && r.on {
+        // Cut, Copy, Delete and Repeat name what they take: it is still that, or nothing is done.
+        for q in m.shown { if q.id == id && q.title != r.title && (id == 25u64 || id == 26u64 || id == 23u64 || id == 28u64 || id == app_ui.MENU_REPEAT) { app.notice_text = "Nothing was done: something else is picked now"; return } }
+        if !app_ui.menu_changes(id) { m.picked(id, "", about); return }
+        // The devices, the tracks and the effects may be others than those that were shown.
+        for q in m.shown { if q.id == id && r.title.ends_with(q.title) { if app.held_step(m.held, id) is .Some(msg) { ui.App.on(mut app, msg, mut ui.Cmds.new<app_ui.StudioMsg>()) }; return } }
+        app.notice_text = "Nothing was done: this is not there any more"
+        return
+    } }
+}
+/// Whether this item of the bar still has this name.
+fn still_called(app: app_ui.StudioState, id: u64, name: str) -> bool {
+    for r in app_ui.menu_rows(app, "", "") { if r.id == id && r.on && r.title.ends_with(name) { return true } }
+    false
+}
+/// For a written hand: the item with this name in the bar, or after "beside " in the menu of the last right click.
+fn MacMenu.find(m: MacMenu, app: app_ui.StudioState, name: str) -> Option<app_ui.MenuRow> {
+    if !name.starts_with("beside ") { return app_ui.menu_find(app_ui.menu_rows(app, "", ""), name) }
+    let .Some(r) = app_ui.menu_find(m.shown, name[7..name.len()]) else { return .None }
+    r.id = BESIDE + r.id
+    .Some(r)
+}
+
+/// After the picture with the pick. The menu holds this round until it is closed; what was picked in it comes as from the bar.
+fn MacMenu.side_opens(mut m: MacMenu, mut app: app_ui.StudioState, mut w: ui.Scene<app_ui.StudioMsg>) needs { Frame } {
+    if m.side == "" { return }
+    Frame.menu_side(std.bytes.of_str(m.side))
+    // The menu heard the hand let go of the button that opened it, and the window did not.
+    if m.side.starts_with("at ") { w.input(mut app, ui.Input.Up { x: w.eph.pointer_x, y: w.eph.pointer_y }) }
+    m.side = ""
+    // Which keys were let go meanwhile nobody has heard.
+    app.keys_down = 0u32
+    app.keys_changed()
+}
+
+/// A panel opens, about the song at `path`.
+fn MacMenu.ask(mut m: MacMenu, what: u64, name: str, path: str) needs { Frame } {
+    m.asked = path.clone()
+    Frame.menu_ask(what, std.bytes.of_str(name))
+}
+
+/// What the person's songs are kept in when nothing else is known.
+fn home_of_songs() -> str needs { std.sys.Env } { "${std.sys.Env.var_non_empty("HOME") ?? "."}/Music/${std.sys.Env.var_non_empty("PHYZOME_SONGS_FOLDER") ?? "PHYZOME"}" }
+
+/// The song that was open last and is still there.
+fn last_song() -> Option<str> needs { Frame } {
+    let at: [u8; 4096] = [0u8; 4096]
+    let n = Frame.menu_last(mut at[0..4096])
+    if n == 0u64 { return .None }
+    let text = try { std.bytes.to_str(at[0..n])? } catch { std.Malformed { .. } => "" }
+    if text == "" { .None } else { .Some(move text) }
+}

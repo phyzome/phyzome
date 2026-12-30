@@ -1,0 +1,152 @@
+namespace app_ui
+
+// The colour of a track. It belongs to the track and not to its place: another one that comes, goes or is moved changes
+// nothing here. It comes from the name of its line (`live.track_colour`), so nothing has to be kept. Only a song of the first
+// try has a small file with colours beside it: those tracks keep what they had there.
+
+/// What a track is, as far as its name or its sound says it.
+@derive(Eq, Copy)
+pub enum TrackKind { Voice, Guitar, Drums, Shaker, Bass, Sub, Keys, Bell, Pad, Strings, Group, Recording, Notes }
+
+/// One colour by day; everything else that stands in a track is mixed from it.
+pub const TRACK_INKS: [u32; 12] = [
+    0x84bfaeu32, 0x8abccbu32, 0x9db4dcu32, 0xdcaa78u32, 0xabb4c3u32, 0xc3bb7eu32,
+    0xdfbd5cu32, 0xc2aa90u32, 0xb8a9dcu32, 0xd3a5c6u32, 0xa2c48du32, 0x80b5a2u32,
+]
+
+/// The paper under the song, the ground of the heads, the picked one, and the seam between heads.
+pub fn song_paper(th: ui.tokens.Theme) -> ui.Color { ui.Color.from_rgb(if th is .Dark { 0x121215u32 } else { 0xfcfaf3u32 }, 1.0) }
+pub fn head_ground(th: ui.tokens.Theme, picked: bool) -> ui.Color {
+    ui.Color.from_rgb(if th is .Dark { if picked { 0x2d2d33u32 } else { 0x1e1e22u32 } } else if picked { 0xfffdf7u32 } else { 0xf0eaddu32 }, 1.0)
+}
+pub fn track_ink(th: ui.tokens.Theme) -> ui.Color { ui.Color.from_rgb(if th is .Dark { 0xf1eadcu32 } else { 0x1b1b20u32 }, 1.0) }
+pub fn track_soft(th: ui.tokens.Theme) -> ui.Color { ui.Color.from_rgb(if th is .Dark { 0xa39d92u32 } else { 0x635e55u32 }, 1.0) }
+pub fn track_bed(th: ui.tokens.Theme) -> ui.Color { ui.Color.from_rgb(if th is .Dark { 0x424248u32 } else { 0xd3cab8u32 }, 1.0) }
+pub fn track_level(th: ui.tokens.Theme) -> ui.Color { ui.Color.from_rgb(if th is .Dark { 0x8f897eu32 } else { 0x857d70u32 }, 1.0) }
+
+/// The panel at the left, the bands in it, and a mark that is not set.
+pub fn panel_ground(th: ui.tokens.Theme) -> ui.Color { ui.Color.from_rgb(if th is .Dark { 0x19191bu32 } else { 0xe8e1d1u32 }, 1.0) }
+pub fn panel_band(th: ui.tokens.Theme) -> ui.Color { ui.Color.from_rgb(if th is .Dark { 0x28282cu32 } else { 0xdcd5c4u32 }, 1.0) }
+/// The white keys of the piano at night: quieter than the notes beside them.
+pub const PIANO_NIGHT: u32 = 0xa9a6a0u32
+pub fn check_off(th: ui.tokens.Theme) -> ui.Color { ui.Color.from_rgb(if th is .Dark { 0x8c8c95u32 } else { 0xb5ab97u32 }, 1.0) }
+
+/// The dark grounds of the older window are brown; here they are one family with the rows. What is bright or has a colour stays.
+pub fn night_ground(rgb: u32) -> u32 {
+    let (r, g, b) = ((rgb >> 16u32) & 255u32, (rgb >> 8u32) & 255u32, rgb & 255u32)
+    let (high, low) = (std.num.max(r, std.num.max(g, b)), std.num.min(r, std.num.min(g, b)))
+    if high > 112u32 || high - low > 36u32 { return rgb }
+    let k = ((r + g + b).to_f32() / 3.0 * 0.6).round().to_u32()
+    (k << 16u32) | (k << 8u32) | std.num.min(255u32, k + k / 8u32)
+}
+
+pub fn mixed_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let out = 0u32
+    for k in 0..3u32 {
+        let by = 8u32 * (2u32 - k)
+        let (x, y) = (((a >> by) & 255u32).to_f32(), ((b >> by) & 255u32).to_f32())
+        out = (out << 8u32) | (x + (y - x) * t).round().to_u32()
+    }
+    out
+}
+
+/// The block in the song, the words on it, and what sounds in it; the plate of the head and the sign on that.
+pub fn block_rgb(day: u32, th: ui.tokens.Theme) -> u32 { if th is .Dark { mixed_rgb(day, 0x121215u32, 0.7) } else { day } }
+pub fn word_rgb(day: u32, th: ui.tokens.Theme) -> u32 { if th is .Dark { mixed_rgb(day, 0xffffffu32, 0.55) } else { mixed_rgb(day, 0x0e0e12u32, 0.84) } }
+pub fn wave_rgb(day: u32, th: ui.tokens.Theme) -> u32 { if th is .Dark { mixed_rgb(day, 0xfff6e4u32, 0.5) } else { mixed_rgb(day, 0x0e0e12u32, 0.84) } }
+pub fn note_rgb(day: u32, th: ui.tokens.Theme) -> u32 { if th is .Dark { mixed_rgb(day, 0xfff6e4u32, 0.38) } else { mixed_rgb(day, 0x0e0e12u32, 0.8) } }
+pub fn plate_rgb(day: u32, th: ui.tokens.Theme) -> u32 { if th is .Dark { mixed_rgb(day, 0x121215u32, 0.35) } else { day } }
+pub fn sign_rgb(day: u32, th: ui.tokens.Theme) -> u32 { if th is .Dark { 0x111114u32 } else { mixed_rgb(day, 0x0e0e12u32, 0.84) } }
+
+// The words that say what a track is. The first that is found counts, so the narrower ones stand first.
+priv const KIND_WORDS: [(str, TrackKind); 60] = [
+    ("vibra", .Bell), ("_kit", .Drums), ("harp", .Strings), ("sub", .Sub), ("shaker", .Shaker), ("tamb", .Shaker), ("maraca", .Shaker), ("bass", .Bass), ("808", .Bass), ("guitar", .Guitar), ("gtr", .Guitar), ("strum", .Guitar), ("riff", .Guitar), ("banjo", .Guitar), ("ukulele", .Guitar),
+    ("voice", .Voice), ("vocal", .Voice), ("vox", .Voice), ("sing", .Voice), ("harmony", .Voice), ("double", .Voice), ("choir", .Voice), ("answer", .Voice), ("mouth", .Voice), ("talk", .Voice), ("rap", .Voice), ("adlib", .Voice),
+    ("kick", .Drums), ("snare", .Drums), ("hihat", .Drums), ("hat", .Drums), ("clap", .Drums), ("drum", .Drums), ("tom", .Drums), ("rim", .Drums), ("perc", .Drums), ("cymbal", .Drums), ("crash", .Drums), ("ride", .Drums), ("beat", .Drums), ("tick", .Drums), ("thump", .Drums),
+    ("bell", .Bell), ("chime", .Bell), ("glock", .Bell), ("mallet", .Bell), ("piano", .Keys), ("keys", .Keys), ("organ", .Keys), ("rhodes", .Keys), ("arp", .Keys), ("lead", .Keys), ("stab", .Keys), ("chord", .Keys),
+    ("string", .Strings), ("violin", .Strings), ("cello", .Strings), ("pluck", .Strings), ("pad", .Pad), ("swell", .Pad),
+]
+priv fn kind_in(words: str) -> Option<TrackKind> {
+    let all = ascii_lower(words)
+    for i in 0..KIND_WORDS.len() { if all.contains(KIND_WORDS[i].0) { return .Some(KIND_WORDS[i].1) } }
+    .None
+}
+
+/// Its own name first, then what its sound is called.
+pub fn kind_of_track(p: live.PartInfo) -> TrackKind {
+    if p.is_group { return .Group }
+    if kind_in(p.id) is .Some(k) { return k }
+    if p.records { return .Recording }
+    if kind_in(p.called) is .Some(k) { return k }
+    // One from a file may be called anything: then by what it is.
+    if !p.drums.is_empty() { return .Drums }
+    if p.look is .Some(l) { match l.made { .Kit => return .Drums, _ => {} } }
+    .Notes
+}
+/// Whether its notes are strokes that die away at once.
+pub fn strikes(k: TrackKind) -> bool { k == .Drums || k == .Shaker }
+
+/// The colour of a line, by its number: eight of the twelve that are easy to tell apart, so that the
+/// usual names have what suits them: a voice green, a guitar orange, a bass yellow.
+priv const LINE_INKS: [u64; 8] = [6u64, 1u64, 3u64, 2u64, 9u64, 8u64, 10u64, 0u64]
+
+/// What a colour is filed under: the line of the track in the song, which stays when the track gets another name, also while
+/// Studio is closed; the name where it has none, or shares it.
+pub fn StudioState.ink_key(s: StudioState, i: u64) -> str {
+    let line = s.song.parts[i].line
+    let n = 0u64
+    if line != "" { for p in s.song.parts { if p.line == line { n = n + 1u64 } } }
+    if n == 1u64 { "line ${line}" } else { "track ${s.song.parts[i].id}" }
+}
+
+/// A track by its key, and the colour it has. One that is gone stays in the list: Undo brings it back as it was.
+pub struct TrackInk { pub id: str, pub n: u64 }
+
+priv fn ink_known(all: Vec<TrackInk>, id: str) -> Option<u64> { for x in all { if x.id == id { return .Some(x.n) } }; .None }
+
+/// After every change of the song. A second track that came to a line of the first try leaves its colour to the first of them.
+fn StudioState.give_inks(mut s: StudioState) {
+    let (missing, last) = (0u64, 0u64)
+    for i in 0..s.song.parts.len() { if ink_known(s.inks, s.ink_key(i)).is_none() { missing = missing + 1u64; last = i } }
+    s.ink_ids_were(missing, last)
+    if s.inks.is_empty() { return }
+    for i in 0..s.song.parts.len() {
+        let (id, line) = (s.ink_key(i), s.song.parts[i].line.clone())
+        if line == "" || id == "line ${line}" || ink_known(s.inks, id).is_some() { continue }
+        let first = true
+        for k in 0..i { if s.song.parts[k].line == line { first = false } }
+        if first { if ink_known(s.inks, "line ${line}") is .Some(k) { s.inks.push(TrackInk { id: move id, n: k }) } }
+    }
+}
+
+/// The colours the song had when it was last open; tracks that came since have that of their line.
+pub fn StudioState.takes_inks(mut s: StudioState, kept: Vec<TrackInk>) {
+    s.inks = []
+    for x in kept { s.inks.push(TrackInk { id: x.id.clone(), n: x.n }) }
+    s.ink_rows = []
+    s.give_inks()
+}
+
+// One name went and one came in its place: the same track, called otherwise.
+fn StudioState.ink_ids_were(mut s: StudioState, missing: u64, last: u64) {
+    let now: Vec<str> = []
+    for i in 0..s.song.parts.len() { now.push(s.ink_key(i)) }
+    if missing == 1u64 && now.len() == s.ink_rows.len() && last < now.len() {
+        let was = s.ink_rows[last].clone()
+        let gone = true
+        for id in now { if id == was { gone = false } }
+        if gone && ink_known(s.inks, was) is .Some(k) { s.inks.push(TrackInk { id: now[last].clone(), n: k }) }
+    }
+    s.ink_rows = move now
+    let kinds: Vec<TrackKind> = []
+    for p in s.song.parts { kinds.push(kind_of_track(p)) }
+    s.ink_kinds = move kinds
+}
+/// A colour of a row as it is seen: one that is not heard goes back towards the paper.
+pub fn StudioState.row_rgb(s: StudioState, i: u64, rgb: u32) -> u32 { if s.is_heard(i) { rgb } else { mixed_rgb(rgb, if s.theme is .Dark { 0x121215u32 } else { 0xfcfaf3u32 }, 0.62) } }
+pub fn StudioState.kind_at(s: StudioState, i: u64) -> TrackKind { if i < s.ink_kinds.len() { s.ink_kinds[i] } else { .Notes } }
+
+pub fn StudioState.ink_of(s: StudioState, i: u64) -> u32 {
+    if i >= s.song.parts.len() { return TRACK_INKS[0] }
+    TRACK_INKS[(ink_known(s.inks, s.ink_key(i)) ?? LINE_INKS[s.song.parts[i].colour % 8u64]) % 12u64]
+}

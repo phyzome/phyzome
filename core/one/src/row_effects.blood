@@ -1,0 +1,307 @@
+namespace one
+
+// A row through the effects of a part, and into the mix.
+
+// The factor that makes all sounds equally loud. Another one is there after 4 ms.
+fn even_row(mut q: Part, even: f32, count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    for n in 0..count {
+        let much = if q.even_left > n + 1 { even + (q.even_from - even) * (q.even_left - n - 1).to_f32() / EASE.to_f32() } else { even }
+        left[n] = left[n] * much
+        right[n] = right[n] * much
+    }
+    q.even_left = if q.even_left > count { q.even_left - count } else { 0 }
+}
+priv fn even_over(mut q: Part, even: f32, old: Part, was: f32) {
+    // In silence there is nothing to go over from: the next stroke is as loud as it should be.
+    if old.quiet { return }
+    let now = if old.even_left > 0 { was + (old.even_from - was) * old.even_left.to_f32() / EASE.to_f32() } else { was }
+    if now != even {
+        q.even_from = now
+        q.even_left = EASE
+    }
+}
+// What came in goes through the effects of a part, one after the other.
+fn effects(mut q: Part, part: PartPlan, s: Sound, count: u64, mut d: Desk) {
+    // Only an effect that adds or listens asks what was there before.
+    let asks = !q.rooms.is_empty() || !q.echoes.is_empty() || !q.airs.is_empty() || !q.choruses.is_empty() || !q.openings.is_empty() || !q.pedals.is_empty()
+    if asks && s.heard[0] {
+        d.past_l[0] = d.left
+        d.past_r[0] = d.right
+    }
+    let (late, nth) = (0u64, 0u64)
+    let early = !q.ahead.is_empty()
+    for i in 0..s.after.len() {
+        let step = s.after[i]
+        if q.eyes != 0 { sheets_in(q.eyes, i, count, mut d) }
+        if early {
+            if q.ahead[0].wets[i] > 0 {
+                d.wet_l = d.left
+                d.wet_r = d.right
+            }
+        }
+        let fades = early && rings_long(step.kind) && q.ahead[0].out > 0
+        if fades {
+            d.wet_l = d.left
+            d.wet_r = d.right
+        }
+        // Where what it hears stood: some hear what stands further in front.
+        if part.group && rings_long(step.kind) {
+            q.ends_on[i] = if step.kind == .Doubles || step.kind == .WornEcho { (d.left[count - 1], d.right[count - 1]) } else { (d.past_l[step.hears][count - 1], d.past_r[step.hears][count - 1]) }
+        }
+        let waits = early && wet_waits(q.ahead[0], i, count) && !hears_ahead(s, i)
+        if waits {
+            wet_waited(mut q.ahead[0], i, count)
+        } else if step.turns.is_empty() {
+            effect(mut q, step, i, count, step.rows[..], mut d.left, mut d.right, d.past_l[step.hears], d.past_r[step.hears])
+        } else {
+            for k in 0..step.rows.len() { d.steer[k] = step.rows[k] }
+            for m in 0..step.turns.len() {
+                let k = step.turns[m]
+                let (a, b) = steer(step, k, d.none, q.row, d)
+                level_row(a.lane(0), (b.lane(0) - a.lane(0)) * q.row.part, mut d.steer[k])
+            }
+            effect(mut q, step, i, count, d.steer[..], mut d.left, mut d.right, d.past_l[step.hears], d.past_r[step.hears])
+        }
+        if fades {
+            let (x, y) = (d.wet_l, d.wet_r)
+            wet_out(q.ahead[0].out, count, x, y, mut d.left, mut d.right)
+        }
+        if early { if q.ahead[0].out > 0 && late_of(step.kind) > 0 { dies_down(q.ahead[0].out, count, mut d.left, mut d.right) } }
+        // Before the others hear it: what rings goes out and comes in softly for them too.
+        if early && !waits {
+            if q.ahead[0].wets[i] > 0 {
+                let (x, y) = (d.wet_l, d.wet_r)
+                wet_in(mut q.ahead[0], i, count, x, y, mut d.left, mut d.right)
+            }
+        }
+        // What comes out of the ceiling is shown where it does, in ceiling.blood.
+        if q.eyes != 0 && step.kind != .Ceiling { sheets_out(q.eyes, i, count, mut d) }
+        if asks && s.heard[i + 1] {
+            d.past_l[i + 1] = d.left
+            d.past_r[i + 1] = d.right
+        }
+        if early && late_of(step.kind) > 0 {
+            late = late + late_of(step.kind)
+            lines_back(mut q, part, s.knobs.len(), late, nth, count)
+            nth = nth + 1
+        }
+        // In a strip nothing is worked out before: what follows swings with the sound that comes out of this one.
+        if !early && late_of(step.kind) > 0 && q.row.at != amps.NOWHERE {
+            q.row.at = if q.row.at > late_of(step.kind) { q.row.at - late_of(step.kind) } else { 0 }
+        }
+    }
+    if early { q.ahead[0].goes = true }
+}
+
+@inline(always)
+priv fn level_row(x: f32, by: f32, mut out: [f32; 16]) {
+    let n = 0u64
+    while n < ROW {
+        std.simd.f32x4.store_slice(lanes.k4(x) + lanes.k4(by) * std.simd.f32x4.from_array([n.to_f32(), n.to_f32() + 1.0, n.to_f32() + 2.0, n.to_f32() + 3.0]), mut out[..], n)
+        n = n + 4
+    }
+}
+
+// One row through the effect `i`, steered by `steer`. `l` and `r` are what it
+// listens to, if it adds to what came in.
+@inline(never)
+priv fn effect(mut q: Part, step: Step, i: u64, count: u64, steer: [[f32; 16]], mut left: [f32; 16], mut right: [f32; 16], past_l: [f32; 16], past_r: [f32; 16]) {
+    let which = step.which
+    if is_shape(step.kind) {
+        // What remembers nothing may be given a step: what follows goes over.
+        if step.kind == .Color || step.kind == .Fold || step.kind == .Clip || step.kind == .Ceiling {
+            q.opens[i] = 0
+        } else if q.opens[i] > 0 || q.tells {
+            goes_over(mut q, i, count, mut left, mut right)
+        }
+        shape_row(step.kind, mut q.shapes[which], steer, count, mut left, mut right)
+        return
+    }
+    if step.kind == .Retune {
+        if q.opens[i] > 0 || q.tells { goes_over(mut q, i, count, mut left, mut right) }
+        retune.play(mut q.retunes[which], steer[0][0..count], steer[1][0..count], mut left[0..count], mut right[0..count])
+        return
+    }
+    if step.kind == .Doubles {
+        if q.opens[i] > 0 || q.tells { goes_over(mut q, i, count, mut left, mut right) }
+        doubles.play(mut q.doubles[which], steer[0][0..count], steer[1][0..count], mut left[0..count], mut right[0..count])
+        return
+    }
+    if step.kind == .Opening {
+        if q.opens[i] > 0 || q.tells { goes_over(mut q, i, count, mut left, mut right) }
+        // What it listens to may jump at a change: only its loudness counts, and that is slow.
+        opening.play_late(mut q.openings[which], step.late, past_l[0..count], past_r[0..count], steer[0][0..count], steer[1][0..count], steer[2][0..count], steer[3][0..count], mut left[0..count], mut right[0..count])
+        return
+    }
+    if step.kind == .Tamer {
+        if q.opens[i] > 0 || q.tells { goes_over(mut q, i, count, mut left, mut right) }
+        tamer.play(mut q.tamers[which], steer[0][0..count], steer[1][0..count], mut left[0..count], mut right[0..count])
+        return
+    }
+    if step.kind == .Push {
+        if q.opens[i] > 0 || q.tells { goes_over(mut q, i, count, mut left, mut right) }
+        push_drive.push_row(mut q.pushes[which], steer, count, mut left, mut right)
+        return
+    }
+    if pedal_of(step.kind).is_some() {
+        if q.opens[i] > 0 || q.tells { goes_over(mut q, i, count, mut left, mut right) }
+        amps.pedal_row(mut q.pedals[which], steer, q.row.at, step.late, past_l, past_r, count, mut left, mut right)
+        return
+    }
+    if step.kind == .WornTape {
+        if q.opens[i] > 0 || q.tells { goes_over(mut q, i, count, mut left, mut right) }
+        worn_tape.play(mut q.tapes[which], steer[0][0..count], steer[1][0..count], steer[2][0..count], steer[3][0..count], mut left[0..count], mut right[0..count])
+        return
+    }
+    if q.opens[i] > 0 || q.tells {
+        let (l, r) = (past_l, past_r)
+        goes_over(mut q, i, count, mut l, mut r)
+        adds(mut q, step.kind, which, count, steer, l, r, mut left, mut right)
+    } else { adds(mut q, step.kind, which, count, steer, past_l, past_r, mut left, mut right) }
+}
+// Where a knob stands as the row is over.
+@inline(always)
+priv fn ends_at(row: [f32; 16], count: u64) -> f32 { row[0] + (row[1] - row[0]) * count.to_f32() }
+@inline(always)
+priv fn adds(mut q: Part, kind: Kind, which: u64, count: u64, steer: [[f32; 16]], l: [f32; 16], r: [f32; 16], mut left: [f32; 16], mut right: [f32; 16]) {
+    if kind == .Chorus {
+        chorus_row(mut q.choruses[which], l, r, steer[0][0], steer[0][1] - steer[0][0], count, mut left, mut right)
+    } else if kind == .Space {
+        space.air_play(mut q.airs[which], l[0..count], r[0..count], steer[0][0..count], q.row.tempo, mut left[0..count], mut right[0..count])
+    } else if kind == .Echo {
+        let (x, y) = (l, r)
+        space.echo_cuts(mut q.echoes[which], ends_at(steer[5], count), ends_at(steer[6], count), mut x[0..count], mut y[0..count])
+        space.echo_play(mut q.echoes[which], x[0..count], y[0..count], steer[0][0..count], steer[1][0..count], steer[2][0..count], steer[3][0..count], steer[4][0..count], q.row.tempo, mut left[0..count], mut right[0..count])
+    } else {
+        let (x, y) = (l, r)
+        space.room_cuts(mut q.rooms[which], ends_at(steer[3], count), ends_at(steer[4], count), mut x[0..count], mut y[0..count])
+        space.room_play(mut q.rooms[which], x[0..count], y[0..count], steer[0][0..count], steer[1][0..count], steer[2][0..count], mut left[0..count], mut right[0..count])
+    }
+}
+
+priv const HALF: f32 = 96.0
+// What effect `i` hears, on the way from the old sound to the new one.
+priv fn goes_over(mut q: Part, i: u64, count: u64, mut l: [f32; 16], mut r: [f32; 16]) {
+    let opens = q.opens[i]
+    if opens > 0 {
+        for n in 0..std.num.min(count, opens) {
+            let at = EASE - opens + n
+            let there = if q.halves == 0 { (at + 1).to_f32() / EASE.to_f32() } else if i < q.halves { std.f32.min((at + 1).to_f32() / HALF, 1.0) } else { std.f32.max(((at + 1).to_f32() - HALF) / HALF, 0.0) }
+            l[n] = q.before[i][2 * at] + (l[n] - q.before[i][2 * at]) * there
+            r[n] = q.before[i][2 * at + 1] + (r[n] - q.before[i][2 * at + 1]) * there
+        }
+        q.opens[i] = if opens > count { opens - count } else { 0 }
+    }
+    // Never ahead of what is still read above.
+    if q.tells {
+        for n in 0..std.num.min(count, EASE - q.told) {
+            q.before[i][2 * (q.told + n)] = l[n]
+            q.before[i][2 * (q.told + n) + 1] = r[n]
+        }
+    }
+}
+
+// Whether the effects of a part have nothing left to say.
+priv fn effects_rest(q: Part, s: Sound) -> bool {
+    for step in s.after { if step.kind == .WornTape { return false } }
+    for x in q.pedals { if !amps.pedal_rests(x) { return false } }
+    for x in q.doubles { if !doubles.rests(x) { return false } }
+    all_rest(q)
+}
+fn effects_empty(q: Part) -> bool {
+    for t in q.tapes { if !worn_tape.rests(t) { return false } }
+    for x in q.pedals { if !amps.pedal_empty(x) { return false } }
+    for x in q.doubles { if !doubles.rests(x) { return false } }
+    for d in q.drums { if !effects_empty(d) { return false } }
+    all_rest(q)
+}
+fn effects_fresh(mut q: Part) {
+    rings_fresh(mut q)
+    for k in 0..q.drums.len() { effects_fresh(mut q.drums[k]) }
+    for k in 0..q.tamers.len() { tamer.fresh(mut q.tamers[k]) }
+    for k in 0..q.openings.len() { opening.fresh(mut q.openings[k]) }
+}
+// Not those that tune themselves to a sound.
+fn rings_fresh(mut q: Part) {
+    for k in 0..q.tapes.len() { worn_tape.fresh(mut q.tapes[k]) }
+    for k in 0..q.rooms.len() { space.room_fresh(mut q.rooms[k]) }
+    for k in 0..q.echoes.len() { space.echo_fresh(mut q.echoes[k]) }
+    for k in 0..q.airs.len() { space.air_fresh(mut q.airs[k]) }
+    for k in 0..q.shapes.len() { q.shapes[k] = shape_new() }
+    for k in 0..q.choruses.len() { chorus_fresh(mut q.choruses[k]) }
+    for k in 0..q.retunes.len() { retune.fresh(mut q.retunes[k]) }
+    for k in 0..q.doubles.len() { doubles.fresh(mut q.doubles[k]) }
+    for k in 0..q.pushes.len() { push_drive.push_fresh(mut q.pushes[k]) }
+    for k in 0..q.pedals.len() { amps.pedal_fresh(mut q.pedals[k]) }
+    for k in 0..q.wide.len() { space.width_fresh(mut q.wide[k]) }
+    for k in 0..q.big.len() { space.bigger_fresh(mut q.big[k]) }
+}
+priv fn all_rest(q: Part) -> bool {
+    for r in q.rooms { if !space.room_rests(r) { return false } }
+    for e in q.echoes { if !space.echo_rests(e) { return false } }
+    for a in q.airs { if !space.air_rests(a) { return false } }
+    for x in q.shapes { if !shape_rests(x) { return false } }
+    for c in q.choruses { if !chorus_rests(c) { return false } }
+    for t in q.tamers { if !tamer.rests(t) { return false } }
+    for x in q.retunes { if !retune.rests(x) { return false } }
+    for o in q.openings { if !opening.rests(o) { return false } }
+    for p in q.pushes { if !push_drive.push_rests(p) { return false } }
+    for w in q.wide { if !space.width_rests(w) { return false } }
+    for g in q.big { if !space.bigger_rests(g) { return false } }
+    true
+}
+
+// How loud each side is: in the middle as it came, at one end 3 dB more there
+// and nothing on the other side. All in between is equally loud.
+priv fn sides(gain: f32, pan: f32) -> (f32, f32) {
+    if pan == 0.0 { return (gain, gain) }
+    let turn = (1.0 + pan) * 0.7853982
+    (gain * 1.4142135 * std.f32.max(std.f32.cos(turn), 0.0), gain * 1.4142135 * std.f32.sin(turn))
+}
+
+// The mix of a part: width, Bigger, then place and gain. As long as none of
+// them is set, no sample changes.
+@inline(never)
+priv fn mix_row(mut q: Part, count: u64, mut d: Desk) {
+    let (a, b) = (q.mix0, q.mix1)
+    let part = q.row.part
+    let last = q.opens.len() - 1
+    if q.opens[last] > 0 || q.tells { goes_over(mut q, last, count, mut d.left, mut d.right) }
+    if q.tells { q.told = std.num.min(q.told + count, EASE) }
+    q.mix_plain = q.mix_stands && (q.big.is_empty() || (a[BIGGER] == 0.0 && space.bigger_rests(q.big[0]))) && a[WIDTH] == 1.0 && a[GAIN] == 1.0 && a[PAN] == 0.0 && space.width_free(q.wide[0])
+    if q.mix_plain { return }
+    if a[WIDTH] != 1.0 || b[WIDTH] != 1.0 || !space.width_free(q.wide[0]) || !q.big.is_empty() { widens(mut q, count, mut d) }
+    if a[GAIN] == 1.0 && b[GAIN] == 1.0 && a[PAN] == 0.0 && b[PAN] == 0.0 { return }
+    let (l0, r0) = sides(a[GAIN], a[PAN])
+    let (l1, r1) = if a[GAIN] == b[GAIN] && a[PAN] == b[PAN] { (l0, r0) } else { sides(b[GAIN], b[PAN]) }
+    let (lf, lb, rf, rb) = (lanes.k4(l0), lanes.k4(l1 - l0), lanes.k4(r0), lanes.k4(r1 - r0))
+    let n = 0u64
+    while n < count {
+        let u = lanes.k4(part) * std.simd.f32x4.from_array([n.to_f32(), n.to_f32() + 1.0, n.to_f32() + 2.0, n.to_f32() + 3.0])
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(d.left[..], n) * (lf + lb * u), mut d.left[..], n)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(d.right[..], n) * (rf + rb * u), mut d.right[..], n)
+        n = n + 4
+    }
+}
+// Width and Bigger.
+@inline(never)
+priv fn widens(mut q: Part, count: u64, mut d: Desk) {
+    let (a, b) = (q.mix0, q.mix1)
+    let part = q.row.part
+    let row: [f32; 16] = [0.0; 16]
+    if a[WIDTH] != 1.0 || b[WIDTH] != 1.0 || !space.width_free(q.wide[0]) {
+        for n in 0..count { row[n] = a[WIDTH] + (b[WIDTH] - a[WIDTH]) * part * n.to_f32() }
+        space.width_play(mut q.wide[0], row[0..count], mut d.left[0..count], mut d.right[0..count])
+    }
+    if !q.big.is_empty() && (a[BIGGER] > 0.0 || b[BIGGER] > 0.0 || !space.bigger_rests(q.big[0])) {
+        for n in 0..count { row[n] = a[BIGGER] + (b[BIGGER] - a[BIGGER]) * part * n.to_f32() }
+        let (x, y) = (d.left, d.right)
+        if !q.ahead.is_empty() { bigger_hears_softly(q.ahead[0], count, mut d.left, mut d.right) }
+        space.bigger_hears(mut q.big[0], count, mut d.left, mut d.right)
+        space.bigger_play(mut q.big[0], row[0..count], mut d.left[0..count], mut d.right[0..count])
+        if !q.ahead.is_empty() {
+            let last = q.ahead[0].wets.len() - 1
+            if q.ahead[0].wets[last] > 0 { wet_in(mut q.ahead[0], last, count, x, y, mut d.left, mut d.right) }
+        }
+    }
+}

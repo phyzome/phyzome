@@ -1,0 +1,68 @@
+namespace live
+
+test "a line is read whatever signs stand in it: long ones before, behind and around a name" {
+    let signs = ["", "a", "ü", "−", "→", "…", "„", "🎹", " ", "_", "7", "e", "·"]
+    for a in signs {
+        for b in signs {
+            for c in signs {
+                let line = names_read("$a$b soaked_reel: Bell 0.5 → 0.7$c$a$b")
+                assert line == "$a$b Soaked Reel: Bell 0.5 → 0.7$c$a$b"
+                // Too short for the name, or with something of it: nothing changes, and nothing breaks.
+                for n in ["$a$b$c", "$a${b}soaked_ree$c", "x${a}soaked_reelü$b$c"] { let _ = names_read(n) }
+            }
+        }
+    }
+    assert names_read("soaked_reel2 → deep_kit") == "Soaked Reel 2 → Deep Kit"
+    assert names_read("„warm_lap“: −3 dB, paper_harp…") == "„Warm Lap“: −3 dB, Paper harp…"
+    // Of the first ones only names of two words: these are words of any line.
+    assert names_read("a swarm of rust, my_paper_harp") == "a swarm of rust, my_paper_harp"
+}
+
+test "each new name beside signs of two, three and four bytes, at each distance and at the end of the line" {
+    for i in 0..READY_SOUNDS.len() {
+        let (name, id) = READY_SOUNDS[i]
+        let reads = i >= READ_FROM || id.contains("_")
+        let shown = if reads { name } else { id }
+        for sign in ["ä", "→", "−", "🎹"] {
+            let far = ""
+            for _ in 0..id.len() + 3u64 {
+                std.test.assert_eq("$id behind", names_read("$sign$far $id"), "$sign$far $shown")
+                std.test.assert_eq("$id before", names_read("$id $far$sign"), "$shown $far$sign")
+                std.test.assert_eq("$id between", names_read("$sign$far $id $far$sign$far"), "$sign$far $shown $far$sign$far")
+                far.push(".")
+            }
+            // Cut off at each byte that is a whole sign: nothing is read out of half a name.
+            for k in 1..id.len() { assert names_read("${id[0..k]}$sign") == "${id[0..k]}$sign" }
+        }
+    }
+}
+
+priv fn rn_part(id: str, typed: str) -> PartInfo { let p = si_part(0u64, id, []); p.typed = typed.clone(); p }
+
+test "a track is read by the title of its sound, also where that sound cannot be heard here" {
+    for before in ["", NOT_HERE] {
+        let p = rn_part("warm_lamp2", "")
+        p.called = "${before}Warm Lamp"
+        std.test.assert_eq(before, track_read(p), "Warm Lamp 2")
+    }
+}
+
+test "a line says the name that was typed where a track is meant, and once only" {
+    let (a, b) = (rn_part("sub_b2", "Sub B2"), rn_part("kick", "Kick Loud"))
+    let parts: Vec<PartInfo> = [a, b, rn_part("hat", "")]
+    for (was, reads) in [
+        ("sub_b2: Rename track", "Sub B2: Rename track"), ("kick is locked", "Kick Loud is locked"), ("Not opened: kick is locked", "Not opened: Kick Loud is locked"),
+        ("Move take to kick", "Move take to Kick Loud"), ("To kick, bar 5", "To Kick Loud, bar 5"), ("New track: sub_b2", "New track: Sub B2"),
+        // One word may stand in any line.
+        ("a kick of its own", "a kick of its own"), ("hat: muted", "hat: muted"), ("Saved sub_b2 lock", "Saved Sub B2 lock"),
+    ] {
+        std.test.assert_eq(was, line_read(was, parts), reads)
+        std.test.assert_eq("again", line_read(reads, parts), reads)
+    }
+    // One that begins as its short name is not read twice; a long one is cut in a sentence and whole in the row.
+    let c = rn_part("kick", "kick, the very long one that nobody reads")
+    let long: Vec<PartInfo> = [rn_part("kick", c.typed)]
+    let said = line_read("kick: muted", long)
+    std.test.assert_eq("cut", said, "kick, the very long one…: muted")
+    assert line_read(said, long) == said && track_read(c) == c.typed
+}

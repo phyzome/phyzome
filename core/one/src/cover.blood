@@ -1,0 +1,235 @@
+namespace one
+
+// Which part of a song covers which, for whoever cannot hear: a calculation, no ear. Each part is played by itself, silently, between two
+// bars: in a small song of its own that holds nothing but the part, what it goes through and what it gives way to, so that one part costs what
+// one part costs. The Master is left out: it does the same to all of them. Then the parts are laid beside one another, band by band.
+
+/// The bands, as an ear parts them: within one, a loud sound hides a soft one.
+priv const COVER_ENDS: [f64; 25] = [20.0, 100.0, 200.0, 300.0, 400.0, 510.0, 630.0, 770.0, 920.0, 1080.0, 1270.0, 1480.0, 1720.0, 2000.0, 2320.0, 2700.0, 3150.0, 3700.0, 4400.0, 5300.0, 6400.0, 7700.0, 9500.0, 12000.0, 16000.0]
+priv const COVER_BANDS: u64 = 24
+priv const COVER_STEP: u64 = 2048
+/// So many bars at once and no more.
+pub const COVER_BARS: u64 = 16
+/// A band counts for a part from here down below its loudest one of that moment, and the less the lower it lies.
+priv const COVER_DEEP: f64 = 30.0
+/// Hidden is what all the others together are so many times as strong as: 6 dB.
+priv const COVER_OVER: f64 = 4.0
+
+/// What one part does between the two places: the power in each band, step after step.
+pub struct Alone { pub id: str, pub power: Vec<f64> }
+
+// The part, the groups it goes through, and the parts these give way to, with their groups.
+priv fn cover_needs(parts: std.json.Value, id: str, mut into: Vec<str>) {
+    for x in into { if x == id { return } }
+    let v = parts.get_view(id) ?? return
+    into.push(id.clone())
+    let group = c_text(v, "into")
+    if group != "" { cover_needs(parts, group, mut into) }
+    if v.get_view("duck") is .Some(d) { let by = c_text(d, "by"); if by != "" { cover_needs(parts, by, mut into) } }
+}
+// The song with only those parts. Everything else in it stays, so a part finds its sound, its notes and its recordings. The group `dry` has those
+// effects switched off that go by how loud it is.
+priv fn cover_song(song: std.json.Value, needs: Vec<str>, dry: str) -> str {
+    let t = "{"
+    let .Object { keys, values } = song else { return "{}" }
+    for i in 0..keys.len() {
+        if keys[i] == "sections" { continue }
+        if t.len > 1 { t.push(",") }
+        t.push("${c_quoted(keys[i])}:")
+        if keys[i] != "parts" { t.push(values[i].encode()); continue }
+        t.push("{")
+        let first = true
+        for id in needs { if values[i].get_view(id) is .Some(v) {
+            t.push("${if first { "" } else { "," }}${c_quoted(id)}:")
+            first = false
+            if id != dry { t.push(v.encode()); continue }
+            t.push("{\"off\":[${cover_effects(song, id)}")
+            if v.get_view("off") is .Some(off) { if off is .List { items } {
+                let there = cover_effects(song, id)
+                // None twice: one of those above may be off already.
+                for f in 0..items.len() { let name = items[f].encode(); if !",$there,".contains(",$name,") { t.push(",$name") } }
+            } }
+            t.push("]")
+            if v is .Object { keys: fields, values: all } { for f in 0..fields.len() { if fields[f] != "off" { t.push(",${c_quoted(fields[f])}:${all[f].encode()}") } } }
+            t.push("}")
+        } }
+        t.push("}")
+    }
+    t.push("}")
+    t
+}
+// Effects that do something else to a soft sound than to a loud one. The others do the same to a part whether it is alone or not.
+priv const COVER_LEVEL: [str; 13] = ["press", "squeeze", "color", "clip", "fold", "push", "hush", "tamer", "touch", "opening", "crush", "worn_tape", "ceiling"]
+// The names of these effects of a part, as a list without its brackets; empty when it has none.
+priv fn cover_effects(song: std.json.Value, id: str) -> str {
+    let t = ""
+    let (.Some(parts), .Some(sounds)) = (song.get_view("parts"), song.get_view("sounds")) else { return t }
+    let .Some(part) = parts.get_view(id) else { return t }
+    let .Some(sound) = sounds.get_view(c_text(part, "sound")) else { return t }
+    if sound.get_view("after") is .Some(after) { if after is .List { items } { for i in 0..items.len() { let kind = c_text(items[i], "do"); for x in COVER_LEVEL { if kind == x { t.push("${if t == "" { "" } else { "," }}${c_quoted(c_text(items[i], "as"))}") } } } } }
+    t
+}
+/// The groups with effects that go by how loud all their parts are together, and those parts with them.
+pub fn cover_groups(song: std.json.Value) -> Vec<(str, Vec<str>)> {
+    let list: Vec<(str, Vec<str>)> = []
+    if song.get_view("parts") is .Some(parts) { if parts is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let all: Vec<str> = []
+            for k in 0..keys.len() { if c_text(values[k], "into") == keys[i] { all.push(keys[k].clone()) } }
+            if all.len() > 0 && cover_effects(song, keys[i]) != "" { list.push((keys[i].clone(), move all)) }
+        }
+    } }
+    list
+}
+/// What such effects of a group make of all its parts together: the power with them and without them, band by band. A compressor there does not
+/// hold down a soft part when it plays by itself, so what it does is taken from here. Rooms and echoes are in both.
+pub struct Together { pub id: str, pub wet: Vec<f64>, pub dry: Vec<f64> }
+pub fn cover_together(song: std.json.Value, shelf: takes.Shelf, group: str, all: Vec<str>, from: f64, to: f64) -> Together fails { Wrong } {
+    let needs: Vec<str> = []
+    if song.get_view("parts") is .Some(parts) { cover_needs(parts, group, mut needs); for id in all { cover_needs(parts, id, mut needs) } }
+    Together { id: group.clone(), wet: cover_played(song, shelf, needs, group, "", from, to)?, dry: cover_played(song, shelf, needs, group, group, from, to)? }
+}
+
+/// The parts of a song that can be asked about: they have a line and are not silenced. The ones turned up most come first.
+pub fn cover_parts(song: std.json.Value) -> Vec<str> {
+    let (list, gains): (Vec<str>, Vec<f64>) = ([], [])
+    if song.get_view("parts") is .Some(parts) { if parts is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let mute = if values[i].get_view("mute") is .Some(m) { m.as_bool() ?? false } else { false }
+            if mute || values[i].get_view("line").is_none() { continue }
+            let gain = 1.0f64
+            if values[i].get_view("mix") is .Some(mix) { if mix.get_view("gain") is .Some(g) { gain = g.as_f64() ?? 1.0 } }
+            let at = list.len()
+            while at > 0 && gains[at - 1] < gain { at = at - 1 }
+            list.insert(at, keys[i].clone()) catch { _ => {} }
+            gains.insert(at, gain) catch { _ => {} }
+        }
+    } }
+    list
+}
+/// One part by itself from the beat `from` to the beat `to`. It begins two bars earlier, so that what rings on is there.
+pub fn cover_alone(song: std.json.Value, shelf: takes.Shelf, id: str, groups: Vec<Together>, from: f64, to: f64) -> Alone fails { Wrong } {
+    let needs: Vec<str> = []
+    let group = ""
+    if song.get_view("parts") is .Some(parts) { cover_needs(parts, id, mut needs); if parts.get_view(id) is .Some(v) { group = c_text(v, "into") } }
+    for g in groups { if g.id == group && group != "" {
+        let power = cover_played(song, shelf, needs, id, group, from, to)?
+        for i in 0..std.num.min(power.len(), g.wet.len()) { power[i] = if g.dry[i] > 0.0000000001 { power[i] * g.wet[i] / g.dry[i] } else { 0.0 } }
+        return Alone { id: id.clone(), power: move power }
+    } }
+    Alone { id: id.clone(), power: cover_played(song, shelf, needs, id, "", from, to)? }
+}
+priv fn cover_played(song: std.json.Value, shelf: takes.Shelf, needs: Vec<str>, id: str, dry: str, from: f64, to: f64) -> Vec<f64> fails { Wrong } {
+    let (l, r) = cover_samples(song, shelf, needs, id, dry, from, to)?
+    cover_bands(l, r)
+}
+priv fn cover_samples(song: std.json.Value, shelf: takes.Shelf, needs: Vec<str>, id: str, dry: str, from: f64, to: f64) -> (Vec<f32>, Vec<f32>) fails { Wrong } {
+    let small = r_json(cover_song(song, needs, dry))?
+    let p = plan_of(small)?
+    let player = player_with(p, shelf, false)
+    for i in 0..p.parts.len() { if p.parts[i].id == id { heard_alone(mut player, p, i) } }
+    let first = frame_of(from, p.bpm)
+    let early = frame_of(std.f64.max(from - 8.0, 0.0), p.bpm)
+    if early > 0 { seek(mut player, p, early) }
+    let (bl, br): (Vec<f32>, Vec<f32>) = (Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32))
+    let (l, r): (Vec<f32>, Vec<f32>) = ([], [])
+    let (at, end) = (early, std.num.min(frame_of(to, p.bpm), p.frames))
+    while at < end {
+        let n = std.num.min(256, if at < first { first - at } else { end - at })
+        fill_with(mut player, p, shelf, mut bl[0..n], mut br[0..n])
+        if at >= first { for k in 0..n { l.push(bl[k]); r.push(br[k]) } }
+        at = at + n
+    }
+    (move l, move r)
+}
+// Left and right in one go, as the two halves of a complex number.
+priv fn cover_bands(l: Vec<f32>, r: Vec<f32>) -> Vec<f64> {
+    let (c, s, shape): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
+    for i in 0..WIDE { let u = 2.0 * std.f64.PI * i.to_f64() / WIDE.to_f64(); c.push(std.f64.cos(u)); s.push(std.f64.sin(u)); shape.push(0.5 - 0.5 * std.f64.cos(u)) }
+    let (a, b): (Vec<f64>, Vec<f64>) = (Vec.filled(WIDE, 0.0f64), Vec.filled(WIDE, 0.0f64))
+    let steps = (l.len() + COVER_STEP - 1) / COVER_STEP
+    let power: Vec<f64> = Vec.filled(steps * COVER_BANDS, 0.0f64)
+    for i in 0..steps {
+        let sum = 0.0f64
+        for k in 0..WIDE {
+            let at = i * COVER_STEP + k
+            let there = at < l.len()
+            a[k] = if there { even(l[at]) * shape[k] } else { 0.0 }
+            b[k] = if there { even(r[at]) * shape[k] } else { 0.0 }
+            sum = sum + a[k] * a[k] + b[k] * b[k]
+        }
+        if sum < 0.000000001 { continue }
+        spectrum_of(mut a, mut b, c, s)
+        let band = 0u64
+        for k in 2..WIDE / 2 {
+            let hz = k.to_f64() * 48000.0 / WIDE.to_f64()
+            while band < COVER_BANDS && hz >= COVER_ENDS[band + 1] { band = band + 1 }
+            if band == COVER_BANDS { break }
+            power[i * COVER_BANDS + band] = power[i * COVER_BANDS + band] + a[k] * a[k] + b[k] * b[k] + a[WIDE - k] * a[WIDE - k] + b[WIDE - k] * b[WIDE - k]
+        }
+    }
+    power
+}
+
+/// The parts beside one another, as JSON: how loud each is at its loudest moment (a sine at full level is -3), how much of each is hidden, in percent of what an ear would get of it alone, and by whom.
+pub fn cover_said(list: Vec<Alone>) -> str {
+    let t = "\"parts\":["
+    let silent = ""
+    let some = false
+    for i in 0..list.len() {
+        // The loudest moment of the part: what lies 40 dB under it is no more than its tail.
+        let steps = list[i].power.len() / COVER_BANDS
+        let most = 0.0f64
+        for n in 0..steps { most = std.f64.max(most, cover_sum(list[i], n)) }
+        // Under -100 dB nothing is there.
+        if db_of(most / (2.0 * 0.375 * (WIDE * WIDE).to_f64())) < -100.0 { silent.push("${if silent == "" { "" } else { "," }}${c_quoted(list[i].id)}"); continue }
+        let (weight, hidden) = (0.0f64, 0.0f64)
+        let by: Vec<f64> = Vec.filled(list.len(), 0.0f64)
+        let ranges: Vec<f64> = Vec.filled(list.len() * COVER_BANDS, 0.0f64)
+        for n in 0..steps {
+            if cover_sum(list[i], n) < most * 0.0001 { continue }
+            let top = 0.0f64
+            for b in 0..COVER_BANDS { top = std.f64.max(top, list[i].power[n * COVER_BANDS + b]) }
+            for b in 0..COVER_BANDS {
+                let own = list[i].power[n * COVER_BANDS + b]
+                if own <= top * 0.001 { continue }
+                let w = 1.0 + 10.0 * std.f64.log10(own / top) / COVER_DEEP
+                weight = weight + w
+                let others = 0.0f64
+                for k in 0..list.len() { if k != i { others = others + list[k].power[n * COVER_BANDS + b] } }
+                if others < own * COVER_OVER { continue }
+                hidden = hidden + w
+                for k in 0..list.len() { if k != i {
+                    let share = w * list[k].power[n * COVER_BANDS + b] / others
+                    by[k] = by[k] + share
+                    ranges[k * COVER_BANDS + b] = ranges[k * COVER_BANDS + b] + share
+                } }
+            }
+        }
+        if some { t.push(",") }
+        some = true
+        t.push("{\"part\":${c_quoted(list[i].id)},\"loudest_db\":${tenths(db_of(most / (2.0 * 0.375 * (WIDE * WIDE).to_f64())))},\"hidden_percent\":${cover_percent(hidden, weight)},\"hidden_by\":[")
+        // The three that hide the most of it, and between which ends they do most of that.
+        for turn in 0..3u64 {
+            let best = 0u64
+            for k in 0..list.len() { if by[k] > by[best] { best = k } }
+            if cover_percent(by[best], weight) < 3 { break }
+            let (low, high) = cover_where(ranges[best * COVER_BANDS..(best + 1) * COVER_BANDS], by[best])
+            t.push("${if turn > 0 { "," } else { "" }}{\"part\":${c_quoted(list[best].id)},\"percent\":${cover_percent(by[best], weight)},\"mostly_from_hz\":${COVER_ENDS[low].to_u64()},\"to_hz\":${COVER_ENDS[high + 1].to_u64()}}")
+            by[best] = 0.0
+        }
+        t.push("]}")
+    }
+    t.push("],\"silent_here\":[$silent]")
+    t
+}
+priv fn cover_sum(a: Alone, n: u64) -> f64 { let x = 0.0f64; for b in 0..COVER_BANDS { x = x + a.power[n * COVER_BANDS + b] }; x }
+priv fn cover_percent(x: f64, of: f64) -> u64 { if of > 0.0 { (100.0 * x / of).round().to_u64() } else { 0 } }
+// The bands that hold the middle eight tenths.
+priv fn cover_where(x: [f64], all: f64) -> (u64, u64) {
+    let (low, high, sum) = (0u64, COVER_BANDS - 1, 0.0f64)
+    for b in 0..COVER_BANDS { if sum + x[b] > all * 0.1 { low = b; break }; sum = sum + x[b] }
+    sum = 0.0
+    for b in 0..COVER_BANDS { sum = sum + x[b]; if sum >= all * 0.9 { high = b; break } }
+    (low, std.num.max(low, high))
+}

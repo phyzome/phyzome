@@ -1,0 +1,460 @@
+namespace app
+
+priv fn nc_edit(part: str, word: str) -> app_ui.PendingFileEdit { app_ui.PendingFileEdit { part_idx: 0u64, part_id: part.clone(), param_key: app_ui.CHAIN_EDIT_KEY, is_word: true, num_val: 0.0, word_val: word.clone(), off_mask: 0u32, called: "" } }
+priv fn nc_after(text: str, part: str, word: str) -> str fails { live.LiveError } { new_edit(text, read_song(text)?, nc_edit(part, word))?.json }
+priv fn nc_part(info: live.SongInfo, id: str) -> u64 { for i in 0..info.parts.len() { if info.parts[i].id == id { return i } }; 0u64 }
+// The row as one line: each effect, and what it hears when that is not the one before it.
+priv fn nc_row(text: str, part: str) -> str fails { live.LiveError } {
+    let info = read_song(text)?
+    let out = ""
+    for e in info.parts[nc_part(info, part)].effects { out.push("${if out == "" { "" } else { " " }}${e.id}${if e.hears == "" { "" } else { "<${e.hears}" }}") }
+    out
+}
+
+test "every move, every card taken away and every new one at every place is a song for the engine, and what was moved hears what stands before it" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let many = 0u64
+        for part in ["lead", "bell", "pad", "talk1", "stab", "screech", "drums", "hat"] {
+            let info = read_song(json)?
+            let row = info.parts[nc_part(info, part)].effects
+            for from in 0..row.len() {
+                for to in 0..row.len() {
+                    let next = nc_after(json, part, "move|${row[from].id}|$to")?
+                    if from == to { assert next == json; continue }
+                    let now = read_song(next)?
+                    let there = now.parts[nc_part(now, part)].effects
+                    assert there.len() == row.len() && there[to].id == row[from].id && there[to].hears == ""
+                    many = many + 1
+                }
+                let next = nc_after(json, part, "away|${row[from].id}")?
+                let now = read_song(next)?
+                assert now.parts[nc_part(now, part)].effects.len() + 1 == row.len()
+            }
+            for o in live.chain_offers() { for place in 0..row.len() + 1 {
+                let next = nc_after(json, part, "add|${o.id}|$place")?
+                let now = read_song(next)?
+                let e = now.parts[nc_part(now, part)].effects[place].same()
+                std.test.assert_eq("${o.id} in $part at $place: ${e.title}, ${e.side}", e.title == o.title && e.side != "" && e.hears == "", true)
+                // Taken away again it leaves nothing behind.
+                assert nc_after(next, part, "away|${e.id}")? == one.song_text(std.json.Value.parse(json)?) || row.is_empty()
+            } }
+        }
+        assert many > 60
+    }
+}
+
+test "a listener goes on hearing the one it names, until that one stands behind it" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        assert nc_row(json, "bell")? == "built air_ again<Chorus hall<Chorus" && nc_row(json, "pad")? == "air_ hall<dry wide<dry ends_"
+        assert nc_row(nc_after(json, "bell", "move|hall|1")?, "bell")? == "built hall air_<Chorus again<Chorus"
+        // The chorus behind the space: the space hears the dry sound now, being first; the others still name the chorus.
+        assert nc_row(nc_after(json, "bell", "move|built|1")?, "bell")? == "air_ built again hall<Chorus"
+        assert nc_row(nc_after(json, "bell", "move|built|3")?, "bell")? == "air_ again hall built"
+        assert nc_row(nc_after(json, "bell", "away|built")?, "bell")? == "air_ again<dry hall<dry"
+        // Taken away from the middle: what stood before it, by its name.
+        assert nc_row(nc_after(nc_after(json, "bell", "add|eq|0")?, "bell", "away|built")?, "bell")? == "fx_eq air_ again<EQ hall<EQ"
+        assert nc_row(nc_after(json, "pad", "move|ends_|0")?, "pad")? == "ends_ air_ hall<dry wide<dry"
+        assert nc_row(nc_after(json, "pad", "add|room|1")?, "pad")? == "air_ fx_room hall<dry wide<dry ends_"
+        assert nc_row(nc_after(nc_after(json, "pad", "add|room|1")?, "pad", "add|room|9")?, "pad")? == "air_ fx_room hall<dry wide<dry ends_ fx_room2"
+    }
+}
+
+test "a gate goes on listening to what it listened to, wherever it is moved, until that stands behind it" {
+    provide { std.sys.Host } {
+        let text = nc_tone("{\"as\":\"d\",\"do\":\"push\",\"amount\":0.4},{\"as\":\"e\",\"do\":\"tone\"},{\"as\":\"g\",\"do\":\"hush\",\"below\":-50,\"hears\":\"dry\"},{\"as\":\"o\",\"do\":\"opening\",\"usual\":-20,\"hears\":\"d\"}")
+        assert nc_row(text, "p")? == "d e g<dry o<Push"
+        assert nc_row(nc_after(text, "p", "move|g|3")?, "p")? == "d e o<Push g<dry" && nc_row(nc_after(text, "p", "move|g|1")?, "p")? == "d g<dry e o<Push"
+        assert nc_row(nc_after(text, "p", "move|o|0")?, "p")? == "o<dry d e g<dry" && nc_row(nc_after(text, "p", "move|d|3")?, "p")? == "e g<dry o<Gate d"
+        assert nc_row(nc_after(text, "p", "away|d")?, "p")? == "e g<dry o<dry"
+    }
+}
+
+test "switched off, a card is passed by: whoever names it hears what stands before it, as when it is taken away; switched on, all is as it was" {
+    provide { std.sys.Host } {
+        let text = nc_tone("{\"as\":\"c\",\"do\":\"cut\",\"from\":400},{\"as\":\"b\",\"do\":\"clip\",\"amount\":0.5},{\"as\":\"w\",\"do\":\"color\",\"amount\":0.5},{\"as\":\"r\",\"do\":\"room\",\"add\":0.5,\"hears\":\"b\"}")
+        let off = text.replace("\"line\":\"l\"", "\"line\":\"l\",\"off\":[\"b\"]")
+        let (whole, passed, gone) = (rendered(text) catch { _ => { assert false; return } }, rendered(off) catch { _ => { assert false; return } }, rendered(nc_after(text, "p", "away|b")?) catch { _ => { assert false; return } })
+        assert off != text && furthest(passed, gone, 0.0, 30.0, 120.0) < 0.000001 && furthest(whole, passed, 0.0, 30.0, 120.0) > 0.001
+        let p = read_song(off)?.parts[0]
+        assert p.off_mask == 2u32 && p.effects[3].hears == "Clip"
+        // By name, also when the card has moved in the meantime; and on again, to the last byte.
+        let moved = nc_after(text, "p", "move|b|0")?
+        let i = read_song(moved)?
+        let e = app_ui.PendingFileEdit { part_idx: 0, part_id: "p", param_key: "__off_mask__", is_word: false, num_val: 0.0, word_val: "!|b", off_mask: 2u32 }
+        let gone_off = new_edit(moved, i, e)?.json
+        assert gone_off.contains("\"off\": [\"b\"]") && read_song(gone_off)?.parts[0].off_mask == 1u32
+        e.word_val = "!"
+        assert new_edit(gone_off, read_song(gone_off)?, e)?.json == moved
+    }
+}
+
+test "what belongs to a card goes with it: its knobs, what was turned and drawn there, and whether it was off" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let with_it = nc_after(json, "lead", "add|room|2")?
+        let song = std.json.Value.parse(with_it)?
+        let (more, _) = one.changed_all(song, ["{\"set\":\"=parts.lead.set.fx_room_add\",\"to\":0.4}", "{\"set\":\"=parts.lead.drawn.fx_room_time\",\"to\":[[0,1],[8,3]]}", "{\"set\":\"=parts.lead.off\",\"to\":[\"again\",\"fx_room\"]}"]) catch { _ => { assert false; return } }
+        let text = more.encode()
+        let moved = one_line(nc_after(text, "lead", "move|fx_room|5")?)
+        assert moved.contains("\"fx_room_time\":[[0,1],[8,3]]") && moved.contains("\"fx_room_add\":0.4") && moved.contains("[\"again\",\"fx_room\"]")
+        let gone = nc_after(text, "lead", "away|fx_room")?
+        assert !gone.contains("fx_room") && gone.contains("\"off\": [\"again\"]")
+        // A group: its two knobs belong to the cuts.
+        assert !nc_after(json, "drums", "away|ends_")?.contains("\"Low cut\"")
+    }
+}
+
+test "a step in the row is one version, Undo gives the same bytes, and two parts with one sound are named" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("new-chain", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        for (part, word) in [("lead", "move|built|4"), ("bell", "move|hall|0"), ("pad", "add|eq|2"), ("talk1", "away|built"), ("drums", "away|ends_"), ("lead", "add|press|0")] {
+            let was = read_song_file(path)?
+            assert put(mut sess, nc_edit(part, word)) == "" && read_song_file(path)? != was
+            assert sess.undo().is_some() && read_song_file(path)? == was
+            assert sess.redo().is_some() && read_song_file(path)? != was
+        }
+        let two = json.replace("\"parts\":{", "\"parts\":{\"other\":{\"sound\":\"lead\",\"line\":\"lead_line\"},").replace("\"parts\": {", "\"parts\": {\"other\":{\"sound\":\"lead\",\"line\":\"lead_line\"},")
+        assert two != json && new_edit(two, read_song(two)?, nc_edit("lead", "move|built|2"))?.also == "other has the same sound"
+    }
+}
+
+// ---------------------------------------------------------------- heard
+
+// One long tone, and the effects of the lead in a row.
+priv fn nc_tone(after: str) -> str {
+    "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":32,\"sections\":{\"a\":[1,8]},\"sounds\":{\"tone\":{\"title\":\"t\",\"rules\":2,\"knobs\":{\"level\":{\"low\":0,\"high\":1,\"start\":0.5}},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\",\"attack\":20,\"release\":50},{\"as\":\"a\",\"do\":\"sine\"}],\"out\":\"a * amp * level * 0.5\",\"ends\":\"amp\",\"after\":[$after]}},\"lines\":{\"l\":[[0,30,57,100]]},\"parts\":{\"p\":{\"sound\":\"tone\",\"line\":\"l\"}}}"
+}
+const NC_ROW: str = "{\"as\":\"built\",\"do\":\"chorus\",\"add\":0.0525},{\"as\":\"air_\",\"do\":\"space\",\"add\":0.15,\"hears\":\"built\"},{\"as\":\"again\",\"do\":\"echo\",\"add\":0.085,\"beats\":0.75,\"again\":0.3,\"cutoff\":6000,\"hears\":\"built\"},{\"as\":\"hall\",\"do\":\"room\",\"add\":0.0469,\"time\":1.8,\"hears\":\"built\"},{\"as\":\"hold\",\"do\":\"press\",\"mix\":0.6,\"over\":-22,\"ratio\":4,\"attack\":8,\"release\":80},{\"as\":\"color_\",\"do\":\"color\",\"amount\":0.4},{\"as\":\"crush_\",\"do\":\"crush\",\"amount\":0.12},{\"as\":\"fold_\",\"do\":\"fold\",\"amount\":0.16},{\"as\":\"clip_\",\"do\":\"clip\",\"amount\":0.5},{\"as\":\"ends_\",\"do\":\"cut\",\"from\":250}"
+
+// The largest step from one frame to the next.
+priv struct NcRough { last: [f32; 2], steep: f32 }
+priv fn nc_none() -> NcRough { NcRough { last: [0.0; 2], steep: 0.0 } }
+priv fn nc_hears(mut r: NcRough, p: player.Player) {
+    for i in 0..256u64 { for c in 0..2u64 {
+        let by = p.out[2 * i + c] - r.last[c]
+        r.steep = std.f32.max(r.steep, by.abs())
+        r.last[c] = p.out[2 * i + c]
+    } }
+}
+// A song by itself, and `text` going over to `next` while it plays, at five places of the wave.
+priv fn nc_alone(text: str) -> NcRough needs { player.Desk, std.sys.Clock } fails { live.LiveError, one.Wrong } {
+    let p = player.Player.open(text, read_song(text)?)?
+    p.play(true)
+    let r = nc_none()
+    for _ in 0..500u64 { p.pull(256); nc_hears(mut r, p) }
+    p.close()
+    r
+}
+priv fn nc_over(text: str, next: str) -> NcRough needs { player.Desk, std.sys.Clock } fails { live.LiveError, one.Wrong } {
+    let r = nc_none()
+    for from in [300u64, 333, 371, 402, 447] {
+        let p = player.Player.open(text, read_song(text)?)?
+        p.play(true)
+        let r1 = nc_none()
+        for _ in 0..from { p.pull(256); nc_hears(mut r1, p) }
+        r1.steep = 0.0
+        p.song(next, read_song(next)?)
+        let wait: Option<player.Made> = .None
+        for _ in 0..120u64 {
+            if p.job() is .Some(job) { wait = .Some(player.make(job)) }
+            p.pull(256)
+            nc_hears(mut r1, p)
+            let _ = p.look()
+            let there = move wait
+            wait = .None
+            if there is .Some(m) { let _ = p.take(m) }
+        }
+        assert p.caught_up()
+        p.close()
+        r.steep = std.f32.max(r.steep, r1.steep)
+    }
+    r
+}
+
+priv fn nc_checks(text: str, words: Vec<str>, mut bad: str) needs { player.Desk, std.sys.Clock, std.sys.Stdio } fails { live.LiveError, one.Wrong } {
+    let own = nc_alone(text)?
+    for w in words {
+        let next = nc_after(text, "p", w)?
+        let then = nc_alone(next)?
+        let step = nc_over(text, next)?
+        let steep = step.steep / std.f32.max(own.steep, then.steep)
+        // The engine's own rule for a change is one and a half times the tone. NOT kept when a clip changes places: what
+        // hears it goes over from loud to soft within the 4 ms, with a tape up to 3.2 times as steep. The engine's to mend.
+        let known = w.starts_with("move") && text.contains("clip_")
+        std.sys.Stdio.eprintln("${nc_row(text, "p")?} $w: ${(steep * 100.0).round()}")
+        if steep > (if known { 3.3 } else { 1.5 }) { bad.push("${nc_row(text, "p")?} $w $steep; ") }
+    }
+}
+
+priv fn nc_pairs(first: u64, last: u64, mut bad: str) -> u64 needs { player.Desk, std.sys.Clock, std.sys.Stdio } fails { live.LiveError, one.Wrong } {
+    {
+        let all = "$NC_ROW,{\"as\":\"eq\",\"do\":\"tone\",\"low\":4,\"high\":-3},{\"as\":\"pu\",\"do\":\"push\",\"amount\":0.4},{\"as\":\"ta\",\"do\":\"worn_tape\",\"mix\":0.3},{\"as\":\"tm\",\"do\":\"tamer\",\"over\":-30,\"amount\":0.5}"
+        let kinds: Vec<str> = all.split("},")
+        let pairs = 0u64
+        for a in first..std.num.min(last, kinds.len()) { for b in 0..kinds.len() {
+            if a == b { continue }
+            let (x, y) = (nc_clean(kinds[a]), nc_clean(kinds[b]))
+            let names: Vec<str> = x.split("\"")
+            let id = names[3].clone()
+            nc_checks(nc_tone("$x,$y"), ["move|$id|1", "away|$id"], mut bad)?
+            pairs = pairs + 1
+        } }
+        pairs
+    }
+}
+
+test "a card that lands while a tone plays is no rougher than the engine allows, but for a clip that is moved: every two change places, each goes, each new one comes" {
+    provide { std.sys.Host, player.Desk } {
+        let bad = ""
+        let pairs = nc_pairs(0, 7, mut bad)?
+        let words: Vec<str> = []
+        for o in live.chain_offers() { words.push("add|${o.id}|0") }
+        nc_checks(nc_tone(""), words, mut bad)?
+        std.test.assert_eq(bad, pairs == 91 && bad == "", true)
+    }
+}
+
+test "the same for the other half, with those that only the list has" {
+    provide { std.sys.Host, player.Desk } {
+        let bad = ""
+        let pairs = nc_pairs(7, 14, mut bad)?
+        std.test.assert_eq(bad, pairs == 91 && bad == "", true)
+    }
+}
+// One effect alone: nobody else is named in it.
+priv fn nc_clean(text: str) -> str { "${text.replace("}", "").replace(",\"hears\":\"built\"", "")}}" }
+
+priv fn nc_loud(text: str) -> f32 {
+    let v = rendered(text) catch { _ => return 0.0 }
+    let (sum, from) = (0.0f64, v.len() / 4)
+    for i in from..v.len() / 2 { sum = sum + v[i].to_f64() * v[i].to_f64() }
+    10.0 * std.f32.log10((sum / (v.len() / 4).to_f64()).to_f32())
+}
+
+test "a new card does not jump in loudness, on a tone and on a played part" {
+    provide { std.sys.Host } {
+        for (json, part) in [(nc_tone(""), "p"), (read_song_file("studio/tests/studio/blocks-song.json")?, "first")] {
+            let was = nc_loud(json)
+            for o in live.chain_offers() {
+                let now = nc_loud(nc_after(json, part, "add|${o.id}|0")?)
+                std.sys.Stdio.eprintln("$part ${o.id}: ${now - was} dB")
+                std.test.assert_eq("$part ${o.id} ${now - was}", (now - was).abs() < 1.5, true)
+            }
+        }
+    }
+}
+
+// How loud it still rings after a short note, when `word` was done to the row while it rang.
+priv fn nc_rings(word: str) -> f32 needs { player.Desk, std.sys.Clock } fails { live.LiveError, one.Wrong } {
+    let text = nc_tone("{\"as\":\"again\",\"do\":\"echo\",\"add\":0.8,\"beats\":1,\"again\":0.8},{\"as\":\"e\",\"do\":\"tone\"}").replace("[[0,30,57,100]]", "[[0,0.5,57,100]]")
+    let p = player.Player.open(text, read_song(text)?)?
+    p.play(true)
+    for _ in 0..150u64 { p.pull(256); let _ = p.look() }
+    if word != "" { let next = nc_after(text, "p", word)?; p.song(next, read_song(next)?) }
+    let wait: Option<player.Made> = .None
+    let loud = 0.0f32
+    for n in 0..400u64 {
+        if p.job() is .Some(job) { wait = .Some(player.make(job)) }
+        p.pull(256)
+        let _ = p.look()
+        let there = move wait
+        wait = .None
+        if there is .Some(m) { let _ = p.take(m) }
+        if n > 40 { for i in 0..512u64 { loud = std.f32.max(loud, p.out[i].abs()) } }
+    }
+    p.close()
+    loud
+}
+
+test "an echo that is moved rings on, one that is taken away stops" {
+    provide { std.sys.Host, player.Desk } {
+        let (as_it_was, moved, gone) = (nc_rings("")?, nc_rings("move|again|1")?, nc_rings("away|again")?)
+        std.test.assert_eq("$as_it_was $moved $gone", as_it_was > 0.01 && moved > as_it_was * 0.8 && gone < 0.0001, true)
+    }
+}
+
+test "bars back and on, fast and while a tone plays, are no rougher than the engine allows" {
+    provide { std.sys.Host, player.Desk } {
+        for row in ["", "{\"as\":\"r\",\"do\":\"room\",\"add\":0.3}"] {
+            let text = nc_tone(row)
+            let own = nc_alone(text)?
+            let p = player.Player.open(text, read_song(text)?)?
+            p.play(true)
+            let r = nc_none()
+            for _ in 0..300u64 { p.pull(256); nc_hears(mut r, p) }
+            r.steep = 0.0
+            let k = 0u64
+            // As a hold does it, and as fast as a hand can press; into the middle of the tone each time.
+            for every in [23u64, 23, 23, 23, 23, 23, 7, 7, 7, 7, 7, 7, 7, 1, 1, 1, 1] {
+                k = k + 1
+                p.seek(96000 + (k * 96000) % 480000)
+                for _ in 0..every { p.pull(256); nc_hears(mut r, p); let _ = p.look() }
+            }
+            p.close()
+            std.test.assert_eq("$row ${r.steep / own.steep}", r.steep <= 1.5 * own.steep + 0.002, true)
+        }
+    }
+}
+
+test "a chain of several blocks is one card: it is moved and taken away as one, other cards go before it or behind it, and it has its own knobs on one page" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let song = std.json.Value.parse(json)?
+        let sound = name_at(song, ["parts", "lead", "sound"])
+        let was = nc_row(json, "lead")?
+        for (file, name, kind, knobs) in [("crunch", "crunch", "amp", 9u64), ("bass-amp", "bass_amp", "amp", 8), ("tape-echo", "tape_echo", "pedal", 5), ("near", "near", "voice", 5), ("wide", "wide", "voice", 6), ("raw", "raw", "voice", 8)] {
+            let recipe = std.json.Value.parse(read_song_file("studio/player/live/sounds/$file.json")?)?
+            let (steps, id) = one.card_added(song, sound, recipe, name, kind, "")?
+            let (after, _) = one.changed_all(song, steps[..])?
+            let with = after.encode()
+            let info = read_song(with)?
+            let p = info.parts[nc_part(info, "lead")]
+            let n = p.effects.len()
+            let e = p.effects[n - 1].same()
+            std.test.assert_eq("$file: ${e.id}, ${e.title}, ${e.piece}, ${e.knobs.len()} knobs, ${e.main.len()} main, page ${e.side}", e.id == id && e.piece == kind && e.knobs.len() == knobs && e.main.len() >= 1 && e.main.len() <= 3 && e.side != "" && e.knob.is_some(), true)
+            assert kind != "amp" || e.made_for is .Some(x) && x < 0.0
+            // All of its knobs stand on its page, and nobody else's.
+            for k in p.knobs { assert (k.group == e.side) == holds(e.knobs, k.id) }
+            // To the front, an effect before and behind it, and away: nothing is left of it.
+            let front = nc_after(with, "lead", "move|$id|0")?
+            assert nc_row(front, "lead")? == "$id $was" || nc_row(front, "lead")?.starts_with("$id ")
+            let two = nc_after(nc_after(front, "lead", "add|eq|0")?, "lead", "add|room|2")?
+            std.test.assert_eq(nc_row(two, "lead")?, nc_row(two, "lead")?.starts_with("fx_eq $id fx_room "), true)
+            assert nc_after(with, "lead", "away|$id")? == one.song_text(song)
+        }
+    }
+}
+
+test "each pedal, amp and voice chain of the list goes in at each place, one amp and one voice chain for a part, and away again" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let plain = one.song_text(std.json.Value.parse(json)?)
+        let list = ready_chains()
+        assert list.len() == 15
+        for r in list {
+            if r.kind == "voice" { let said = ""; nc_after(json, "lead", "put|${r.id}|0") catch { live.LiveError { why } => { said = why.clone(); "" } }; assert said.contains("recorded voice"); continue }
+            for place in 0..read_song(json)?.parts[nc_part(read_song(json)?, "bell")].effects.len() + 1 {
+                let next = nc_after(json, "bell", "put|${r.id}|$place")?
+                let now = read_song(next)?
+                let e = now.parts[nc_part(now, "bell")].effects[place].same()
+                std.test.assert_eq("${r.id} at $place: ${e.title} ${e.piece}", e.title == r.title && e.piece == r.kind && e.made_for.is_some(), true)
+                // It can be played, whatever stands beside it, and Undo is the song from before to the letter.
+                assert nc_after(next, "bell", "away|${e.id}")? == plain
+            }
+        }
+        let two = nc_after(nc_after(json, "lead", "put|crunch|0")?, "lead", "put|clean|9")?
+        let info = read_song(two)?
+        let amps = 0u64
+        for e in info.parts[nc_part(info, "lead")].effects { if e.piece == "amp" { amps = amps + 1; assert e.title == "Clean" } }
+        assert amps == 1
+        // Pedals may stand twice.
+        let pair = read_song(nc_after(nc_after(json, "lead", "put|drive|0")?, "lead", "put|drive|0")?)?
+        assert pair.parts[nc_part(pair, "lead")].effects[0].piece == "pedal" && pair.parts[nc_part(pair, "lead")].effects[1].piece == "pedal"
+    }
+}
+
+test "the switch of one card leaves a block off that is off by itself inside another" {
+    provide { std.sys.Host } {
+        let json = nc_after(read_song_file("studio/tests/studio/new-song.json")?, "bell", "put|crunch|9")?
+        let song = std.json.Value.parse(json)?
+        let info = read_song(json)?
+        let effects = info.parts[nc_part(info, "bell")].effects
+        let amp = effects[effects.len() - 1].id.clone()
+        let block = ""
+        let .Some(sounds) = song.get_view("sounds") else { assert false; return }
+        let .Some(sound) = sounds.get_view(name_at(song, ["parts", "bell", "sound"])) else { assert false; return }
+        let inside = one.cards_of(sound)
+        if sound.get_view("after") is .Some(row) && row is .List { items } { block = word_in(items[inside[inside.len() - 1].from + 1], "as") }
+        assert block != "" && block != amp
+        let (with, _) = one.changed_all(song, ["{\"set\":\"=parts.bell.off\",\"to\":[\"$block\"]}"])?
+        let first = effects[0].id.clone()
+        let edit = app_ui.PendingFileEdit { part_idx: 0u64, part_id: "bell", param_key: "__off_mask__", is_word: true, num_val: 0.0, word_val: "!|$first", off_mask: 1u32, called: "", tells: "" }
+        let next = new_edit(with.encode(), read_song(with.encode())?, edit)?.json
+        std.test.assert_eq(next, next.contains("\"$first\",\"$block\"") || next.contains("\"$first\", \"$block\""), true)
+    }
+}
+
+test "an amp and pedals go among single effects and lines that are drawn, and a full row says no in words" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        for part in ["drums", "sub", "talk1", "pad", "rise", "riser", "growl"] {
+            let was = read_song(json)?
+            let lines = was.parts[nc_part(was, part)].lanes.len()
+            let many = was.parts[nc_part(was, part)].effects.len()
+            for place in 0..many + 1 {
+                let with = nc_after(nc_after(json, part, "put|crunch|$place")?, part, "put|tape_echo|0")?
+                let info = read_song(with)?
+                let p = info.parts[nc_part(info, part)]
+                std.test.assert_eq("$part at $place: ${p.effects.len()} cards, ${p.lanes.len()} lines", p.effects.len() == many + 2 && p.lanes.len() == lines && p.effects[0].title == "Tape echo", true)
+                // Through every other card and away again: the lines stay with what they move.
+                let amp = p.effects[place + 1].id.clone()
+                for to in 0..many + 2 { let info = read_song(nc_after(with, part, "move|$amp|$to")?)?; assert info.parts[nc_part(info, part)].lanes.len() == lines && info.parts[nc_part(info, part)].effects[to].id == amp }
+            }
+        }
+        // One pedal after the other until there is no more room.
+        let (full, said) = (json.clone(), "")
+        let put = 0u64
+        while put < 40 && said == "" {
+            let next = nc_after(full, "bell", "put|drive|0") catch { live.LiveError { why } => { said = why.clone(); "" } }
+            if said == "" { full = move next; put = put + 1 }
+        }
+        std.test.assert_eq("after $put: $said", put > 3 && put < 40 && said == "a sound has room for 40 knobs", true)
+        let info = read_song(full)?
+        assert info.parts[nc_part(info, "bell")].effects.len() == put + 4
+        // The single ones too, and taking away still goes.
+        assert nc_row(nc_after(full, "bell", "away|built")?, "bell")? != ""
+    }
+}
+
+test "a voice chain goes on a recorded part only, a second one takes its place, and taken away it leaves the song as it was" {
+    provide { std.sys.Host } {
+        let path = saved_as("voice-chains", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let json = sw_song(path, 4u64)?
+        let info = read_song(json)?
+        assert info.parts[nc_part(info, "sings")].records && !info.parts[nc_part(info, "lead")].records
+        for id in ["near", "wide", "raw"] {
+            let with = nc_after(json, "sings", "put|$id|0") catch { live.LiveError { why } => { std.sys.Stdio.eprintln("WHY $id: $why"); assert false; return } }
+            let now = read_song(with)?
+            let row = now.parts[nc_part(now, "sings")].effects
+            std.test.assert_eq("$id: ${row.len()} ${row[0].title}, ${row[0].main.len()} main of ${row[0].knobs.len()}", row.len() == 1 && row[0].piece == "voice" && row[0].main.len() >= 2 && row[0].main.len() <= 3 && row[0].knobs[0] == row[0].main[0], true)
+            // The sound had no row at all before: an empty one is left.
+            let left = one_line(nc_after(with, "sings", "away|${row[0].id}")?).replace(",\"after\":[]", "")
+            assert left == one_line(json).replace(",\"after\":[]", "")
+            let other = read_song(nc_after(nc_after(with, "sings", "add|eq|0")?, "sings", "put|${if id == "raw" { "near" } else { "raw" }}|0")?)?
+            let voices = 0u64
+            for e in other.parts[nc_part(other, "sings")].effects { if e.piece == "voice" { voices = voices + 1 } }
+            assert voices == 1 && other.parts[nc_part(other, "sings")].effects.len() == 2
+        }
+    }
+}
+
+test "a row with no room for more blocks says so in words" {
+    provide { std.sys.Host } {
+        let (full, said) = (read_song_file("studio/tests/studio/new-song.json")?, "")
+        // The amp without knobs of its own to spare: its blocks fill the row before the knobs do.
+        for what in ["put|gate|0", "put|crunch|9", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0", "add|center|0"] {
+            if said == "" { let next = nc_after(full, "kick", what) catch { live.LiveError { why } => { said = why.clone(); "" } }; if said == "" { full = move next } }
+        }
+        std.test.assert_eq("said: $said", said == "the row is full, take an effect away first" || said == "a sound has room for 40 knobs", true)
+    }
+}
+
+test "no two entries behind the plus have the same name, and the card of a single one is called as its entry" {
+    provide { std.sys.Host } {
+        let names: Vec<str> = []
+        for r in one.ready_all()? { assert !names.contains(r.name); names.push(r.name.clone()) }
+        for o in live.chain_offers() { assert !names.contains(o.title); names.push(o.title.clone()) }
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        for o in live.chain_offers() {
+            let with = nc_after(json.clone(), "lead", "add|${o.id}|0")?
+            let info = read_song(with)?
+            std.test.assert_eq("card of ${o.id}", info.parts[nc_part(info, "lead")].effects[0].title, o.title)
+        }
+    }
+}

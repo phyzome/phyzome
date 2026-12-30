@@ -1,0 +1,595 @@
+namespace player
+
+// From one song to a changed one, while it plays.
+//
+// Going over takes memory and up to 8 ms, and a block of the sound card has
+// 1.33 ms. So the sound lends its song: it plays ahead into a stock, gives the
+// song away and plays from the stock; the one who made the changed song lets it
+// take the old one's place, and gives it back. The two meet at the desk, where
+// a box lies and a word says how far it is. The sound thread only exchanges
+// what is in the box, so it neither takes memory nor lets go of any.
+
+const NOT_LENT: u32 = 0
+const ASKED: u32 = 1
+/// The sound thread is at the box: it cannot be taken back now.
+const PACKS: u32 = 2
+const LENT: u32 = 3
+const BACK: u32 = 4
+
+/// Frames made ahead before the song is lent: 43 ms.
+const AHEAD: u64 = 2048
+/// The most, for a sound card with long blocks.
+const STOCK: u64 = 16384
+/// Asked for while there is a stock, at most so many; more wait in their own queue.
+const WAITS: u64 = 256
+/// Too late: silent within so many frames, and back in as many.
+const THIN: f32 = 64.0
+/// The sound card sleeps when it has not answered for so long.
+const NO_ANSWER: u64 = 2000000000
+
+/// Rests: the changed song is there, and what is left of the stock is heard first.
+@derive(Copy)
+enum Stage { Plays, Stocks, Away, Rests }
+
+/// Frames of the song that are made and not heard yet. `at`: twice the frame of the song, and one more while it plays.
+struct Stock { l: Vec<f32>, r: Vec<f32>, clicks: Vec<f32>, at: Vec<u64>, from: u64, many: u64 }
+
+fn stock_new() -> Stock {
+    Stock { l: Vec.filled<f32>(STOCK, 0.0), r: Vec.filled<f32>(STOCK, 0.0), clicks: Vec.filled<f32>(STOCK, 0.0), at: Vec.filled<u64>(STOCK, 0), from: 0, many: 0 }
+}
+
+/// What lies in the box: a song with its recordings, and how it stands. Only `carrier_ends` lets it go.
+linear struct Carrier {
+    plan: one.Plan,
+    song: one.Player,
+    shelf: takes.Shelf,
+    rows: Vec<u64>,
+    told: Vec<f32>,
+    // Which part of the song before each one is, or NONE.
+    from: Vec<u64>,
+    quiet: bool,
+    fresh: bool,
+    over: bool,
+    loops: bool,
+    loop_from: u64,
+    loop_to: u64,
+    goes_to: u64,
+    /// How much louder it sounds than it is written, from its first frame on.
+    louder: Option<f32>,
+}
+
+// What stands in the place of a song that is away: nothing, not a frame long. It has its Master, as every song: the
+// engine asks each one for its ceiling.
+priv fn no_song() -> one.Plan {
+    let nothing = one.Plan { bpm: 120.0, frames: 0, names: [], sounds: [], parts: [], sum: 0, sum_written: false, recordings: [] }
+    let text = "{\"one\":1,\"title\":\"\",\"bpm\":120,\"beats\":1,\"sounds\":{},\"lines\":{},\"parts\":{\"master\":{\"sum\":true}}}"
+    let plan = try { one.plan_of(std.json.Value.parse(text)?)? } catch { _ => nothing }
+    plan.frames = 0
+    move plan
+}
+
+fn carrier_new() -> Carrier {
+    let plan = no_song()
+    let song = one.player_bare(plan, true)
+    Carrier { plan: move plan, song: move song, shelf: takes.Shelf.new(), rows: [], told: [], from: [], quiet: true, fresh: false, over: false, loops: false, loop_from: 0, loop_to: 0, goes_to: NOWHERE, louder: .None }
+}
+
+/// Lets a box go, with the recordings of the song in it. Away from the sound thread.
+fn carrier_ends(place: u64) { if std.hot.try_box_into_inner<Carrier>(place) is .Some(c) { empties(move c) } }
+priv fn empties(move c: Carrier) { let Carrier { shelf, .. } = move c; shelf.unmake(takes.Watch.new()) }
+
+// ---- The side of the sound card ----
+
+priv fn change_places(mut s: OneSide, mut c: Carrier) {
+    std.mem.swap(mut s.plan, mut c.plan)
+    std.mem.swap(mut s.song, mut c.song)
+    std.mem.swap(mut s.shelf, mut c.shelf)
+}
+
+fn gives_away(mut s: OneSide, mut c: Carrier) {
+    s.road = one_road(s)
+    s.quiet = one_still(s)
+    change_places(mut s, mut c)
+    c.quiet = s.quiet
+    c.fresh = s.fresh
+    c.loops = s.loops
+    c.loop_from = s.loop_from
+    c.loop_to = s.loop_to
+    c.goes_to = s.goes_to
+}
+
+fn takes_back(mut s: OneSide, mut c: Carrier) {
+    change_places(mut s, mut c)
+    std.mem.swap(mut s.rows, mut c.rows)
+    std.mem.swap(mut s.told, mut c.told)
+    s.loops = c.loops
+    s.loop_from = c.loop_from
+    s.loop_to = c.loop_to
+    s.fresh = c.fresh
+    s.goes_to = c.goes_to
+    s.empties = 0
+    s.over = c.over
+    s.louder_next = c.louder
+    if s.over { s.playing = false }
+    // Two jumps on their way can have become one in the changed song.
+    if s.sent { s.goal = one.arrives(s.song) }
+    // A part keeps its level and stays watched wherever it stands now.
+    let (tops, levels): ([f32; 32], [f32; 32]) = ([0.0; 32], [0.0; 32])
+    let watched: [u64; 2] = [NONE; 2]
+    for j in 0..std.num.min(live.MAX_PARTS, c.from.len()) {
+        let i = c.from[j]
+        if i == NONE { continue }
+        if i < live.MAX_PARTS { tops[j] = s.tops[i]; levels[j] = s.levels[i] }
+        for k in 0..2u64 { if s.watched[k] == i { watched[k] = j } }
+    }
+    for j in 0..live.MAX_PARTS { s.tops[j] = tops[j]; s.levels[j] = levels[j] }
+    s.watched = watched
+    s.clicks_from = beats_over(mut s.beats, s.road, one_road(s))
+    s.hollow = false
+    s.crossed = s.crossed + 1
+    s.tell = true
+}
+
+/// Is the changed song there? Then it is taken in.
+fn one_comes_back(mut s: OneSide, desk: u64) needs { Desk } {
+    if !(s.stage is .Away) || Desk.lending(desk) != BACK { return }
+    let place = Desk.lend_box(desk)
+    let .Some(c) = std.hot.try_box_take<Carrier>(place) else { return }
+    takes_back(mut s, mut c)
+    std.hot.box_put<Carrier>(place, move c)
+    let _ = Desk.lend(desk, BACK, NOT_LENT)
+    s.stage = .Rests
+    if s.stock.many == 0 { one_rested(mut s, desk) }
+}
+
+priv fn one_gives(mut s: OneSide, desk: u64) needs { Desk } {
+    if Desk.lend(desk, ASKED, PACKS) == 0 { return }
+    let place = Desk.lend_box(desk)
+    let .Some(c) = std.hot.try_box_take<Carrier>(place) else { let _ = Desk.lend(desk, PACKS, NOT_LENT); return }
+    gives_away(mut s, mut c)
+    std.hot.box_put<Carrier>(place, move c)
+    s.stage = .Away
+    let _ = Desk.lend(desk, PACKS, LENT)
+}
+
+/// Whether one block makes more for the stock: until it has what is due, whatever that takes, and then while there is time.
+fn stock_goes_on(put: u64, due: u64, spent: u64, most: u64) -> bool { put < due || spent < most }
+
+/// Behind each block: plays ahead when the song is wanted, and lends it when there is enough.
+/// `all`: the queue is empty, so nothing is asked of the old song any more.
+fn one_lends(mut s: OneSide, desk: u64, wanted: bool, all: bool, frames: u64, made: u64) needs { Desk } {
+    if s.stage is .Plays {
+        // Nobody takes it while it is counted in, or its beginning would not lie on the beat.
+        if s.count > 0 { return }
+        // On its way to another place it is lent when it is there.
+        if !wanted || !all || s.goes_to != NOWHERE || s.empties > 0 || s.starts { return }
+        if one_still(s) { one_gives(mut s, desk); return }
+        s.road = one_road(s)
+        s.stage = .Stocks
+    }
+    if !(s.stage is .Stocks) { return }
+    // Taken back, or something was asked that belongs behind the stock.
+    if !wanted || !s.waits.is_empty() {
+        s.stage = .Rests
+        if s.stock.many == 0 { one_rested(mut s, desk) }
+        return
+    }
+    let goal = std.num.min(STOCK, std.num.max(AHEAD, 4 * frames))
+    // Three blocks' worth in one at most, and no longer than a quarter of the block's time: a heavy song takes more
+    // blocks for its stock. But what the block took out of it is always put back, and a quarter of a block more: at 64
+    // frames it is there after 128 blocks at the latest, 171 ms, however heavy the song is.
+    let left = 3 * frames - std.num.min(made, 3 * frames)
+    let (from, most) = (std.perf.now_ns(), frames * 1000000000 / 48000 / 4)
+    let due = frames - std.num.min(made, frames) + (frames + 3) / 4
+    let put: u64 = 0
+    while left > 0 && s.stock.many < goal && stock_goes_on(put, due, std.perf.now_ns() - from, most) {
+        let n = std.num.min(std.num.min(32u64, if put < due { due - put } else { left }), std.num.min(left, goal - s.stock.many))
+        put = put + n
+        one_stocks(mut s, n)
+        left = left - n
+    }
+    if all && s.stock.many >= goal && !one_goes_over_still(s) { one_gives(mut s, desk) }
+}
+
+// Makes the next `n` frames, 32 at most, and keeps them.
+priv fn one_stocks(mut s: OneSide, n: u64) {
+    one_makes(mut s, 0, n)
+    for i in 0..n {
+        let to = (s.stock.from + s.stock.many + i) % STOCK
+        s.stock.l[to] = s.left[i]
+        s.stock.r[to] = s.right[i]
+        s.stock.clicks[to] = s.clicks[i]
+        s.stock.at[to] = s.places[i]
+    }
+    s.stock.many = s.stock.many + n
+}
+
+// For 4 ms after a change a group that became another one is heard in both forms, and the next change would make a
+// rough step. With a sound card the stock is made in between, which is longer. A song that stands does not get on:
+// for that one see `goes_over`.
+priv fn one_goes_over_still(s: OneSide) -> bool { !one_still(s) && !one.may_take_over(s.song) }
+
+// The first frame of a changed song is next.
+priv fn louder_now(mut s: OneSide) {
+    if s.louder_next is .Some(by) { if std.f32.is_finite(by) { s.louder_to = std.f32.max(0.0, std.f32.min(by, LOUDER_MOST)) } }
+    s.louder_next = .None
+    s.louder_slow = false
+}
+
+// The stock is used up: the song itself is heard again, and what waited for that is done.
+priv fn one_rested(mut s: OneSide, desk: u64) needs { Desk } {
+    s.stage = .Plays
+    louder_now(mut s)
+    for i in 0..s.waits.len() { one_follow(mut s, desk, s.waits[i]) }
+    s.done = s.done + s.waits.len() + s.owed
+    s.waits.truncate(0)
+    s.owed = 0
+}
+
+/// The next `n` frames that are heard. Gives how many were made for it.
+fn one_next(mut s: OneSide, desk: u64, n: u64) -> u64 needs { Desk } {
+    let some = std.num.min(n, s.stock.many)
+    let fades = s.stage is .Away && !s.quiet
+    for i in 0..some {
+        let at = s.stock.from
+        s.left[i] = s.stock.l[at]
+        s.right[i] = s.stock.r[at]
+        s.clicks[i] = s.stock.clicks[at]
+        s.places[i] = s.stock.at[at]
+        s.stock.from = (at + 1) % STOCK
+        s.stock.many = s.stock.many - 1
+        one_thins(mut s, i, fades && s.stock.many.to_f32() < THIN)
+    }
+    if s.stage is .Rests && s.stock.many == 0 { one_rested(mut s, desk) }
+    if some == n { return 0 }
+    if s.stage is .Away {
+        for i in some..n { s.left[i] = 0.0; s.right[i] = 0.0; s.clicks[i] = 0.0; s.places[i] = 0 }
+        // Too late: the song stands until it is back, so nothing of it is lost.
+        if fades { s.thin = 0.0; if !s.hollow { s.hollow = true; Desk.gap(desk) } }
+        return 0
+    }
+    one_makes(mut s, some, n - some)
+    if s.thin != 1.0 { for i in some..n { one_thins(mut s, i, false) } }
+    n - some
+}
+
+priv fn one_thins(mut s: OneSide, i: u64, down: bool) {
+    if !down && s.thin == 1.0 { return }
+    s.thin = if down { std.f32.max(0.0, s.thin - 1.0 / THIN) } else { std.f32.min(1.0, s.thin + 1.0 / THIN) }
+    s.left[i] = s.left[i] * s.thin
+    s.right[i] = s.right[i] * s.thin
+    s.clicks[i] = s.clicks[i] * s.thin
+}
+
+/// The frame of the song that is heard next, and whether it plays there.
+fn stock_place(s: OneSide) -> (u64, bool) {
+    if s.stock.many == 0 { return (s.road.frame, s.playing) }
+    let at = s.stock.at[s.stock.from]
+    (at / 2, at % 2 == 1)
+}
+
+/// Does what is asked, or keeps it until the stock is used up when it belongs to a place in the song.
+/// Keys never wait.
+fn one_hears(mut s: OneSide, desk: u64, w: [u64; 8]) needs { Desk } {
+    let kind = w[0]
+    let away = s.stage is .Away
+    // The card is left at once, whatever the song waits for: what is heard fades, and the rest stays as it is.
+    if kind == LEAVE || kind == COME {
+        s.leaves = kind == LEAVE
+        s.left_no = w[2]
+        s.held = 0
+        if s.waits.is_empty() { s.done = s.done + 1 } else { s.owed = s.owed + 1 }
+        return
+    }
+    // The stock is the song before: how loud the one after it is waits until it is used up. Softer counts at once as well.
+    let behind = kind == LOUDER && s.stage is .Rests && s.stock.many > 0
+    if kind == LOUDER && (away || behind) {
+        // One that is still on its way down goes on as fast.
+        if s.louder <= s.louder_to { s.louder_slow = true }
+        s.louder_to = std.f32.min(s.louder_to, std.f32.max(0.0, std.f32.from_bits(w[5].to_u32())))
+    }
+    let placed = kind == PLAY || kind == PAUSE || kind == STOP || kind == SEEK || kind == LOOP || kind == CLICKS || kind == COUNT
+    if (away && kind != KEY && kind != KEYS_OFF) || (placed && s.stock.many > 0) || behind {
+        let later = w
+        if kind == STOP && w[2] == 0 { one_keys_go(mut s, desk); later[2] = 1 }
+        s.waits.push(later)
+        return
+    }
+    one_follow(mut s, desk, w)
+    // The count never says that something is done which still waits.
+    if s.waits.is_empty() { s.done = s.done + 1 } else { s.owed = s.owed + 1 }
+}
+
+// ---- Away from both threads ----
+
+/// Lets a changed song take the place of the one in the box. Takes memory, and up to 8 ms.
+fn goes_over(mut c: Carrier, move plan: one.Plan, move fresh: one.Player, move shelf: takes.Shelf) {
+    let (was, now) = (2880000.0 / c.plan.bpm, 2880000.0 / plan.bpm)
+    let at_end = one.place(c.song) >= c.plan.frames
+    // It stands, and has not played since a group became another one: what was on its way is let go, and it sounds
+    // as if it had been opened there. Otherwise the change after that would make a rough step when it plays again.
+    if c.quiet && !one.may_take_over(c.song) { c.fresh = true }
+    one.take_over_with(mut fresh, plan, shelf, mut c.song, c.plan, c.shelf)
+    // The old song has said its last with its recordings.
+    let was_shelf = std.mem.replace(mut c.shelf, move shelf)
+    was_shelf.unmake(takes.Watch.new())
+    c.from = []
+    for part in plan.parts {
+        let from = NONE
+        for i in 0..c.plan.parts.len() { if c.plan.parts[i].id == part.id && c.plan.parts[i].group == part.group { from = i } }
+        c.from.push(from)
+    }
+    c.loop_from = std.num.min(recount(c.loop_from, was, now), plan.frames)
+    c.loop_to = std.num.min(recount(c.loop_to, was, now), plan.frames)
+    c.loops = one.go_round(mut fresh, plan, c.loops, c.loop_from, c.loop_to)
+    if c.goes_to != NOWHERE { c.goes_to = std.num.min(recount(c.goes_to, was, now), plan.frames) }
+    let place = one.place(fresh)
+    let behind = place > plan.frames || (at_end && place + 1 >= plan.frames)
+    if c.quiet {
+        // Nothing of it is heard: from its place it sounds as if it had been opened there.
+        if c.fresh || behind {
+            one.hush(mut fresh)
+            one.seek(mut fresh, plan, std.num.min(place, plan.frames))
+            c.fresh = true
+        }
+        one.arrive(mut fresh, plan)
+    } else if behind && !c.loops {
+        // The changed song is over there already: it fades, and then stands at its end.
+        c.over = true
+        if c.goes_to == NOWHERE { c.goes_to = plan.frames }
+    }
+    let (rows, told) = one_rows(plan)
+    c.rows = move rows
+    c.told = move told
+    c.plan = move plan
+    c.song = move fresh
+}
+
+priv fn with_tempo(move song: std.json.Value, bpm: f64) -> std.json.Value {
+    let tempo = std.json.Value.parse("$bpm") catch { _ => return song }
+    let .Object { keys, values } = song else { return song }
+    let (names, all) = (std.buf.new<str>(), std.buf.new<std.json.Value>())
+    for i in 0..keys.len() {
+        names.push(keys[i].clone())
+        all.push(if keys[i] == "bpm" { tempo.clone() } else { values[i].clone() })
+    }
+    .Object { keys: move names, values: move all }
+}
+
+/// Asks the sound for its song. Gives the place of the box; 0: there is none to be had, and nothing was asked.
+fn cross_asks(desk: u64) -> u64 needs { Desk } {
+    let box = match std.hot.try_box_new_shared<Carrier>(carrier_new()) { .Ok(raw) => raw, .Err(c) => { empties(move c); 0 } }
+    if box == 0 { return 0 }
+    Desk.lend_with(desk, box)
+    let _ = Desk.lend(desk, NOT_LENT, ASKED)
+    box
+}
+
+/// The song is lent: the changed one goes in its place, and the sound may have it back.
+fn cross_gives(desk: u64, box: u64, move plan: one.Plan, move fresh: one.Player, move shelf: takes.Shelf) needs { Desk } {
+    let c = std.hot.box_take<Carrier>(box)
+    goes_over(mut c, move plan, move fresh, move shelf)
+    std.hot.box_put<Carrier>(box, move c)
+    let _ = Desk.lend(desk, LENT, BACK)
+}
+
+/// The lent song's box says how loud the changed one is to begin.
+fn louder_with(box: u64, by: Option<f32>) {
+    let c = std.hot.box_take<Carrier>(box)
+    c.louder = by
+    std.hot.box_put<Carrier>(box, move c)
+}
+
+/// Nobody answers: not wanted any more. False: it was lent in this moment.
+fn cross_leaves(desk: u64, box: u64) -> bool needs { Desk } {
+    if Desk.lend(desk, ASKED, NOT_LENT) == 0 && Desk.lending(desk) != NOT_LENT { return false }
+    Desk.lend_with(desk, 0)
+    carrier_ends(box)
+    true
+}
+
+// Without a sound card nobody would answer. This is the thread that plays, so the song goes over where it is.
+priv fn cross_here(job: Job, move plan: one.Plan, move fresh: one.Player, move shelf: takes.Shelf) needs { Desk } {
+    // What was asked before the change is asked of the old song.
+    let none: [f32; 2] = [0.0; 2]
+    pz_fill_one(job.side, job.desk, mut none[0..0])
+    let .Some(s) = std.hot.try_box_take<OneSide>(job.side) else { shelf.unmake(takes.Watch.new()); return }
+    // The change before is played to its end first, and kept: it is heard before the changed song.
+    while one_goes_over_still(s) && s.stock.many + 16 <= STOCK { one_stocks(mut s, 16) }
+    // What waits behind those frames counts in the old tempo.
+    let (was, now) = (2880000.0 / s.plan.bpm, 2880000.0 / plan.bpm)
+    for i in 0..s.waits.len() {
+        if s.waits[i][0] == SEEK || s.waits[i][0] == LOOP { s.waits[i][3] = recount(s.waits[i][3], was, now) }
+        if s.waits[i][0] == LOOP { s.waits[i][4] = recount(s.waits[i][4], was, now) }
+    }
+    let c = carrier_new()
+    gives_away(mut s, mut c)
+    goes_over(mut c, move plan, move fresh, move shelf)
+    c.louder = job.louder
+    takes_back(mut s, mut c)
+    if s.stock.many > 0 { s.stage = .Rests } else { louder_now(mut s) }
+    empties(move c)
+    std.hot.box_put<OneSide>(job.side, move s)
+}
+
+/// A changed song and its plan.
+struct Ready { song: std.json.Value, plan: one.Plan }
+
+fn one_ready(job: Job) -> Ready fails { one.Wrong } {
+    let song = std.json.Value.parse(job.text) catch { _ => fail one.Wrong { at: "", why: "the song cannot be read" } }
+    if job.bpm is .Some(bpm) { song = with_tempo(move song, bpm) }
+    let plan = one.plan_of(song)?
+    Ready { song: move song, plan: move plan }
+}
+
+/// What the window has to know of it.
+fn one_made(job: Job, move song: std.json.Value, plan: one.Plan) -> Made {
+    let made = Made { song: 0, can: [], why: "", left: "", stamp: job.stamp, parts: [], muted: [], per_beat: 2880000.0 / plan.bpm, long: plan.frames }
+    for part in plan.parts { made.parts.push(part.id.clone()); made.muted.push(part.mute) }
+    let (ids, can) = one_ids(plan)
+    made.can = move can
+    made.ids = ids.clone()
+    made.song = std.hot.box_new_shared<OneSong>(OneSong { song: move song, ids: move ids })
+    move made
+}
+
+/// Makes the changed song and lets the sound go over to it. With a sound card this waits for its thread, some 30 ms while the song
+/// plays; it belongs on neither thread. Pieces of recordings are silence: see `make_with`.
+pub fn make(job: Job) -> Made needs { Desk } { make_with(job, takes.Shelf.new()) }
+
+/// The same with the recordings the song needs, in the order `recordings` names them; for a song without any, an empty shelf.
+pub fn make_with(job: Job, move shelf: takes.Shelf) -> Made needs { Desk } {
+    let no = Made { song: 0, can: [], why: "", left: "", stamp: job.stamp, parts: [], muted: [], per_beat: 1.0, long: 0 }
+    let read: Option<Ready> = .None
+    try { read = .Some(one_ready(job)?) } catch { one.Wrong { at, why } => { no.why = if at == "" { why.clone() } else { "$at $why" } } }
+    let .Some(ready) = move read else { shelf.unmake(takes.Watch.new()); return move no }
+    let Ready { song, plan } = move ready
+    let fresh = one.player_bare(plan, true)
+    let made = one_made(job, move song, plan)
+    if job.side != 0 { cross_here(job, move plan, move fresh, move shelf); return move made }
+    let box = cross_asks(job.desk)
+    let since = Desk.now()
+    while Desk.lending(job.desk) != LENT {
+        let gone = Desk.lending(job.desk) == NOT_LENT
+        if (gone || Desk.ago(since) > NO_ANSWER) && cross_leaves(job.desk, box) {
+            unmake(made)
+            shelf.unmake(takes.Watch.new())
+            no.again = true
+            return move no
+        }
+        Desk.nap(300)
+    }
+    louder_with(box, job.louder)
+    cross_gives(job.desk, box, move plan, move fresh, move shelf)
+    move made
+}
+
+// ---- The side of the window ----
+
+/// The box of the last change is no longer needed: true when there is none any more.
+fn Player.carrier_gone(mut p: Player) -> bool needs { Desk } {
+    let box = Desk.lend_box(p.desk)
+    if box == 0 { return true }
+    if Desk.lending(p.desk) != NOT_LENT { return false }
+    Desk.lend_with(p.desk, 0)
+    carrier_ends(box)
+    true
+}
+
+/// One change at a time, and only when all that was asked of this song is in the queue.
+fn Player.may_cross(mut p: Player) -> bool needs { Desk } { !p.away && p.late.is_empty() && p.carrier_gone() }
+
+fn Player.holds_jump(p: Player) -> bool {
+    for w in p.holds { if w[0] == SEEK || w[0] == STOP { return true } }
+    false
+}
+
+/// The window's song has other parts or knobs now: what the hand turned and the sound was not told goes with their names.
+fn Player.names_one(mut p: Player, move names: Vec<str>, move knobs: Vec<Vec<str>>) {
+    let turned: Vec<Turned> = []
+    for t in p.turned {
+        for i in 0..names.len() { if names[i] == p.names[t.part] { for k in 0..knobs[i].len() { if knobs[i][k] == p.knobs[t.part][t.pid] {
+            let there = t
+            there.part = i
+            there.pid = k
+            turned.push(there)
+        } } } }
+    }
+    p.names = move names
+    p.knobs = move knobs
+    p.turned = move turned
+}
+
+/// `song` without the window's list of parts: they are read from the text.
+fn Player.song_of(mut p: Player, text: str) fails { one.Wrong } {
+    let plan = one.plan_of(std.json.Value.parse(text) catch { _ => .Null })?
+    // The window has no row for the Master yet: its place in the song is never one of the window's numbers.
+    let (names, knobs): (Vec<str>, Vec<Vec<str>>) = ([], [])
+    let (ids, _) = one_ids(plan)
+    for i in 0..plan.parts.len() { if i != plan.sum { names.push(plan.parts[i].id.clone()); knobs.push(ids[i].clone()) } }
+    p.names_one(move names, move knobs)
+    p.new_text(text)
+}
+
+/// The song that was made is in the sound already; what was asked meanwhile is sent, and what the hand turned since then is turned
+/// again. Not empty: why it is not heard.
+pub fn Player.take(mut p: Player, m: Made) -> str needs { Desk } {
+    p.away = false
+    let was = p.goes_per
+    if m.song != 0 {
+        if m.stamp >= p.changed { p.before = "" }
+        p.picture_over(m)
+        p.goes_per = m.per_beat
+        p.long = m.long
+        p.can = m.can.clone()
+        p.parts_over(m)
+        if std.hot.try_box_take<OneSong>(m.song) is .Some(song) { p.one = .Some(move song) }
+        let _ = std.hot.try_box_drop<OneSong>(m.song)
+        p.crossed = p.crossed + 1
+        p.sum_told = false
+    } else if m.again { p.wants = true } else if p.before != "" && p.held.is_none() {
+        // What the hand had changed goes back at least.
+        p.text = move p.before
+        p.before = ""
+        p.wants = true
+    }
+    let jumps = p.holds_jump()
+    let holds = move p.holds
+    p.holds = []
+    for h in holds {
+        let w = h
+        if w[0] == SEEK || w[0] == LOOP { w[3] = recount(w[3], was, p.goes_per) }
+        if w[0] == LOOP { w[4] = recount(w[4], was, p.goes_per) }
+        p.send(w)
+    }
+    if jumps { p.placed = p.asked }
+    let turned = move p.turned
+    p.turned = []
+    for t in turned {
+        if p.can_turn(t.part, t.pid.to_i64()) {
+            let (j, k) = p.knob_there(t.part, t.pid) ?? (0u64, 0u64)
+            p.ask(if t.lets { LET_GO } else { TURN }, j, k, 0, 0, t.a, 0.0)
+        } else if p.wants { p.turned.push(t) }
+    }
+    if m.song == 0 || m.why != "" { return m.why.clone() }
+    // What of the song that is there now is silent, once.
+    let news = m.left != p.left
+    p.left = m.left.clone()
+    if news { m.left.clone() } else { "" }
+}
+
+// The picture lists the parts as the changed song does, until the first one of that song comes.
+priv fn Player.picture_over(mut p: Player, m: Made) {
+    let .Some(song) = p.one else { return }
+    let old = p.picture.clone()
+    let watched: [u64; 2] = [NONE; 2]
+    for j in 0..live.MAX_PARTS {
+        let row = HEAD + j * ROW
+        for k in 0..KNOBS { p.picture[row + k] = NOT }
+        p.picture[row + KNOBS] = 0.0
+        if j >= m.parts.len() { continue }
+        for i in 0..std.num.min(live.MAX_PARTS, p.parts.len()) {
+            if p.parts[i] != m.parts[j] { continue }
+            p.picture[row + KNOBS] = old[HEAD + i * ROW + KNOBS]
+            for k in 0..std.num.min(KNOBS, m.ids[j].len()) { for n in 0..std.num.min(KNOBS, song.ids[i].len()) {
+                if song.ids[i][n] == m.ids[j][k] { p.picture[row + k] = old[HEAD + i * ROW + n]; break }
+            } }
+            for k in 0..2u64 { if p.watched[k] == i { watched[k] = j } }
+        }
+    }
+    for k in 0..2u64 { if p.picture[NOTES + k * NOTE_ROW].to_u64() == p.watched[k] { p.picture[NOTES + k * NOTE_ROW] = watched[k].to_f32() } }
+    p.watched = watched
+}
+
+/// Reads the picture. The parts in it are those of the song `take` knows; from one that has changed since
+/// or not yet, only the place and the sound are read.
+fn Player.look_one(mut p: Player) -> u32 needs { Desk } {
+    if p.spare.is_empty() { p.spare = Vec.filled<f32>(PICTURE_ONE, 0.0) }
+    let v = Desk.look(p.desk, mut p.spare.view_of_mut())
+    if v == 0 { return 0 }
+    if p.spare[4].to_u64() == p.crossed % 65536 { std.mem.swap(mut p.picture, mut p.spare); return v }
+    for i in 0..HEAD { p.picture[i] = p.spare[i] }
+    for i in HEAD + live.MAX_PARTS * ROW..NOTES { p.picture[i] = p.spare[i] }
+    for i in ROUND..PICTURE_ONE { p.picture[i] = p.spare[i] }
+    v
+}

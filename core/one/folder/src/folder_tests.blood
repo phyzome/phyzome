@@ -1,0 +1,255 @@
+namespace folder
+
+// On a disk that is only made up.
+const SONG: str = "/music/song.json"
+
+// A short WAV of 16 bits; `x` gives it a sum of its own.
+fn wav(frames: u64, rate: u64, x: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF"); num(mut b, 36 + 2 * frames, 4); b.push_str("WAVEfmt ")
+    num(mut b, 16, 4); num(mut b, 1, 2); num(mut b, 1, 2); num(mut b, rate, 4); num(mut b, 2 * rate, 4); num(mut b, 2, 2); num(mut b, 16, 2)
+    b.push_str("data"); num(mut b, 2 * frames, 4)
+    for _ in 0..frames { num(mut b, x, 2) }
+    b
+}
+priv fn num(mut b: std.bytes.Bytes, x: u64, n: u64) { for k in 0..n { b.push_byte(((x >> (8 * k)) & 255).to_u8()) } }
+priv fn begin() needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.make_dir_all("/music")?; std.sys.Fs.make_dir_all("/in")? }
+priv fn put(path: str, x: u64) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_durable(path, wav(480, 48000, x).view_of(), .Stable)? }
+// How long each place on the shelf is, and what was said.
+priv fn seen(mut b: takes.Library, all: Vec<takes.Recording>) -> str needs { std.sys.Fs } {
+    let notes: Vec<Note> = []
+    let s = shelf(mut b, all, SONG, mut notes, takes.Watch.new()) catch { TooMuch { why } => return why }
+    let t = ""
+    for i in 0..s.len() { t.push("${s.frames(i)} ") }
+    s.unmake(takes.Watch.new())
+    for n in notes { t.push("${n.id} ${n.silent}: ${n.why}. ") }
+    t
+}
+
+test "a file comes in under a free name, and nothing is written over" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        begin()?
+        put("/in/My Take (1).WAV", 16384)?
+        let a = bring(SONG, "/in/My Take (1).WAV", [])?
+        std.test.assert_eq("as said", as_change(a), "{\"set\":\"recordings.my_take_1_\",\"to\":{\"file\":\"my_take_1_.wav\",\"sha256\":\"${sum_of(wav(480, 48000, 16384).view_of())}\",\"rate\":48000,\"channels\":1,\"frames\":480,\"peak\":-6.0}}")
+        // Something lies there that no song knows.
+        put("/in/hook.wav", 1)?
+        std.sys.Fs.write_atomic("/music/song audio/hook.wav", std.bytes.of_str("mine"))?
+        let b = bring(SONG, "/in/hook.wav", [])?
+        let c = bring(SONG, "/in/hook.wav", [])?
+        std.test.assert_eq("names", "${b.id} ${b.file} ${c.id}", "hook_2 hook_2.wav hook_3")
+        std.test.assert_eq("left alone", std.sys.Fs.read_text("/music/song audio/hook.wav")?, "mine")
+        // The song still names a file that is missing here.
+        std.test.assert_eq("missed", bring(SONG, "/in/hook.wav", ["hook_4", "hook_5"])?.id, "hook_6")
+        // What cannot be played does not come in.
+        std.sys.Fs.write_atomic("/in/x.wav", std.bytes.of_str("no"))?
+        std.test.assert_eq("no WAV", try { let _ = bring(SONG, "/in/x.wav", [])?; "in" } catch { takes.Bad { why } => why, _ => ? }, "is no WAV file")
+        std.test.assert_eq("five files", std.sys.Fs.list("/music/song audio")?.len(), 5u64)
+    }
+}
+
+test "missing, found under another name, exchanged for one of the same length, and not as the song says" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        begin()?
+        put("/in/a.wav", 100)?
+        put("/in/b.wav", 200)?
+        let all: Vec<takes.Recording> = [bring(SONG, "/in/a.wav", [])?, bring(SONG, "/in/b.wav", [])?]
+        std.sys.Fs.rename("/music/song audio/a.wav", "/music/song audio/z.wav")?
+        put("/music/song audio/b.wav", 201)?
+        let b = takes.Library.new()
+        let one = seen(mut b, all)
+        // Never taken for the old one, and there again it is found.
+        let _ = try { put("/music/song audio/b.wav", 200)? } catch { std.sys.IoError { .. } => {} }
+        let two = seen(mut b, all)
+        // What was read once is not read again, also when the files are gone.
+        let _ = try { std.sys.Fs.remove("/music/song audio/b.wav")?; std.sys.Fs.remove("/music/song audio/z.wav")? } catch { std.sys.IoError { .. } => {} }
+        let three = seen(mut b, all)
+        let w = takes.Watch.new()
+        b.only(std.Set.new(), w)
+        let gone = w.tapes.load(.Relaxed)
+        let four = seen(mut b, all)
+        // Not used: neither read nor missed.
+        all[0].used = false
+        all[1].used = false
+        let five = seen(mut b, all)
+        all[0].used = true
+        all[0].frames = 536870912
+        let six = seen(mut b, all)
+        // One frame more than there is room for is said to be more.
+        all[0].frames = 134217729
+        all[1].used = false
+        let over = seen(mut b, all)
+        all[1].used = true
+        b.unmake(w)
+        std.test.assert_eq("one", one, "480 0 a false: a.wav is not there, but z.wav is the same file, and is used. b true: b.wav is another file than the one this song was made with. ")
+        std.test.assert_eq("two", two, "480 480 ")
+        std.test.assert_eq("three", three, "480 480 ")
+        std.test.assert_eq("let go", gone, 2u64)
+        std.test.assert_eq("four", four, "0 0 a true: a.wav is missing. b true: b.wav is missing. ")
+        std.test.assert_eq("five", five, "0 0 ")
+        std.test.assert_eq("six", six, "the recordings of this song need 2048 MB of memory; 512 is the most")
+        std.test.assert_eq("over", over, "the recordings of this song need 513 MB of memory; 512 is the most")
+        put("/music/song audio/a.wav", 100)?
+        all[0].frames = 481
+        let c = takes.Library.new()
+        let seven = seen(mut c, all)
+        c.unmake(w)
+        std.test.assert_eq("seven", seven.starts_with("0 0 a true: a.wav has rate 48000, 1 channels, 480 frames"), true)
+    }
+}
+
+test "a folder that is a link is not followed, neither to write nor to read" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        begin()?
+        std.sys.Fs.make_dir_all("/other")?
+        put("/in/a.wav", 100)?
+        put("/other/a.wav", 100)?
+        std.sys.Fs.symlink("/other", "/music/song audio")?
+        let why = try { let _ = bring(SONG, "/in/a.wav", [])?; "in" } catch { takes.Bad { why } => why, _ => ? }
+        std.test.assert_eq("bring", why, "cannot come in: the folder song audio is a link, and is not followed")
+        std.test.assert_eq("nothing there", std.sys.Fs.list("/other")?.len(), 1u64)
+        let b = takes.Library.new()
+        let said = seen(mut b, [a_file("a", 100)])
+        b.unmake(takes.Watch.new())
+        std.test.assert_eq("read", said, "0 a true: the folder song audio is a link, and is not followed. ")
+    }
+}
+// What a song says of the file `put` makes.
+fn a_file(id: str, x: u64) -> takes.Recording {
+    let b = wav(480, 48000, x)
+    let f = (takes.wav(b.view_of()) catch { takes.Bad { .. } => return a_file(id, 1) }).facts()
+    takes.Recording { id: id.clone(), file: "$id.wav", sum: sum_of(b.view_of()), rate: f.rate, channels: f.channels, frames: f.frames, peak: f.peak, used: true }
+}
+
+test "a file that is there and cannot be read is not called missing" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        begin()?
+        std.sys.Fs.make_dir_all("/music/song audio/d.wav")?
+        put("/in/a.wav", 100)?
+        std.sys.Fs.symlink("/in/a.wav", "/music/song audio/a.wav")?
+        put("/music/song audio/b.wav", 200)?
+        let b = takes.Library.new()
+        let one = seen(mut b, [a_file("a", 100)])
+        let two = seen(mut b, [a_file("d", 300)])
+        b.unmake(takes.Watch.new())
+        std.test.assert_eq("a link", one, "0 a true: a.wav is a link, and is not followed. ")
+        std.test.assert_eq("a folder", two, "0 d true: d.wav is no file. ")
+        let big = match bytes_of("/music/song audio", "b.wav", 900) { .Ok(_) => "read", .Err(why) => why }
+        std.test.assert_eq("large", big, "b.wav has 0 MB; 0 is the most for one file")
+        // The same for one that is to come in.
+        let why = try { let _ = bring(SONG, "/music/song audio/d.wav", [])?; "in" } catch { takes.Bad { why } => why, _ => "another reason" }
+        std.test.assert_eq("bring", why, "is no file")
+    }
+    let broken = ""
+    for n in 1..20u64 { provide { std.sim.SimDisk, std.sys.SimFs } {
+        begin()?
+        put("/in/b.wav", 200)?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, read_eio_at: n })
+        if bytes_of("/in", "b.wav", 9000) is .Err(why) { broken = why }
+    } }
+    std.test.assert_eq("broken", broken, "b.wav is there, but cannot be read")
+}
+
+test "what a song says of a file is compared, also when it lies in memory for another song" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        begin()?
+        std.sys.Fs.make_dir_all("/music/song audio")?
+        put("/music/song audio/a.wav", 16384)?
+        for loaded in [false, true] { for k in 0..5u64 {
+            let b = takes.Library.new()
+            let good = a_file("a", 16384)
+            let first = if loaded { seen(mut b, [good.clone()]) } else { "480 " }
+            let r = good.clone()
+            if k == 1 { r.rate = 44100 } else if k == 2 { r.peak = -7.0 } else if k == 3 { r.channels = 2 } else if k == 4 { r.frames = 479 }
+            let said = seen(mut b, [r.clone(), good.clone()])
+            b.unmake(takes.Watch.new())
+            std.test.assert_eq("$loaded $k", first, "480 ")
+            let why = "0 480 a true: a.wav has rate 48000, 1 channels, 480 frames and a peak of -6.0 dB; the song says ${r.rate}, ${r.channels}, ${r.frames} and ${r.peak}. "
+            std.test.assert_eq("$loaded $k", said, if k == 0 { "480 480 " } else { why })
+        } }
+    }
+}
+
+test "what only undo still holds counts not against a song, and goes when there is no room, the longest unused first" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        begin()?
+        std.sys.Fs.make_dir_all("/music/song audio")?
+        for x in 1..6u64 { put("/music/song audio/f$x.wav", x)? }
+        // Room for three of them.
+        let (b, w, notes, said): (takes.Library, takes.Watch, Vec<Note>, str) = (takes.Library.new(), takes.Watch.new(), [], "")
+        for song in [[1u64, 2], [2, 3], [1, 1], [4, 4], [1, 5]] {
+            let s = shelf_within(3 * 1920, mut b, [a_file("f${song[0]}", song[0]), a_file("f${song[1]}", song[1])], SONG, mut notes, w) catch { TooMuch { why } => { said.push(why); continue } }
+            for x in 1..6u64 { if b.has(a_file("a", x).sum) { said.push("$x") } }
+            said.push("${w.tapes.load(.Relaxed)} ")
+            s.unmake(w)
+        }
+        // One song alone is too large all the same, and nothing is let go for it.
+        let no = try { shelf_within(3 * 1920, mut b, [a_file("f1", 1), a_file("f2", 2), a_file("f3", 3), a_file("f4", 4)], SONG, mut notes, w)?.unmake(w); "taken" } catch { TooMuch { .. } => "refused" }
+        let still = w.tapes.load(.Relaxed)
+        b.unmake(w)
+        // Let go: 2, unused since the second song; then 3.
+        std.test.assert_eq("all", "$said$no $still ${notes.len()}", "120 1230 1230 1341 1452 refused 2 0")
+    }
+}
+
+// On a new disk with this fault: how it went, and the names in the folder then.
+fn tried(f: std.sim.SimFsFaults, brings: bool) -> str { provide { std.sim.SimDisk, std.sys.SimFs } { try { tries(f, brings)? } catch { std.sys.IoError { .. } => "broken" } } }
+fn tries(f: std.sim.SimFsFaults, brings: bool) -> str needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
+    begin()?
+    put("/in/a.wav", 7)?
+    std.sim.Disk.faults(f)
+    let what = try { if brings { bring(SONG, "/in/a.wav", [])?.id } else { let _ = std.sys.Fs.read_regular_bounded("/in/a.wav", takes.FILE_MOST)?; "a" } } catch { takes.Bad { .. } => "no", std.sys.IoError { .. } => "no" }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+    if std.sys.Fs.exists("/music/song audio")? { for e in std.sys.Fs.list("/music/song audio")? { what = "$what ${e.name}" } }
+    what
+}
+test "a full or broken disk leaves nothing behind, and what was written is read again" {
+    let (full, good) = (0u64, 0u64)
+    for space in 1000..3000u64 { if space % 40 == 0 { let t = tried(std.sim.SimFsFaults { eio_at: 0u64, space: space }, true); if t == "no" { full = full + 1 } else if t == "a a.wav" { good = good + 1 } else { std.test.assert_eq("full at $space", t, "no") } } }
+    std.test.assert_eq("$full full, $good not", full > 10 && good > 10, true)
+    // Which write or read breaks. `for one` that only reads the file that comes in, `all` for the whole.
+    let (writes, all, one) = (0u64, 0u64, 0u64)
+    for n in 1..30u64 {
+        let w = tried(std.sim.SimFsFaults { eio_at: n, space: 0u64 }, true)
+        let r = tried(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, read_eio_at: n }, true)
+        let o = tried(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, read_eio_at: n }, false)
+        if w == "no" { writes = writes + 1 } else if w != "a a.wav" { std.test.assert_eq("write $n: $w", w, "no a.wav") }
+        if r == "no" { all = all + 1 } else { std.test.assert_eq("read $n", r, "a a.wav") }
+        if o == "no" { one = one + 1 }
+    }
+    std.test.assert_eq("$writes writes, $all reads, $one of them of the file that comes in", writes > 1 && one > 0 && all > one, true)
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        begin()?
+        put("/in/a.wav", 7)?
+        let fd = std.sys.Fs.open("/in/a.wav", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert holds(fd, wav(480, 48000, 7).view_of())? && !holds(fd, wav(480, 48000, 8).view_of())? && !holds(fd, wav(479, 48000, 7).view_of())?
+    }
+}
+
+// Stopped anywhere while a file comes in: what lay there is whole, and the next one finds a name.
+priv layer Bring: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { begin()?; put("/in/a.wav", 7)?; std.sys.Fs.make_dir_all("/in/x")?; put("/in/x/a.wav", 8)?; let _ = bring(SONG, "/in/a.wav", []) catch { takes.Bad { .. } => return, _ => ? } }
+    fn run() fails { std.sys.IoError } { let _ = bring(SONG, "/in/x/a.wav", []) catch { takes.Bad { .. } => return, _ => ? } }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if std.sys.Fs.read("/music/song audio/a.wav")? != wav(480, 48000, 7).view_of().to_vec() { return false }
+        let r = bring(SONG, "/in/x/a.wav", []) catch { takes.Bad { .. } => return false, _ => ? }
+        // Whatever has a name as a WAV is whole.
+        for e in std.sys.Fs.list("/music/song audio")? {
+            if e.name.ends_with(".wav") { let b = std.sys.Fs.read("/music/song audio/${e.name}")?; if b != wav(480, 48000, 7).view_of().to_vec() && b != wav(480, 48000, 8).view_of().to_vec() { return false } }
+        }
+        r.id != "a" && std.sys.Fs.read("/music/song audio/${r.file}")? == wav(480, 48000, 8).view_of().to_vec()
+    }
+}
+test "stopped at any write while a file comes in" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Bring } {
+        let s = std.sim.sim_fs_cut_sweep()?
+        let (at, before) = s.first_bad()
+        std.test.assert_eq("bring ${s.baseline()} ${s.passed()} $at $before", "${s.baseline()} ${s.passed()} at $at $before", "true true at 0 false")
+        assert(s.edges() >= 2u64)
+    }
+}
+
+test "a name comes from the file's own, with or without a folder before it" {
+    for (path, name) in [("a.wav", "a"), ("/in/a.wav", "a"), ("in.b/Ten  Minutes.2.wav", "ten_minutes_2"), ("/in/.wav", "wav"), ("7.wav", "take"), ("x", "x")] { std.test.assert_eq("$path: ${name_from(path)}", name_from(path), name) }
+}

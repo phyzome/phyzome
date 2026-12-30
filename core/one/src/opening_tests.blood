@@ -1,0 +1,156 @@
+namespace one
+
+// `opening`, the cutoff that hears how hard somebody sings, in the engine: in a part and in a group.
+priv const OPENS: str = "{\"as\":\"opens\",\"do\":\"opening\",\"usual\":-24,\"soft\":300,\"hard\":7000}"
+priv const DEEP: str = "{\"as\":\"deep\",\"do\":\"opening\",\"usual\":-40,\"soft\":200,\"hard\":2500,\"peak\":0.8,\"hears\":\"dry\"}"
+// The bass bright and its notes from soft to hard, with these effects and no others.
+priv fn sung(items: str) -> std.json.Value fails { Wrong } {
+    after(bare_song()?, [BRIGHT, "{\"set\":\"lines.low\",\"to\":[[0,0.7,33,20],[0.75,0.7,40,127],[1.5,0.9,36,60],[2.5,1.2,45,110]]}", "{\"set\":\"sounds.growl.after\",\"to\":[$items]}"])?
+}
+priv fn sung_whole(items: str) -> Vec<f32> fails { Wrong } { heard(plan(sung(items)?)?, 256) }
+
+test "an opening: blocks of any size give the same samples, while its knobs are drawn" {
+    let v = after(sung("{\"as\":\"opens\",\"do\":\"opening\",\"usual\":\"-40 + 30 * resonance\",\"soft\":\"200 + 1000 * drive\",\"hard\":\"3000 + 9000 * resonance\",\"peak\":\"drive\"},{\"as\":\"hall\",\"do\":\"room\",\"add\":0.2,\"time\":0.3}")?, [TAMED, TAMED_TOO])?
+    let p = plan(v)?
+    let a = player_new(p, false)
+    let x = play(mut a, p, 100000, 256)
+    assert(loudest_of(x) > 0.05)
+    for block in [1u64, 7, 97, 1000] { let b = player_new(p, false); std.test.assert_eq("$block", x == play(mut b, p, 100000, block), true) }
+    for (what, to) in [("usual", "-90"), ("soft", "20"), ("hard", "100"), ("peak", "0")] {
+        std.test.assert_eq(what, far(x, heard(plan(after(v, ["{\"set\":\"sounds.growl.after.opens.$what\",\"to\":$to}"])?)?, 256)) > 0.003, true)
+    }
+}
+
+test "an opening opens for what it hears: what came in, or an earlier place" {
+    // Only the loudness it hears moves it, and it passes on what comes in: 12 dB more behind the place it hears are 12 dB more behind it.
+    let more = "{\"as\":\"more\",\"do\":\"lift\",\"db\":12}"
+    let far_off = OPENS.replace("7000", "7000,\"hears\":\"dry\"")
+    let behind = sung_whole("$OPENS,$more")?
+    let before = sung_whole("$more,$far_off")?
+    assert(loudest_of(behind) > 0.05)
+    std.test.assert_eq("it hears dry: ${far(behind, before)}", far(behind, before) < 0.0001, true)
+    std.test.assert_eq("it hears what came in", far(behind, sung_whole("$more,$OPENS")?) > 0.01, true)
+    std.test.assert_eq("what came in, by its name", sung_whole("$more,$OPENS")? == sung_whole("$more,${OPENS.replace("7000", "7000,\"hears\":\"more\"")}")?, true)
+}
+
+test "an opening that comes, goes, changes or stands beside an unrelated change makes no click" {
+    let plain = after(bare_song()?, ["{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp * level\"}"])?
+    let one_ = "{\"add\":\"sounds.growl.after\",\"item\":$OPENS}"
+    let with_it = after(plain, [one_.clone()])?
+    let jumps = after(plain, ["{\"set\":\"sounds.growl.after\",\"to\":[{\"as\":\"less\",\"do\":\"lift\",\"db\":-50},{\"as\":\"opens\",\"do\":\"opening\",\"usual\":-24,\"soft\":800,\"hard\":800,\"peak\":1}]}"])?
+    for (first, text) in [
+        (plain.clone(), one_), (with_it.clone(), "{\"drop\":\"sounds.growl.after.opens\"}"),
+        (with_it.clone(), "{\"set\":\"sounds.growl.after.opens.usual\",\"to\":-60}"), (with_it.clone(), "{\"set\":\"sounds.growl.after.opens.hard\",\"to\":300}"), (with_it.clone(), "{\"set\":\"title\",\"to\":\"x\"}"),
+        // What stands before it goes: a jump from nearly nothing to full sound, into a filter that rings after every jump.
+        (jumps.clone(), "{\"drop\":\"sounds.growl.after.less\"}"),
+    ] {
+        let p = plan(first)?
+        let calm = player_new(p, false)
+        let own = step(play(mut calm, p, 30000, 256))
+        let (_, _, q) = changed(first, change(text))?
+        let after_ = player_new(q, false)
+        let its = step(play(mut after_, q, 30000, 256))
+        let a = player_new(p, false)
+        let out = play(mut a, p, 9999, 256)
+        let b = player_bare(q, false)
+        take_over(mut b, q, mut a, p)
+        for x in play(mut b, q, 20001, 256) { out.push(x) }
+        std.test.assert_eq("$text: ${step(out)}, own $own and $its", step(out) < 1.5 * std.f32.max(own, its) + 0.005, true)
+    }
+}
+
+// The package by itself on what a chain gave. Both are stereo, left and right in turn.
+priv fn by_hand(x: [f32], ear: [f32], usual: f32, soft: f32, hard: f32, peak: f32) -> Vec<f32> {
+    let count = x.len / 2
+    let none = Vec.filled(count, 0.0f32)
+    let (l, r, a, b) = (none.clone(), none.clone(), none.clone(), none.clone())
+    for n in 0..count { l[n] = x[2 * n]; r[n] = x[2 * n + 1]; a[n] = ear[2 * n]; b[n] = ear[2 * n + 1] }
+    let s = opening.new()
+    opening.play(mut s, a, b, Vec.filled(count, usual), Vec.filled(count, soft), Vec.filled(count, hard), Vec.filled(count, peak), mut l, mut r)
+    let out: Vec<f32> = []
+    for n in 0..count { out.push(l[n]); out.push(r[n]) }
+    out
+}
+
+test "in the engine it gives what the package gives by itself, one and two in a row" {
+    // The part goes straight to the end, so what is heard without effects is what the first one hears.
+    let flat = "{\"set\":\"parts.bass.mix\",\"to\":{}}"
+    let dry = heard(plan(after(sung("")?, [flat.clone()])?)?, 256)
+    let one_ = by_hand(dry, dry, -24.0, 300.0, 7000.0, 0.25)
+    let two = by_hand(one_, dry, -40.0, 200.0, 2500.0, 0.8)
+    let a = heard(plan(after(sung(OPENS)?, [flat.clone()])?)?, 256)
+    let b = heard(plan(after(sung("$OPENS,$DEEP")?, [flat.clone()])?)?, 256)
+    assert(loudest_of(a) > 0.05 && loudest_of(b) > 0.05)
+    std.test.assert_eq("one: ${far(a, one_)}", far(a, one_) < 0.0001, true)
+    std.test.assert_eq("two: ${far(b, two)}", far(b, two) < 0.0001, true)
+}
+
+test "behind a push an opening hears the voice in step with what it filters, and at any block" {
+    let flat = "{\"set\":\"parts.bass.mix\",\"to\":{}}"
+    // The push rings a little ahead of a note: the first one does not stand at the very beginning.
+    let later = "{\"set\":\"lines.low\",\"to\":[[0.5,0.7,33,20],[1.25,0.7,40,127],[2,0.9,36,60],[2.9,1,45,110]]}"
+    let push = "{\"as\":\"grit\",\"do\":\"push\",\"amount\":0.5}"
+    let ear = OPENS.replace("7000", "7000,\"hears\":\"dry\"")
+    // Late parts are heard on the beat, so both are in step here.
+    let (dry, pushed) = (heard(plan(after(sung("")?, [flat.clone(), later.clone()])?)?, 256), heard(plan(after(sung(push)?, [flat.clone(), later.clone()])?)?, 256))
+    let p = plan(after(sung("$push,$ear")?, [flat.clone(), later.clone()])?)?
+    let (own, engine) = (by_hand(pushed, dry, -24.0, 300.0, 7000.0, 0.25), heard(p, 256))
+    std.test.assert_eq("${far(own, engine)}", loudest_of(engine) > 0.05 && far(own, engine) < 0.0001, true)
+    assert(engine == heard(p, 37))
+}
+
+test "two openings each have their own memory, playing and through changes beside them" {
+    let both = "$OPENS,$DEEP"
+    let calm = sung_whole(both)?
+    assert(far(calm, sung_whole(OPENS)?) > 0.01 && far(calm, sung_whole(DEEP)?) > 0.01)
+    let now = over_a_change(sung(both)?, "{\"set\":\"title\",\"to\":\"x\"}")?
+    std.test.assert_eq("title, furthest ${far(now, calm[0..now.len()])}", now == calm[0..now.len()].to_vec(), true)
+    // A line that changes later on: every effect of the part is taken over by copying.
+    let line = over_a_change(sung(both)?, "{\"add\":\"low\",\"note\":[3.9,0.05,45,110]}")?
+    std.test.assert_eq("line, furthest ${far(line, calm[0..line.len()])}", far(line, calm[0..line.len()]) < 0.0001, true)
+    // One of them goes: the other is soon as if it had always been alone.
+    for (gone, left) in [("opens", DEEP), ("deep", OPENS)] {
+        let x = over_a_change(sung(both)?, "{\"drop\":\"sounds.growl.after.$gone\"}")?
+        let alone = sung_whole(left)?
+        let off = far(x[2 * 44000..x.len()], alone[2 * 44000..x.len()])
+        std.test.assert_eq("without $gone, furthest $off", off < 0.001, true)
+    }
+}
+
+test "an opening takes no memory while it plays, comes to rest, and begins anew when hushed" {
+    let p = plan(after(sung(OPENS)?, ["{\"set\":\"lines.low\",\"to\":[[0,0.3,45,110],[2,0.3,45,110]]}"])?)?
+    let a = player_new(p, false)
+    let (l, r) = ([0.0f32; 256], [0.0f32; 256])
+    let took = std.perf.heap_allocs()
+    for _ in 0..60u64 { l = [0.0; 256]; r = [0.0; 256]; fill(mut a, p, mut l[0..256], mut r[0..256]) }
+    std.test.assert_eq("memory", std.perf.heap_allocs() - took, 0u64)
+    stand(mut a)
+    assert(rings(mut a, p) < 200000)
+    // Its ear takes a second and a half longer than the sound.
+    let _ = play(mut a, p, 96000, 256)
+    assert(opening.rests(a.parts[0].openings[0]))
+    // Hushed in full sound and sent to a beat: a fresh start, sample for sample.
+    for to in [0u64, 24000] {
+        let b = player_new(p, false)
+        let _ = play(mut b, p, 5005, 256)
+        assert(!opening.rests(b.parts[0].openings[0]))
+        hush(mut b)
+        seek(mut b, p, to)
+        arrive(mut b, p)
+        let c = player_new(p, false)
+        seek(mut c, p, to)
+        let (now, new) = (play(mut b, p, 30000, 256), play(mut c, p, 30000, 256))
+        std.test.assert_eq("from $to, furthest ${far(now, new)}", now == new, true)
+    }
+}
+
+test "an opening in a group; one in a voice, one without `usual`, beyond its ends or hearing itself are refused" {
+    let p = plan(grouped(["{\"set\":\"sounds.glue.after\",\"to\":[{\"as\":\"opens\",\"do\":\"opening\",\"usual\":-30,\"peak\":\"dirt\"}]}", "{\"set\":\"both.drawn.dirt\",\"to\":[[0,0.1],[3,1]]}"])?)?
+    let a = player_new(p, false)
+    let x = play(mut a, p, 90000, 256)
+    let b = player_new(p, false)
+    assert(loudest_of(x) > 0.05 && x == play(mut b, p, 90000, 97))
+    for item in ["{\"add\":\"sounds.growl.voice\",\"item\":{\"as\":\"g\",\"do\":\"opening\",\"usual\":-30}}", "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"g\",\"do\":\"opening\"}}", "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"g\",\"do\":\"opening\",\"usual\":3}}", "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"g\",\"do\":\"opening\",\"usual\":-30,\"hears\":\"g\"}}"] {
+        std.test.assert_eq(item, refused(item) != "taken", true)
+    }
+}

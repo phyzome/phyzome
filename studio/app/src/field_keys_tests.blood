@@ -1,0 +1,38 @@
+namespace app
+
+priv fn fk_typed(app: app_ui.StudioState) -> str { if app.naming is .Some(n) { n.text.clone() } else { "nothing is typed" } }
+
+priv fn fk_sees(mut a: app_ui.StudioState, mut v: ui.Scene<app_ui.StudioMsg>, mut h: ui.Window) {
+    for _ in 0..3u64 { v.invalidate(); let _ = v.step(a, mut h, ui.OutlineText { advance: 7.5 }); a.bring_chosen_row(mut v, 0u64) }
+}
+
+test "Cut, Copy, Paste, Select All, Undo and Redo of the menu are for a name that is typed, and never for the song" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let song = "{\"one\":1,\"title\":\"X\",\"bpm\":120,\"beats\":16,\"sounds\":{\"bass\":${NEW_VOICES[0].1}},\"lines\":{\"low\":[[0,1,40,100]]},\"parts\":{\"bass\":{\"sound\":\"bass\",\"line\":\"low\"}}}"
+        for tempo in [false, true] {
+            let d = new_desk(read_song(song)?)
+            let (w, sh) = (ui.Scene.open<app_ui.StudioMsg>(4096u64, app_ui.STUDIO_W, app_ui.STUDIO_H), ui.Window.headless(.Light))
+            w.prefer(.Instant)
+            fk_sees(mut d.app, mut w, mut sh)
+            assert !does_in_field(27u64, mut sh, mut w, mut d.app, false)
+            if tempo { ui.App.on(mut d.app, app_ui.menu_step(d.app, 69u64) ?? .Quit, mut ui.Cmds.new<app_ui.StudioMsg>()) } else { ui.App.on(mut d.app, app_ui.StudioMsg.PartName, mut ui.Cmds.new<app_ui.StudioMsg>()) }
+            fk_sees(mut d.app, mut w, mut sh)
+            for r in app_ui.menu_rows(d.app, "bass: volume", "") {
+                if field_key(r.id) is .Some(_) { std.test.assert_eq(r.title, r.on && !r.title.contains(" ") || r.title == "Select All", true) } else { assert r.menu != "Edit" || !r.on }
+            }
+            let was = fk_typed(d.app)
+            let one = if tempo { "98" } else { "Sub B2" }
+            w.input(mut d.app, .Commit { text: one.clone() })
+            std.test.assert_eq("typed", fk_typed(d.app), one)
+            // In the window and by a written hand.
+            for by_hand in [false, true] {
+                let does = [(22u64, one.clone()), (26u64, one.clone()), (25u64, ""), (27u64, one.clone()), (27u64, "$one$one"), (20u64, one.clone()), (21u64, "$one$one"), (20u64, one.clone())]
+                for (id, want) in does {
+                    assert does_in_field(id, mut sh, mut w, mut d.app, by_hand)
+                    std.test.assert_eq("tempo $tempo, by hand $by_hand, $id", fk_typed(d.app), want)
+                }
+            }
+            assert was != one && d.app.pending_commits.is_empty() && !d.app.undo_requested && d.app.clip is .Nothing
+        }
+    }
+}

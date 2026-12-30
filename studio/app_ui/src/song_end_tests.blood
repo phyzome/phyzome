@@ -1,0 +1,90 @@
+namespace app_ui
+
+priv fn se_last(mut s: StudioState) -> str { let e = s.pending_commits.pop() ?? return "nothing"; s.pending_commits.clear(); "${e.param_key} ${e.word_val}" }
+
+test "a picked take is cut where the light line stands; elsewhere the line says what to do" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        let i = selected_index(s)
+        cut_piece(mut s)
+        assert se_last(mut s) == "nothing" && s.notice_text.starts_with("Put the light line inside a take")
+        s.piece_pick = .Some(PiecePick { part: s.song.parts[i].id.clone(), id: "one" })
+        s.head_beat = 30.0
+        cut_piece(mut s)
+        assert se_last(mut s) == "nothing" && s.notice_text.starts_with("Put the light line inside a take")
+        s.head_beat = 18.5
+        cut_piece(mut s)
+        std.test.assert_eq("cut", se_last(mut s), "__piece__ cut|one|18.5")
+        s.song.parts[i].locked = true
+        cut_piece(mut s)
+        assert se_last(mut s) == "nothing"
+    }
+}
+
+test "the Song menu says how many bars there will be, and each of its items is one step" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        s.song.master_gain = .Some(1.0)
+        s.head_beat = 41.0
+        let rows = menu_rows(s, "", "")
+        assert menu_find(rows, "Song/Make Song Longer (29 Bars)") is .Some(a) && a.on
+        assert menu_find(rows, "Song/Make Song Shorter (21 Bars)") is .Some(b) && b.on
+        // Within bar 11: that bar is still played.
+        assert menu_find(rows, "Song/End Song at Playhead (11 Bars)") is .Some(c) && c.on
+        assert menu_find(rows, "Song/Fade Out") is .Some(d) && d.on && !d.tick
+        for (step, word) in [(SongStep.Longer, "beats|116"), (SongStep.Shorter, "beats|84"), (SongStep.EndHere, "beats|44"), (SongStep.Fade, "fade|1")] {
+            song_step(mut s, step)
+            std.test.assert_eq("step", se_last(mut s), "__song__ $word")
+        }
+        s.song.fades = true
+        song_step(mut s, .Fade)
+        assert se_last(mut s) == "__song__ fade|0"
+        s.head_beat = 0.0
+        assert menu_find(menu_rows(s, "", ""), "Song/End Song at Playhead") is .Some(e) && !e.on
+    }
+}
+
+test "Cmd T cuts notes only where some are picked, or the track was clicked" {
+    provide { std.sys.Host } {
+        let s = rc_new()?
+        let k = 0u64
+        for j in 0..s.song.parts.len() { if !s.song.parts[j].notes.is_empty() && !s.song.parts[j].locked { k = j } }
+        rc_send(mut s, StudioMsg.SelectPart { index: k })
+        let i = selected_index(s)
+        let (from, to) = (s.song.parts[i].notes[0].beat.to_f64(), s.song.parts[i].notes[0].len.to_f64())
+        s.head_beat = from + to * 0.5
+        s.last_pick = .Nothing
+        s.row_pick = ""
+        rc_send(mut s, StudioMsg.CutTake)
+        assert se_last(mut s) == "nothing" && s.notice_text.starts_with("Click a track")
+        assert menu_find(menu_rows(s, "", ""), "Edit/Split at Playhead") is .Some(e) && !e.on
+        rc_send(mut s, StudioMsg.SelectPart { index: k })
+        assert menu_find(menu_rows(s, "", ""), "Edit/Split at Playhead") is .Some(e) && e.on
+        rc_send(mut s, StudioMsg.CutTake)
+        assert se_last(mut s) != "nothing"
+    }
+}
+
+test "Cmd T cuts the take of the track under the line, whichever is picked; beside takes it says what to do" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        let i = selected_index(s)
+        s.head_beat = 18.5
+        rc_send(mut s, StudioMsg.CutTake)
+        std.test.assert_eq("cut", se_last(mut s), "__piece__ cut|one|18.5")
+        assert s.last_pick is .Take && s.picked_piece() == .Some(0u64)
+        // The first one is still picked: the one under the line is meant.
+        s.head_beat = 45.5
+        rc_send(mut s, StudioMsg.CutTake)
+        std.test.assert_eq("the other", se_last(mut s), "__piece__ cut|two|45.5")
+        assert s.picked_piece() == .Some(1u64)
+        s.piece_pick = .None
+        s.head_beat = 80.0
+        rc_send(mut s, StudioMsg.CutTake)
+        assert se_last(mut s) == "nothing" && s.notice_text.starts_with("Put the light line inside a take")
+        s.song.parts[i].locked = true
+        s.head_beat = 18.5
+        rc_send(mut s, StudioMsg.CutTake)
+        assert se_last(mut s) == "nothing"
+    }
+}

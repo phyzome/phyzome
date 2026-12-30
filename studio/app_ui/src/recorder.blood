@@ -1,0 +1,637 @@
+namespace app_ui
+
+// Recording, as the window knows it: what a person wants, and what a player says about it. This file opens nothing and
+// plays nothing. What is wanted waits in `asks`; whoever has the sound takes it from there and answers with `rec_news`.
+// As long as nobody ever answered there is no recording in this window, and it does not offer any.
+
+/// How the person hears itself.
+@derive(Copy)
+pub enum Way { Off, Card, Through }
+
+@derive(Copy)
+pub enum RecPhase { Rests, Counts, Runs, Ends }
+
+pub enum RecAsk {
+    /// This input of this device; it is opened for its level. Only a press of the hand asks for it.
+    /// `id` is the device that was shown: the list may be another one by now.
+    Choose { device: u64, input: u64, id: str }
+    /// The song comes out of these headphones, and out of this pair of their device.
+    Ears { device: u64, pair: u64, id: str }
+    /// The person says what this device is: a loudspeaker, or headphones.
+    Kind { loud: bool, id: str }
+    /// The input and the headphones of last time.
+    Last
+    /// Of the settings: written down, nothing is opened.
+    Set { ears: bool, nth: u64, id: str }
+    /// Through this program or not. Each time it is switched on it begins at `HEAR_FIRST`.
+    Hear { on: bool }
+    /// How loud, in dB.
+    Loud { db: f64 }
+    /// This program is silent for so many ms; the song too.
+    Hush { ms: u64 }
+    /// Counts in and records onto this part, from this beat.
+    Begin { part: str, beat: f64, clicks: u64 }
+    /// Keeps what there is.
+    End
+    /// The take that lies beside the song under this name is not asked about any more. Its file stays.
+    LetLie { id: str }
+}
+
+/// A device the person can choose. `why`: why not this one; empty: it can be used.
+/// `outputs`: a card with four or more may have its headphones on 3 and 4. `air`: without a cable.
+/// What the song comes out of. Where the Mac cannot say it, the person does, once: `Unsaid` until then.
+@derive(Copy)
+pub enum EarKind { Phones, Speaker, Unsaid, SaidPhones, SaidSpeaker }
+
+pub struct RecDevice { pub name: str, pub inputs: u64, pub why: str = "", pub outputs: u64 = 2u64, pub air: bool = false, pub kind: EarKind = .Phones, pub id: str = "" }
+
+/// What the player says, several times a second.
+/// What one hears of oneself through PHYZOME: the bare sound, since the part has no cards; its cards, soon or now; or the
+/// bare sound although it has some.
+@derive(Copy)
+pub enum HearsCards { Bare, Soon, Cards, Not }
+
+pub struct RecNews {
+    pub set: SetDevices = SetDevices {},
+    pub devices: Vec<RecDevice> = [],
+    /// The Mac does not let this program hear any input.
+    pub refused: bool = false,
+    /// The song comes out of a loudspeaker: hearing oneself through it would make it howl.
+    pub speaker: bool = false,
+    /// It began to howl, and hearing oneself was switched off.
+    pub howls: bool = false,
+    pub hears: HearsCards = .Bare,
+    /// Why the cards are not heard, and the names of those that are left out while one plays.
+    pub hears_not: str = "",
+    pub leaves_out: Vec<str> = [],
+    /// The name of the open input, "Input 2"; empty: none is chosen, or it is gone.
+    pub input: str,
+    /// The devices for headphones. `two`: the chosen ones are not on the device of the input. `last`: what was open last time, to be offered.
+    pub outs: Vec<RecDevice> = [],
+    pub two: bool = false,
+    pub last: str = "",
+    /// Nothing is opened before the person has said whether these are headphones.
+    pub unsaid: bool = false,
+    /// The loudest since the last word, 0 to 1.
+    pub level: f32,
+    pub too_loud: bool = false,
+    pub phase: RecPhase = .Rests,
+    /// Clicks still to come.
+    pub clicks: u64 = 0u64,
+    /// Of the take, without the count-in.
+    pub seconds: f64 = 0.0,
+    /// The song's beat up to which it is recorded.
+    pub beat: f64 = 0.0,
+    /// New heights of the wave, 0 to 1, `WAVE_STEP` of a beat each.
+    pub wave: Vec<f32> = [],
+    /// The silence of the test is on.
+    pub hushed: bool = false,
+    pub minutes_left: Option<u64> = .None,
+    /// The end of the take could not be written; it is all still there, and the button tries again.
+    pub stuck: bool = false,
+    /// What the recorder says of it, whole.
+    pub why: str = "",
+    /// A sentence for the person; empty: nothing to say.
+    pub says: str = "",
+    /// It is not said over a change of another program, or over what became of a take.
+    pub soft: bool = false,
+    /// When this is said, in ns.
+    pub now: u64 = 0u64,
+}
+
+/// What a hand can do about it.
+@derive(Copy)
+pub enum RecStep {
+    Choose { device: u64, input: u64 }
+    /// The song comes out of these headphones, and out of this pair of their device.
+    Ears { device: u64, pair: u64 }
+    /// The person says what the chosen device is: a loudspeaker, or headphones.
+    /// `device`: the one the question was about.
+    Kind { loud: bool, device: u64 }
+    /// The input and the headphones of last time.
+    Last
+    /// Of the settings: the bars of clicks before a take, and a device. See settings.blood.
+    Bars { bars: u64 }
+    Set { ears: bool, device: u64, nth: u64 }
+    /// The one button: begins, or ends and keeps.
+    Press
+    Again
+    Hear { way: Way }
+    /// The slider: 0 pressed, 1 pulled, 2 let go, 3 given up; `at` of its way, 0 to 1.
+    Slide { phase: u8, at: f32 }
+    Test
+    /// The red light was seen.
+    Seen
+    /// The take that lies beside the song comes into it.
+    PutBack
+    /// Asked again when the song is opened the next time.
+    NotNow
+    /// Never asked again. The file stays.
+    LetLie
+}
+
+/// A take of an earlier time that never came into the song. `part`: "" if nobody knows. `note`: what is not right about it.
+pub struct KeptTake { pub id: str, pub part: str, pub beat: f64, pub seconds: f64, pub note: str }
+
+pub const HEAR_FIRST: f64 = -20.0
+pub const HEAR_LEAST: f64 = -40.0
+pub const HEAR_MOST: f64 = 12.0
+pub const TEST_MS: u64 = 3000
+/// So much of a beat is one line of the growing wave.
+pub const WAVE_STEP: f64 = 0.25
+/// So long after the end of a take no new one begins: the finger that wanted to stop came down twice.
+const REST_AFTER_NS: u64 = 600000000
+
+pub struct Recorder {
+    /// A player answered once.
+    pub there: bool = false,
+    pub devices: Vec<RecDevice> = [],
+    pub refused: bool = false,
+    pub speaker: bool = false,
+    /// A take was put into the song in this round: what the bar says of it is not written over.
+    pub take_step: bool = false,
+    /// The hand went to something else while the take was being kept: the take does not come into it.
+    elsewhere: bool = false,
+    /// The hand said that it is a loudspeaker, and the player has not taken that in yet: not before the end of a take.
+    pub said_loud: bool = false,
+    /// Which one was chosen.
+    pub chosen: Option<(u64, u64)> = .None,
+    pub input: str = "",
+    /// The headphones: which of `outs`, and which pair of its outputs.
+    pub outs: Vec<RecDevice> = [],
+    pub phones: Option<(u64, u64)> = .None,
+    pub two: bool = false,
+    pub last_time: str = "",
+    /// What the settings say: the devices, and the bars of clicks before a take.
+    pub set: SetDevices = SetDevices {},
+    pub bars: u64 = 1u64,
+    pub bars_kept: Option<u64> = .None,
+    /// Record opens the input of the settings since then.
+    opens: Option<u64> = .None,
+    pub unsaid: bool = false,
+    pub level: f32 = 0.0,
+    pub too_loud: bool = false,
+    pub way: Way = .Off,
+    pub hears: HearsCards = .Bare,
+    pub hears_not: str = "",
+    pub leaves_out: Vec<str> = [],
+    pub db: f64 = HEAR_FIRST,
+    /// Where the slider stood when it was taken hold of.
+    pub pulled_from: Option<f64> = .None,
+    pub phase: RecPhase = .Rests,
+    pub part: str = "",
+    pub from: f64 = 0.0,
+    pub to: f64 = 0.0,
+    pub clicks: u64 = 0u64,
+    pub seconds: f64 = 0.0,
+    pub wave: Vec<f32> = [],
+    /// Where "Again" begins: part and beat of the last take.
+    pub last: Option<(str, f64)> = .None,
+    pub minutes_left: Option<u64> = .None,
+    /// The test is on: this program is silent.
+    pub hushed: bool = false,
+    pub stuck: bool = false,
+    pub why: str = "",
+    pub asks: Vec<RecAsk> = [],
+    /// They lie beside the song; one after the other is offered.
+    pub kept: Vec<KeptTake> = [],
+    /// This one is wanted.
+    pub put_back: Option<str> = .None,
+    /// Record was pressed while something is still to be written, a name perhaps: the take begins after that.
+    pub waits: bool = false,
+    pub waits_from: Option<f64> = .None,
+    /// The track that was meant then; "": the one that is just being made.
+    pub waits_part: str = "",
+    /// For this press a track was asked for already: if none came, no second one is.
+    made: bool = false,
+    /// The clock of the last news, and when the last take ended by it.
+    pub now: u64 = 0u64,
+    pub ended: Option<u64> = .None,
+    /// Cut, Copy, Paste or Delete, pressed before the take was in the song, and what the last take became there; see clip.blood.
+    pub then: Vec<Waiting> = [],
+    pub came: Option<(str, str)> = .None,
+}
+
+/// Counting in, recording, or on its way to the disk.
+pub fn Recorder.busy(r: Recorder) -> bool { !(r.phase is .Rests) }
+
+/// Whether the wishes of the picked part can be recorded: a recorded part, a player, an input.
+pub fn StudioState.can_record(s: StudioState) -> bool {
+    let i = selected_index(s)
+    s.rec.there && s.rec.input != "" && i < s.song.parts.len() && s.song.parts[i].records
+}
+
+/// Where a pull from `from` may go: it stops at 0 dB, and only a new one from there goes on.
+fn hear_pull(from: f64, to: f64) -> f64 {
+    let most = if from < 0.0 { 0.0 } else { HEAR_MOST }
+    to.clamp(HEAR_LEAST, most)
+}
+fn hear_at(db: f64) -> f32 { ((db - HEAR_LEAST) / (HEAR_MOST - HEAR_LEAST)).clamp(0.0, 1.0).to_f32() }
+fn hear_db(at: f32) -> f64 { (HEAR_LEAST + at.to_f64().clamp(0.0, 1.0) * (HEAR_MOST - HEAR_LEAST)).round() }
+pub fn hear_words(db: f64) -> str {
+    if db <= HEAR_LEAST { "silent" } else if db < 0.0 { "\u{2212}${(-db).round().to_u64()} dB" } else { "${db.round().to_u64()} dB" }
+}
+
+fn record_step(mut s: StudioState, step: RecStep) {
+    match step {
+        .Choose { device, input } => {
+            if s.rec.busy() || device >= s.rec.devices.len() || input >= s.rec.devices[device].inputs { return }
+            if s.rec.devices[device].why != "" { s.notice_text = "${s.rec.devices[device].name} ${s.rec.devices[device].why}"; return }
+            // Another input is never heard by surprise.
+            hear_through(mut s, .Off)
+            s.rec.too_loud = false
+            s.rec.chosen = .Some((device, input))
+            s.rec.asks.push(RecAsk.Choose { device, input, id: s.rec.devices[device].id.clone() })
+        },
+        .Ears { device, pair } => {
+            if device >= s.rec.outs.len() || pair >= s.rec.outs[device].outputs / 2 { return }
+            if s.rec.busy() { s.notice_text = "Not while you record. Choose the headphones after the take"; return }
+            if s.rec.outs[device].why != "" { s.notice_text = "${s.rec.outs[device].name} ${s.rec.outs[device].why}"; return }
+            if s.rec.phones == .Some((device, pair)) { return }
+            // Other headphones may be loud, or loudspeakers.
+            hear_through(mut s, .Off)
+            s.rec.said_loud = false
+            s.rec.phones = .Some((device, pair))
+            s.rec.asks.push(RecAsk.Ears { device, pair, id: s.rec.outs[device].id.clone() })
+        },
+        .Kind { loud, device } => {
+            // Whoever says that it is a loudspeaker must not hear themselves from it for another moment, take or no take.
+            hear_through(mut s, .Off)
+            // Only of the device that stands there now: another one may have been chosen since the question was drawn.
+            if device >= s.rec.outs.len() || !(s.rec.phones is .Some((d, _)) && d == device) { return }
+            s.rec.said_loud = loud
+            if s.rec.busy() { s.notice_text = "Hear myself is off. The rest counts after the take" }
+            s.rec.asks.push(RecAsk.Kind { loud, id: s.rec.outs[device].id.clone() })
+        },
+        .Last => {
+            if s.rec.busy() || s.rec.last_time == "" { return }
+            hear_through(mut s, .Off)
+            s.rec.last_time = ""
+            s.rec.asks.push(RecAsk.Last)
+        },
+        .Bars { bars } => { s.rec.bars = std.num.min(2u64, bars) },
+        .Set { ears, device, nth } => { set_device(mut s, ears, device, nth) },
+        .Press => { if s.rec.busy() { end_take(mut s) } else if !just_ended(s) { s.rec.made = false; begin_take(mut s, .None) } },
+        .Again => {
+            let from: Option<f64> = match s.rec.last { .Some((id, beat)) => if s.can_record() && s.song.parts[selected_index(s)].id == id { .Some(beat) } else { .None }, .None => .None }
+            if from.is_some() && !s.rec.busy() && !just_ended(s) { begin_take(mut s, from) }
+        },
+        .Hear { way } => {
+            if !(way is .Off) && (s.rec.speaker || s.rec.said_loud) { s.notice_text = "Put on headphones first"; s.input_open = true; return }
+            // Before the input is open nobody would hear anything, whatever stands here.
+            if way is .Through && s.rec.input == "" { s.notice_text = "Choose an input first"; s.input_open = true; return }
+            hear_through(mut s, way)
+        },
+        .Slide { phase, at } => { slide_hear(mut s, phase, at) },
+        .Test => {
+            if s.rec.busy() || !s.can_record() || s.rec.hushed || s.rec.speaker { return }
+            s.rec.hushed = true
+            s.rec.asks.push(RecAsk.Hush { ms: TEST_MS })
+        },
+        .Seen => { s.rec.too_loud = false },
+        // One after the other: each is seen once. They stay beside the song, and are offered when it is opened again.
+        .NotNow => { drop_first_kept(mut s) },
+        .LetLie => {
+            if s.rec.kept.is_empty() || s.rec.kept[0].id == "" { return }
+            s.rec.asks.push(RecAsk.LetLie { id: s.rec.kept[0].id.clone() })
+            drop_first_kept(mut s)
+        },
+        .PutBack => {
+            if s.rec.kept.is_empty() || s.rec.kept[0].id == "" { return }
+            if s.rec.busy() { s.notice_text = if s.rec.phase is .Ends { "The take is still being kept" } else { "Not while you record. Stop keeps the take" }; return }
+            let id = s.rec.kept[0].id.clone()
+            let part = s.rec.kept[0].part.clone()
+            lets_go_for_take(mut s, part)
+            drop_first_kept(mut s)
+            s.rec.put_back = .Some(id)
+            // Until it is in the song no other one begins. Nothing red grows meanwhile.
+            take_begins(mut s)
+            s.rec.phase = .Ends
+            s.rec.came = .None
+            s.rec.part = ""
+            s.rec.from = 0.0
+            s.rec.to = 0.0
+            s.rec.seconds = 0.0
+            s.rec.wave = []
+        },
+    }
+}
+
+priv fn just_ended(s: StudioState) -> bool { if s.rec.ended is .Some(at) { s.rec.now < at + REST_AFTER_NS } else { false } }
+
+priv fn drop_first_kept(mut s: StudioState) {
+    let rest: Vec<KeptTake> = []
+    for k in 1..s.rec.kept.len() { let x = s.rec.kept[k]; rest.push(KeptTake { id: x.id.clone(), part: x.part.clone(), beat: x.beat, seconds: x.seconds, note: x.note.clone() }) }
+    s.rec.kept = move rest
+}
+
+/// What was found beside the song when it was opened.
+pub fn StudioState.takes_kept(mut s: StudioState, move list: Vec<KeptTake>) { s.rec.kept = move list }
+
+/// "A take is kept: voice, bar 1, 0:08"
+pub fn kept_words(kept: Vec<KeptTake>) -> str {
+    if kept.is_empty() { return "" }
+    let k = kept[0]
+    if k.id == "" { return "${take_time(k.seconds)} of sound in ${k.part}: the take is not known. The file stays" }
+    let where = if k.part == "" { "" } else { "${k.part}, bar ${(std.f64.max(0.0, k.beat) / BAR_BEATS).floor().to_u64() + 1u64}, " }
+    let many = 0u64
+    for x in kept { if x.id != "" { many = many + 1u64 } }
+    let said = "${if many == 1u64 { "A take is kept" } else { "$many takes are kept, one of them" }}: $where${take_time(k.seconds)}"
+    if k.note == "" { said } else { "$said. ${k.note}" }
+}
+
+// Record was pressed while a step is on its way. What the hand picks meanwhile is not what was meant.
+priv fn waits_with_take(mut s: StudioState, from: Option<f64>) {
+    s.rec.waits = true
+    s.rec.waits_from = from
+    let i = selected_index(s)
+    s.rec.waits_part = if i < s.song.parts.len() { s.song.parts[i].id.clone() } else { "" }
+    for e in s.pending_commits { if e.param_key == PART_EDIT_KEY && !e.word_val.starts_with("name|") { s.rec.waits_part = "" } }
+}
+priv fn waited_track(mut s: StudioState) -> bool {
+    let id = move s.rec.waits_part
+    s.rec.waits_part = ""
+    if id == "" { return true }
+    for i in 0..s.song.parts.len() { if s.song.parts[i].id == id { if i != selected_index(s) { ui.App.on(mut s, StudioMsg.SelectPart { index: i }, mut ui.Cmds.new<StudioMsg>()) }; return true } }
+    s.notice_text = "Not recorded: $id is not there any more"
+    false
+}
+
+fn begin_take(mut s: StudioState, from: Option<f64>) {
+    // The player takes no other song once it counts in: the take would lie over the song as it was.
+    if s.held_before.on || s.held_before.wants { s.notice_text = "Let go of Before, then press Record"; return }
+    // The part may be about to get another name.
+    if !s.pending_commits.is_empty() { waits_with_take(mut s, from); return }
+    closes_lists(mut s)
+    if wants_a_take_track(s) && !s.rec.made { take_on_a_new_track(mut s, from); return }
+    if s.rec.unsaid { s.input_open = true; s.notice_text = "Say first whether these are headphones"; return }
+    if !s.can_record() {
+        if s.rec.there && s.rec.input == "" && selected_index(s) < s.song.parts.len() && s.song.parts[selected_index(s)].records {
+            // One is chosen, and the card is on its way, or the Mac still asks.
+            if s.rec.chosen.is_some() && s.rec.phones.is_none() && !s.rec.outs.is_empty() { s.input_open = true; s.notice_text = "Choose your headphones too"; return }
+            if s.rec.chosen.is_some() { s.notice_text = "The input is not open yet. Press Record when it is"; return }
+            if opens_the_set(mut s, from) { return }
+            s.input_open = true; s.notice_text = "Choose an input first"; return }
+        s.notice_text = record_waits(s)
+        return
+    }
+    let i = selected_index(s)
+    if refuse_locked(mut s, i) || !hands_off(mut s) { return }
+    let beat = std.f64.max(0.0, from ?? s.head_beat)
+    if beat >= StudioState.total_beats(s) { s.notice_text = "The song ends here"; return }
+    s.playing = false
+    // What stands there is about something before.
+    s.notice_text = other_ears(s)
+    take_begins(mut s)
+    sees_where_it_records(mut s, beat)
+    s.rec.phase = .Counts
+    s.rec.came = .None
+    s.rec.part = s.song.parts[i].id.clone()
+    s.rec.from = beat
+    s.rec.to = beat
+    s.rec.clicks = s.rec.clicks_before()
+    s.rec.seconds = 0.0
+    s.rec.wave = []
+    s.rec.too_loud = false
+    s.rec.last = .Some((s.rec.part.clone(), beat))
+    s.rec.asks.push(RecAsk.Begin { part: s.rec.part.clone(), beat, clicks: s.rec.clicks_before() })
+}
+
+// The whole window is for the take: whatever lies over the song is closed, and no list takes a key that is meant for it.
+priv fn closes_lists(mut s: StudioState) {
+    s.show_keys_sheet = false
+    s.beside_picking = false
+    s.notes.list = 0u8
+    s.input_open = false
+}
+
+/// The song is to be left: the take ends and is kept first.
+pub fn StudioState.end_the_take(mut s: StudioState) { if s.rec.busy() { end_take(mut s) } }
+
+fn end_take(mut s: StudioState) {
+    if s.rec.phase is .Ends && !s.rec.stuck { return }
+    s.rec.stuck = false
+    s.rec.phase = .Ends
+    s.rec.ended = .Some(s.rec.now)
+    let part = s.rec.part.clone()
+    lets_go_for_take(mut s, part)
+    s.rec.asks.push(RecAsk.End)
+}
+
+fn hear_through(mut s: StudioState, way: Way) {
+    let was = s.rec.way is .Through
+    let now = way is .Through
+    s.rec.way = way
+    s.rec.pulled_from = .None
+    if was == now { return }
+    // Never as loud as it was left: always from the bottom again.
+    s.rec.db = HEAR_FIRST
+    s.rec.asks.push(RecAsk.Hear { on: now })
+}
+
+fn slide_hear(mut s: StudioState, phase: u8, at: f32) {
+    if phase == 0u8 {
+        if !(s.rec.way is .Through) { return }
+        s.rec.pulled_from = .Some(s.rec.db)
+    }
+    let .Some(from) = s.rec.pulled_from else { return }
+    let db = if phase == 3u8 { from } else { hear_pull(from, hear_db(at)) }
+    if db != s.rec.db { s.rec.db = db; s.rec.asks.push(RecAsk.Loud { db }) }
+    if phase >= 2u8 { s.rec.pulled_from = .None }
+}
+
+/// What the player says. The window believes it about the sound, and nothing else about it.
+pub fn StudioState.rec_news(mut s: StudioState, move n: RecNews) {
+    let had = s.rec.there && s.rec.input != ""
+    s.rec.there = true
+    if n.input == "" && had {
+        // The device is gone; no other one is opened, and nobody is heard by surprise when it comes back.
+        s.rec.way = .Off
+        s.rec.db = HEAR_FIRST
+        s.rec.pulled_from = .None
+        s.rec.chosen = .None
+    }
+    s.rec.devices = []
+    for d in n.devices { s.rec.devices.push(RecDevice { name: d.name.clone(), inputs: d.inputs, why: d.why.clone(), outputs: d.outputs, air: d.air, id: d.id.clone() }) }
+    s.rec.input = n.input.clone()
+    s.rec.outs = []
+    for d in n.outs { s.rec.outs.push(RecDevice { name: d.name.clone(), inputs: d.inputs, why: d.why.clone(), outputs: d.outputs, air: d.air, kind: d.kind, id: d.id.clone() }) }
+    s.rec.unsaid = n.unsaid
+    s.rec.two = n.two
+    s.rec.last_time = n.last.clone()
+    s.rec.set = SetDevices { input: n.set.input, ears: n.set.ears, lost_input: n.set.lost_input.clone(), lost_ears: n.set.lost_ears.clone(), failed: n.set.failed }
+    s.rec.refused = n.refused
+    s.rec.speaker = n.speaker
+    // From here on the player knows it.
+    if n.speaker || s.rec.phones.is_none() { s.rec.said_loud = false }
+    s.rec.hears = n.hears
+    s.rec.hears_not = n.hears_not.clone()
+    s.rec.leaves_out = n.leaves_out.clone()
+    // The headphones were pulled out.
+    if n.speaker && s.rec.way is .Through { s.notice_text = "You no longer hear yourself: the sound comes from a loudspeaker" }
+    if n.speaker && !(s.rec.way is .Off) { hear_through(mut s, .Off) }
+    if n.howls && s.rec.way is .Through { hear_through(mut s, .Off) }
+    s.rec.level = n.level
+    s.rec.stuck = n.stuck
+    s.rec.why = n.why.clone()
+    s.rec.minutes_left = n.minutes_left
+    if !n.hushed && !waits_to_hush(s) { s.rec.hushed = false }
+    if n.too_loud { s.rec.too_loud = true }
+    // Also while the bar shows what another program changed: a take is the greater news.
+    let waits = n.soft && (s.has_external_changes || s.tells_of_take())
+    if n.says != "" && !waits { s.notice_text = n.says.clone(); if s.has_external_changes { s.change_summary = live.line_read(n.says, s.song.parts) } }
+    s.rec.now = n.now
+    let ends = s.rec.phase is .Ends
+    let ran = s.rec.busy()
+    match n.phase {
+        .Rests => { if !(s.rec.phase is .Rests) && !waits_to_begin(s) && s.rec.put_back.is_none() { s.rec.phase = .Rests; s.rec.clicks = 0u64 } },
+        .Counts => { if !ends { s.rec.phase = .Counts }; s.rec.clicks = n.clicks },
+        .Runs => { if !ends { s.rec.phase = .Runs }; s.rec.clicks = 0u64 },
+        .Ends => { s.rec.phase = .Ends },
+    }
+    // By itself, at the end of the song perhaps; and once more when a long one is kept and the button says Record again.
+    if ran && (s.rec.phase is .Rests || !ends && s.rec.phase is .Ends) { s.rec.ended = .Some(n.now) }
+    // By itself: Stop has let go already.
+    if ran && !ends && s.rec.phase is .Ends { let part = s.rec.part.clone(); lets_go_for_take(mut s, part) }
+    if !s.rec.busy() && !s.rec.then.is_empty() { after_the_take(mut s) }
+    if s.rec.busy() && !(n.phase is .Ends) {
+        s.rec.seconds = n.seconds
+        s.rec.to = std.f64.max(s.rec.to, n.beat)
+        for x in n.wave { s.rec.wave.push(x.clamp(0.0, 1.0)) }
+    }
+}
+
+/// The bar says where a take went, or that there is none, which nobody finds out otherwise: smaller news does not go over it.
+pub fn StudioState.tells_of_take(s: StudioState) -> bool {
+    for w in ["The take ", "othing is recorded", "Nothing recorded", "Not begun: ", "The count-in waits", "Recording did not begin", "The end of the last take"] { if s.notice_text.contains(w) { return true } }
+    s.notice_text.contains("It covers ") || s.notice_text.contains("not heard") || s.notice_text.contains("one of its own")
+}
+
+// The wish to begin has not been fetched yet: that the player rests is no news.
+priv fn waits_to_begin(s: StudioState) -> bool { for a in s.rec.asks { if a is .Begin { .. } { return true } }; false }
+
+priv fn waits_to_hush(s: StudioState) -> bool { for a in s.rec.asks { if a is .Hush { .. } { return true } }; false }
+
+/// The wishes, for whoever has the sound; they are gone from here.
+pub fn StudioState.take_rec_asks(mut s: StudioState) -> Vec<RecAsk> {
+    if s.rec.waits && s.pending_commits.is_empty() && !still_opens(mut s) { s.rec.waits = false; if waited_track(mut s) { let from = s.rec.waits_from; begin_take(mut s, from) } }
+    let out = move s.rec.asks
+    s.rec.asks = []
+    move out
+}
+
+/// "0:13"
+pub fn take_time(seconds: f64) -> str {
+    let n = std.f64.max(0.0, seconds).floor().to_u64()
+    "${n / 60u64}:${if n % 60u64 < 10u64 { "0" } else { "" }}${n % 60u64}"
+}
+
+/// Under the part's name while it is recorded.
+pub fn record_line(s: StudioState, i: u64) -> str {
+    if i >= s.song.parts.len() || !s.rec.busy() || s.song.parts[i].id != s.rec.part { return "" }
+    match s.rec.phase { .Counts => "counting in", .Ends => if s.rec.stuck { "not on the disk yet" } else { "keeping the take" }, _ => "recording, without effects" }
+}
+
+/// Whether the hand went on to something else than the window of the input. What one may need beside it, Play and the
+/// clicks, leaves it open. A pull closes it when the hand lets go: if the window went at its beginning, nobody would hear of the end.
+fn leaves_input(msg: StudioMsg) -> bool {
+    match msg {
+        .Record { step } => step is .Press,
+        .Panel { step } => match step { .Toggle | .Ends { .. } | .Fold { .. } => true, _ => false },
+        .Chain { .. } | .HandleEscape | .TogglePlay | .Stop | .ToggleMetronome | .ToggleFollow | .ToggleTheme | .Look { .. } | .ZoomIn | .ZoomOut | .ToggleAll | .Wheel { .. } => false,
+        .Ruler { phase, .. } | .Overview { phase, .. } | .LaneHand { phase, .. } | .NotesPointer { phase, .. } | .MixDrag { phase, .. } => phase >= 2u8,
+        .SelectPart { .. } | .ToggleMute { .. } | .ToggleSolo { .. } | .ToggleNotes | .ToggleLoop | .Undo | .Redo | .ToggleKeysSheet => true,
+        _ => false,
+    }
+}
+
+/// While somebody records, the song stands still for the hand too: it may listen, look and mix, and end the take.
+fn goes_in_a_take(msg: StudioMsg) -> bool {
+    match msg {
+        .Record { .. } | .ToggleMetronome | .ToggleFollow | .ZoomIn | .ZoomOut | .ToggleAll | .ToggleTheme | .Look { .. } | .SelectPrev | .SelectNext | .SelectPart { .. } => true,
+        .Chain { step } => step is .Input || step is .Close,
+        .Panel { step } => match step { .Toggle | .Ends { .. } | .Fold { .. } => true, _ => false },
+        .SetGain { .. } | .SetGainCommit { .. } | .SetPan { .. } | .SetPanCommit { .. } | .MixDrag { .. } | .MixReset { .. } | .Spot { .. } => true,
+        // Its volume, not the way to a loud place.
+        .Master { phase, .. } => phase != MASTER_SHOW,
+        .ToggleMute { .. } | .ToggleSolo { .. } | .ToggleMuteSelected | .ToggleSoloSelected | .ToggleKeysSheet | .HandleEscape | .Wheel { .. } => true,
+        .CloseInstrument | .OpenMenu { .. } | .NotesLeave { .. } | .PartTyped { .. } | .PartNamed { .. } | .PullWindow { .. } | .Quit => true,
+        _ => false,
+    }
+}
+
+/// True: this step is not done, or was done here.
+fn during_a_take(mut s: StudioState, msg: StudioMsg) -> bool {
+    if !s.rec.busy() { return false }
+    // Whatever stops the song ends the take and keeps it.
+    if msg is .TogglePlay || msg is .Stop {
+        // A song that plays while a take is put back can always be stopped.
+        if s.rec.phase is .Ends && s.playing { return false }
+        end_take(mut s)
+        return true
+    }
+    if goes_in_a_take(msg) { return false }
+    // Said when the hand comes down, not for each place it passes.
+    let passes = match msg {
+        .Ruler { phase, .. } | .Overview { phase, .. } | .LaneHand { phase, .. } | .NotesPointer { phase, .. } | .NotesDot { phase, .. } => phase != 0u8,
+        .PullTempo { phase, .. } | .PullBelow { phase, .. } | .InstKnobDrag { phase, .. } | .InstPeakPointer { phase, .. } | .InstSmallValDrag { phase, .. } => phase != 0u8,
+        .NotesPianoOver { .. } | .NotesWheel { .. } => true,
+        _ => false,
+    }
+    if !passes && s.rec.phase is .Ends && msg is .LaneHand { .. } { s.rec.elsewhere = true; s.piece_pick = .None; s.block_pick = .None; s.last_pick = .Nothing; s.row_pick = "" }
+    if !passes { s.notice_text = if s.rec.stuck { "First press Retry: the last take is not on the disk yet" } else if s.rec.phase is .Ends { "The take is still being kept" } else { "Not while you record. Stop keeps the take" } }
+    true
+}
+
+/// A take that lies on the disk already: `changes` put it into the song, one in a line, all of them one Undo.
+pub const TAKE_EDIT_KEY: str = "__take__"
+/// `note`: what is not as wanted; it stands in the bar with it. The part may have another name by now, or be gone: the take still goes in.
+pub fn StudioState.take_recorded(mut s: StudioState, part: str, changes: str, called: str, note: str) {
+    s.rec.take_step = true
+    let at = 0u64
+    for i in 0..s.song.parts.len() { if s.song.parts[i].id == part { at = i } }
+    s.pending_commits.push(PendingFileEdit { part_idx: at, part_id: part.clone(), param_key: TAKE_EDIT_KEY, is_word: true, num_val: 0.0, word_val: changes.clone(), off_mask: 0u32, called: called.clone(), tells: if note == "" { called.clone() } else { "${if called == "Take put back" { "Put back." } else { "Kept." }} $note" } })
+}
+
+// ---------------------------------------------------------------- the one button in the bar
+
+
+/// Why the picked track cannot be recorded, and what to do; one sentence.
+fn record_waits(s: StudioState) -> str {
+    let i = selected_index(s)
+    if !s.rec.there { return "There is no input: plug one in, then press Record" }
+    if s.song.parts.is_empty() { return "To record, make a track for it: New Track, then Recording" }
+    if s.master_picked() || i >= s.song.parts.len() || !s.song.parts[i].records { return "To record, pick a track for it or make one: New Track, Recording" }
+    "Choose an input first"
+}
+
+/// Between Play and Loop, whatever is picked: a red ring when it can begin, the clicks still to come, and red with the time while it
+/// records. It is always as wide, so that nothing beside it moves.
+fn draw_record_key(s: StudioState, mut v: ui.View<StudioMsg>, small: bool, th: ui.tokens.Theme) {
+    let ready = s.can_record() || s.rec.busy()
+    let runs = s.rec.phase is .Runs || s.rec.phase is .Ends
+    let red = ui.Color.from_rgb(ACCENT, 1.0)
+    let white = ui.Color.from_rgb(GLASS_CREAM, 1.0)
+    let wide: f32 = if small { 66.0 } else { 92.0 }
+    let word = match s.rec.phase { .Rests => if small { "Rec" } else { "Record" }, .Counts => "${s.rec.clicks}", .Ends if s.rec.stuck => "Retry", _ => take_time(s.rec.seconds) }
+    let st = v.style(ui.Style {
+        bg: .Some(if runs { red } else { b3_btn_ground(th) }), radius: 18.0, corners: .Rounded,
+        font: ui.Font.aligned(if small { 12.0 } else { 13.0 }, ui.FACE_BOLD, .Left), color: .Some(if runs { white } else { b3_ink(th) }),
+        // Less than two lines high, only then the word stands in the middle and not at the top.
+        pad: ui.Insets { left: if small { 29.0 } else { 32.0 }, top: 6.0, right: 0.0, bottom: 6.0 },
+    })
+    v.stack("record", ui.Box { w: .Fixed(wide), h: .Fixed(36.0) }) { mut v =>
+        v.button_box("key", word, .Fixed(wide), .Fixed(36.0), st, StudioMsg.Record { step: RecStep.Press })
+        v.describe(0u8, if s.rec.stuck { "write the end of the take once more" } else if s.rec.busy() { "stop; the take is kept" } else if ready { "record onto this track, after ${s.rec.clicks_before()} clicks" } else if wants_a_take_track(s) { "make a track and record onto it" } else { record_waits(s) })
+        v.canvas("sign", ui.Size { w: wide, h: 36.0 }) { mut c, _t =>
+            let at = ui.canvas.Pt.new(19.0, 18.0)
+            if runs { c.line(ui.canvas.Pt.new(14.0, 18.0), ui.canvas.Pt.new(24.0, 18.0), ui.canvas.StrokeStyle { width: 10.0, ink: white }) }
+            else {
+                c.line(at, at, ui.canvas.StrokeStyle { width: 14.0, ink: if ready { red } else { b3_muted(th) }, caps: ui.CAP_ROUND })
+                if !(s.rec.phase is .Counts) { c.line(at, at, ui.canvas.StrokeStyle { width: 9.0, ink: b3_btn_ground(th), caps: ui.CAP_ROUND }) }
+            }
+        }
+        v.decorative()
+    }
+}
+fn b3_btn_ground(th: ui.tokens.Theme) -> ui.Color { let (ground, _, _, _) = grounds(.Pale, th); ground }

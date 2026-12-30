@@ -1,0 +1,156 @@
+namespace app_ui
+
+// The sound's section in the panel, the same for every sound: a small picture with the name, which opens the sound's own
+// window; and its first four main knobs, each as a line with a slider. A sound with a look
+// of its own shows it in that window, not here.
+
+/// So many of the main knobs stand here.
+const PANEL_KNOBS: u64 = 4
+const COVER: f32 = 52.0
+const KNOB_LINE: f32 = 30.0
+// Between the name of a knob and its value.
+const KNOB_NAME_W: f32 = 74.0
+const KNOB_SLIDER_W: f32 = 62.0
+
+fn panel_sound(s: StudioState, p: live.PartInfo, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    v.col("sound", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("band", ui.Box { style: band_look(mut v, th), w: .Fill, h: .Fixed(BAND_H), align: .Center, gap: 4.0 }) { mut v => fold_word(s, mut v, "Sound", FOLD_SOUND, th) }
+        if s.panel_folded(FOLD_SOUND) { return }
+        panel_air(mut v, "a1", 8.0)
+        draw_cover_line(s, p, mut v, th)
+        panel_air(mut v, "a2", 6.0)
+        let knobs = own_main(p)
+        for k in 0..std.num.min(PANEL_KNOBS, knobs.len()) { draw_knob_line(s, p, knobs[k], k, own_shown(s, p, knobs[k].param_key, knobs[k].scale), mut v, th) }
+        panel_air(mut v, "a3", 8.0)
+    }
+}
+
+/// The name of its sound without what is told about it: "Bass", of "Bass, a sine and its octave". The window says all of it.
+fn sound_name(p: live.PartInfo) -> str {
+    let whole = if p.called != "" { p.called } else { p.id }
+    let words: Vec<str> = whole.split(", ")
+    if words.len() > 1 && words[0] != "" { words[0].clone() } else { whole.clone() }
+}
+
+fn sound_name_id() -> ui.Id { panel_part("sound", "window").child("words").child("two").child("choose") }
+
+/// The picture and what is below the name are one click. The picture is the instrument of the track until a sound brings a cover of its own.
+priv fn draw_cover_line(s: StudioState, p: live.PartInfo, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let open = s.instrument_open && s.other_part().is_none()
+    let day = s.ink_of(p.index)
+    v.stack("window", ui.Box { w: .Fixed(PANEL_W), h: .Fixed(COVER + 4.0) }) { mut v =>
+        let key = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(panel_band(th)), pressed_bg: .Some(track_bed(th)), pad: ui.Insets.xy(4.0, 4.0), color: .Some(ui.Color.from_rgb(0u32, 0.004)) })
+        // Its words are on it, so that nothing is said again beside a pointer that rests.
+        v.button_box("key", "Open window", .Fixed(PANEL_W), .Fixed(COVER + 4.0), key, StudioMsg.Panel { step: PanelStep.Window })
+        v.describe(if open { ui.CHECKED } else { 0u8 }, "everything about this sound, in a window of its own")
+        let still = v.style(ui.Style { blocks_input: false })
+        v.canvas("cover", ui.Size { w: PANEL_W, h: COVER + 4.0 }) { mut c, _t =>
+            draw_block(mut c, SIDE, SIDE + COVER, 2.0, 2.0 + COVER, ui.Color.from_rgb(plate_rgb(day, th), 1.0), 8.0)
+            draw_track_sign(mut c, kind_of_track(p), SIDE + COVER * 0.5, 2.0 + COVER * 0.5, ui.Color.from_rgb(sign_rgb(day, th), 1.0), ui.Color.from_rgb(plate_rgb(day, th), 1.0))
+            // An arrow up and out; while the window is there, a cross.
+            let (x, y, pen) = (PANEL_W - SIDE - 5.0, 37.0f32, ui.canvas.StrokeStyle { width: 1.4, ink: track_soft(th), caps: ui.CAP_ROUND })
+            c.line(ui.canvas.Pt.new(x - 4.0, y + 4.0), ui.canvas.Pt.new(x + 4.0, y - 4.0), pen)
+            if open { c.line(ui.canvas.Pt.new(x - 4.0, y - 4.0), ui.canvas.Pt.new(x + 4.0, y + 4.0), pen) }
+            else { c.line(ui.canvas.Pt.new(x - 2.0, y - 4.0), ui.canvas.Pt.new(x + 4.0, y - 4.0), pen); c.line(ui.canvas.Pt.new(x + 4.0, y - 4.0), ui.canvas.Pt.new(x + 4.0, y + 2.0), pen) }
+        }
+        v.decorative()
+        v.row("words", ui.Box { style: still, w: .Fixed(PANEL_W), h: .Fixed(COVER + 4.0), align: .Center }) { mut v =>
+            v.rect("before", ui.Box { style: still, w: .Fixed(SIDE + COVER + 12.0), h: .Fixed(1.0) })
+            v.col("two", ui.Box { style: still, w: .Fixed(PANEL_W - 2.0 * SIDE - COVER - 12.0), h: .Hug, gap: 1.0 }) { mut v =>
+                let name = sound_name(p)
+                let room = PANEL_W - 2.0 * SIDE - COVER - 12.0
+                // The name is a menu of the sounds this track can have instead.
+                let can = s.takes_a_sound() && !p.locked
+                let words = if can { room - 16.0 } else { room }
+                let long = v.measure_text(name, ui.Font.sized(13.5, ui.FACE_SEMIBOLD)) > words
+                if can { v.stack("choose", ui.Box { w: .Fixed(room), h: .Fixed(if long { 33.0 } else { 19.0 }) }) { mut v =>
+                    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(track_bed(th)), pressed_bg: .Some(track_bed(th)), radius: 4.0, corners: .Rounded, pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 0.0 }, font: ui.Font.sized(if long { 12.5 } else { 13.5 }, ui.FACE_SEMIBOLD), color: .Some(track_ink(th)) })
+                    v.button_box("key", name, .Fixed(room), .Fixed(if long { 33.0 } else { 19.0 }), st, StudioMsg.OpenMenu { what: .Sound })
+                    v.describe(0u8, "a menu of other sounds for this track")
+                    let at = std.f32.min(room - 13.0, v.measure_text(name, ui.Font.sized(if long { 12.5 } else { 13.5 }, ui.FACE_SEMIBOLD)) + 4.0)
+                    v.canvas("sign", ui.Size { w: room, h: 19.0 }) { mut c, _t => draw_sign(mut c, .Down, at, 5.0, 10.0, track_soft(th)) }
+                    v.decorative()
+                } } else {
+                    v.text_box("name", name, .Fixed(room), .Fixed(if long { 33.0 } else { 19.0 }), v.style(ui.Style { blocks_input: false, font: ui.Font.sized(if long { 12.5 } else { 13.5 }, ui.FACE_SEMIBOLD), color: .Some(track_ink(th)) }))
+                }
+                panel_word(mut v, "opens", if open { "Close window" } else { "Open window" }, 100.0, false, true, 12.5, th)
+            }
+        }
+    }
+}
+
+// A line as Pan and Volume are. A knob that is drawn over the song shows from where to where it goes and moves in it; pulled,
+// all of its movement goes up or down.
+priv fn draw_knob_line(s: StudioState, p: live.PartInfo, k: InstKnobSpec, slot: u64, now: KnobShown, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    v.row("knob$slot", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(KNOB_LINE), align: .Center }) { mut v =>
+        panel_word(mut v, "word", k.label, KNOB_NAME_W - 4.0, false, k.disabled, if k.label.len() > 9u64 { 11.5 } else { 13.0 }, th)
+        v.rect("gap", ui.Box { w: .Fixed(4.0), h: .Fixed(1.0) })
+        v.canvas("slider", ui.Size { w: KNOB_SLIDER_W, h: 24.0 }) { mut c, _t => draw_knob_slider(mut c, scale_turn(k.scale, now.val).to_f32(), now, k.disabled, th) }
+        v.describe(0u8, "${k.label}, ${now.text}")
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+            match ev.kind {
+                .Down { button: .Left, clicks } => ui.Reply.Send(StudioMsg.Panel { step: PanelStep.Knob { slot, phase: if ev.mods.opt || clicks >= 2u32 { 4u8 } else { 0u8 }, x: ev.x, fine: ev.mods.shift } }),
+                .Move => ui.Reply.Send(StudioMsg.Panel { step: PanelStep.Knob { slot, phase: 1u8, x: ev.x, fine: ev.mods.shift } }),
+                .Up { .. } => ui.Reply.Send(StudioMsg.Panel { step: PanelStep.Knob { slot, phase: 2u8, x: ev.x, fine: false } }),
+                .Cancel => ui.Reply.Send(StudioMsg.Panel { step: PanelStep.Knob { slot, phase: 3u8, x: ev.x, fine: false } }),
+                _ => ui.Reply.Pass,
+            }
+        })
+        // Of a moving one the place where it is; from where to where is seen on the line.
+        let says = if !now.shows_range { now.text.clone() } else if own_slot(p, k.param_key) is .Some(q) && q < p.knobs.len() { own_words(p.knobs[q], now.val) } else { format_inst_val(k.unit, now.val, false) }
+        panel_word(mut v, "says", says, INNER - KNOB_NAME_W - KNOB_SLIDER_W, true, k.disabled, if says.len() > 9u64 { 10.5 } else { 13.0 }, th)
+    }
+}
+
+priv fn draw_knob_slider(mut c: ui.canvas.Ctx, turn: f32, now: KnobShown, faint: bool, th: ui.tokens.Theme) {
+    let (w, mid) = (c.bounds.w, c.bounds.h * 0.5)
+    draw_slider(mut c, turn, if now.shows_range { 0.0 } else { (4.0 + turn.clamp(0.0, 1.0) * (w - 8.0)) / w }, faint, th)
+    if !now.shows_range { return }
+    let red = ui.Color.from_rgb(now_red(th), 1.0)
+    let (a, z) = (4.0 + now.min_turn.clamp(0.0, 1.0) * (w - 8.0), 4.0 + now.max_turn.clamp(0.0, 1.0) * (w - 8.0))
+    c.line(ui.canvas.Pt.new(std.f32.min(a, z), mid + 6.0), ui.canvas.Pt.new(std.f32.max(a, z) + 0.5, mid + 6.0), ui.canvas.StrokeStyle { width: 2.0, ink: red, caps: ui.CAP_ROUND })
+}
+
+// ---------------------------------------------------------------- folding, and the hand on a knob
+
+const FOLD_SOUND: u64 = 1
+const FOLD_EFFECTS: u64 = 2
+const FOLD_LEVEL: u64 = 4
+
+pub fn StudioState.panel_folded(s: StudioState, which: u64) -> bool { s.panel.folded & which != 0u64 }
+
+/// The word on a band; a click folds what is under it. The app keeps what is folded with its settings.
+fn fold_word(s: StudioState, mut v: ui.View<StudioMsg>, word: str, which: u64, th: ui.tokens.Theme) {
+    let folded = s.panel_folded(which)
+    let wide = word.len().to_f32() * 7.0 + 34.0
+    v.stack("fold", ui.Box { w: .Fixed(wide), h: .Fixed(24.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()) })
+        v.button_box("key", if folded { "Unfold $word" } else { "Fold $word" }, .Fixed(wide), .Fixed(24.0), st, StudioMsg.Panel { step: PanelStep.Fold { which } })
+        v.describe(if folded { 0u8 } else { ui.CHECKED }, word)
+        let still = v.style(ui.Style { blocks_input: false })
+        v.row("words", ui.Box { style: still, w: .Fixed(wide), h: .Fixed(24.0), align: .Center }) { mut v =>
+            v.text("word", word, v.style(ui.Style { blocks_input: false, font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(track_ink(th)) }))
+            v.rect("gap", ui.Box { w: .Fixed(7.0), h: .Fixed(1.0) })
+            v.canvas("sign", ui.Size { w: 10.0, h: 10.0 }) { mut c, _t =>
+                let pen = ui.canvas.StrokeStyle { width: 1.4, ink: track_soft(th), caps: ui.CAP_ROUND }
+                let (a, b, z) = if folded { (ui.canvas.Pt.new(3.5, 1.5), ui.canvas.Pt.new(7.0, 5.0), ui.canvas.Pt.new(3.5, 8.5)) } else { (ui.canvas.Pt.new(1.5, 3.5), ui.canvas.Pt.new(5.0, 7.0), ui.canvas.Pt.new(8.5, 3.5)) }
+                c.line(a, b, pen); c.line(b, z, pen)
+            }
+            v.decorative()
+        }
+    }
+    v.space()
+}
+
+/// Phases: 0 pressed, 1 moved, 2 let go, 3 taken away, 4 back to where it belongs. As long as the hand has it, the knobs that
+/// count are those of Main, whatever side the window shows.
+fn panel_knob(mut s: StudioState, slot: u64, phase: u8, x: f32, fine: bool) {
+    if phase == 0u8 || phase == 4u8 { cancel_all_inst_drags(mut s) }
+    let picked = s.picked_knob
+    s.panel.pulls = true
+    // The whole length of the line is the whole way of the knob.
+    let far = x * 2.0 * INST_KNOB_DRAG_PT / (KNOB_SLIDER_W - 8.0)
+    if phase == 4u8 { handle_inst_knob_reset(mut s, slot) } else { handle_inst_knob_drag(mut s, slot, phase, far, 0.0, fine) }
+    s.picked_knob = picked
+    s.panel.pulls = s.inst_drag_on
+}

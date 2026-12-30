@@ -1,0 +1,301 @@
+namespace one
+
+// Which knob this is, for `strip_turn`.
+fn strip_knob(s: Strip, id: str) -> Option<u64> { for k in 0..s.plan.parts[0].knobs.len() { if s.plan.parts[0].knobs[k].id == id { return .Some(k) } }; .None }
+
+// A strip against the same sound as a part of a song, and the two gains.
+priv const S_LONG: u64 = 48000
+// Something between a voice and a plucked string, made up: strokes, held tones, breaks.
+priv fn s_sung(much: f32) -> Vec<f32> {
+    let x: Vec<f32> = Vec.with_capacity(192000)
+    let wild = 7u64
+    for i in 0..192000u64 {
+        wild = (wild * 1103515245 + 12345) % 2147483648
+        let t = i.to_f64() / 48000.0
+        let own = std.f64.fract(t * 3.0)
+        let loud = if own < 0.7 { std.f64.exp2(0.0 - own * 4.0) } else { 0.0 }
+        let tone = std.f64.sin(6.283185307179586 * std.f64.fract(t * 196.0)) + 0.4 * std.f64.sin(6.283185307179586 * std.f64.fract(t * 392.0)) + 0.2 * std.f64.sin(6.283185307179586 * std.f64.fract(t * 5300.0))
+        x.push((much.to_f64() * loud * (tone + 0.05 * (wild.to_f64() / 1073741824.0 - 1.0))).to_f32())
+    }
+    move x
+}
+priv fn s_song(sound: str, part: str, more: str) -> std.json.Value {
+    let sum = "a".repeat(64)
+    let t = "{\"one\":1,\"title\":\"t\",\"bpm\":97,\"beats\":16,\"sounds\":{\"chain\":$sound},\"recordings\":{\"memo\":{\"file\":\"memo.wav\",\"sha256\":\"$sum\",\"rate\":48000,\"channels\":1,\"frames\":192000,\"peak\":0},\"quiet\":{\"file\":\"quiet.wav\",\"sha256\":\"$sum\",\"rate\":48000,\"channels\":1,\"frames\":192000,\"peak\":0}}$more,\"lines\":{\"words\":[{\"as\":\"a\",\"at\":0,\"of\":\"memo\",\"from\":0,\"to\":4,\"fades\":[0,0]}]},\"parts\":{\"lead\":{\"sound\":\"chain\",\"line\":\"words\"$part}}}"
+    std.json.Value.parse(t) catch { _ => .Null }
+}
+priv const S_LEVEL: str = ",\"sessions\":{\"eve\":{\"late_ms\":0,\"late_from\":\"card\",\"level\":-7.5}},\"takes\":{\"memo\":{\"session\":\"eve\",\"beat\":0,\"bpm\":97}}"
+priv fn s_shelf() -> takes.Shelf { on_shelf([takes.Tape { sum: "a", of: takes.Facts.none(), l: s_sung(0.3), r: [] }, takes.Tape { sum: "b", of: takes.Facts.none(), l: s_sung(0.06), r: [] }]) }
+
+// How many samples of the strip are not those of the part, moved by what the strip is late, and the largest difference.
+priv fn s_apart(song: std.json.Value, session: str) -> (u64, f32, f32) fails { Wrong } {
+    let p = plan_of(song)?
+    let shelf = s_shelf()
+    let a = player_with(p, shelf, false)
+    let heard = hear(mut a, p, shelf, S_LONG, 64)
+    off(move shelf)
+    let text = std.json.Value.parse(strip_text(song, "lead", session)?) catch { _ => .Null }
+    let s = strip_of(text)?
+    let x = s_sung(0.3)
+    let (wrong, most, loud) = (0u64, 0.0f32, 0.0f32)
+    for row in 0..S_LONG / 16 + 16 {
+        let (y, l, r) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
+        for n in 0..16u64 { y[n] = x[16 * row + n] }
+        strip_row(mut s, y, .Some(16 * row), mut l, mut r)
+        for n in 0..16u64 {
+            let at = 16 * row + n
+            if at < s.late || at - s.late >= S_LONG { continue }
+            let i = 2 * (at - s.late)
+            loud = std.f32.max(loud, l[n].abs())
+            if l[n] != heard[i] || r[n] != heard[i + 1] { wrong = wrong + 1; most = std.f32.max(most, std.f32.max((l[n] - heard[i]).abs(), (r[n] - heard[i + 1]).abs())) }
+        }
+    }
+    (wrong, most, loud)
+}
+// Each block of the table that goes behind a voice, as it comes and with what it has to be given.
+priv fn s_blocks() -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    for b in blocks() {
+        if !b.after || b.of_master || b.name == "retune" { continue }
+        let t = "{\"as\":\"it\",\"do\":\"${b.name}\""
+        for x in b.inputs {
+            // Not where nothing would be heard of it.
+            let mid = if x.default is .Some(d) { d } else { x.low + 0.4 * (x.high - x.low) }
+            if x.name == "amount" { mid = x.low + 0.6 * (x.high - x.low) }
+            if x.name == "usual" { mid = -20.0 }
+            if (b.name == "room" || b.name == "echo") && x.name == "low" { mid = 220.0 }
+            if (b.name == "room" || b.name == "echo") && x.name == "high" { mid = 9000.0 }
+            t.push(",\"${x.name}\":$mid")
+        }
+        all.push((b.name.clone(), "$t}"))
+    }
+    move all
+}
+
+test "a strip gives the samples of the part, for every block that goes behind a voice, with both gains" {
+    let text = ""
+    for (name, block) in s_blocks() {
+        let sound = "{\"title\":\"Chain\",\"made_for\":{\"peak\":-12},\"knobs\":{},\"after\":[$block]}"
+        let (wrong, most, loud) = s_apart(s_song(sound, ",\"even\":0.71", S_LEVEL), "eve")?
+        if wrong > 0 || loud < 0.0001 { text = "$text $name: $wrong wrong, $most, loud $loud;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+priv const S_CHAIN: str = "{\"title\":\"Chain\",\"made_for\":{\"peak\":-12},\"knobs\":{\"dirt\":{\"name\":\"Dirt\",\"low\":0,\"high\":1,\"start\":0.5},\"far\":{\"name\":\"Far\",\"low\":0,\"high\":1,\"start\":0.3}},\"after\":[{\"as\":\"shut\",\"do\":\"hush\",\"below\":-50,\"hears\":\"dry\"},{\"as\":\"tight\",\"do\":\"cut\",\"from\":\"40 + 110 * dirt\"},{\"as\":\"bend\",\"do\":\"push\",\"amount\":\"dirt\"},{\"as\":\"again\",\"do\":\"push\",\"amount\":\"dirt * 0.5\"},{\"as\":\"shake\",\"do\":\"tremble\"},{\"as\":\"even_out\",\"do\":\"press\",\"over\":-20},{\"as\":\"back\",\"do\":\"echo\",\"low\":220,\"high\":9000,\"hears\":\"dry\"},{\"as\":\"hall\",\"do\":\"room\",\"add\":\"far\",\"low\":220,\"high\":9000,\"hears\":\"even_out\"}]}"
+test "a strip gives the samples of the part, for a long chain with knobs set and an effect off" {
+    for (part, session) in [("", ""), (",\"set\":{\"dirt\":0.8,\"far\":0.6}", "eve"), (",\"set\":{\"dirt\":0.2},\"off\":[\"even_out\"],\"even\":2.5", "eve")] {
+        let (wrong, most, loud) = s_apart(s_song(S_CHAIN, part, if session == "" { "" } else { S_LEVEL }), session)?
+        std.test.assert_eq("$part: $wrong wrong, $most, loud $loud", wrong == 0 && loud > 0.01, true)
+    }
+}
+test "a strip follows a line drawn on a knob" {
+    let sound = "{\"title\":\"Chain\",\"knobs\":{\"far\":{\"name\":\"Far\",\"low\":0,\"high\":1,\"start\":0.3}},\"after\":[{\"as\":\"hall\",\"do\":\"room\",\"add\":\"far\"}]}"
+    let (wrong, most, _) = s_apart(s_song(sound, ",\"drawn\":{\"far\":[[0,0],[1,1],[1.5,0.2]]}", ""), "")?
+    std.test.assert_eq("$wrong wrong, $most", wrong, 0)
+}
+test "a strip leaves out what comes too late, says so, takes no memory, and bears any number" {
+    let sound = "{\"title\":\"Chain\",\"knobs\":{\"far\":{\"name\":\"Far\",\"low\":0,\"high\":1,\"start\":0.3}},\"after\":[{\"as\":\"tune\",\"do\":\"retune\",\"to\":0},{\"as\":\"bend\",\"do\":\"push\",\"amount\":0.5},{\"as\":\"hall\",\"do\":\"room\",\"add\":\"far\"},{\"as\":\"back\",\"do\":\"echo\"}]}"
+    let text = std.json.Value.parse("{\"bpm\":120,\"sound\":$sound}") catch { _ => .Null }
+    let s = strip_of(text)?
+    std.test.assert_eq("left out", s.without.len(), 1)
+    std.test.assert_eq("which", s.without[0], "tune")
+    std.test.assert_eq("late", s.late, push_drive.PUSH_LATE)
+    let .Some(far_) = strip_knob(s, "far") else { std.test.fail_msg("no knob far"); return }
+    std.test.assert_eq("no such knob", strip_knob(s, "near").is_none(), true)
+    let (l, r, bad, most) = ([0.0f32; 16], [0.0f32; 16], 0u64, 0.0f32)
+    let x = s_sung(0.3)
+    let before = std.perf.heap_allocs() + std.perf.buffer_copies()
+    for row in 0..3000u64 {
+        let y = [0.0f32; 16]
+        for n in 0..16u64 { y[n] = x[16 * row + n] }
+        if row == 700 { y[3] = std.f32.NAN; y[4] = std.f32.INFINITY; y[5] = -1.0e30 }
+        if row % 500 == 0 { strip_turn(mut s, far_, if row % 1000 == 0 { 0.9 } else { 0.1 })? }
+        // The song stands, plays, and jumps.
+        strip_row(mut s, y, if row < 500 { .None } else if row < 1500 { .Some(16 * row) } else { .Some(16 * (row % 400)) }, mut l, mut r)
+        for n in 0..16u64 { if !(l[n].abs() < 4.0) || !(r[n].abs() < 4.0) { bad = bad + 1 } else { most = std.f32.max(most, l[n].abs()) } }
+    }
+    std.test.assert_eq("memory", std.perf.heap_allocs() + std.perf.buffer_copies() - before, 0)
+    std.test.assert_eq("bad numbers, most $most", bad, 0)
+    std.test.assert_eq("something is heard", most > 0.05, true)
+}
+test "what is no strip is refused in words" {
+    let near = "{\"title\":\"Near\",\"knobs\":{}}"
+    for (t, at) in [("{\"bpm\":120}", "sound"), ("{\"bpm\":120,\"sound\":$near,\"level\":3}", "level"), ("{\"bpm\":120,\"sound\":{\"title\":\"V\",\"knobs\":{},\"voice\":[]}}", "sound"), ("{\"bpm\":120,\"sound\":$near,\"line\":\"x\"}", "line"), ("{\"sound\":$near}", "bpm")] {
+        let v = std.json.Value.parse(t) catch { _ => .Null }
+        let got = try { let _ = strip_of(v)?; "nothing" } catch { Wrong { at: where, why: _ } => move where }
+        std.test.assert_eq(t, got, at)
+    }
+}
+
+priv fn s_plain(level: str, even: str) -> str { "{\"bpm\":120,\"level\":$level,\"even\":$even,\"sound\":{\"title\":\"C\",\"made_for\":{\"peak\":-12},\"knobs\":{},\"after\":[]}}" }
+test "both gains of a strip glide to another value, also twice within 4 ms, and arrive where a new strip begins" {
+    let s = strip_of(std.json.Value.parse(s_plain("-6", "1")) catch { _ => .Null })?
+    let fresh = strip_of(std.json.Value.parse(s_plain("-20", "0.5")) catch { _ => .Null })?
+    let (l, r, x) = ([0.0f32; 16], [0.0f32; 16], [0.25f32; 16])
+    let (last, most) = (0.0f32, 0.0f32)
+    let before = std.perf.heap_allocs() + std.perf.buffer_copies()
+    for row in 0..100u64 {
+        if row == 10 { let _ = strip_level(mut s, -30.0); let _ = strip_even(mut s, 0.7) }
+        if row == 15 { let _ = strip_level(mut s, -20.0); let _ = strip_even(mut s, 0.5) }
+        strip_row(mut s, x, .None, mut l, mut r)
+        for n in 0..16u64 { if row > 0 || n > 0 { most = std.f32.max(most, (l[n] - last).abs()) }; last = l[n] }
+    }
+    std.test.assert_eq("memory", std.perf.heap_allocs() + std.perf.buffer_copies() - before, 0)
+    // Straight there would be steps of 0.7 and more.
+    std.test.assert_eq("a step of $most", most < 0.03, true)
+    let (a, b) = ([0.0f32; 16], [0.0f32; 16])
+    strip_row(mut fresh, x, .None, mut a, mut b)
+    std.test.assert_eq("the end", l == a && r == b, true)
+    std.test.assert_eq("refused", strip_level(mut s, 1.0) || strip_even(mut s, 0.0), false)
+}
+
+test "an echo and a room ring on in the strip that follows, which stops nothing and takes no memory" {
+    let rings = "{\"as\":\"back\",\"do\":\"echo\",\"beats\":0.5,\"again\":0.7},{\"as\":\"hall\",\"do\":\"room\",\"time\":3},{\"as\":\"tape\",\"do\":\"worn_echo\"},{\"as\":\"air\",\"do\":\"space\"}"
+    let make = ["{\"bpm\":120,\"sound\":{\"title\":\"C\",\"knobs\":{},\"after\":[$rings]}}", "{\"bpm\":120,\"sound\":{\"title\":\"C\",\"knobs\":{},\"after\":[$rings,{\"as\":\"up\",\"do\":\"lift\",\"db\":0}]}}"]
+    let a = strip_of(std.json.Value.parse(make[0]) catch { _ => .Null })?
+    let b = strip_of(std.json.Value.parse(make[1]) catch { _ => .Null })?
+    let c = strip_of(std.json.Value.parse(make[1]) catch { _ => .Null })?
+    let x = s_sung(0.3)
+    let (l, r, m, s) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
+    for row in 0..3000u64 { let y = [0.0f32; 16]; for n in 0..16u64 { y[n] = x[16 * row + n] }; strip_row(mut a, y, .None, mut l, mut r) }
+    let before = std.perf.heap_allocs() + std.perf.buffer_copies()
+    strip_follows(mut b, a)
+    std.test.assert_eq("memory", std.perf.heap_allocs() + std.perf.buffer_copies() - before, 0)
+    let (loud, apart, alone) = (0.0f32, 0.0f32, 0.0f32)
+    for row in 0..3000u64 {
+        strip_row(mut a, [0.0f32; 16], .None, mut l, mut r)
+        strip_row(mut b, [0.0f32; 16], .None, mut m, mut s)
+        // After the 85 ms unheard.
+        if row >= 255 { for n in 0..16u64 { loud = std.f32.max(loud, l[n].abs()); apart = std.f32.max(apart, (l[n] - m[n]).abs()) } }
+        strip_row(mut c, [0.0f32; 16], .None, mut m, mut s)
+        for v in m { alone = std.f32.max(alone, v.abs()) }
+    }
+    std.test.assert_eq("rings $loud, apart $apart, without it $alone", loud > 0.01 && apart < 0.001 && alone < 0.00001, true)
+}
+
+// ---- the two gains in a song
+priv fn s_loudest(song: std.json.Value) -> (f32, f32) fails { Wrong } {
+    let p = plan_of(song)?
+    let shelf = s_shelf()
+    let a = player_with(p, shelf, false)
+    let x = hear(mut a, p, shelf, 170000, 256)
+    off(move shelf)
+    (loudest_of(x[0..80000]), loudest_of(x[192000..272000]))
+}
+test "two sessions with two levels reach a sound equally loud, and even stands behind it" {
+    // The first recording peaks 14 dB over the second; a drive would hear that.
+    let two = ",\"sessions\":{\"guitar\":{\"late_ms\":0,\"late_from\":\"card\",\"level\":-5},\"bass\":{\"late_ms\":0,\"late_from\":\"card\",\"level\":-18.9794,\"level_from\":\"quiet\"}},\"takes\":{\"memo\":{\"session\":\"guitar\",\"beat\":0,\"bpm\":97},\"quiet\":{\"session\":\"bass\",\"beat\":0,\"bpm\":97}}"
+    let words = "{\"set\":\"lines.words\",\"to\":[{\"as\":\"a\",\"at\":0,\"of\":\"memo\",\"from\":0,\"to\":1,\"fades\":[0,0]},{\"as\":\"b\",\"at\":3.23333333,\"of\":\"quiet\",\"from\":0,\"to\":1.4,\"fades\":[0,0]}]}"
+    for (made, close) in [("", false), ("\"made_for\":{\"peak\":-12},", true)] {
+        let v = s_song("{\"title\":\"Chain\",${made}\"knobs\":{},\"after\":[{\"as\":\"bend\",\"do\":\"push\",\"amount\":0.7}]}", "", two)
+        let (song, _) = changed_all(v, [words.clone()])?
+        let (a, b) = s_loudest(song)?
+        let (even, _) = changed_all(song, ["{\"set\":\"lead.even\",\"to\":0.5}"])?
+        let (c, d) = s_loudest(even)?
+        let apart = 20.0 * std.f64.log10((a / b).to_f64())
+        std.test.assert_eq("$made $a $b, $apart dB apart", (apart.abs() < 0.1) == close, true)
+        std.test.assert_eq("even $c $d", (c - 0.5 * a).abs() < 0.00001 && (d - 0.5 * b).abs() < 0.00001, true)
+    }
+}
+test "a level without a sound made for one, and even at 1, change no sample" {
+    let plain = "{\"title\":\"Chain\",\"knobs\":{},\"after\":[{\"as\":\"bend\",\"do\":\"push\",\"amount\":0.7}]}"
+    let made = plain.replace("\"knobs\"", "\"made_for\":{\"peak\":-12},\"knobs\"")
+    let all: Vec<Vec<f32>> = []
+    for (sound, part, more) in [(plain.clone(), "", ""), (plain.clone(), ",\"even\":1", S_LEVEL), (made.clone(), "", "")] {
+        let p = plan_of(s_song(sound, part, more))?
+        let shelf = s_shelf()
+        let a = player_with(p, shelf, false)
+        all.push(hear(mut a, p, shelf, 20000, 64))
+        off(move shelf)
+    }
+    std.test.assert_eq("level", all[0] == all[1], true)
+    std.test.assert_eq("made for", all[0] == all[2], true)
+}
+priv fn s_even(v: std.json.Value, even: str) -> Plan fails { Wrong } { let (next, _) = changed_all(v, ["{\"set\":\"lead.even\",\"to\":$even}"])?; plan_of(next)? }
+test "another even while it plays goes over without a step, late or not, also twice within 4 ms" {
+    for effect in ["lift", "retune"] {
+        let own = if effect == "lift" { "\"do\":\"lift\",\"db\":0" } else { "\"do\":\"retune\",\"to\":0" }
+        let v = s_song("{\"title\":\"Chain\",\"knobs\":{},\"after\":[{\"as\":\"it\",$own}]}", "", "")
+        let plans = [s_even(v, "0.4")?, s_even(v, "1.5")?, s_even(v, "1")?]
+        let p = plan_of(v)?
+        let shelf = on_shelf([takes.Tape { sum: "a", of: takes.Facts.none(), l: Vec.filled(192000, 0.5f32), r: [] }, takes.missing("")])
+        let a = player_ready(p, false)
+        let out = hear(mut a, p, shelf, 20000, 64)
+        let took = 0u64
+        for k in 0..3u64 {
+            let q = plans[k].clone()
+            let b = player_ready(q, false)
+            let before = std.perf.heap_allocs() + std.perf.buffer_copies()
+            take_over_with(mut b, q, shelf, mut a, p, shelf)
+            took = took + std.perf.heap_allocs() + std.perf.buffer_copies() - before
+            for x in hear(mut b, q, shelf, if k == 0 { 80 } else { 6000 }, 64) { out.push(x) }
+            a = move b
+            p = move q
+        }
+        off(move shelf)
+        let worst = 0.0f32
+        for n in 20000..out.len() / 2 - 1 { worst = std.f32.max(worst, (out[2 * n + 2] - out[2 * n]).abs()) }
+        std.test.assert_eq("$effect: step $worst, at the end ${out[out.len() - 1]}, memory $took", worst < 0.01 && (out[out.len() - 1] - 0.5).abs() < 0.001 && took == 0, true)
+    }
+}
+test "level, level_from, made_for and even are read strictly, and a locked part keeps its even" {
+    let v = s_song(S_CHAIN, "", S_LEVEL)
+    for (change, at) in [("{\"set\":\"sessions.eve.level\",\"to\":1}", "sessions.eve.level"), ("{\"set\":\"sessions.eve.level\",\"to\":-31}", "sessions.eve.level"), ("{\"set\":\"sessions.eve.level_from\",\"to\":\"nobody\"}", "sessions.eve.level_from"),
+        ("{\"set\":\"sounds.chain.made_for\",\"to\":{\"peak\":3}}", "sounds.chain.made_for.peak"), ("{\"set\":\"sounds.chain.made_for\",\"to\":{\"top\":-12}}", "sounds.chain.made_for.top"), ("{\"set\":\"lead.even\",\"to\":0}", "parts.lead.even"), ("{\"set\":\"lead.even\",\"to\":40}", "parts.lead.even")] {
+        let got = try { let (w, _) = changed_all(v, [change.clone()])?; let _ = plan_of(w)?; "nothing" } catch { Wrong { at: where, why: _ } => move where }
+        std.test.assert_eq(change, got, at)
+    }
+    let (locked, _) = changed_all(v, ["{\"set\":\"lead.even\",\"to\":0.5}", "{\"set\":\"lead.locked\",\"to\":true}"])?
+    let why = try { let _ = changed_all(locked, ["{\"set\":\"lead.even\",\"to\":0.7}"])?; "" } catch { Wrong { at: _, why } => move why }
+    std.test.assert_eq(why, why.contains("locked"), true)
+}
+
+// ---- what a room and an echo hear, cut
+test "low and high take the depth and the air from the room and the echo, and leave the sound alone" {
+    for kind in ["\"do\":\"room\",\"add\":1,\"time\":1", "\"do\":\"echo\",\"add\":1,\"beats\":0.25,\"again\":0,\"cutoff\":16000"] {
+        let loud: Vec<f64> = []
+        for (cut, hz) in [("", 60.0f64), (",\"low\":240", 60.0), ("", 1000.0), (",\"low\":100,\"high\":9000", 1000.0), ("", 12000.0), (",\"high\":3000", 12000.0)] {
+            let text = std.json.Value.parse("{\"bpm\":120,\"sound\":{\"title\":\"C\",\"knobs\":{},\"after\":[{\"as\":\"it\",$kind$cut}]}}") catch { _ => .Null }
+            let s = strip_of(text)?
+            let sum = 0.0f64
+            for row in 0..4000u64 {
+                let (x, l, r) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
+                for n in 0..16u64 { x[n] = (0.2 * std.f64.sin(6.283185307179586 * std.f64.fract((16 * row + n).to_f64() * hz / 48000.0))).to_f32() }
+                strip_row(mut s, x, .None, mut l, mut r)
+                if row < 8 && kind.contains("echo") { std.test.assert_eq("the sound itself", l == x, true) }
+                if row >= 3000 { for n in 0..16u64 { let wet = (l[n] - x[n]).to_f64(); sum = sum + wet * wet } }
+            }
+            loud.push(10.0 * std.f64.log10(sum + 1.0e-20))
+        }
+        // Two octaves beyond an end, 12 dB each: 24 dB. Between the ends next to nothing.
+        let (deep, mid, top) = (loud[0] - loud[1], loud[2] - loud[3], loud[4] - loud[5])
+        std.test.assert_eq("$kind: deep $deep, middle $mid, top $top", (deep - 24.0).abs() < 1.0 && mid.abs() < 0.3 && top > 23.0, true)
+    }
+}
+test "low and high at their ends change no sample, and turned while it plays make no step" {
+    let own = "\"do\":\"echo\",\"add\":1,\"beats\":0.01,\"again\":0,\"cutoff\":16000"
+    let out: Vec<Vec<f32>> = []
+    for cut in ["", ",\"low\":20,\"high\":20000"] {
+        let s = strip_of(std.json.Value.parse("{\"bpm\":120,\"sound\":{\"title\":\"C\",\"knobs\":{},\"after\":[{\"as\":\"it\",$own$cut}]}}") catch { _ => .Null })?
+        let (all, x): (Vec<f32>, Vec<f32>) = ([], s_sung(0.3))
+        for row in 0..1000u64 { let (y, l, r) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16]); for n in 0..16u64 { y[n] = x[16 * row + n] }; strip_row(mut s, y, .None, mut l, mut r); for v in l { all.push(v) } }
+        out.push(move all)
+    }
+    std.test.assert_eq("at the ends", out[0] == out[1], true)
+    // The hand crosses the tone in 4 ms, so any filter moves it. No more than the block `cut` does, turned the same way.
+    let steps: Vec<f32> = []
+    for block in ["$own,\"low\":\"from\",\"high\":\"to\"", "\"do\":\"cut\",\"from\":\"from\",\"to\":\"to\""] {
+        let v = std.json.Value.parse("{\"bpm\":120,\"sound\":{\"title\":\"C\",\"knobs\":{\"from\":{\"name\":\"F\",\"low\":20,\"high\":2000,\"start\":20},\"to\":{\"name\":\"T\",\"low\":300,\"high\":20000,\"start\":20000}},\"after\":[{\"as\":\"it\",$block}]}}") catch { _ => .Null }
+        let s = strip_of(v)?
+        let (last, most) = (0.0f32, 0.0f32)
+        for row in 0..4000u64 {
+            if row >= 500 && row % 40 == 0 { strip_turn(mut s, 0, if row % 80 == 0 { 20.0 } else { 1500.0 })?; strip_turn(mut s, 1, if row % 120 == 0 { 20000.0 } else { 400.0 })? }
+            let (x, l, r) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
+            for n in 0..16u64 { x[n] = (0.3 * std.f64.sin(6.283185307179586 * std.f64.fract((16 * row + n).to_f64() * 220.0 / 48000.0))).to_f32() }
+            strip_row(mut s, x, .None, mut l, mut r)
+            for n in 0..16u64 { let wet = if steps.is_empty() { l[n] - x[n] } else { l[n] }; if row > 40 { most = std.f32.max(most, (wet - last).abs()) }; last = wet }
+        }
+        steps.push(most)
+    }
+    std.test.assert_eq("a step of ${steps[0]}, with cut ${steps[1]}", steps[0] < 1.2 * steps[1], true)
+}

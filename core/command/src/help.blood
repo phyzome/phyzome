@@ -1,0 +1,97 @@
+namespace command
+
+// Help for people, and the pages for agents: both out of the program, from the one table.
+
+fn help_for(words: Vec<str>) -> Answer fails { No } {
+    if words.is_empty() { return overview() }
+    if words.len() == 1 { if command_of(words[0]) is .Some(c) { if c.id == words[0] || how_places(words[0]).is_empty() { return about_command(c) } } }
+    let text = std.text.join(words, " ")
+    let found: Vec<u64> = []
+    for i in 0..HOW.len { if HOW[i].id == text { found = [i] } }
+    let exact = !found.is_empty()
+    if !exact { found = how_places(text) }
+    let sounds: Vec<str> = []
+    if !exact { for i in ready_places(text) { sounds.push("${READY[i].id} (${READY[i].title})") } }
+    if found.is_empty() && sounds.is_empty() { fail no("\"$text\"", "is nothing I know a way to", "", "say it in other plain words, such as darker, far away, more punch or in time; phyzome guide effects lists every effect, and phyzome guide sound shows how to make a sound that is not there, such as rain") }
+    let a = answer(if exact { HOW[found[0]].title.clone() } else { "${if found.len() == 1 { "1 way" } else { "${found.len()} ways" }} to \"$text\"${if found.len() == 1 { "" } else { ", the best first" }}; bass stands for the track you mean" })
+    let t = "["
+    for n in 0..found.len() {
+        let h = HOW[found[n]]
+        let whole = n < 3
+        t.push("${if n > 0 { "," } else { "" }}{\"id\":${std.json.encode(h.id)},\"title\":${std.json.encode(h.title)}")
+        if whole {
+            t.push(",\"about\":${std.json.encode(h.about)}")
+            if h.effect != "" { t.push(",\"effect\":${std.json.encode(h.effect)},\"its_numbers\":${std.json.encode(effect_says(h.effect))}") }
+            if h.changes != "" { let all: Vec<str> = []; for c in h.changes.split("\n") { all.push(c.clone()) }; t.push(",\"changes\":${texts(all)}") }
+        }
+        t.push("}")
+    }
+    t.push("]")
+    a.put("ways", t)
+    if !sounds.is_empty() { a.words("ready_sounds", sounds) }
+    // In lines it reads better one under the other.
+    let p = "ok: ${a.said}\n"
+    for n in 0..found.len() {
+        let h = HOW[found[n]]
+        if n >= 3 { p.push("${if n == 3 { "\nalso:\n" } else { "" }}- ${h.id}: ${h.title}\n"); continue }
+        p.push("\n${h.title}\n  ${h.about}\n")
+        if h.changes != "" { for c in h.changes.split("\n") { p.push("  $PROGRAM change SONG '$c'\n") } }
+        if h.effect != "" { p.push("  ${h.effect} takes: ${effect_says(h.effect)}\n") }
+    }
+    if !sounds.is_empty() { p.push("\nready sounds that fit: ${std.text.join(sounds, ", ")}\n") }
+    a.page = p
+    a
+}
+priv fn overview() -> Answer {
+    let a = answer("$PROGRAM makes songs: $PROGRAM COMMAND ...")
+    let p = "$PROGRAM makes music from songs kept as text. A song is a folder. Nothing is ever played aloud.\nAn AI agent begins here: $PROGRAM guide song\n"
+    let (group, t) = ("", "[")
+    for c in commands() {
+        if c.group == "" { continue }
+        if c.group != group { p.push("\n${c.group}\n"); group = c.group.clone() }
+        p.push("  ${c.form}${spaces(c.form.len(), 26)} ${c.about}\n")
+        t.push("${if t == "[" { "" } else { "," }}{\"command\":${std.json.encode(c.id)},\"form\":${std.json.encode(c.form)},\"about\":${std.json.encode(c.about)}}")
+    }
+    p.push("\n$PROGRAM help COMMAND       one command with its options and an example\n$PROGRAM help \"far away\"    how to get what you want to hear\n--json                     after any command: the answer in one line for a program\n")
+    a.page = p
+    a.put("commands", "$t]")
+    a
+}
+priv fn spaces(n: u64, to: u64) -> str { let t = ""; for _ in n..std.num.max(n, to) { t.push(" ") }; t }
+priv fn about_command(c: Command) -> Answer {
+    let a = answer(c.about)
+    let p = "$PROGRAM ${c.form}\n\n${c.about}\n"
+    let t = "["
+    if !c.options.is_empty() { p.push("\n") }
+    for o in c.options {
+        let form = "--${o.name}${if o.value == "" { "" } else { " ${o.value}" }}"
+        p.push("  $form${spaces(form.len(), 20)} ${o.about}\n")
+        t.push("${if t == "[" { "" } else { "," }}{\"option\":${std.json.encode(form)},\"about\":${std.json.encode(o.about)}}")
+    }
+    p.push("\nfor example:\n  $PROGRAM ${c.example}\n")
+    a.page = p
+    a.word("form", "$PROGRAM ${c.form}")
+    a.put("options", "$t]")
+    a.word("example", "$PROGRAM ${c.example}")
+    a
+}
+fn guide(page: str) -> Answer fails { No } {
+    if page == "" {
+        let a = answer("${PAGES.len} pages; an AI agent begins with $PROGRAM guide song")
+        let t = "["
+        let p = "ok: ${a.said}\n\n"
+        for x in PAGES {
+            t.push("${if t == "[" { "" } else { "," }}{\"page\":${std.json.encode(x.id)},\"about\":${std.json.encode(x.about)}}")
+            p.push("  $PROGRAM guide ${x.id}${spaces(x.id.len(), 13)} ${x.about}\n")
+        }
+        a.put("pages", "$t]")
+        a.page = p
+        return a
+    }
+    let (id, names) = (page.clone(), Vec.new<str>())
+    for p in PAGES {
+        names.push(p.id.clone())
+        if p.id == id { let a = answer(p.about); a.word("page", p.text); a.page = p.text.clone(); return a }
+    }
+    fail no(page, "is no page", "there are ${std.text.join(names, ", ")}", "take one of these; for how to get what you want to hear: phyzome help \"$page\"")
+}

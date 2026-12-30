@@ -1,0 +1,144 @@
+namespace takes
+
+// Recordings in memory, shared by the hand and the playing thread. Each lies
+// there once, counted (`Shared`). A song has a `Shelf`: its own handles to those it needs. A shelf is
+// linear, and its handles are private to this package: whoever plays from it can neither lose it nor
+// let one go. That is for the hand, with `unmake`.
+
+/// What is true of a file: its own rate, channels, frames, and its highest sample in dB with one digit
+/// behind the point.
+@derive(Copy, Eq)
+pub struct Facts { pub rate: u64, pub channels: u64, pub frames: u64, pub peak: f64 }
+pub fn Facts.none() -> Facts { Facts { rate: 0, channels: 0, frames: 0, peak: 0.0 } }
+/// 48 kHz, one or two channels. Empty when the file is missing. `of`: the file it was made from.
+pub struct Tape { pub sum: str, pub of: Facts, pub l: Vec<f32>, pub r: Vec<f32> }
+pub fn Tape.frames(t: Tape) -> u64 { t.l.len() }
+pub fn Tape.bytes(t: Tape) -> u64 { 4 * (t.l.len() + t.r.len()) }
+/// No sound under this name.
+pub fn missing(sum: str) -> Tape { Tape { sum: sum.clone(), of: Facts.none(), l: [], r: [] } }
+
+/// Counts what is let go, and on which side.
+pub struct Watch {
+    // The thread that is inside the playing call now; 0: none.
+    pub inside: std.sync.Atomic<u64>,
+    pub tapes: std.sync.Atomic<u64>,
+    pub tapes_inside: std.sync.Atomic<u64>,
+}
+pub fn Watch.new() -> Watch { Watch { inside: std.sync.Atomic.new<u64>(0), tapes: std.sync.Atomic.new<u64>(0), tapes_inside: std.sync.Atomic.new<u64>(0) } }
+
+/// Lets one handle go. With the last one the memory goes; it is spoiled first, so that reading what
+/// was let go would be heard.
+pub fn let_go(move t: std.sync.Shared<Tape>, w: Watch) {
+    std.sync.Shared.release_with(move t) { move v =>
+        for i in 0..v.l.len() { v.l[i] = std.f32.black_box(0.0 / 0.0) }
+        for i in 0..v.r.len() { v.r[i] = std.f32.black_box(0.0 / 0.0) }
+        let _ = w.tapes.fetch_add(1, .Relaxed)
+        if w.inside.load(.Relaxed) == std.perf.thread_id() { let _ = w.tapes_inside.fetch_add(1, .Relaxed) }
+    }
+}
+
+/// The recordings of one song, in the order of its `recordings`.
+pub linear struct Shelf { priv tapes: Vec<std.sync.Shared<Tape>> }
+/// For a song without recordings. Takes no memory.
+pub fn Shelf.new() -> Shelf { Shelf { tapes: Vec.new_linear<std.sync.Shared<Tape>>() } }
+/// For a page: a shelf with one recording that nobody else holds, and its samples back.
+pub fn Shelf.of_one(move l: Vec<f32>) -> Shelf { let s = Shelf.new(); s.put(std.sync.Shared.new(Tape { sum: "", of: Facts.none(), l: move l, r: [] })); move s }
+pub fn Shelf.one_back(move s: Shelf) -> Vec<f32> {
+    let Shelf { tapes } = move s
+    let back: Vec<f32> = []
+    Vec.drain_with(move tapes) { move t => std.sync.Shared.release_with(move t) { move v => back = std.mem.replace(mut v.l, []) } }
+    move back
+}
+pub fn Shelf.put(mut s: Shelf, move t: std.sync.Shared<Tape>) { s.tapes.push_linear(move t) }
+pub fn Shelf.len(s: Shelf) -> u64 { s.tapes.len_linear() }
+pub fn Shelf.frames(s: Shelf, i: u64) -> u64 { if i < s.tapes.len_linear() { std.sync.Shared.with(s.tapes[i]) { t => t.l.len() } } else { 0 } }
+/// The same recordings again: handles, no samples.
+pub fn Shelf.share(s: Shelf) -> Shelf {
+    let more = Shelf.new()
+    for i in 0..s.tapes.len_linear() { more.put(s.tapes[i].share()) }
+    move more
+}
+/// Lets all handles go. Never for the playing side.
+pub fn Shelf.unmake(move s: Shelf, w: Watch) {
+    let Shelf { tapes } = move s
+    Vec.drain_with(move tapes) { move t => let_go(move t, w) }
+}
+/// Ends a shelf nobody put anything on: nothing is freed.
+pub fn Shelf.end_empty(move s: Shelf) {
+    let Shelf { tapes } = move s
+    Vec.drain_with(move tapes) { move t => std.sync.Shared.release(move t) }
+}
+
+/// Adds frames of recording `i`, from its frame `from` on, each times its own gain in `g`. Beyond its
+/// end, and where it is missing, there is silence.
+pub fn Shelf.add(s: Shelf, i: u64, from: u64, g: [f32], mut l: [f32], mut r: [f32]) {
+    if i >= s.tapes.len_linear() { return }
+    std.sync.Shared.with(s.tapes[i]) { t =>
+        let there = t.l.len()
+        let n = if from >= there { 0u64 } else { std.num.min(g.len(), there - from) }
+        let two = t.r.len() == there
+        for k in 0..n {
+            l[k] = l[k] + t.l[from + k] * g[k]
+            r[k] = r[k] + (if two { t.r[from + k] } else { t.l[from + k] }) * g[k]
+        }
+    }
+}
+
+/// What a song says of a file. The reader of the file compares all of it.
+pub struct Recording { pub id: str, pub file: str, pub sum: str, pub rate: u64, pub channels: u64, pub frames: u64, pub peak: f64,
+    /// Whether a piece needs it: only then it is loaded.
+    pub used: bool,
+    /// Sung with microphone and headphones on two devices, whose crystals never run quite alike: so many times as long is the file as the
+    /// song it was sung to. The file stays as it was sung; in memory, and in every second the song counts of it, this is taken out.
+    pub longer: f64 = 1.0 }
+/// How long it is in the song.
+pub fn Recording.seconds(r: Recording) -> f64 { r.frames.to_f64() / r.rate.to_f64() / r.longer }
+/// Which second of its file, as it was sung, this second of a piece is; and the other way.
+pub fn Recording.in_file(r: Recording, second: f64) -> f64 { second * r.longer }
+pub fn Recording.from_file(r: Recording, second: f64) -> f64 { second / r.longer }
+pub fn Recording.frames_48k(r: Recording) -> u64 { frames_as_long(r.frames, r.rate, r.longer) }
+/// Under which name it lies in memory: the same file with another `longer` is another sound.
+pub fn Recording.mark(r: Recording) -> str { if r.longer == 1.0 { r.sum.clone() } else { "${r.sum} ${r.longer}" } }
+pub fn Recording.facts(r: Recording) -> Facts { Facts { rate: r.rate, channels: r.channels, frames: r.frames, peak: r.peak } }
+
+/// The recordings the hand holds, by their sums, also for songs it can go back to. A song's shelf is
+/// made from it, so a file is read once.
+pub linear struct Library { priv tapes: Vec<std.sync.Shared<Tape>> }
+pub fn Library.new() -> Library { Library { tapes: Vec.new_linear<std.sync.Shared<Tape>>() } }
+priv fn Library.find(b: Library, sum: str) -> u64 {
+    for i in 0..b.tapes.len_linear() { let same = std.sync.Shared.with(b.tapes[i]) { t => t.sum == sum }; if same { return i } }
+    b.tapes.len_linear()
+}
+pub fn Library.has(b: Library, sum: str) -> bool { b.find(sum) < b.tapes.len_linear() }
+pub fn Library.bytes(b: Library) -> u64 { let all = 0u64; for i in 0..b.tapes.len_linear() { all = all + std.sync.Shared.with(b.tapes[i]) { t => t.bytes() } }; all }
+/// What is true of the file a recording here was made from.
+pub fn Library.facts(b: Library, sum: str) -> Facts { let i = b.find(sum); if i < b.tapes.len_linear() { std.sync.Shared.with(b.tapes[i]) { t => t.of } } else { Facts.none() } }
+/// How much of this lies here.
+pub fn Library.bytes_of(b: Library, sum: str) -> u64 { let i = b.find(sum); if i < b.tapes.len_linear() { std.sync.Shared.with(b.tapes[i]) { t => t.bytes() } } else { 0 } }
+pub fn Library.keep(mut b: Library, move t: Tape) { b.tapes.push_linear(std.sync.Shared.new(move t)) }
+/// Another handle to it; an empty one if it is not here.
+pub fn Library.get(b: Library, sum: str) -> std.sync.Shared<Tape> {
+    let i = b.find(sum)
+    if i < b.tapes.len_linear() { b.tapes[i].share() } else { std.sync.Shared.new(missing(sum)) }
+}
+/// Forgets all but these. What still plays stays in memory until its song comes back.
+pub fn Library.only(mut b: Library, sums: std.Set<str>, w: Watch) {
+    b.at_most(0, sums, w)
+}
+/// Forgets of the others as many as must go until all together have at most so many bytes, those first
+/// that no song has used for the longest time. These are the last used now.
+pub fn Library.at_most(mut b: Library, bytes: u64, sums: std.Set<str>, w: Watch) {
+    let all = b.bytes()
+    let (kept, used) = (Vec.new_linear<std.sync.Shared<Tape>>(), Vec.new_linear<std.sync.Shared<Tape>>())
+    Vec.drain_with(move std.mem.replace(mut b.tapes, move Vec.new_linear<std.sync.Shared<Tape>>())) { move t =>
+        let (stays, much) = std.sync.Shared.with(t) { v => (sums.contains(v.sum), v.bytes()) }
+        if stays { used.push_linear(move t) } else if all <= bytes { kept.push_linear(move t) } else { all = all - much; let_go(move t, w) }
+    }
+    Vec.drain_with(move used) { move t => kept.push_linear(move t) }
+    let none = std.mem.replace(mut b.tapes, move kept)
+    Vec.drain_with(move none) { move t => let_go(move t, w) }
+}
+pub fn Library.unmake(move b: Library, w: Watch) {
+    let Library { tapes } = move b
+    Vec.drain_with(move tapes) { move t => let_go(move t, w) }
+}

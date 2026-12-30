@@ -1,0 +1,104 @@
+namespace app
+
+priv fn et_edit(part: str, word: str) -> app_ui.PendingFileEdit {
+    let off = word.starts_with("off:")
+    app_ui.PendingFileEdit { part_idx: 0u64, part_id: part.clone(), param_key: if off { "__off_mask__" } else { app_ui.CHAIN_EDIT_KEY }, is_word: true, num_val: 0.0, word_val: if off { word[4..word.len()].clone() } else { word.clone() }, off_mask: 0u32 }
+}
+priv fn et_do(json: str, part: str, word: str) -> str fails { live.LiveError } { new_edit(json, read_song(json)?, et_edit(part, word))?.json }
+priv fn et_even(json: str, part: str) -> f64 { std.num.parse_f64(word_at(std.json.Value.parse(json) catch { _ => .Null }, ["parts", part.clone(), "even"])) ?? 1.0 }
+priv fn et_id(json: str, part: str, title: str) -> str {
+    let info = read_song(json) catch { _ => return "none" }
+    for p in info.parts { if p.id == part { for e in p.effects { if e.title == title { return e.id.clone() } } } }
+    ""
+}
+// The song of the tests in which only the recorded part is left, its take of a session with this level.
+priv fn et_soft(json: str, level: i64) -> str fails { live.LiveError } {
+    let changes: Vec<str> = []
+    for id in keys_at(std.json.Value.parse(json) catch { _ => .Null }, "parts") { if id != "sings" { changes.push("{\"drop\":\"=parts.$id\"}") } }
+    changes.push("{\"set\":\"sessions.eve\",\"to\":{\"late_ms\":0,\"late_from\":\"card\",\"level\":$level}}")
+    changes.push("{\"set\":\"takes.low\",\"to\":{\"session\":\"eve\",\"beat\":0,\"bpm\":120}}")
+    with_changes(json, changes)?
+}
+
+test "a card that would be louder is turned down in the same step, given back when it goes, and Gain stays" {
+    provide { std.sys.Host } {
+        let json = std.json.Value.parse(read_song_file("studio/tests/studio/new-song.json")?)?.encode()
+        let song = with_changes(json, ["{\"set\":\"=parts.bell.mix.gain\",\"to\":0.7}".clone()])?
+        let with = et_do(song, "bell", "put|boost|0")?
+        std.test.assert_eq("boost ${et_even(with, "bell")}", et_even(with, "bell") < 0.9, true)
+        assert word_at(std.json.Value.parse(with)?, ["parts", "bell", "mix", "gain"]) == "0.7"
+        let card = et_id(with, "bell", "Boost")
+        // Off it is the bare sound again, on again the same number.
+        let off = et_do(with, "bell", "off:$card")?
+        std.test.assert_eq("off ${et_even(off, "bell")}", et_even(off, "bell") == 1.0 && et_even(et_do(off, "bell", "off:")?, "bell") == et_even(with, "bell"), true)
+        std.test.assert_eq("away ${et_even(et_do(with, "bell", "away|$card")?, "bell")}", et_even(et_do(with, "bell", "away|$card")?, "bell") == 1.0, true)
+        // What somebody else has set stays.
+        let theirs = with_changes(song, ["{\"set\":\"=parts.bell.even\",\"to\":0.5}".clone()])?
+        assert et_even(et_do(theirs, "bell", "put|boost|0")?, "bell") == 0.5
+        assert louder_says(et_do(theirs, "bell", "put|boost|0")?, "bell").len() <= NOTICE_MOST && louder_says(song, "bell") == ""
+    }
+}
+
+test "beside the window: a step waits for its number, and a second one behind it counts from the song the first has made" {
+    provide { std.sys.Host } {
+        let json = std.json.Value.parse(read_song_file("studio/tests/studio/new-song.json")?)?.encode()
+        let info = read_song(json)?
+        let steps: Vec<app_ui.PendingFileEdit> = [et_edit("bell", "put|boost|0"), et_edit("bell", "put|heavy|0")]
+        let (go, job) = evening_round(info, json, mut steps, .None, false)
+        let .Some(first) = job else { assert false; return }
+        assert go == 0
+        // It is reckoned once, and nothing is made meanwhile.
+        let (still, none) = evening_round(info, json, mut steps, .None, true)
+        assert still == 0 && none.is_none()
+        let back = evens_beside(first)
+        // The song is another one by now: the number is not taken.
+        let other = with_changes(json, ["{\"set\":\"=parts.bell.mix.gain\",\"to\":0.4}".clone()])?
+        let (stale, again) = evening_round(read_song(other)?, other, mut steps, .Some(EvenBack { json: back.json.clone(), part: "bell", word: back.word.clone(), evens: back.evens.clone() }), false)
+        assert stale == 0 && again.is_some() && steps[0].evens == ""
+        // An answer about another part is not taken either.
+        let (wrong, _) = evening_round(info, json, mut steps, .Some(EvenBack { json: back.json.clone(), part: "kick", word: back.word.clone(), evens: "-" }), true)
+        assert wrong == 0 && steps[0].evens == ""
+        let (one_goes, _) = evening_round(info, json, mut steps, .Some(back), false)
+        assert one_goes == 1 && steps[0].evens != "" && steps[1].evens == ""
+        let made = new_edit(json, info, steps[0])?.json
+        assert made == et_do(json, "bell", "put|boost|0")?
+        // One that cannot be reckoned is not made at all.
+        let bad = et_edit("bell", "put|boost|0")
+        bad.evens = "${EVEN_NOT}no such thing"
+        let said = try { new_edit(json, info, bad)?.json } catch { live.LiveError { why } => why.clone() }
+        assert said == "no such thing"
+    }
+}
+
+test "an amp first and then a soft take: it may be louder, the ceiling holds, and the line says so" {
+    provide { std.sys.Host, player.Desk } {
+        let path = saved_as("amp-first", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let sung = sw_song(path, 4u64)?
+        let empty = with_changes(sung, ["{\"set\":\"=lines.sung\",\"to\":[]}".clone(), "{\"drop\":\"=recordings.high\"}".clone()]) catch { live.LiveError { why } => { std.test.assert_eq(why, false, true); return } }
+        let heard: Vec<str> = []
+        for id in ["crunch", "heavy", "boost", "no_amp", "clean", "compressor"] {
+            // The card goes on while there is no take; then the take of a session at -24 comes, half as high as a file can be.
+            let amp = et_do(empty, "sings", "put|$id|0")?
+            let kept = word_at(std.json.Value.parse(sung)?, ["lines", "sung"])
+            let taken = et_soft(with_changes(amp, ["{\"set\":\"=lines.sung\",\"to\":$kept}"])?, -24)?
+            assert et_even(taken, "sings") == et_even(amp, "sings")
+            let bare = et_soft(sung, -24)?
+            let (a, b) = (et_top(bare, path)?, et_top(taken, path)?)
+            std.test.assert_eq("$id: highest $b, bare $a, says ${louder_says(taken, "sings")}", a > 0.01 && b > 0.01 && b <= 0.50001 && (b < a * 1.12 || louder_says(taken, "sings").contains("louder")), true)
+            heard.push("$id: $b with, $a without, ${louder_says(taken, "sings")}")
+        }
+        for h in heard { std.sys.Stdio.eprintln("HEARD $h") }
+    }
+}
+// The highest sample at the loudspeaker in the first seconds, by Studio's own player.
+priv fn et_top(json: str, path: str) -> f32 needs { player.Desk, std.sys.Fs } fails { live.LiveError } {
+    let (top, missing) = (0.0f32, "")
+    let tapes = tapes_new()
+    defer { let _ = tapes_close(move tapes) }
+    let p = open_whole(json, read_song(json)?, tapes, path, mut missing)?
+    defer p.close()
+    p.play(true)
+    for _ in 0..550u64 { p.pull(256u64); for i in 0..512u64 { top = std.f32.max(top, p.out[i].abs()) }; let _ = p.look() }
+    if missing == "" { top } else { -1.0 }
+}

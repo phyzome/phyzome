@@ -1,0 +1,516 @@
+namespace command
+
+// The commands that look at a song, play it silently and measure it.
+
+fn show(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    let s = song_of(q.word(0), q.number("version", 1.0, 1000000000.0)?)?
+    if s.is_sound { fail no(q.word(0), "is a saved sound, not a song", "", "put it into a song with phyzome add SONG ${q.word(0)}") }
+    let p = s.plan()?
+    if q.word(1) == "" { return whole_song(s, p) }
+    let track = q.word(1)
+    if !has_track(s.value, track) { fail no_track(s.value, track) }
+    if q.word(2) != "" { return one_knob(s, p, track, q.word(2))? }
+    one_track(s, p, track, q.bars("bars", s.bars())?)?
+}
+priv fn effects_of(song: std.json.Value, track: str) -> Vec<str> { let t: Vec<str> = []; for x in items_of(under(song, ["sounds", sound_name(song, track), "after"]) ?? .Null) { t.push(text_at(x, ["as"])) }; t }
+/// Those a person would name: without the ones that only keep a level even, and those that belong to another one.
+fn named_effects(all: Vec<str>) -> Vec<str> { let t: Vec<str> = []; for x in all { if x != "even" && !x.starts_with("even_") && x != "held" && !x.ends_with("_") { t.push(x.clone()) } }; t }
+priv fn whole_song(s: Song, p: one.Plan) -> Answer {
+    let ids = tracks_of(s.value)
+    let a = answer("${s.name} has ${ids.len()} ${if ids.len() == 1 { "track" } else { "tracks" }}")
+    a.word("title", text_at(s.value, ["title"]))
+    a.put("tempo", two(s.bpm()))
+    a.put("bars", "${s.bars()}")
+    a.put("beats", two(s.beats()))
+    a.put("seconds", two(p.frames.to_f64() / 48000.0))
+    let t = "["
+    for x in one.sections_of(s.value, s.beats()) catch { _ => [] } { t.push("${if t == "[" { "" } else { "," }}{\"section\":${std.json.encode(x.id)},\"bars\":\"${x.first}-${x.last}\"}") }
+    a.put("sections", "$t]")
+    t = "["
+    for id in ids {
+        let notes = items_of(under(s.value, ["lines", line_name(s.value, id)]) ?? .Null)
+        t.push("${if t == "[" { "" } else { "," }}{\"track\":${std.json.encode(id)},\"sound\":${std.json.encode(sound_title(s.value, id))}")
+        if line_name(s.value, id) == "" { t.push(",\"kind\":\"group\"") } else if line_name(s.value, id) == "always" { t.push(",\"kind\":\"always sounding\"") } else if !notes.is_empty() && !notes[0].is_array() { t.push(",\"recordings\":${notes.len()}") } else { t.push(",\"notes\":${notes.len()}") }
+        for k in ["gain", "pan", "width", "bigger"] { if number_at(s.value, ["parts", id.clone(), "mix", k.clone()]) is .Some(x) { if two(x) != (if k == "gain" || k == "width" { "1" } else { "0" }) { t.push(",\"$k\":${two(x)}") } } }
+        if text_at(s.value, ["parts", id.clone(), "into"]) != "" { t.push(",\"into\":${std.json.encode(text_at(s.value, ["parts", id.clone(), "into"]))}") }
+        if under(s.value, ["parts", id.clone(), "duck", "by"]) is .Some(x) { t.push(",\"gives_way_to\":${x.encode()}") }
+        for k in ["mute", "locked"] { if under(s.value, ["parts", id.clone(), k.clone()]) is .Some(x) { if x.as_bool() ?? false { t.push(",\"$k\":true") } } }
+        let own = named_effects(effects_of(s.value, id))
+        if !own.is_empty() { t.push(",\"effects\":${texts(own)}") }
+        t.push("}")
+    }
+    a.put("tracks", "$t]")
+    if under(s.value, ["parts", one.MASTER]).is_some() { a.put_as("master", "{\"gain\":${two(number_at(s.value, ["parts", one.MASTER, "mix", "gain"]) ?? 1.0)},\"effects\":${texts(effects_of(s.value, one.MASTER))}}", "master", "gain ${two(number_at(s.value, ["parts", one.MASTER, "mix", "gain"]) ?? 1.0)}, effects ${if effects_of(s.value, one.MASTER).is_empty() { "none" } else { std.text.join(effects_of(s.value, one.MASTER), ", ") }}") }
+    let recordings = keys_at(s.value, "recordings")
+    if !recordings.is_empty() { a.words("recordings", recordings) }
+    a.words("warnings", s.warnings.clone())
+    a
+}
+// Six digits are plenty to read and to write back.
+fn knob_number(x: f64) -> str {
+    let y = x.abs()
+    let to = if y >= 100.0 { 10.0 } else if y >= 1.0 { 1000.0 } else { 100000.0 }
+    let r = (x * to).round() / to
+    short_number("${if r == 0.0 { 0.0 } else { r }}")
+}
+priv fn place_in(p: one.Plan, track: str) -> u64 { for i in 0..p.parts.len() { if p.parts[i].id == track { return i } }; 0 }
+priv fn one_track(s: Song, p: one.Plan, track: str, bars: Option<(u64, u64)>) -> Answer fails { No } {
+    let i = place_in(p, track)
+    let a = answer("$track plays ${sound_title(s.value, track)}")
+    let list = json_in(one.knob_list(p.sounds[p.parts[i].sound], p.parts[i].knobs, p.parts[i].places), track)?
+    let t = "["
+    for k in items_of(under(list, ["knobs"]) ?? .Null) {
+        let id = text_at(k, ["id"])
+        let (low, high) = (knob_number(number_at(k, ["low"]) ?? 0.0), knob_number(number_at(k, ["high"]) ?? 0.0))
+        t.push("${if t == "[" { "" } else { "," }}{\"place\":${std.json.encode("$track.$id")},\"now\":${knob_number(number_at(k, ["now"]) ?? 0.0)},\"from\":$low,\"to\":$high")
+        if text_at(k, ["unit"]) != "" { t.push(",\"unit\":${std.json.encode(text_at(k, ["unit"]))}") }
+        let ends = items_of(under(k, ["ends"]) ?? .Null)
+        if ends.len() == 2 { let (x, y) = (ends[0].as_str() ?? "", ends[1].as_str() ?? ""); if x != "" { t.push(",\"ends\":${std.json.encode("$x to $y")}") } }
+        t.push("}")
+    }
+    a.put("knobs", "$t]")
+    if under(s.value, ["sounds", sound_name(s.value, track), "kit"]) is .Some(kit) { if kit is .Object { keys, values } {
+        let drums: Vec<str> = []
+        for i in 0..keys.len() { drums.push("${keys[i]} ${text_at(values[i], ["title"])}".trim().clone()) }
+        a.words("drums", drums)
+    } }
+    let effects = items_of(under(s.value, ["sounds", sound_name(s.value, track), "after"]) ?? .Null)
+    t = "["
+    for x in effects { t.push("${if t == "[" { "" } else { "," }}{\"place\":${std.json.encode("$track.after.${text_at(x, ["as"])}")},\"effect\":${x.encode()}}") }
+    a.put("effects", "$t]")
+    if under(s.value, ["parts", track.clone(), "off"]) is .Some(x) { a.put("switched_off", x.encode()) }
+    for k in ["duck", "into", "drawn", "mute", "locked"] { if under(s.value, ["parts", track.clone(), k.clone()]) is .Some(x) { a.put(k, x.encode()) } }
+    for (field, key) in [("sound", "same_sound_as"), ("line", "same_notes_as")] { let beside = sharing(s.value, track, field); if !beside.is_empty() { a.words(key, beside) } }
+    let notes = items_of(under(s.value, ["lines", line_name(s.value, track)]) ?? .Null)
+    if line_name(s.value, track) != "" {
+        let (from, to) = if bars is .Some((x, y)) { (((x - 1) * 4).to_f64(), (y * 4).to_f64()) } else { (0.0f64, 1000000000.0f64) }
+        let (list_, many, left): (Vec<str>, u64, u64) = ([], 0, 0)
+        let next = 0.0f64
+        for x in notes {
+            let beat = if x.is_array() { number_at_item(x, 0) ?? 0.0 } else { number_at(x, ["at"]) ?? 0.0 }
+            if beat < from || beat >= to { continue }
+            many = many + 1
+            if list_.len() < 256 { list_.push(x.encode()) } else { if left == 0 { next = beat }; left = left + 1 }
+        }
+        a.put_as("notes", "[${std.text.join(list_, ",")}]", if !notes.is_empty() && !notes[0].is_array() { "recordings, from and to in seconds" } else { "notes [beat, length, key, strength]" }, if list_.is_empty() { "none" } else { std.text.join(list_, " ") })
+        if left > 0 { a.put_as("notes_not_shown", "$left", "not shown", "$left more, from ${bar_at(next)} on; see them with --bars") }
+    }
+    a.words("warnings", s.warnings.clone())
+    a
+}
+priv fn one_knob(s: Song, p: one.Plan, track: str, knob: str) -> Answer fails { No } {
+    let i = place_in(p, track)
+    let id = if knob.starts_with("$track.") { knob[track.len() + 1..knob.len()].clone() } else { knob.clone() }
+    let names: Vec<str> = []
+    let there: Option<u64> = .None
+    for k in 0..p.parts[i].knobs.len() { names.push(p.parts[i].knobs[k].id.clone()); if p.parts[i].knobs[k].id == id || p.parts[i].knobs[k].id == "mix.$id" { there = .Some(k) } }
+    let .Some(k) = there else { fail no("$track.$knob", "is no knob of it", "there are ${std.text.join(names, ", ")}", if nearest(id, names) is .Some(x) { "did you mean $x?" } else { "take one of these" }) }
+    id = names[k].clone()
+    let list = items_of(under(json_in(one.knob_list(p.sounds[p.parts[i].sound], p.parts[i].knobs, p.parts[i].places), track)?, ["knobs"]) ?? .Null)
+    let now = list[k].clone()
+    let drawn = under(s.value, ["parts", track.clone(), "drawn", id.clone()])
+    let a = answer("$track.$id is ${if drawn.is_some() { "drawn over the song" } else { "the same all through the song" }}")
+    a.put("now", knob_number(number_at(now, ["now"]) ?? 0.0))
+    a.put("from", knob_number(number_at(now, ["low"]) ?? 0.0))
+    a.put("to", knob_number(number_at(now, ["high"]) ?? 0.0))
+    if text_at(now, ["unit"]) != "" { a.word("unit", text_at(now, ["unit"])) }
+    if drawn is .Some(x) { a.put("points", x.encode()) } else { a.put_as("points", "[]", "to draw it", "{\"set\":\"$track.drawn.$id\",\"to\":[[0,${knob_number(number_at(now, ["low"]) ?? 0.0)}],[16,${knob_number(number_at(now, ["high"]) ?? 0.0)}]]}") }
+    a
+}
+
+/// The song, or a saved sound playing its own notes.
+priv fn playable(q: Asked) -> Song needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    let s = song_of(q.word(0), q.number("version", 1.0, 1000000000.0)?)?
+    if s.is_sound { s.value = one.phrase_song(s.value) catch { one.Wrong { at, why } => fail from_engine(at, why) } }
+    move s
+}
+// Whether its notes never sound together. Of a chord no key can be told: what is measured is a key nobody plays.
+priv fn one_at_a_time(s: Song, track: str) -> bool {
+    let until = 0.0f64
+    for x in items_of(under(s.value, ["lines", line_name(s.value, track)]) ?? .Null) {
+        let beat = number_at_item(x, 0) ?? { return false }
+        if beat < until - 0.01 { return false }
+        until = beat + (number_at_item(x, 1) ?? 0.0)
+    }
+    true
+}
+priv fn need_tracks(s: Song) fails { No } { if tracks_of(s.value).is_empty() { fail no(s.name, "has no tracks yet, so there is nothing to hear", "", "put a sound in: phyzome sounds lists them, phyzome add takes one") } }
+fn render(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    let out = may_write(q.word(1))?
+    let s = playable(q)?
+    need_tracks(s)?
+    let p = s.plan()?
+    let bars = q.bars("bars", s.bars())?
+    let only = places(s, p, q.names("tracks"))?
+    if q.has("each") && q.has("over-time") { fail no("--over-time", "goes with the whole song, not with --each", "", "leave one of the two out") }
+    if q.has("each") { return each_alone(q, s, p, only, bars, out)? }
+    let h = hear(s, p, only, bars, true, q.has("without-missing"))?
+    write_wav(out, h.l, h.r)?
+    let a = answer("${s.name}${if bars is .Some((x, y)) { ", bars $x-$y," } else { "" }} is whole and written${if only.is_empty() { "" } else { ", only ${std.text.join(q.names("tracks"), ", ")}" }}")
+    a.word("file", out)
+    a.numbers(s, p, h, only, bars, false, q.has("over-time"))?
+    a
+}
+/// Every track as a file of its own, all beginning at the same moment.
+priv fn each_alone(q: Asked, s: Song, p: one.Plan, only: Vec<u64>, bars: Option<(u64, u64)>, out: str) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    let (names, files): (Vec<str>, Vec<str>) = ([], [])
+    for id in tracks_of(s.value) {
+        // A group has no notes: what goes through it is heard in its own file.
+        let asked_for = if only.is_empty() { line_name(s.value, id) != "" } else { only.contains(place_in(p, id)) }
+        if asked_for { names.push(id.clone()); files.push(may_write("${out[0..out.len() - 4]}-$id.wav")?) }
+    }
+    if names.is_empty() { fail no("--each", "finds no track that plays notes or a recording", "", "phyzome show ${q.word(0)} lists the tracks") }
+    let warnings = s.warnings.clone()
+    let t = "["
+    for i in 0..names.len() {
+        let h = hear(s, p, [place_in(p, names[i])], bars, true, q.has("without-missing"))?
+        for w in h.warnings { if !warnings.contains(w) { warnings.push(w.clone()) } }
+        let top = 0.0f32
+        for k in 0..h.l.len() { top = std.f32.max(top, std.f32.max(h.l[k].abs(), h.r[k].abs())) }
+        if db(top).is_none() { warnings.push("${names[i]}: its file is silent") }
+        if top > 1.0 { warnings.push("${names[i]}: too loud for a file, its top is cut off; turn it down") }
+        write_wav(files[i], h.l, h.r)?
+        t.push("${if i > 0 { "," } else { "" }}{\"track\":${std.json.encode(names[i])},\"file\":${std.json.encode(files[i])},\"seconds\":${two(h.l.len().to_f64() / 48000.0)},\"peak_db\":${if db(top) is .Some(x) { one_place(x) } else { "null" }}}")
+    }
+    let a = answer("${names.len()} ${if names.len() == 1 { "track of ${s.name} is written as a file" } else { "tracks of ${s.name} are written, each as a file" }} of its own; all begin at the same moment")
+    a.put("tracks", "$t]")
+    if !effects_of(s.value, one.MASTER).is_empty() { warnings.push("each is heard through the effects of the Master, so together they are not quite the song; for tracks without the loudness of finish: phyzome finish ${q.word(0)} --off first") }
+    a.words("warnings", warnings)
+    a
+}
+fn measure(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    let s = playable(q)?
+    need_tracks(s)?
+    let p = s.plan()?
+    let bars = q.bars("bars", s.bars())?
+    let names: Vec<str> = if q.word(1) == "" || q.word(1) == one.MASTER { [] } else { [q.word(1)] }
+    let only = places(s, p, names)?
+    let h = hear(s, p, only, bars, true, true)?
+    let a = answer("${if only.is_empty() { s.name.clone() } else { "${names[0]} by itself" }}${if bars is .Some((x, y)) { ", bars $x-$y" } else { "" }}, measured; nothing was written")
+    a.numbers(s, p, h, only, bars, true, q.has("over-time"))?
+    a
+}
+priv fn Answer.numbers(mut a: Answer, s: Song, p: one.Plan, h: Heard, only: Vec<u64>, bars: Option<(u64, u64)>, all: bool, way: bool) needs { std.sys.Fs } fails { No } {
+    let warnings = s.warnings.clone()
+    for x in h.warnings { warnings.push(x.clone()) }
+    let from = if bars is .Some((x, _)) { ((x - 1) * 4).to_f64() } else { 0.0 }
+    let said = json_in(one.listened_said(h.l, h.r, p.bpm), "the numbers")?
+    let long = h.l.len().to_f64() / 48000.0
+    let rings = long - p.frames.to_f64() / 48000.0
+    a.put_as("seconds", two(long), "seconds", if bars.is_none() && rings > 0.005 { "${two(long)}, of which the last ${two(rings)} ring out behind the last beat" } else { two(long) })
+    let (first, last) = bars ?? (1u64, s.bars())
+    let meter = one.meter_of(h.l, h.r)
+    let (loud_from, loud_to) = loudest_bars(meter, p.bpm, first, last)
+    let ids: Vec<str> = []
+    for i in only { ids.push(p.parts[i].id.clone()) }
+    let loud = balance(s, p, ids, ((loud_from - 1) * 4).to_f64(), (loud_to * 4).to_f64())?
+    let there = ""
+    if (number_at(said, ["cut_off"]) ?? 0.0) > 0.0 { there = loudest_at(s, p, ids, from + (number_at(said, ["cut_off_at"]) ?? 0.0))? }
+    a.loudness(said, from, mut warnings, there)
+    a.tops(s, p, only, h.tops, loud, bars.is_none(), mut warnings)
+    let compared = if last - first >= BALANCE_BARS { "in bars $loud_from-$loud_to, the loudest" } else { "all through" }
+    if ids.len() != 1 { a.word("tracks_compared", "$compared, before the Master and what finish put there") }
+    if bars.is_none() { a.ending(s, p.bpm, silent_from(h.l, h.r), h.l.len().to_f64() / 48000.0) }
+    let sections = one.sections_said(h.l, h.r, s.value, if bars is .Some((x, _)) { x } else { 1 }, if bars is .Some((_, y)) { y } else { s.bars() }) catch { one.Wrong { at, why } => fail from_engine(at, why) }
+    if sections != "[]" { a.put("sections", sections) }
+    if way { a.put("song_over_time", over_time(meter, p.bpm, first, last)) }
+    a.sound(said, from, all, only.len() == 1 && one_at_a_time(s, p.parts[only[0]].id))
+    if !only.is_empty() && effects_of(s.value, one.MASTER).contains("fx_loud") { warnings.push("heard through the Master, which finish has turned up; the loudness here is not that of the track alone") }
+    if h.faded { warnings.push("it still sounded 12 seconds behind the last beat, and was faded out there") }
+    a.words("warnings", warnings)
+}
+priv fn balance(s: Song, p: one.Plan, ids: Vec<str>, from: f64, to: f64) -> one.TracksLoud needs { std.sys.Fs } fails { No } {
+    let notes: Vec<folder.Note> = []
+    let shelf = shelf_of(s, p, mut notes)?
+    let made: Result<one.TracksLoud, No> = try { .Ok(one.tracks_loud(s.value, shelf, ids, from, to)?) } catch { one.Wrong { at, why } => .Err(from_engine(at, why)) }
+    shelf.unmake(takes.Watch.new())
+    match move made { .Ok(x) => x, .Err(n) => fail n }
+}
+// Which tracks are loudest around this beat: those that turning down helps.
+priv fn loudest_at(s: Song, p: one.Plan, ids: Vec<str>, beat: f64) -> str needs { std.sys.Fs } fails { No } {
+    let x = balance(s, p, ids, std.f64.max(beat - 0.1, 0.0), beat + 0.1)?
+    let (names, tops): (Vec<str>, Vec<f32>) = ([], [])
+    for t in x.tracks {
+        let k = 0u64
+        while k < tops.len() && tops[k] >= t.top { k = k + 1 }
+        names.insert(k, t.id.clone()) catch { _ => {} }
+        tops.insert(k, t.top) catch { _ => {} }
+    }
+    let said: Vec<str> = []
+    for i in 0..std.num.min(names.len(), 3) { if db(tops[i]) is .Some(d) { if tops[i] > 0.25 * tops[0] { said.push("${names[i]} ${one_place(d)} dB") } } }
+    if said.is_empty() { "" } else { ", where the loudest are ${std.text.join(said, ", ")}" }
+}
+fn check(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    let s = playable(q)?
+    let p = s.plan()?
+    let warnings = s.warnings.clone()
+    let notes: Vec<folder.Note> = []
+    let shelf = shelf_of(s, p, mut notes)?
+    shelf.unmake(takes.Watch.new())
+    for n in notes { warnings.push("the recording ${n.id}: ${n.why}") }
+    let ids = tracks_of(s.value)
+    if ids.is_empty() { warnings.push("the song has no tracks yet") }
+    for id in ids {
+        if line_name(s.value, id) == "" { let fed = false; for x in ids { if text_at(s.value, ["parts", x.clone(), "into"]) == id { fed = true } }; if !fed { warnings.push("$id is a group and no track goes into it, so it is not heard") } }
+        let list = items_of(under(s.value, ["lines", line_name(s.value, id)]) ?? .Null)
+        if line_name(s.value, id) != "" && list.is_empty() { warnings.push("$id has no notes") }
+        let late = 0u64
+        for x in list { if (number_at_item(x, 0) ?? 0.0) >= s.beats() { late = late + 1 } }
+        if crowded(s.value, id) is .Some(w) { warnings.push(w) }
+        if late > 0 { warnings.push("$late notes of $id begin behind the end of the song and are not heard") }
+    }
+    for n in notes { if n.silent { fail no("recordings.${n.id}", "cannot be heard: ${n.why}", "every recording of the song has to be there", "bring the file back; the song is not whole without it") } }
+    let a = answer("${s.name} is whole")
+    a.put("tracks", "${ids.len()}")
+    a.put("bars", "${s.bars()}")
+    a.put("seconds", two(p.frames.to_f64() / 48000.0))
+    a.words("warnings", warnings)
+    a
+}
+fn hidden(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    let s = song_of(q.word(0), .None)?
+    need_tracks(s)?
+    let p = s.plan()?
+    let (from, to) = q.bars("bars", s.bars())? ?? (1u64, std.num.min(s.bars(), one.COVER_BARS))
+    if to - from >= one.COVER_BARS { fail no("--bars", "is ${to - from + 1} bars", "${one.COVER_BARS} at once", "ask in pieces, such as --bars $from-${from + one.COVER_BARS - 1}") }
+    let notes: Vec<folder.Note> = []
+    let shelf = shelf_of(s, p, mut notes)?
+    let (a_, b_) = ((from - 1).to_f64() * 4.0, to.to_f64() * 4.0)
+    let made: Result<str, No> = try {
+        let groups: Vec<one.Together> = []
+        for g in one.cover_groups(s.value) { groups.push(one.cover_together(s.value, shelf, g.0, g.1, a_, b_)?) }
+        let list: Vec<one.Alone> = []
+        for id in one.cover_parts(s.value) { list.push(one.cover_alone(s.value, shelf, id, groups, a_, b_)?) }
+        .Ok(one.cover_said(list))
+    } catch { one.Wrong { at, why } => .Err(from_engine(at, why)) }
+    shelf.unmake(takes.Watch.new())
+    let text = match made { .Ok(t) => t, .Err(n) => fail n }
+    let v = json_in("{$text}", "the numbers")?
+    let t = "["
+    let worst = ""
+    let most = 0.0f64
+    for x in items_of(under(v, ["parts"]) ?? .Null) {
+        let id = text_at(x, ["part"])
+        let share = number_at(x, ["hidden_percent"]) ?? 0.0
+        let by = ""
+        for y in items_of(under(x, ["hidden_by"]) ?? .Null) {
+            let who = text_at(y, ["part"])
+            by.push("${if by == "" { "" } else { "; " }}$who ${two(number_at(y, ["percent"]) ?? 0.0)} percent, mostly ${two(number_at(y, ["mostly_from_hz"]) ?? 0.0)}-${two(number_at(y, ["to_hz"]) ?? 0.0)} Hz")
+            if share > most { most = share; worst = "$id is hidden most, by $who" }
+        }
+        t.push("${if t == "[" { "" } else { "," }}{\"track\":${std.json.encode(id)},\"hidden_percent\":${two(share)}${if by == "" { "" } else { ",\"by\":${std.json.encode(by)}" }}}")
+    }
+    let a = answer("bars $from-$to: ${if most < 25.0 { "no track is hidden much" } else { worst }}")
+    a.put("tracks", "$t]")
+    let silent: Vec<str> = []
+    for x in items_of(under(v, ["silent_here"]) ?? .Null) { silent.push((x.as_str() ?? "").clone()) }
+    if !silent.is_empty() { a.words("silent_here", silent) }
+    let warnings = s.warnings.clone()
+    for n in notes { warnings.push("the recording ${n.id}: ${n.why}") }
+    if most >= 25.0 { a.word("to_make_room", "phyzome help \"give way\"; a third hidden is common between kick and bass") }
+    a.words("warnings", warnings)
+    a
+}
+
+fn compare(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    let (x, y, out) = (q.word(1), q.word(2), q.word(3))
+    if x == y { fail no("compare", "has $x twice", "two different versions", "phyzome versions ${q.word(0)} lists them; now is the song as it is") }
+    if !out.ends_with(".wav") { fail no(out, "is no name for a sound file", "it ends in .wav", "write it like try.wav") }
+    let stem_ = out[0..out.len() - 4].clone()
+    let (one_, two_) = (may_write("$stem_-$x.wav")?, may_write("$stem_-$y.wav")?)
+    let first = side(q, x)?
+    let second = side(q, y)?
+    let (la, lb) = (one.loudness_all(one.meter_of(first.l, first.r)), one.loudness_all(one.meter_of(second.l, second.r)))
+    let .Some(a_) = la else { fail no("version $x", "is silent there", "", "take other bars or tracks") }
+    let .Some(b_) = lb else { fail no("version $y", "is silent there", "", "take other bars or tracks") }
+    let goal = std.f64.min(a_, b_)
+    softer(mut first, goal - a_)
+    softer(mut second, goal - b_)
+    write_wav(one_, first.l, first.r)?
+    write_wav(two_, second.l, second.r)?
+    let a = answer("two files, equally loud: ${last_of(one_)} and ${last_of(two_)}")
+    a.words("files", [one_, two_])
+    a.put_as("lufs", two(goal), "both", "${two(goal)} LUFS")
+    a.put_as("turned_down_db", "[${two(goal - a_)},${two(goal - b_)}]", "turned down for that", "$x by ${two(a_ - goal)} dB, $y by ${two(b_ - goal)} dB")
+    let warnings = first.warnings.clone()
+    for w in second.warnings { if !warnings.contains(w) { warnings.push(w.clone()) } }
+    a.words("warnings", warnings)
+    a
+}
+priv fn side(q: Asked, word: str) -> Heard needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    let n = whole(word)
+    if n.is_none() && word != "now" { fail no(word, "is no version", "a number from phyzome versions ${q.word(0)}, or now", "for example: phyzome ${q.of.example}") }
+    let s = song_of(q.word(0), if n is .Some(k) { .Some(k.to_f64()) } else { .None })?
+    if tracks_of(s.value).is_empty() { fail no(if word == "now" { q.word(0) } else { "version $word" }, "has no tracks yet, so there is nothing to compare", "", "take a later version") }
+    let p = s.plan()?
+    hear(s, p, places(s, p, q.names("tracks"))?, q.bars("bars", s.bars())?, true, true)?
+}
+priv fn softer(mut h: Heard, by_db: f64) { if by_db > -0.001 { return }; let g = std.f64.exp(by_db * 0.11512925464970229).to_f32(); for i in 0..h.l.len() { h.l[i] = h.l[i] * g; h.r[i] = h.r[i] * g } }
+
+fn finish(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    if q.has("off") { return unfinish(q)? }
+    if q.word(1) == "" { fail no("finish", "needs more: where the finished file goes", "phyzome ${q.of.form}", "for example: phyzome ${q.of.example}") }
+    let out = may_write(q.word(1))?
+    let word = q.option("loudness") ?? "normal"
+    let goal = 1.0f64
+    for (name, lufs) in one.FINISH_WORDS { if name == word { goal = lufs } }
+    if goal > 0.0 { fail no("--loudness", "is $word", "calm (-14 LUFS), normal (-11) or loud (-8.6)", "take one of the three words") }
+    let length = q.number("length", 1.0, 3600.0)?
+    let fade = q.number("fade", 0.0, length ?? 3600.0)? ?? 0.0
+    let s = song_of(q.word(0), .None)?
+    if s.is_sound { fail no(q.word(0), "is a saved sound, not a song", "", "render it instead") }
+    need_tracks(s)?
+    let p = s.plan()?
+    let (warnings, notes): (Vec<str>, Vec<folder.Note>) = (s.warnings.clone(), [])
+    let shelf = shelf_of(s, p, mut notes)?
+    let lacks = ""
+    for n in notes { warnings.push("the recording ${n.id}: ${n.why}"); if n.silent { lacks = n.id.clone() } }
+    let frames: Option<u64> = if length is .Some(x) { .Some((x * 48000.0).round().to_u64()) } else { .None }
+    let fade_frames = (fade * 48000.0).round().to_u64()
+    let made: Result<one.Finished, No> = if lacks != "" && !q.has("without-missing") { .Err(no("recordings.$lacks", "cannot be heard: ${std.text.join(warnings, "; ")}", "every recording of the song has to be there", "bring the file back, or say --without-missing to finish it all the same")) }
+        else { try { .Ok(one.finished(s.value, shelf, goal, frames, fade_frames)?) } catch { one.Wrong { at, why } => .Err(from_engine(at, why)) } }
+    shelf.unmake(takes.Watch.new())
+    let f = match made { .Ok(x) => x, .Err(n) => fail n }
+    let (next, p2) = one.changed_all(s.value, f.changes[..]) catch { one.Wrong { at, why } => fail from_engine(at, why) }
+    let song = Song { name: s.name.clone(), path: s.path.clone(), text: s.text.clone(), value: next.clone(), warnings: [], is_sound: false, version: .None }
+    let h = hear(song, p2, [], .None, true, true)?
+    let whole_ = h.l.len()
+    let cut = if frames is .Some(n) { n < whole_ } else { false }
+    let silent = silent_from(h.l, h.r)
+    // How loud it still is in the last tenth of a second before the cut.
+    let still = 0.0f32
+    if frames is .Some(n) { if cut { for i in n - std.num.min(n, 4800)..n { still = std.f32.max(still, std.f32.max(h.l[i].abs(), h.r[i].abs())) } } }
+    one.as_long_as(mut h.l, mut h.r, frames ?? whole_, fade_frames)
+    let said = json_in(one.listened_said(h.l, h.r, p2.bpm), "the numbers")?
+    if (number_at(said, ["peak_db"]) ?? -100.0) > -1.0 { fail no("master.after", "lets the peak go to ${two(number_at(said, ["peak_db"]) ?? 0.0)} dB${if f.own_ceiling { ", because the song has a ceiling of its own there" } else { "" }}", "no peak over -1 dB in a finished file", "set the top of that ceiling to -1.3 or take it out, then finish again; phyzome show ${q.word(0)} master names it") }
+    // The file lies whole beside its place before the song changes, and gets its name after that. If either cannot be, neither is.
+    let encoded = one.song_text(next)
+    let version = 0u64
+    let file = wav_bytes(h.l, h.r)
+    if encoded != s.text { waits_for(s.path)? }
+    tidied(folder_of(out))
+    let waiting = beside(out, file.view_of())?
+    let begins = 1u64
+    while encoded != s.text {
+        let kept = keep_text(s.path, .Some(s.text.clone()), encoded, "finish: $word${if length is .Some(x) { ", ${two(x)} s" } else { "" }}${if fade > 0.0 { ", fade ${two(fade)}" } else { "" }}", f.changes, true, mut warnings) catch { err => {
+            waiting.goes()
+            if err.at != HELD || begins == BEGINS_MOST { fail err }
+            // Somebody has begun to save meanwhile. Nothing of ours lies there while it is waited for.
+            begins = begins + 1
+            waits_for(s.path)?
+            waiting = beside(out, file.view_of())?
+            continue
+        } }
+        let .Some(n) = kept else { waiting.goes(); fail no(q.word(0), "was changed by another program while it was being finished; nothing was written", "", "do it again") }
+        version = n
+        break
+    }
+    let moved_: Option<std.sys.IoKind> = try { std.sys.Fs.rename(waiting.at, out)?; .None } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+    if moved_ is .Some(kind) {
+        waiting.goes()
+        fail not_placed(s, if version > 0 { .Some(encoded) } else { .None }, q.word(0), out, kind)
+    }
+    waiting.done()
+    let a = answer("${s.name} is finished, $word, and written; phyzome finish ${q.word(0)} --off takes only the loudness out of the song again and keeps later changes")
+    a.word("file", out)
+    a.put("seconds", short_number("${(h.l.len().to_f64() / 48.0).round() / 1000.0}"))
+    a.loudness(said, 0.0, mut warnings, "")
+    a.ending(song, p2.bpm, silent, h.l.len().to_f64() / 48000.0)
+    a.put_as("wanted_lufs", two(goal), "wanted", "${two(goal)} LUFS")
+    a.put_as("lufs_before", two(f.was), "before", "${two(f.was)} LUFS")
+    a.put("fade_seconds", two(fade))
+    if version > 0 { a.put("version", "$version") }
+    let sections = one.sections_said(h.l, h.r, s.value, 1, s.bars()) catch { one.Wrong { at, why } => fail from_engine(at, why) }
+    a.sections_moved(items_of(json_in(f.sections, "the numbers")?), items_of(json_in(sections, "the numbers")?), word, mut warnings)
+    let got = number_at(said, ["lufs"]) ?? -100.0
+    let touches = (number_at(said, ["peak_db"]) ?? -100.0) > f.top - 0.5
+    let high = if (got - goal).abs() > 0.3 && got < goal && touches { loudest_at(song, p2, [], number_at(said, ["peak_at"]) ?? 0.0)? } else { "" }
+    if (got - goal).abs() > 0.3 { warnings.push("it is ${two(got)} LUFS and not ${two(goal)}: ${if f.lift >= one.FINISH_MOST - 0.01 && !touches { "the song is so soft that even ${two(one.FINISH_MOST)} dB more, the most there is, are not enough; turn its tracks or the Master up and finish again" } else if f.lift <= 0.01 - one.FINISH_MOST { "the song is so loud that even ${two(one.FINISH_MOST)} dB less, the most there is, are not enough; turn its tracks or the Master down and finish again" } else if got < goal && f.own_ceiling { "the song has a ceiling of its own on the Master, and that holds it down; raise its top to -1.3 or take it out" } else if got < goal { "one sound stands far above the others and hits the ceiling first$high; turn that track down and finish again" } else { "the song is louder than that by itself" }}") }
+    never_heard(song, p2, [], h.tops, mut warnings)
+    if cut && still > 0.001 {
+        let (at, level) = (two(length ?? 0.0), two(db(still) ?? -100.0))
+        let to_ring = "to let it ring out, let the last notes end earlier, or give it --length ${silent.ceil().to_u64()}"
+        if fade == 0.0 { warnings.push("cut off at second $at while it still sounds, at $level dB; $to_ring; with --fade 3 it goes out softly") }
+        else if still > 0.01 { warnings.push("at second $at it would still sound, at $level dB, and the fade takes that out softly, so nothing is wrong with the file; $to_ring") }
+    }
+    if frames is .Some(n) { if n > whole_ { warnings.push("the song ends after ${two(whole_.to_f64() / 48000.0)} seconds; the rest is silence") } }
+    if h.faded && !cut { warnings.push("it still sounded 12 seconds behind the last beat, and was faded out there") }
+    a.words("warnings", warnings)
+    a
+}
+
+/// The sections before and after, and a word if loud and quiet have come nearer to each other.
+priv fn Answer.sections_moved(mut a: Answer, was: Vec<std.json.Value>, now: Vec<std.json.Value>, word: str, mut warnings: Vec<str>) {
+    if was.is_empty() { return }
+    let (names, before, after): (Vec<str>, Vec<f64>, Vec<f64>) = ([], [], [])
+    let t = "["
+    for i in 0..std.num.min(was.len(), now.len()) {
+        let (x, y) = (number_at(was[i], ["lufs"]), number_at(now[i], ["lufs"]))
+        t.push("${if i > 0 { "," } else { "" }}{\"section\":${std.json.encode(text_at(was[i], ["section"]))},\"bars\":${std.json.encode(text_at(was[i], ["bars"]))},\"lufs_before\":${if x is .Some(v) { one_place(v) } else { "null" }},\"lufs\":${if y is .Some(v) { one_place(v) } else { "null" }}}")
+        if x is .Some(v) { if y is .Some(u) { names.push(text_at(was[i], ["section"])); before.push(v); after.push(u) } }
+    }
+    a.put("sections", "$t]")
+    let (most, loud, soft) = (1.0f64, 0u64, 0u64)
+    for i in 0..names.len() { for k in 0..names.len() {
+        let less = before[i] - before[k] - std.f64.max(after[i] - after[k], 0.0)
+        if before[i] > before[k] && less > most { most = less; loud = i; soft = k }
+    } }
+    if loud == soft { return }
+    warnings.push("loud and quiet have come nearer to each other than in the song before finish made it louder: ${names[loud]} stood ${one_place(before[loud] - before[soft])} dB above ${names[soft]}, and now ${one_place(after[loud] - after[soft])}; to keep more of that, ${if word == "calm" { "" } else { "finish with --loudness calm, or " }}turn down the tracks of ${names[soft]} first and finish again")
+}
+
+/// The finished file did not get its name. `mine`: the song as finish wrote it, if it wrote it; it is put back, and what is said of the
+/// song after that is what is so then: another program may have changed it since.
+fn not_placed(s: Song, mine: Option<str>, name: str, out: str, kind: std.sys.IoKind) -> No needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(encoded) = mine else { return no(out, why_not(kind), "", "take another folder; finish changed nothing in the song") }
+    let back = try { let (done, _) = saved(s.path, .Some(encoded.clone()), s.text, versions.Edit { who: "command", what: "finish did not come about", changes: [], hand: 0u64 }, false)?; done is .Done { .. } } catch { _ => false }
+    if back { return no(out, why_not(kind), "", "take another folder; the song is as it was") }
+    let now = try { std.sys.Fs.read_text(s.path)? } catch { _ => return no(out, "${why_not(kind)}, and the song cannot be read now", "", "phyzome versions $name lists what is kept of it") }
+    let louder = try { !one.unfinished(std.json.Value.parse(now)?)?.is_empty() } catch { _ => return no(out, "${why_not(kind)}, and another program has left a song there that cannot be read", "", "phyzome versions $name lists what is kept of it") }
+    let who = if now == encoded { "the song could not be put back" } else { "another program has changed the song meanwhile, and that stays" }
+    no(out, "${why_not(kind)}, and $who", "", if louder { "take another folder; the loudness of finish is in the song, and phyzome finish $name --off takes only that out" } else { "take another folder; no loudness of finish is in the song" })
+}
+
+fn unfinish(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    if q.word(1) != "" || q.options.len() > 1 { fail no("--off", "stands alone", "phyzome finish SONG --off", "it writes no file; leave the rest out") }
+    let s = song_of(q.word(0), .None)?
+    let changes = one.unfinished(s.value) catch { one.Wrong { at, why } => fail from_engine(at, why) }
+    if changes.is_empty() { return answer("nothing to take out: no loudness of finish is in ${s.name}") }
+    let warnings = s.warnings.clone()
+    let (_, n) = keep(s, changes, "finish: off", mut warnings)?
+    let a = answer("the loudness of finish is out of ${s.name}; everything else is as it was")
+    a.put("version", "$n")
+    a.words("warnings", warnings)
+    a
+}
+
+fn cues(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    let s = song_of(q.word(0), .None)?
+    let p = s.plan()?
+    let (from, to) = q.bars("bars", s.bars())? ?? (1u64, s.bars())
+    let v = json_in(one.cues_of(s.value, one.BAR) catch { one.Wrong { at, why } => fail from_engine(at, why) }, "cues")?
+    let a = answer("${s.name}: ${two(p.frames.to_f64() / 48000.0)} seconds, a bar lasts ${two(240.0 / p.bpm)}")
+    a.put("seconds", three(p.frames.to_f64() / 48000.0))
+    let t = "["
+    for x in items_of(under(v, ["sections"]) ?? .Null) { t.push("${if t == "[" { "" } else { "," }}{\"section\":${std.json.encode(text_at(x, ["id"]))},\"bar\":${two(number_at(x, ["bar"]) ?? 0.0)},\"begins\":${three(number_at(x, ["seconds"]) ?? 0.0)},\"ends\":${three(number_at(x, ["end_seconds"]) ?? 0.0)}}") }
+    a.put("sections", "$t]")
+    let (said, words) = ("[", "")
+    for x in items_of(under(v, ["bars"]) ?? .Null) {
+        let (n, sec) = (number_at(x, ["bar"]) ?? 0.0, three(number_at(x, ["seconds"]) ?? 0.0))
+        if n < from.to_f64() || n > to.to_f64() { continue }
+        said.push("${if said == "[" { "" } else { "," }}{\"bar\":${two(n)},\"seconds\":$sec}")
+        words.push("${if words == "" { "" } else { ", " }}${two(n)} at $sec")
+    }
+    a.put_as("bars", "$said]", "bars, in seconds", words)
+    let names = q.names("tracks")
+    for id in names {
+        if !has_track(s.value, id) { fail no_track(s.value, id) }
+        for x in items_of(under(v, ["parts"]) ?? .Null) { if text_at(x, ["id"]) == id {
+            let times: Vec<str> = []
+            for n in items_of(under(x, ["notes"]) ?? .Null) { let b = number_at(n, ["bar"]) ?? 0.0; if b >= from.to_f64() && b <= to.to_f64() { times.push(three(number_at(n, ["seconds"]) ?? 0.0)) } }
+            a.put_as("notes_of_$id", "[${std.text.join(times, ",")}]", "notes of $id begin at", if times.is_empty() { "none" } else { std.text.join(times, ", ") })
+        } }
+    }
+    a
+}
+priv fn three(x: f64) -> str { short_number("${(x * 1000.0).round() / 1000.0}") }

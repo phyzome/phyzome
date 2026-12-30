@@ -1,0 +1,255 @@
+namespace app_ui
+
+// The first card of a recorded part: what comes in, and how the person hears itself. Wide it has everything at hand,
+// folded only the name, the level and the way; a click opens its small window with the rest.
+
+const WAYS: [(Way, str); 3] = [(.Off, "Off"), (.Card, "Direct"), (.Through, "With effects")]
+
+/// What the person has to do at its own device, which nobody can see from here. In bold what counts.
+fn way_says(w: Way) -> str {
+    match w {
+        .Off => "You do not hear yourself from ${brand.NAME}. Your take is recorded all the same.",
+        .Card => "Turn Direct Monitor on on your card. ${brand.NAME} sends nothing of you to the headphones.",
+        .Through => "Headphones on first. Switch this off before you take them off. Direct Monitor on your card must be off.",
+    }
+}
+
+pub fn level_says(r: Recorder) -> str {
+    if r.input == "" { "no input" } else if r.too_loud { "too loud" } else if r.level < 0.002 { "silent" } else if r.level < 0.06 { "quiet" } else if r.level < 0.71 { "good" } else { "nearly too loud" }
+}
+
+fn input_name(r: Recorder) -> str { if r.input == "" { if r.there { "Choose input" } else { "No input" } } else { r.input.clone() } }
+
+fn way_word(w: Way) -> str { match w { .Off => "off", .Card => "direct", .Through => "with effects" } }
+
+/// The names of the cards one hears oneself through, in their order. Never a card that is switched off.
+fn heard_cards(s: StudioState, left_out: bool) -> str {
+    let i = selected_index(s)
+    let names = ""
+    if i >= s.song.parts.len() { return names }
+    let p = s.song.parts[i]
+    for k in 0..p.effects.len() {
+        if i < s.part_off.len() && k < 32u64 && s.part_off[i] & (1u32 << k.to_u32()) != 0 { continue }
+        let out = false
+        for id in s.rec.leaves_out { if id == p.effects[k].id { out = true } }
+        if out != left_out { continue }
+        if names != "" { names.push(", ") }
+        names.push(if p.effects[k].title == "" { p.effects[k].id } else { p.effects[k].title })
+    }
+    names
+}
+
+/// The same in a few words, for the card.
+fn hears_short(s: StudioState) -> str {
+    match s.rec.hears {
+        .Soon => "getting ready",
+        .Cards => { let names = heard_cards(s, false); if names == "" { "bare sound" } else { names } },
+        .Bare | .Not => "bare sound",
+    }
+}
+
+/// What one hears oneself through, or why it is the bare sound.
+pub fn hears_says(s: StudioState) -> str {
+    match s.rec.hears {
+        .Bare => "You hear your bare sound: this track has no amp and no effects.",
+        .Soon => "Your amp and effects are getting ready.",
+        .Not => "You hear your bare sound. ${s.rec.hears_not}.",
+        .Cards => {
+            let (names, out) = (heard_cards(s, false), heard_cards(s, true))
+            let first = if names == "" { "You hear your bare sound." } else { "You hear yourself through: $names." }
+            if out == "" { first } else { "$first $out comes too late to play to, so you do not hear it now. Your take has it." }
+        },
+    }
+}
+
+fn draw_input_card(s: StudioState, r: ChainRoom, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let (tall, thin) = (r.tall, r.thin)
+    let wide = r.input >= INPUT_WIDE
+    let left = if wide { 128.0 } else { r.input }
+    let through = s.rec.way is .Through
+    let (rest, hover, press, ink) = grounds(.Pale, th)
+    let side: f32 = if r.input < 96.0 { 7.0 } else { 10.0 }
+    v.stack("input", ui.Box { w: .Fixed(r.input), h: .Fixed(tall) }) { mut v =>
+        let key = v.style(ui.Style { bg: .Some(rest), hover_bg: .Some(if wide { rest } else { hover }), pressed_bg: .Some(press), radius: 7.0, corners: .Rounded, pad: ui.Insets { left: side, top: if thin { 3.0 } else { 6.0 }, right: 1.0, bottom: 0.0 }, font: ui.Font.aligned(if thin { 12.0 } else { 13.0 }, ui.FACE_SEMIBOLD, .Left), color: .Some(ink) })
+        v.button_box("card", input_name(s.rec), .Fixed(r.input), .Fixed(tall), key, StudioMsg.Chain { step: ChainStep.Input })
+        v.describe(if s.input_open { ui.SELECTED } else { 0u8 }, "${level_says(s.rec)}, you hear yourself: ${way_word(s.rec.way)}${if through { ". ${hears_says(s)}" } else { "" }}")
+        if thin { return }
+        let bar = if wide { left - side - 14.0 } else { std.f32.min(48.0, r.input * 0.4) }
+        v.canvas("meter", ui.Size { w: left, h: tall }) { mut c, _t => draw_meter(s.rec, mut c, side, if wide && through { 29.0 } else { 36.0 }, bar, 6.0, th) }
+        v.decorative()
+        if wide && through {
+            let small = v.style(ui.Style { blocks_input: false, font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Left), color: .Some(ink), opacity: 0.75, pad: ui.Insets { left: side, top: 34.0, right: 0.0, bottom: 0.0 } })
+            v.text_box("hears", hears_short(s), .Fixed(left - 8.0), .Fixed(tall), small)
+        }
+        if !wide {
+            let small = v.style(ui.Style { blocks_input: false, font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Left), color: .Some(ink), opacity: 0.75, pad: ui.Insets { left: side + bar + 7.0, top: 28.0, right: 0.0, bottom: 0.0 } })
+            v.text_box("way", if through { hears_short(s) } else { way_word(s.rec.way) }, .Fixed(r.input), .Fixed(tall), small)
+            return
+        }
+        let beside = v.style(ui.Style { pad: ui.Insets { left, top: 2.0, right: 0.0, bottom: 0.0 } })
+        v.col("hear", ui.Box { style: beside, w: .Fixed(r.input), h: .Fixed(tall), gap: 1.0 }) { mut v =>
+            draw_hear_slider(s, 118.0, mut v, th)
+            draw_ways(s, 23.0, 11.0, mut v, th)
+        }
+    }
+}
+
+fn draw_meter(r: Recorder, mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, thick: f32, th: ui.tokens.Theme) {
+    let (from, to) = (ui.canvas.Pt.new(x + thick * 0.5, y), ui.canvas.Pt.new(x + w - thick * 0.5, y))
+    c.line(from, to, ui.canvas.StrokeStyle { width: thick, ink: ui.Color.from_rgb(if th is .Light { DIAL_TRACK_DAY } else { key_track(th) }, 1.0), caps: ui.CAP_ROUND })
+    // Over 60 dB, as an ear counts.
+    let at = if r.level <= 0.001 { 0.0 } else { (1.0 + std.f32.log10(r.level) / 3.0).clamp(0.0, 1.0) }
+    if at > 0.0 { c.line(from, ui.canvas.Pt.new(from.x + (to.x - from.x) * at, y), ui.canvas.StrokeStyle { width: thick, ink: ui.Color.from_rgb(if r.too_loud { ACCENT } else { key_ink(th) }, 1.0), caps: ui.CAP_ROUND }) }
+}
+
+fn draw_hear_slider(s: StudioState, long: f32, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let on = s.rec.way is .Through
+    let st = v.style(ui.Style { opacity: if on { 1.0 } else { 0.4 } })
+    v.row("loud", ui.Box { style: st, w: .Hug, h: .Fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("words", "Hear myself", .Fixed(66.0), .Fixed(17.0), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Left), color: .Some(b3_ink(th)) }))
+        v.canvas("slider", ui.Size { w: long, h: 24.0 }) { mut c, _t =>
+            let x = 6.0 + hear_at(s.rec.db) * (long - 12.0)
+            c.line(ui.canvas.Pt.new(6.0, 12.0), ui.canvas.Pt.new(long - 6.0, 12.0), ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.from_rgb(if th is .Light { DIAL_TRACK_DAY } else { key_track(th) }, 1.0), caps: ui.CAP_ROUND })
+            c.line(ui.canvas.Pt.new(6.0, 12.0), ui.canvas.Pt.new(x, 12.0), ui.canvas.StrokeStyle { width: 3.0, ink: b3_ink(th), caps: ui.CAP_ROUND })
+            let at = ui.canvas.Pt.new(x, 12.0)
+            c.line(at, at, ui.canvas.StrokeStyle { width: 11.0, ink: b3_ink(th), caps: ui.CAP_ROUND })
+        }
+        v.describe(0u8, "how loud I hear myself: ${hear_words(s.rec.db)}")
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+            let at = if ev.rect.w > 12.0 { ((ev.x - 6.0) / (ev.rect.w - 12.0)).clamp(0.0, 1.0) } else { 0.0 }
+            match ev.kind {
+                .Down { button: .Left, .. } => ui.Reply.Send(StudioMsg.Record { step: RecStep.Slide { phase: 0u8, at } }),
+                .Move => ui.Reply.Send(StudioMsg.Record { step: RecStep.Slide { phase: 1u8, at } }),
+                .Up { .. } => ui.Reply.Send(StudioMsg.Record { step: RecStep.Slide { phase: 2u8, at } }),
+                .Cancel => ui.Reply.Send(StudioMsg.Record { step: RecStep.Slide { phase: 3u8, at } }),
+                _ => ui.Reply.Pass,
+            }
+        })
+        v.text_box("db", hear_words(s.rec.db), .Fixed(44.0), .Fixed(17.0), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Left), color: .Some(b3_ink(th)) }))
+    }
+}
+
+fn draw_ways(s: StudioState, h: f32, size: f32, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let font = ui.Font.aligned(size, ui.FACE_SEMIBOLD, .Center)
+    v.row("ways", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(if th is .Light { DIAL_TRACK_DAY } else { key_track(th) }, 1.0)), radius: 6.0, corners: .Rounded }), w: .Hug, h: .Fixed(h), align: .Center }) { mut v =>
+        for i in 0..WAYS.len() {
+            let (way, word) = WAYS[i]
+            let chosen = way_word(s.rec.way) == way_word(way)
+            let (rest, hover, press, ink) = grounds(if chosen { .On } else { .Clear }, th)
+            let st = v.style(ui.Style { opacity: if !(way is .Off) && s.rec.speaker { 0.45 } else { 1.0 }, bg: .Some(rest), hover_bg: .Some(hover), pressed_bg: .Some(press), radius: 6.0, corners: .Rounded, font, color: .Some(ink), pad: ui.Insets.xy(2.0, std.f32.max(0.0, (h - size * 1.5) * 0.5)) })
+            v.button_box("way$i", word, .Fixed(v.measure_text(word, font).ceil() + 16.0), .Fixed(h), st, StudioMsg.Record { step: RecStep.Hear { way } })
+            v.describe(if chosen { ui.SELECTED } else { 0u8 }, if !(way is .Off) && s.rec.speaker { "how I hear myself, needs headphones" } else { "how I hear myself" })
+        }
+    }
+}
+
+fn draw_input_window(s: StudioState, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let plain = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Left), color: .Some(b3_ink(th)) })
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
+        v.text("name", input_name(s.rec), v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_BOLD), color: .Some(b3_ink(th)) }))
+        v.text("whose", live.track_read(s.song.parts[selected_index(s)]), v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(b3_muted(th)) }))
+        v.space()
+        bare_key(mut v, "close", "Close", .Close, 26.0, 26.0, false, th, StudioMsg.Chain { step: ChainStep.Close })
+    }
+    // Above the lists: the window grows upwards, and nothing moves under the pointer when one of these comes.
+    let notes = choice_says(s.rec)
+    for i in 0..notes.len() { v.text_box("note$i", notes[i], .Fill, .Fixed(NOTE_H), plain) }
+    if asked_kind(s.rec) is .Some((d, q)) { draw_kind(d, q, mut v, th) }
+    if s.rec.last_time != "" { word_key(mut v, "last", "As last time: ${s.rec.last_time}", .None, .Pale, 0.0, 26.0, 12.0, th, StudioMsg.Record { step: RecStep.Last }) }
+    draw_devices(s, mut v, th)
+    v.row("level", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("words", "Level", .Fixed(66.0), .Fixed(17.0), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Left), color: .Some(b3_ink(th)) }))
+        v.canvas("meter", ui.Size { w: 200.0, h: 22.0 }) { mut c, _t => draw_meter(s.rec, mut c, 6.0, 11.0, 188.0, 8.0, th) }
+        v.describe(0u8, "what comes in: ${level_says(s.rec)}")
+        if s.rec.too_loud { word_key(mut v, "seen", "too loud", .None, .Pale, 0.0, 22.0, 11.0, th, StudioMsg.Record { step: RecStep.Seen }) } else { v.text("says", level_says(s.rec), plain) }
+    }
+    // Above the keys as well: nothing moves under the pointer when it comes.
+    if s.rec.way is .Through { v.text_box("hears", hears_says(s), .Fill, .Fixed(HEARS_H), plain) }
+    draw_hear_slider(s, 200.0, mut v, th)
+    draw_ways(s, 28.0, 13.0, mut v, th)
+    v.text_box("card_says", if s.rec.speaker { "You do not hear yourself: from a loudspeaker your voice would come back and howl. Turn Direct Monitor on your card off too." } else { way_says(s.rec.way) }, .Fill, .Fixed(38.0), plain)
+    v.row("test", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 12.0, align: .Center }) { mut v =>
+        word_key(mut v, "key", if s.rec.hushed { "Silent now" } else { "Test it" }, .None, if s.rec.busy() || !s.can_record() || s.rec.speaker { .Pale } else { .On }, 84.0, 30.0, 13.0, th, StudioMsg.Record { step: RecStep.Test })
+        v.text_box("says", "${brand.NAME} is silent for 3 seconds. Keep playing. Still hear yourself? Then the card sends it too.", .Fill, .Fixed(38.0), plain)
+    }
+}
+
+/// Two lines.
+const HEARS_H: f32 = 38.0
+
+const DEVICE_ROW: f32 = 34.0
+/// Two lines, and the way to the next.
+const NOTE_H: f32 = 36.0
+
+// What to do when there is nothing to choose.
+const NO_INPUT_H: f32 = 56.0
+fn no_input_says(r: Recorder) -> Option<str> {
+    if r.refused { return .Some("The Mac does not let ${brand.NAME} hear an input. Open System Settings, Privacy & Security, Microphone, and switch ${brand.APP} on. Then come back.") }
+    if r.devices.is_empty() { return .Some("Nothing is plugged in that can record. Plug in a microphone or a sound card; it then appears here.") }
+    .None
+}
+
+/// What cannot be good about this choice, or what is still to be chosen. Each has two lines.
+fn choice_says(r: Recorder) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.refused { return out }
+    let ears: Option<RecDevice> = match r.phones { .Some((d, _)) => if d < r.outs.len() { .Some(RecDevice { name: "", inputs: 0u64, air: r.outs[d].air }) } else { .None }, .None => .None }
+    if r.chosen is .Some((d, _)) {
+        if d < r.devices.len() && r.devices[d].air { out.push("A microphone without a cable sounds like a phone call. One with a cable is much better.") }
+        if ears is .None && !r.outs.is_empty() { out.push("Now choose your headphones, under Headphones."); return out }
+    }
+    if ears is .Some(e) && e.air { out.push("Headphones without a cable are late: the song comes after the beat you see, and your take may lie too late.") }
+    if r.speaker { out.push("The microphone hears the song from the loudspeaker too. Headphones keep the take clean.") }
+    out
+}
+
+/// The chosen headphones, where only the person can say what they are. The question stays there afterwards, so that the answer can be changed.
+fn asked_kind(r: Recorder) -> Option<(u64, RecDevice)> {
+    let .Some((d, _)) = r.phones else { return .None }
+    if r.refused || d >= r.outs.len() { return .None }
+    let q = r.outs[d]
+    match q.kind { .Phones | .Speaker => .None, _ => .Some((d, RecDevice { name: q.name.clone(), inputs: q.inputs, kind: q.kind })) }
+}
+priv fn draw_kind(device: u64, q: RecDevice, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    v.row("kind", ui.Box { w: .Fill, h: .Fixed(NOTE_H), gap: 6.0, align: .Center }) { mut v =>
+        let font = ui.Font.aligned(13.0, if q.kind is .Unsaid { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Left)
+        v.text_box("asks", "${q.name}: are these headphones?", .Fixed(206.0), .Fixed(NOTE_H), v.style(ui.Style { font, color: .Some(b3_ink(th)) }))
+        for (loud, word) in [(false, "Headphones"), (true, "Loudspeaker")] {
+            let on = if loud { q.kind is .SaidSpeaker } else { q.kind is .SaidPhones }
+            word_key(mut v, if loud { "loud" } else { "phones" }, word, .None, if on { .On } else { .Pale }, 98.0, 28.0, 12.0, th, StudioMsg.Record { step: RecStep.Kind { loud, device } })
+            v.describe(if on { ui.SELECTED } else { 0u8 }, "${q.name} is ${if loud { "a loudspeaker" } else { "headphones" }}")
+        }
+    }
+}
+
+/// The two lines, or the words instead of them.
+fn choices_height(r: Recorder) -> f32 { if no_input_says(r).is_some() { NO_INPUT_H } else if r.outs.is_empty() { DEVICE_ROW } else { 2.0 * DEVICE_ROW } }
+/// All of the window but the lists.
+priv fn beside_lists(s: StudioState) -> f32 {
+    258.0 + choice_says(s.rec).len().to_f32() * (NOTE_H + 8.0) + (if s.rec.last_time != "" { 34.0 } else { 0.0 }) + (if asked_kind(s.rec).is_some() { NOTE_H + 8.0 } else { 0.0 }) + if s.rec.way is .Through { HEARS_H + 8.0 } else { 0.0 }
+}
+fn input_window_height(s: StudioState) -> f32 { beside_lists(s) + choices_height(s.rec) }
+
+// What is chosen, on a button that opens the Mac's menu with the others.
+fn draw_devices(s: StudioState, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    if no_input_says(s.rec) is .Some(says) { v.text_box("nothing", says, .Fill, .Fixed(NO_INPUT_H), v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Left), color: .Some(b3_ink(th)) })); return }
+    let mic = match s.rec.chosen { .Some((d, i)) => if d < s.rec.devices.len() { mic_title(s.rec.devices[d], i) } else { "" }, .None => "" }
+    draw_choice("mic", "Microphone", mic, .Microphone, mut v, th)
+    if s.rec.outs.is_empty() { return }
+    let ears = match s.rec.phones { .Some((d, i)) => if d < s.rec.outs.len() { ear_title(s.rec.outs[d], i) } else { "" }, .None => "" }
+    draw_choice("ears", "Headphones", ears, .Headphones, mut v, th)
+}
+priv fn draw_choice(key: str, word: str, chosen: str, what: SideThing, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(DEVICE_ROW), gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("name", word, .Fixed(82.0), .Fixed(17.0), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Left), color: .Some(b3_ink(th)) }))
+        let (rest, hover, press, ink) = grounds(.Pale, th)
+        let wide: f32 = 324.0
+        v.stack("choice", ui.Box { w: .Fixed(wide), h: .Fixed(26.0) }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(rest), hover_bg: .Some(hover), pressed_bg: .Some(press), radius: 6.0, corners: .Rounded, clip_children: true, pad: ui.Insets { left: 10.0, top: 4.0, right: 28.0, bottom: 0.0 }, font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Left), color: .Some(ink) })
+            v.button_box("key", if chosen == "" { "Choose\u{2026}" } else { chosen }, .Fixed(wide), .Fixed(26.0), st, StudioMsg.OpenMenu { what })
+            v.describe(0u8, "a menu to choose the ${word.lower()}")
+            v.canvas("sign", ui.Size { w: wide, h: 26.0 }) { mut c, _t => draw_sign(mut c, .Down, wide - 20.0, 7.5, 12.0, ui.Color.from_rgb(key_word(th), 1.0)) }
+            v.decorative()
+        }
+    }
+}

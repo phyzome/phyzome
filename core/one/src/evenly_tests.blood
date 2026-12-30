@@ -1,0 +1,235 @@
+namespace one
+
+// Changes to a song, with those of `evened` behind them: one for each part that plays this sound.
+fn evenly(song: std.json.Value, changes: Vec<str>, sound: str) -> Vec<str> fails { Wrong } {
+    let (next, _) = there_and_back(song, changes)?
+    let all = changes.clone()
+    for part in c_keys(next, "parts") {
+        let p = e_part(next, part)?
+        if c_text(p, "sound") != sound || p.get_view("sum").is_some() { continue }
+        if evened(song, next, part)? is .Some(more) { all.push(more) }
+    }
+    all
+}
+// `ready_put`, evenly.
+fn ready_put_evenly(song: std.json.Value, part: str, id: str, before: str) -> (Vec<str>, str) fails { Wrong } {
+    let (changes, name) = ready_put(song, part, id, before)?
+    (evenly(song, changes, c_text(e_part(song, part)?, "sound"))?, name)
+}
+
+// A chain never makes a part louder than the bare sound, nor its highest sample higher: measured on songs played by the real
+// player, on made-up sound only.
+priv fn v_judged(song: std.json.Value, x: Vec<f32>) -> (f64, f64) fails { Wrong } {
+    let p = plan_of(song)?
+    let shelf = on_shelf([takes.Tape { sum: "a", of: takes.Facts.none(), l: x.clone(), r: [] }, takes.missing("")])
+    let a = player_with(p, shelf, false)
+    let both = hear(mut a, p, shelf, 192000, 64)
+    off(move shelf)
+    let (l, r): (Vec<f32>, Vec<f32>) = ([], [])
+    for i in 0..both.len() / 2 { l.push(both[2 * i]); r.push(both[2 * i + 1]) }
+    e_judge(l, r) ?? (-99.0, -99.0)
+}
+priv fn v_put(song: std.json.Value, id: str) -> std.json.Value needs { std.test.Asserts } fails { Wrong } {
+    let (changes, _) = ready_put_evenly(song, "lead", id, "")?
+    let (next, back, _) = changed_back(song, changes)?
+    let (was, _) = changed_all(next, back)?
+    std.test.assert_eq("$id and back", was.encode() == song.encode(), true)
+    move next
+}
+priv fn v_tenth(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+// A song with a take as high as `peak` says; `more` stands in the part, `else_` in the song.
+priv fn v_take(peak: f64, more: str, else_: str) -> std.json.Value { h_json(n_recorded().encode().replace("\"peak\":0", "\"peak\":$peak").replace("\"line\":\"riff\"}", "\"line\":\"riff\"$more}").replace("\"one\":1,", "\"one\":1,$else_")) }
+priv fn v_eve(level: f64) -> str { "\"sessions\":{\"eve\":{\"title\":\"E\",\"late_ms\":0,\"late_from\":\"hand\",\"level\":$level}},\"takes\":{\"memo\":{\"session\":\"eve\",\"beat\":0,\"bpm\":90}}," }
+priv fn v_fifteen(what: str, song: std.json.Value, strings: Vec<f32>, sung: Vec<f32>, low: f64, high: f64, tops: f64) -> str needs { std.test.Asserts } fails { Wrong } {
+    let text = ""
+    for r in ready_all()? {
+        if r.recorded && sung.is_empty() { continue }
+        let x = if r.recorded { sung.clone() } else { strings.clone() }
+        let ((was, top), (now, peak)) = (v_judged(song, x)?, v_judged(v_put(song, r.id)?, x)?)
+        if now - was > high || now - was < low || peak - top > tops { text = "$text ${r.id} on $what ${v_tenth(now - was)}, top ${v_tenth(peak - top)};" }
+    }
+    text
+}
+test "a take is not louder with any of the fifteen than without, whatever the level of its session" {
+    let text = ""
+    for (peak, else_) in [(-12.0f64, ""), (-20.0, ""), (-24.0, v_eve(-24.0)), (-12.0, v_eve(-12.0)), (-6.0, v_eve(-30.0))] {
+        text = "$text${v_fifteen("$peak", v_take(peak, "", else_), e_plucked(110.0, peak), e_to_top(e_sung(220.0, -20.0), peak - 6.0), -20.0, 0.1, 0.3)?}"
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "for a quiet take it stays within its limits, and never loud" {
+    let text = v_fifteen("quiet", v_take(-12.0, "", ""), e_plucked(110.0, -24.0), e_to_top(e_sung(220.0, -20.0), -30.0), -20.0, 10.5, 12.0)?
+    std.test.assert_eq(text, text == "", true)
+}
+test "a part with a voice, a drum, a loud synth, a soft beginning and a late first note" {
+    let text = ""
+    let hot = N_STRING.replace("* 0.3", "* 3")
+    for (what, voice, line) in [("synth", N_STRING, N_NOTES), ("drum", N_DRUM, N_NOTES), ("hot", hot.clone(), N_NOTES), ("late", N_DRUM, "[[6,0.5,36,120],[7,0.5,36,100]]")] {
+        let bare = h_json(n_song(voice, line).encode())
+        let song = if what == "late" { h_json(bare.encode().replace("[6,", "[4,").replace("[7,", "[5,")) } else { move bare }
+        text = "$text${v_fifteen(what, song, [], [], -25.0, 0.3, 0.3)?}"
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a line that begins softly is measured where it is loud" {
+    let song = n_song(N_STRING, "[[0,0.5,45,2],[1,0.5,45,2],[2,0.5,45,2],[3,0.5,45,2],[4,0.5,45,2],[5,0.5,45,2],[6,0.5,45,127],[7,0.5,45,127]]")
+    let text = ""
+    for id in ["heavy", "compressor", "boost", "bass_amp"] {
+        let (a, b) = (v_long(song)?, v_long(v_put(song, id)?)?)
+        if b.0 - a.0 > 0.3 || b.1 - a.1 > 0.3 { text = "$text $id ${v_tenth(b.0 - a.0)}, top ${v_tenth(b.1 - a.1)};" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+priv fn v_long(song: std.json.Value) -> (f64, f64) fails { Wrong } {
+    let p = plan_of(song)?
+    let (a, l, r) = (player_new(p, false), Vec.filled(p.frames / 256 * 256, 0.0f32), Vec.filled(p.frames / 256 * 256, 0.0f32))
+    for n in 0..p.frames / 256 { fill(mut a, p, mut l[256 * n..256 * n + 256], mut r[256 * n..256 * n + 256]) }
+    e_judge(l, r) ?? (-99.0, -99.0)
+}
+test "a chain that was put in without this, or has a drawn knob, leaves nothing louder than the bare sound when it goes" {
+    let x = e_plucked(110.0, -12.0)
+    let song = v_take(-12.0, "", "")
+    let bare = v_judged(song, x)?
+    let (loud, _) = ready_put(song, "lead", "heavy", "")?
+    let there = h_after(song, loud)?
+    let (boost, _) = ready_put(song, "lead", "boost", "")?
+    let drawn = h_json(h_after(song, boost)?.encode().replace("\"line\":\"riff\"}", "\"line\":\"riff\",\"drawn\":{\"boost_much\":[[0,0],[8,0]]}}"))
+    for (v, card) in [(there.clone(), "amp"), (drawn.clone(), "boost")] {
+        let less = h_after(v, card_gone(v, "mine", card)?)?
+        let end = if evened(v, less, "lead")? is .Some(c) { h_after(less, [c])? } else { less.clone() }
+        let now = v_judged(end, x)?
+        std.test.assert_eq("$card: ${bare.0} ${now.0}", now.0 <= bare.0 + 0.2, true)
+    }
+}
+priv fn v_even(song: std.json.Value, part: str) -> f64 fails { Wrong } { let p = e_part(song, part)?; if p.get_view("even").is_some() { number_of(p, "", "even")? } else { 1.0 } }
+priv fn v_bare(song: std.json.Value) -> std.json.Value fails { Wrong } {
+    let v = song.clone()
+    while cards_of(h_sound(v)).len() > 0 { v = h_after(v, evenly(v, card_gone(v, "mine", cards_of(h_sound(v))[0].name)?, "mine")?)? }
+    v
+}
+test "whatever came, was exchanged, turned, switched off and went again, the bare sound is as it was" {
+    let song = v_take(-12.0, "", v_eve(-20.0))
+    for _ in 0..3u64 {
+        for id in ["boost", "heavy", "near", "clean", "raw", "compressor"] { song = v_put(song, id)? }
+        song = h_after(song, ["{\"set\":\"lead.boost_much\",\"to\":0}", "{\"set\":\"lead.compressor_much\",\"to\":1}"])?
+        let (raw, _) = (h_after(song, card_switched(song, "lead", "raw", false)?)?, 0u64)
+        song = v_bare(raw)?
+        std.test.assert_eq("the factor", v_even(song, "lead")?, 1.0)
+    }
+    for id in ["boost", "raw", "auto_wah"] {
+        let there = v_put(song, id)?
+        let less = h_after(there, evenly(there, card_switched(there, "lead", id, false)?, "mine")?)?
+        // Off, its level still stands in front, and is turned down behind it.
+        let x = e_plucked(110.0, -20.0)
+        let (a, b) = (v_judged(song, x)?, v_judged(less, x)?)
+        std.test.assert_eq("$id switched off: ${a.0} ${b.0}", (a.0 - b.0).abs() < 0.3, true)
+    }
+}
+test "a factor somebody else wrote stays, and it is said" {
+    let song = v_take(-12.0, ",\"even\":0.5", "")
+    let there = v_put(song, "boost")?
+    std.test.assert_eq("stays", v_even(there, "lead")?, 0.5)
+    std.test.assert_eq("said", even_says(there, "lead")?.starts_with("The loudness of this part was set elsewhere"), true)
+    std.test.assert_eq("nothing to say", even_says(v_put(v_take(-12.0, "", ""), "boost")?, "lead")?, "")
+}
+test "single loud hits after many soft ones, a group, and a fourth session" { let said = try { v_hits()? } catch { Wrong { at, why } => "$at $why" }; std.test.assert_eq(said, said == "", true) }
+priv fn v_hits() -> str needs { std.test.Asserts } fails { Wrong } {
+    let notes = "["
+    for i in 0..44u64 { notes.push("[${i.to_f64() / 8.0},0.1,36,50],") }
+    let drum = h_json(n_song(N_DRUM, "$notes[8,0.4,36,127],[14,0.4,36,127]]").encode().replace("\"beats\":8", "\"beats\":16"))
+    let text = ""
+    for id in ["auto_wah", "compressor", "boost", "heavy"] {
+        let (a, b) = (v_long(drum)?, v_long(v_put(drum, id)?)?)
+        if b.0 - a.0 > 0.5 || b.1 - a.1 > 0.5 { text = "$text $id on hits ${v_tenth(b.0 - a.0)}, top ${v_tenth(b.1 - a.1)};" }
+    }
+    let group = h_json(n_song(N_STRING, N_NOTES).encode().replace("\"line\":\"riff\"}", "\"line\":\"riff\",\"into\":\"bus\"},\"bus\":{\"sound\":\"all\"}").replace("\"sounds\":{", "\"sounds\":{\"all\":{\"title\":\"All\",\"knobs\":{},\"after\":[]},"))
+    for id in ["heavy", "boost", "auto_wah", "crunch"] {
+        let (changes, _) = ready_put_evenly(group, "bus", id, "")?
+        let (a, b) = (v_long(group)?, v_long(h_after(group, changes)?)?)
+        if b.0 - a.0 > 0.3 || b.1 - a.1 > 1.0 { text = "$text $id on a group ${v_tenth(b.0 - a.0)}, top ${v_tenth(b.1 - a.1)};" }
+    }
+    let (four, takes_, files, line) = ("", "", "", "")
+    let sum = "a".repeat(64)
+    for (i, l) in [(0u64, -6.0f64), (1, -9.0), (2, -12.0), (3, -30.0)] {
+        let c = if i > 0 { "," } else { "" }
+        four.push("$c\"s$i\":{\"title\":\"E\",\"late_ms\":0,\"late_from\":\"hand\",\"level\":$l}")
+        takes_.push("$c\"m$i\":{\"session\":\"s$i\",\"beat\":0,\"bpm\":90}")
+        files.push("$c\"m$i\":{\"file\":\"m$i.wav\",\"sha256\":\"$sum\",\"rate\":48000,\"channels\":1,\"frames\":192000,\"peak\":$l}")
+        line.push("$c{\"as\":\"a$i\",\"at\":$i,\"of\":\"m$i\",\"from\":0,\"to\":0.5}")
+    }
+    let song = h_json("{\"one\":1,\"title\":\"t\",\"bpm\":90,\"beats\":8,\"sounds\":{\"mine\":{\"title\":\"Mine\",\"knobs\":{},\"after\":[]}},\"recordings\":{$files},\"sessions\":{$four},\"takes\":{$takes_},\"lines\":{\"riff\":[$line]},\"parts\":{\"lead\":{\"sound\":\"mine\",\"line\":\"riff\"}}}")
+    let down = 20.0 * std.f64.log10(v_even(v_put(song, "no_amp")?, "lead")?)
+    if (down + 18.0).abs() > 0.2 { text = "$text four sessions: ${v_tenth(down)} and not -18;" }
+    text
+}
+test "a gate that lets nothing of the made-up sound through is not turned up" {
+    let song = v_put(v_take(-30.0, "", ""), "gate")?
+    let shut = h_after(song, ["{\"set\":\"lead.gate_below\",\"to\":-25}"])?
+    let next = v_put(shut, "boost")?
+    let (a, b) = (v_judged(shut, e_plucked(110.0, -6.0))?, v_judged(next, e_plucked(110.0, -6.0))?)
+    std.test.assert_eq("${a.0} ${b.0}", b.0 <= a.0 + 0.3, true)
+}
+test "a loop of one beat without notes takes a chain, and all parts with the sound are evened" {
+    let short = h_json(n_song(N_STRING, "[]").encode().replace("\"beats\":8", "\"beats\":1"))
+    let _ = v_put(short, "boost")?
+    let two = h_json(v_take(-12.0, "", "").encode().replace("\"parts\":{", "\"parts\":{\"twin\":{\"sound\":\"mine\",\"line\":\"riff\"},"))
+    let next = v_put(two, "boost")?
+    let x = e_plucked(110.0, -12.0)
+    let (a, b) = (v_judged(two, x)?, v_judged(next, x)?)
+    std.test.assert_eq("both together: ${a.0} ${b.0}", b.0 <= a.0 + 0.1 && b.1 <= a.1 + 0.3, true)
+    for n in ["lead", "twin"] { std.test.assert_eq(n, number_of(e_part(next, n)?, "", "even")? < 0.6, true) }
+}
+test "it does not take long" {
+    let (bare, most, which) = (v_take(-12.0, "", v_eve(-20.0)), 0u64, "")
+    for r in ready_all()? {
+        let best = 1000000000000u64
+        for _ in 0..3u64 { let from = std.perf.now_ns(); let _ = ready_put_evenly(bare, "lead", r.id, "")?; best = std.num.min(best, std.perf.now_ns() - from) }
+        if best > most { most = best; which = r.id.clone() }
+    }
+    std.test.assert_eq("$which took ${most / 1000000} ms", most < 500000000, true)
+}
+test "a chain where nothing is to be played yet is turned down by what made-up sound says" {
+    let full = v_take(-12.0, "", "")
+    let line = ""
+    if full.get_view("lines") is .Some(all) { if all.get_view("riff") is .Some(its) { line = its.encode() } }
+    let empty = h_json(full.encode().replace(line, "[]"))
+    let x = e_plucked(110.0, -12.0)
+    let bare = v_judged(full, x)?
+    for id in ["boost", "heavy", "compressor", "crunch"] {
+        let later = h_after(v_put(empty, id)?, ["{\"set\":\"lines.riff\",\"to\":$line}"])?
+        let now = v_judged(later, x)?
+        std.test.assert_eq("$id: ${bare.0} ${now.0}", now.0 <= bare.0 + 0.3 && now.1 <= bare.1 + 0.3, true)
+    }
+    let loud = h_after(full, { let (c, _) = ready_put(full, "lead", "boost", "")?; c })?
+    std.test.assert_eq("louder is said", even_says(loud, "lead")? != "", true)
+}
+test "nine boosts, one after the other, stay finite and under the ceiling of the Master, and one can take them away" {
+    let song = v_take(-30.0, "", v_eve(-30.0))
+    for _ in 0..9u64 { song = v_put(song, "boost")? }
+    std.test.assert_eq("said", even_says(song, "lead")? != "", true)
+    let topped = h_json(song.encode().replace("\"sounds\":{", "\"sounds\":{\"main\":{\"title\":\"Main\",\"knobs\":{},\"after\":[{\"as\":\"top\",\"do\":\"ceiling\"}]},").replace("\"parts\":{", "\"parts\":{\"master\":{\"sum\":true,\"sound\":\"main\"},"))
+    let p = plan_of(topped)?
+    let shelf = on_shelf([takes.Tape { sum: "a", of: takes.Facts.none(), l: e_plucked(110.0, -30.0), r: [] }, takes.missing("")])
+    let a = player_with(p, shelf, false)
+    let both = hear(mut a, p, shelf, 192000, 64)
+    off(move shelf)
+    let top = 0.0f32
+    for v in both { std.test.assert_eq("finite", v - v == 0.0, true); top = std.f32.max(top, v.abs()) }
+    std.test.assert_eq("top $top", top > 0.1 && top <= 0.87, true)
+    std.test.assert_eq("and away", v_even(v_bare(song)?, "lead")?, 1.0)
+}
+test "high strings, and a drawn knob" {
+    let text = ""
+    let take = v_take(-12.0, "", "")
+    let (a, b) = (v_judged(take, e_plucked(440.0, -12.0))?, v_judged(v_put(take, "auto_wah")?, e_plucked(440.0, -12.0))?)
+    if b.0 - a.0 > 0.3 || b.1 - a.1 > 0.3 { text = "$text high strings ${v_tenth(b.0 - a.0)}/${v_tenth(b.1 - a.1)};" }
+    let there = v_put(take, "boost")?
+    let drawn = h_json(there.encode().replace("\"lead\":{", "\"lead\":{\"drawn\":{\"boost_much\":[[0,20],[8,20]]},"))
+    let low = v_even(there, "lead")?
+    let with = v_put(drawn, "gate")?
+    let (c, d) = (v_judged(take, e_plucked(110.0, -12.0))?, v_judged(with, e_plucked(110.0, -12.0))?)
+    if d.0 - c.0 > 0.3 || d.1 - c.1 > 0.3 { text = "$text drawn ${v_tenth(d.0 - c.0)}/${v_tenth(d.1 - c.1)}, factor ${v_even(with, "lead")?} after $low;" }
+    let less = h_json(with.encode().replace("[[0,20],[8,20]]", "[[0,0],[8,0]]"))
+    if v_even(v_put(less, "gate")?, "lead")? > v_even(with, "lead")? { text = "$text drawn went up;" }
+    std.test.assert_eq(text, text == "", true)
+}

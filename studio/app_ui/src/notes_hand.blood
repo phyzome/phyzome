@@ -1,0 +1,687 @@
+namespace app_ui
+
+// The hand in the notes: the pencil writes one, a frame picks, a pull moves, copies or makes longer, a dot
+// sets the strength, a key of the piano sounds. What is pulled is shown at once and written once, when the
+// hand lets go; everything on the way is made from the notes as they were at the press.
+
+/// A click moved no more than this.
+const CLICK_PT: f32 = 4.0
+/// A dot follows from here on: a click on it changes nothing.
+const DOT_PT: f32 = 2.0
+/// So near to a dot, sideways, it can be taken.
+const DOT_REACH: f32 = 9.0
+/// Between two keys of one pull of a dot.
+const KEY_EVERY_NS: u64 = 60000000
+// How many steps of the grid the notes look back for a free place, when the one under the hand is taken.
+const LOOK_BACK: u64 = 48
+
+@derive(Copy, Eq)
+pub enum NotesHold {
+    Nothing
+    /// Pressed on an empty place: a click, or the beginning of a frame.
+    Empty
+    /// On a note of a part that cannot be changed.
+    Pick
+    /// A new note, as long as it is pulled.
+    Write
+    Frame
+    Move
+    Copy
+    End
+    Start
+    Dot
+}
+
+/// One key the hand wants to hear.
+@derive(Copy)
+pub struct KeyAsk { pub part: u64, pub key: u64, pub vel: u64, pub beat: f64, pub length: f64 }
+
+pub struct NotesHand {
+    /// Which notes of the part are picked, by their places in its list.
+    pub picked: Vec<bool>
+    pub hold: NotesHold
+    part: u64
+    // The notes and the picking at the press.
+    was: Vec<live.NoteInfo>
+    movers: Vec<bool>
+    grabbed: u64
+    x0: f32
+    y0: f32
+    beat0: f64
+    key0: i32
+    pub x: f32
+    pub y: f32
+    shift: bool
+    moved: bool
+    fresh: live.NoteInfo
+    // The drum note that is shorter for it, by its place in `was`; MAX none.
+    gives: u64
+    quick: QuickClicks
+    // How far the notes stand from where they were.
+    by_beat: f64
+    by_key: i32
+    by_len: f64
+    /// Two fingers that have not yet made a whole key.
+    rolled: f64
+    by_vel: i32
+    // The copies have found a place.
+    there: bool
+    heard: i32
+    /// The key of the piano that was clicked; -1 none.
+    pub lit: i32
+    /// Where the pointer is.
+    pub over: NotesOver
+    waits: Option<KeyAsk>
+    asked_at: u64
+}
+
+fn no_notes_hand() -> NotesHand {
+    NotesHand {
+        picked: Vec.new(), hold: .Nothing, part: 0, was: Vec.new(), movers: Vec.new(), grabbed: 0,
+        x0: 0.0, y0: 0.0, beat0: 0.0, key0: 0, x: 0.0, y: 0.0, shift: false, moved: false, fresh: NO_NOTE, gives: std.u64.MAX, quick: .New,
+        by_beat: 0.0, by_key: 0, by_len: 0.0, rolled: 0.0, by_vel: 0, there: false, heard: -1, lit: -1, over: NOTES_AWAY, waits: .None, asked_at: 0,
+    }
+}
+
+pub fn StudioState.notes_held(s: StudioState) -> bool { !(s.notes_hand.hold is .Nothing) }
+
+fn has(list: Vec<bool>, i: u64) -> bool { i < list.len() && list[i] }
+
+pub fn StudioState.picked_notes(s: StudioState) -> u64 {
+    let n = 0u64
+    for p in s.notes_hand.picked { if p { n = n + 1 } }
+    n
+}
+
+fn pick_only(mut s: StudioState, i: u64) {
+    let n = s.song.parts[selected_index(s)].notes.len()
+    s.notes_hand.picked = Vec.filled<bool>(n, false)
+    if i < n { s.notes_hand.picked[i] = true }
+}
+
+fn pick_none(mut s: StudioState) {
+    s.notes_hand.picked = Vec.new()
+    s.notes_hand.lit = -1
+}
+
+// The picking as long as the list, so that a place can be set.
+fn full_picking(mut s: StudioState) {
+    let n = s.song.parts[selected_index(s)].notes.len()
+    while s.notes_hand.picked.len() < n { s.notes_hand.picked.push(false) }
+}
+
+fn refuse_notes(mut s: StudioState, part: u64) -> bool {
+    if !note_part_readonly(s.song.parts[part]) { return false }
+    let (id, why) = (s.song.parts[part].id.clone(), note_readonly_reason(s.song.parts[part]))
+    s.notice_text = if why == "locked" { "$id is locked: its notes stay as they are" } else if why == "group" { "$id is a group and has no notes of its own" } else if why == "always" { "$id sounds all the time and has no notes" } else { "$id is a recording and has no notes" }
+    true
+}
+
+/// What is in the hand goes back to where it was, and nothing is written.
+pub fn StudioState.give_back_notes(mut s: StudioState) {
+    if s.notes_hand.hold is .Nothing { return }
+    let part = s.notes_hand.part
+    s.notes_hand.hold = .Nothing
+    s.notes_hand.waits = .None
+    s.notes_hand.picked = s.notes_hand.movers.clone()
+    if part < s.song.parts.len() {
+        s.song.parts[part].notes = s.notes_hand.was.clone()
+        sync_lane_from_part_notes(mut s, part)
+    }
+}
+
+/// Another part, another song, or the notes are closed: no hand and nothing picked.
+pub fn StudioState.leave_notes(mut s: StudioState) {
+    s.give_back_notes()
+    pick_none(mut s)
+    s.notes_hand.quick = .New
+    s.notes_hand.over = NOTES_AWAY
+    s.notes.list = 0u8
+}
+
+fn ask_key(mut s: StudioState, n: live.NoteInfo) {
+    if n.key < 0 { return }
+    s.key_asked = .Some(key_of(s, n))
+}
+
+fn key_of(s: StudioState, n: live.NoteInfo) -> KeyAsk {
+    KeyAsk { part: selected_index(s), key: n.key.to_u64(), vel: n.vel.to_u64(), beat: n.beat.to_f64(), length: std.f64.min(1.0, std.f64.max(0.02, n.len.to_f64())) }
+}
+
+/// A pulled dot is heard at most every 60 ms, and its last place always. Told each picture.
+pub fn StudioState.keys_in_time(mut s: StudioState, now_ns: u64) {
+    if s.notes_hand.waits is .None || (s.notes_hand.asked_at != 0 && now_ns < s.notes_hand.asked_at + KEY_EVERY_NS) { return }
+    s.key_asked = s.notes_hand.waits
+    s.notes_hand.waits = .None
+    s.notes_hand.asked_at = now_ns
+}
+
+// The line comes to this beat within the next one, so the song plays what is there.
+fn line_comes(s: StudioState, part: u64, beat: f64) -> bool {
+    if !s.playing || !s.is_heard(part) { return false }
+    let ahead = beat - s.head_beat
+    if s.loop_turns() && s.head_beat < s.loop_end_beat {
+        if beat >= s.loop_end_beat { return false }
+        if ahead < 0.0 { return beat >= s.loop_start_beat && s.loop_end_beat - s.head_beat + beat - s.loop_start_beat <= 1.0 }
+    }
+    ahead >= 0.0 && ahead <= 1.0
+}
+
+fn write_notes(mut s: StudioState, part: u64, word: str) { write_notes_as(mut s, part, word, "", "") }
+
+/// The same with a name of its own for Undo, and what the bar says once it is saved.
+fn write_notes_as(mut s: StudioState, part: u64, word: str, called: str, tells: str) {
+    if word == "" { return }
+    s.pending_commits.push(PendingFileEdit { part_idx: part, part_id: s.song.parts[part].id.clone(), param_key: NOTES_EDIT_KEY, is_word: true, num_val: 0.0, word_val: word.clone(), off_mask: 0u32, called: called.clone(), tells: tells.clone() })
+}
+
+fn joined(all: str, one: str) -> str { if all == "" { one.clone() } else { "$all;$one" } }
+
+const NO_NOTE: live.NoteInfo = live.NoteInfo { beat: 0.0, len: 0.0, key: 0, vel: 0 }
+
+fn delete_picked_notes(mut s: StudioState) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() || s.notes_held() || s.picked_notes() == 0 || refuse_notes(mut s, part) { return }
+    let kept: Vec<live.NoteInfo> = []
+    let word = ""
+    for i in 0..s.song.parts[part].notes.len() {
+        let n = s.song.parts[part].notes[i]
+        if has(s.notes_hand.picked, i) { word = joined(word, format_note_edit_word("del", n, NO_NOTE)) } else { kept.push(n) }
+    }
+    s.song.parts[part].notes = move kept
+    pick_none(mut s)
+    sync_lane_from_part_notes(mut s, part)
+    write_notes(mut s, part, word)
+}
+
+fn take_notes(mut s: StudioState, part: u64, hold: NotesHold, grabbed: u64, x: f32, y: f32, beat: f64, key: i32, shift: bool) {
+    let notes = s.song.parts[part].notes.clone()
+    s.notes_hand.hold = hold
+    s.notes_hand.part = part
+    s.notes_hand.heard = if grabbed < notes.len() { notes[grabbed].key } else { -1 }
+    // The next new note is like the last one a hand was on.
+    if grabbed < notes.len() { s.notes.last_len = notes[grabbed].len.to_f64(); s.notes.last_vel = std.num.max(1u8, notes[grabbed].vel) }
+    s.notes_hand.was = move notes
+    s.notes_hand.movers = s.notes_hand.picked.clone()
+    s.notes_hand.grabbed = grabbed
+    s.notes_hand.x0 = x
+    s.notes_hand.y0 = y
+    s.notes_hand.x = x
+    s.notes_hand.y = y
+    s.notes_hand.beat0 = beat
+    s.notes_hand.key0 = key
+    s.notes_hand.shift = shift
+    s.notes_hand.moved = false
+    s.notes_hand.by_beat = 0.0
+    s.notes_hand.by_key = 0
+    s.notes_hand.by_len = 0.0
+    s.notes_hand.by_vel = 0
+    s.notes_hand.there = false
+}
+
+fn toggle_note(mut s: StudioState, i: u64) {
+    full_picking(mut s)
+    s.notes_hand.picked[i] = !s.notes_hand.picked[i]
+}
+
+/// The pointer in the roll. Phases: 0 pressed, 1 moved, 2 let go, 3 given up.
+fn handle_notes_pointer(mut s: StudioState, phase: u8, x: f32, y: f32, w: f32, h: f32, clicks: u32, mods: u32) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return }
+    ensure_notes_keys(mut s, h)
+    let g = notes_grid_for(s, w, h)
+    s.notes_hand.over = NotesOver { area: .Roll, x, y, w, h }
+    if phase == 1u8 { pull_notes(mut s, g, x, y); return }
+    if phase == 2u8 { let_notes_go(mut s); return }
+    s.give_back_notes()
+    if phase != 0u8 { return }
+    s.last_pick = .Notes
+    let p = s.notes_press(s.notes_hand.over, mods, clicks)
+    if !(p.deed is .Seek) { s.notes_hand.lit = -1 }
+    if !(p.deed is .Nothing) { s.notes_hand.quick = if p.deed is .Seek || p.deed is .Ground { .New } else { .Done } }
+    match p.deed {
+        .Seek => StudioState.seek_to(mut s, p.beat),
+        .Toggle => toggle_note(mut s, p.index),
+        .Ground => take_notes(mut s, part, .Empty, p.index, x, y, p.beat, p.key, mods & KEY_SHIFT != 0),
+        .Refused => { if !refuse_notes(mut s, part) { s.notice_text = "There is a ${row_word(s, p.key)} at this place already" } },
+        .Write => {
+            take_notes(mut s, part, .Write, p.index, x, y, p.beat, p.key, false)
+            s.notes_hand.fresh = p.note
+            s.notes_hand.gives = s.gives_way(part, p.beat, p.key)
+            show_notes_hand(mut s)
+            if !line_comes(s, part, p.note.beat.to_f64()) { ask_key(mut s, p.note) }
+        },
+        .Pick | .Move | .Copy | .End | .Start => {
+            if !has(s.notes_hand.picked, p.index) { pick_only(mut s, p.index) }
+            take_notes(mut s, part, match p.deed { .Pick => .Pick, .Copy => .Copy, .End => .End, .Start => .Start, _ => .Move }, p.index, x, y, p.beat, NoteGrid.key_at(g, y), false)
+        },
+        .Cut => { if p.beat < 0.0 { s.notice_text = "No line of Snap goes through this note" } else { cut_notes(mut s, part, p.index, p.beat) } },
+        .Erase => erase_note(mut s, part, p.index),
+        .Nothing | .Dot | .Key => {},
+    }
+}
+
+/// The pointer in the line of strengths, by the same phases.
+fn handle_dots_pointer(mut s: StudioState, phase: u8, x: f32, y: f32, w: f32, h: f32, mods: u32) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return }
+    s.notes_hand.over = NotesOver { area: .Dots, x, y, w, h }
+    if phase == 1u8 {
+        let hold = s.notes_hand.hold
+        if !(hold is .Dot || hold is .Pick) || s.notes_hand.part != part { return }
+        let up = s.notes_hand.y0 - y
+        if !s.notes_hand.moved && up.abs() <= DOT_PT { return }
+        if !s.notes_hand.moved && refuse_notes(mut s, part) { s.give_back_notes(); return }
+        s.notes_hand.moved = true
+        let (least, most): (i32, i32) = (127, 1)
+        for i in 0..s.notes_hand.was.len() { if has(s.notes_hand.movers, i) {
+            let vel = s.notes_hand.was[i].vel.to_i32()
+            least = std.num.min(least, vel)
+            most = std.num.max(most, vel)
+        } }
+        let by = std.num.clamp((up / dot_room(h) * 127.0).round().to_i32(), std.num.min(0, 1 - least), std.num.max(0, 127 - most))
+        if by == s.notes_hand.by_vel { return }
+        s.notes_hand.by_vel = by
+        show_notes_hand(mut s)
+        s.notes_hand.waits = .Some(key_of(s, s.song.parts[part].notes[s.notes_hand.grabbed]))
+        return
+    }
+    if phase == 0u8 { s.last_pick = .Notes }
+    if phase == 2u8 { let_notes_go(mut s); return }
+    s.give_back_notes()
+    if phase != 0u8 { return }
+    s.notes_hand.lit = -1
+    s.notes_hand.quick = .New
+    let p = s.notes_press(s.notes_hand.over, mods, 1)
+    if p.deed is .Toggle { toggle_note(mut s, p.index) }
+    if !(p.deed is .Dot || p.deed is .Pick) { return }
+    if !has(s.notes_hand.picked, p.index) { pick_only(mut s, p.index) }
+    take_notes(mut s, part, if p.deed is .Dot { .Dot } else { .Pick }, p.index, x, y, 0.0, 0, false)
+}
+
+/// The pointer has left this area of the notes.
+fn leave_notes_area(mut s: StudioState, area: NotesArea) { if s.notes_hand.over.area == area { s.notes_hand.over = NOTES_AWAY } }
+
+/// All notes of the part, also those that are not in view.
+fn pick_all_notes(mut s: StudioState) {
+    let part = selected_index(s)
+    if !s.notes.open || part >= s.song.parts.len() || s.notes_held() { return }
+    pick_none(mut s)
+    s.notes_hand.picked = Vec.filled<bool>(s.song.parts[part].notes.len(), true)
+}
+
+/// A click on a key of the piano: it sounds, and all notes of its pitch are picked. With Shift they come to
+/// the picked ones, or go, when all of them are picked.
+fn click_piano(mut s: StudioState, y: f32, h: f32, shift: bool) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() || y < NOTES_RULER_H { return }
+    s.give_back_notes()
+    ensure_notes_keys(mut s, h)
+    s.notes_hand.over = NotesOver { area: .Piano, x: 1.0, y, w: 100.0, h }
+    let key = s.notes_press(s.notes_hand.over, 0, 1).key
+    if !shift { pick_none(mut s) }
+    full_picking(mut s)
+    let all = true
+    for i in 0..s.song.parts[part].notes.len() { if s.song.parts[part].notes[i].key == key && !s.notes_hand.picked[i] { all = false } }
+    for i in 0..s.song.parts[part].notes.len() { if s.song.parts[part].notes[i].key == key { s.notes_hand.picked[i] = !(shift && all) } }
+    s.notes_hand.lit = key
+    s.notes_hand.quick = .New
+    let at = s.head_beat.clamp(0.0, std.f64.max(0.0, StudioState.total_beats(s) - 0.02))
+    ask_key(mut s, live.NoteInfo { beat: at.to_f32(), len: s.notes.last_len.to_f32(), key, vel: s.notes.last_vel })
+}
+
+/// So far to the left it is no slip any more: the shortest note.
+const SHORTER_PT: f32 = 24.0
+
+fn pull_notes(mut s: StudioState, g: NoteGrid, x: f32, y: f32) {
+    let part = selected_index(s)
+    let hold = s.notes_hand.hold
+    if hold is .Nothing || hold is .Dot || s.notes_hand.part != part { return }
+    let (dx, dy) = (x - s.notes_hand.x0, y - s.notes_hand.y0)
+    if !s.notes_hand.moved {
+        if (dx * dx + dy * dy).sqrt() <= CLICK_PT { return }
+        // A new note keeps the length it was shown with until the hand is sideways in another step of the grid; a little to the left is a slip.
+        if hold is .Write && (dx <= CLICK_PT && dx >= -SHORTER_PT || s.keys_down & KEY_CONTROL == 0 && snap_down(NoteGrid.beat_at(g, x), s.notes.step) == snap_down(s.notes_hand.beat0, s.notes.step)) { return }
+        if !(hold is .Empty) && refuse_notes(mut s, part) { s.give_back_notes(); return }
+        s.notes_hand.moved = true
+        if hold is .Empty { s.notes_hand.hold = .Frame }
+    }
+    s.notes_hand.x = x
+    s.notes_hand.y = y
+    match s.notes_hand.hold {
+        .Frame => pick_in_frame(mut s, g),
+        .End => pull_ends(mut s, g, x),
+        .Start => pull_starts(mut s, g, x),
+        .Write => pull_new(mut s, g, x),
+        _ => pull_bodies(mut s, NoteGrid.beat_at(g, x) - s.notes_hand.beat0, NoteGrid.key_at(g, y) - s.notes_hand.key0),
+    }
+}
+
+/// The frame in the hand, inside the roll.
+fn frame_box(s: StudioState, g: NoteGrid) -> NoteBox {
+    let (ax, bx) = (std.f32.min(s.notes_hand.x0, s.notes_hand.x).clamp(0.0, g.w), std.f32.max(s.notes_hand.x0, s.notes_hand.x).clamp(0.0, g.w))
+    let (ay, by) = (std.f32.min(s.notes_hand.y0, s.notes_hand.y).clamp(NOTES_RULER_H, g.h), std.f32.max(s.notes_hand.y0, s.notes_hand.y).clamp(NOTES_RULER_H, g.h))
+    NoteBox { x: ax, y: ay, w: bx - ax, h: by - ay }
+}
+
+fn pick_in_frame(mut s: StudioState, g: NoteGrid) {
+    let f = frame_box(s, g)
+    let next: Vec<bool> = []
+    for i in 0..s.notes_hand.was.len() {
+        let touched = false
+        if NoteGrid.rect_of(g, s.notes_hand.was[i]) is .Some(b) { touched = b.x <= f.x + f.w && b.x + b.w >= f.x && b.y <= f.y + f.h && b.y + b.h >= f.y }
+        next.push(if s.notes_hand.shift { touched != has(s.notes_hand.movers, i) } else { touched })
+    }
+    s.notes_hand.picked = move next
+}
+
+/// Off the grid a note gets no shorter than this.
+const SHORTEST_FREE: f64 = 0.03125
+
+/// The step a pull keeps to: that of Snap, and nearly none while Control is held.
+fn StudioState.hand_step(s: StudioState) -> f64 { if s.keys_down & KEY_CONTROL != 0 { 0.001 } else { s.notes.step } }
+
+/// Control went down or up with notes in the hand: they are off the grid or on it at once, with the mouse at rest.
+pub fn StudioState.keys_changed(mut s: StudioState) {
+    if s.block_held() { s.count_block(s.block.by, s.keys_down & KEY_OPTION != 0u32) }
+    s.piece_keys()
+    let o = s.notes_hand.over
+    if s.notes_held() && s.notes_hand.moved && o.area is .Roll { pull_notes(mut s, notes_grid_for(s, o.w, o.h), o.x, o.y) }
+}
+
+// The end of the taken note follows the hand on the grid, the others by as much. All stop together: at the shortest
+// note, at the next note of a pitch, at the end of the song.
+fn pull_ends(mut s: StudioState, g: NoteGrid, x: f32) {
+    let step = s.hand_step()
+    let total = StudioState.total_beats(s)
+    let one = s.notes_hand.was[s.notes_hand.grabbed]
+    let end = (one.beat + one.len).to_f64()
+    let edge = g.from + g.beats
+    let at = NoteGrid.beat_at(g, x)
+    // An end behind the edge of the view is taken at the edge: to the left it comes to the hand, to the right it goes on.
+    let to = if end <= edge + NOTES_EPS { end + at - s.notes_hand.beat0 } else if at < edge { at } else { end + at - edge }
+    let (least, most): (f64, f64) = (-1.0e9, 1.0e9)
+    for i in 0..s.notes_hand.was.len() { if has(s.notes_hand.movers, i) {
+        let n = s.notes_hand.was[i]
+        let (from, len) = (n.beat.to_f64(), n.len.to_f64())
+        least = std.f64.max(least, std.f64.min(std.f64.max(step, SHORTEST_FREE), len) - len)
+        most = std.f64.min(most, total - from - len)
+        for j in 0..s.notes_hand.was.len() {
+            let o = s.notes_hand.was[j]
+            if j != i && o.key == n.key && o.beat.to_f64() > from + NOTES_EPS { most = std.f64.min(most, o.beat.to_f64() - from - len) }
+        }
+    } }
+    s.notes_hand.by_len = (snap_round(to, step) - end).clamp(std.f64.min(0.0, least), std.f64.max(0.0, most))
+    show_notes_hand(mut s)
+}
+
+// The beginning follows the hand and the end stays. All stop together: at the shortest note, at the note before of a
+// pitch, at the beginning of the song.
+fn pull_starts(mut s: StudioState, g: NoteGrid, x: f32) {
+    let step = s.hand_step()
+    let one = s.notes_hand.was[s.notes_hand.grabbed].beat.to_f64()
+    let (least, most): (f64, f64) = (-1.0e9, 1.0e9)
+    for i in 0..s.notes_hand.was.len() { if has(s.notes_hand.movers, i) {
+        let n = s.notes_hand.was[i]
+        let (from, len) = (n.beat.to_f64(), n.len.to_f64())
+        most = std.f64.min(most, len - std.f64.min(std.f64.max(step, SHORTEST_FREE), len))
+        least = std.f64.max(least, -from)
+        for j in 0..s.notes_hand.was.len() {
+            let o = s.notes_hand.was[j]
+            if j != i && o.key == n.key && o.beat.to_f64() < from - NOTES_EPS { least = std.f64.max(least, (o.beat + o.len).to_f64() - from) }
+        }
+    } }
+    s.notes_hand.by_beat = (snap_round(NoteGrid.beat_at(g, x), step) - one).clamp(std.f64.min(0.0, least), std.f64.max(0.0, most))
+    s.notes_hand.by_len = -s.notes_hand.by_beat
+    show_notes_hand(mut s)
+}
+
+/// Two fingers over the notes: along the song, and up and down the piano; with Cmd more or fewer bars.
+fn notes_wheel(mut s: StudioState, dx: f32, dy: f32, ratio: f32, w: f32, key_h: f32, zoom: bool) {
+    if s.notes_held() { return }
+    if zoom && dy.abs() >= dx.abs() { s.view.zoom_around(std.f64.pow(1.012, -dy.to_f64()).clamp(0.5, 2.0), ratio.to_f64()); return }
+    if dx != 0.0 { s.view.pan_beats(dx.to_f64() * s.view.span_beats / std.f64.max(1.0, w.to_f64())) }
+    // Whole keys; what is left over counts for the next time.
+    s.notes_hand.rolled = s.notes_hand.rolled - (dy / std.f32.max(1.0, key_h)).to_f64()
+    let keys = if s.notes_hand.rolled >= 0.0 { s.notes_hand.rolled.floor() } else { s.notes_hand.rolled.ceil() }
+    if keys == 0.0 { return }
+    s.notes_hand.rolled = s.notes_hand.rolled - keys
+    s.notes.low_key = (s.notes.low_key + keys).clamp(0.0, std.f64.max(0.0, 128.0 - s.notes.key_span))
+    s.notes.keys_of_part = selected_index(s).to_i64()
+}
+
+// The notes beside the new one, as they will be.
+fn beside_new(s: StudioState) -> Vec<live.NoteInfo> {
+    let all = s.notes_hand.was.clone()
+    let i = s.notes_hand.gives
+    if i < all.len() { all[i].len = s.notes_hand.fresh.beat - all[i].beat }
+    move all
+}
+
+// The end of the new note comes to the hand, on the grid; no shorter than a step, and up to the next note of its pitch.
+fn pull_new(mut s: StudioState, g: NoteGrid, x: f32) {
+    let from = s.notes_hand.fresh.beat.to_f64()
+    let step = s.hand_step()
+    let len = std.f64.max(std.f64.max(step, SHORTEST_FREE), snap_round(NoteGrid.beat_at(g, x), step) - from)
+    let was = beside_new(s)
+    s.notes_hand.fresh.len = notes_fitted_len(from, len, s.notes_hand.fresh.key, was[0..was.len()], -1i64, StudioState.total_beats(s)).to_f32()
+    show_notes_hand(mut s)
+}
+
+// Whether the pulled notes find room there: no note that stays has the same pitch at the same time.
+fn is_free(s: StudioState, by_beat: f64, by_key: i32) -> bool {
+    let all = s.notes_hand.hold is .Copy
+    for i in 0..s.notes_hand.was.len() { if has(s.notes_hand.movers, i) {
+        let n = s.notes_hand.was[i]
+        let key = n.key + by_key
+        let from = n.beat.to_f64() + by_beat
+        let to = from + n.len.to_f64()
+        for j in 0..s.notes_hand.was.len() {
+            let o = s.notes_hand.was[j]
+            if o.key != key || (!all && has(s.notes_hand.movers, j)) { continue }
+            let at = o.beat.to_f64()
+            if from < at + o.len.to_f64() - NOTES_EPS && at < to - NOTES_EPS { return false }
+        }
+    } }
+    true
+}
+
+// The taken notes go together, and stop together at the ends of the song and of the piano. Where a note is in the way
+// they stay one pitch before it, or beside it.
+fn pull_bodies(mut s: StudioState, beats: f64, keys: i32) {
+    let (first, last, low, high): (f64, f64, i32, i32) = (1.0e9, 0.0, 127, 0)
+    for i in 0..s.notes_hand.was.len() { if has(s.notes_hand.movers, i) {
+        let n = s.notes_hand.was[i]
+        first = std.f64.min(first, n.beat.to_f64())
+        last = std.f64.max(last, (n.beat + n.len).to_f64())
+        low = std.num.min(low, n.key)
+        high = std.num.max(high, n.key)
+    } }
+    let step = s.hand_step()
+    let want_b = snap_round(beats, step).clamp(-first, std.f64.max(-first, StudioState.total_beats(s) - last))
+    let want_k = std.num.clamp(keys, -low, 127 - high)
+    let (to_b, to_k) = (s.notes_hand.by_beat, s.notes_hand.by_key)
+    let place: Option<(f64, i32)> = .None
+    if s.notes_hand.hold is .Copy && want_b.abs() < NOTES_EPS && want_k == 0 {
+        s.notes_hand.there = false
+        s.notes_hand.by_beat = 0.0
+        s.notes_hand.by_key = 0
+        show_notes_hand(mut s)
+        return
+    }
+    let k = want_k
+    loop {
+        if is_free(s, want_b, k) { place = .Some((want_b, k)); break }
+        if k == to_k { break }
+        k = if k < to_k { k + 1 } else { k - 1 }
+    }
+    if place is .None {
+        let b = want_b
+        for _ in 0..LOOK_BACK {
+            if (b - to_b).abs() <= step { break }
+            b = if b < to_b { b + step } else { b - step }
+            if is_free(s, b, to_k) { place = .Some((b, to_k)); break }
+        }
+    }
+    let .Some((b, k)) = place else { return }
+    if s.notes_hand.there && b == to_b && k == to_k { return }
+    s.notes_hand.there = true
+    s.notes_hand.by_beat = b
+    s.notes_hand.by_key = k
+    show_notes_hand(mut s)
+    let one = s.notes_hand.was[s.notes_hand.grabbed]
+    one.key = one.key + k
+    one.beat = (one.beat.to_f64() + b).to_f32()
+    if one.key != s.notes_hand.heard {
+        s.notes_hand.heard = one.key
+        ask_key(mut s, one)
+    }
+}
+
+// The song on the screen, with what is in the hand where the hand has it.
+fn show_notes_hand(mut s: StudioState) {
+    let hold = s.notes_hand.hold
+    let part = s.notes_hand.part
+    if part >= s.song.parts.len() || hold is .Nothing || hold is .Empty || hold is .Frame || hold is .Pick { return }
+    if hold is .Write {
+        let all = beside_new(s)
+        s.notes_hand.picked = Vec.filled<bool>(all.len(), false)
+        all.push(s.notes_hand.fresh)
+        s.notes_hand.picked.push(true)
+        s.song.parts[part].notes = move all
+        sync_lane_from_part_notes(mut s, part)
+        return
+    }
+    let copies = hold is .Copy
+    let next: Vec<live.NoteInfo> = []
+    let own: Vec<live.NoteInfo> = []
+    for i in 0..s.notes_hand.was.len() {
+        let n = s.notes_hand.was[i]
+        if copies { next.push(n) }
+        if has(s.notes_hand.movers, i) {
+            n.beat = (n.beat.to_f64() + s.notes_hand.by_beat).to_f32()
+            n.len = (n.len.to_f64() + s.notes_hand.by_len).to_f32()
+            n.key = n.key + s.notes_hand.by_key
+            n.vel = std.num.clamp(n.vel.to_i32() + s.notes_hand.by_vel, 0, 127).to_u8()
+            if copies { own.push(n) }
+        }
+        if !copies { next.push(n) }
+    }
+    let picked = s.notes_hand.movers.clone()
+    if copies && s.notes_hand.there {
+        picked = Vec.filled<bool>(next.len(), false)
+        for n in own { next.push(n); picked.push(true) }
+    }
+    s.notes_hand.picked = move picked
+    s.song.parts[part].notes = move next
+    sync_lane_from_part_notes(mut s, part)
+}
+
+fn let_notes_go(mut s: StudioState) {
+    let hold = s.notes_hand.hold
+    let part = s.notes_hand.part
+    if hold is .Nothing { return }
+    if part != selected_index(s) { s.give_back_notes(); return }
+    s.notes_hand.hold = .Nothing
+    // What was pulled is no click.
+    if s.notes_hand.moved && !(hold is .Write) { s.notes_hand.quick = .New }
+    if hold is .Frame { return }
+    if hold is .Empty {
+        if !s.notes_hand.shift { pick_none(mut s); s.notes_hand.quick = .Empty }
+        return
+    }
+    if hold is .Write {
+        let (n, was, gives) = (s.notes_hand.fresh, beside_new(s), s.notes_hand.gives)
+        // The file may have changed under the hand.
+        if notes_clash(n.beat.to_f64(), n.len.to_f64(), n.key, was[0..was.len()], -1i64) {
+            s.notes_hand.hold = hold
+            s.give_back_notes()
+            s.notice_text = "There is a ${row_word(s, n.key)} at this place already"
+            return
+        }
+        s.notes.last_len = n.len.to_f64()
+        let shorter = if gives < was.len() { format_note_edit_word("pull", s.notes_hand.was[gives], was[gives]) } else { "" }
+        write_notes_as(mut s, part, joined(shorter, format_note_edit_word("put", NO_NOTE, n)), if shorter == "" { "" } else { "Add note" }, "")
+        return
+    }
+    let one = s.notes_hand.grabbed
+    if !s.notes_hand.moved {
+        pick_only(mut s, one)
+        // A click beside a note counts as one on an empty place.
+        if (hold is .End || hold is .Start) && beside_note(s, part, s.notes_hand.over) { s.notes_hand.quick = .Empty; return }
+        // The pencil on a later line of a note that is held: it is picked, and nothing is written over it.
+        let n = s.notes_hand.was[one]
+        let from = snap_down(s.notes_hand.beat0, s.notes.step)
+        if !(hold is .Dot || hold is .Pick) && s.tool_with(s.keys_down) is .Pencil && from > n.beat.to_f64() + 0.002 && from < (n.beat + n.len).to_f64() - NOTES_EPS { s.notice_text = "There is a ${row_word(s, n.key)} at this place already" }
+        return
+    }
+    let word = ""
+    let was = s.notes_hand.was.len()
+    if hold is .Copy {
+        if !s.notes_hand.there { s.notice_text = "Not copied: there are notes at this place already"; return }
+        for i in was..s.song.parts[part].notes.len() { word = joined(word, format_note_edit_word("put", NO_NOTE, s.song.parts[part].notes[i])) }
+        write_notes(mut s, part, word)
+        return
+    }
+    if s.notes_hand.by_beat == 0.0 && s.notes_hand.by_key == 0 && s.notes_hand.by_len == 0.0 && s.notes_hand.by_vel == 0 { return }
+    let how = match hold { .End | .Start => "pull", .Dot => "mod", _ => "move" }
+    for i in 0..was { if has(s.notes_hand.movers, i) { word = joined(word, format_note_edit_word(how, s.notes_hand.was[i], s.song.parts[part].notes[i])) } }
+    if hold is .End || hold is .Start { s.notes.last_len = s.song.parts[part].notes[one].len.to_f64() }
+    if hold is .Dot { s.notes.last_vel = s.song.parts[part].notes[one].vel }
+    write_notes(mut s, part, word)
+}
+
+/// By the arrow keys: the picked notes go together, as a pull would take them, and stop where one has no room.
+fn nudge_notes(mut s: StudioState, steps: i32, keys: i32) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() || s.notes_held() || s.picked_notes() == 0 || refuse_notes(mut s, part) { return }
+    let first = 0u64
+    while !has(s.notes_hand.picked, first) { first = first + 1 }
+    let quick = s.notes_hand.quick
+    take_notes(mut s, part, .Move, first, 0.0, 0.0, 0.0, 0, false)
+    s.notes_hand.moved = true
+    pull_bodies(mut s, steps.to_f64() * s.notes.step, keys)
+    // An octave has room or not; a few keys of it would be another chord place than the one asked for.
+    if s.notes_hand.by_key != keys || s.notes_hand.by_beat == 0.0 && steps != 0 { s.give_back_notes(); s.notice_text = "No room there for the picked notes"; return }
+    // What went out of sight above or below is followed.
+    let key = (s.notes_hand.was[first].key + keys).to_f64()
+    if keys != 0 && (key < s.notes.low_key || key >= s.notes.low_key + s.notes.key_span) { s.notes.low_key = (s.notes.low_key + keys.to_f64()).clamp(0.0, std.f64.max(0.0, 128.0 - s.notes.key_span)) }
+    let_notes_go(mut s)
+    s.notes_hand.quick = quick
+}
+
+/// The notes as the hand's places count them, before the song is replaced by the saved one.
+fn notes_before(s: StudioState) -> Vec<live.NoteInfo> {
+    let part = selected_index(s)
+    if s.notes_held() { return s.notes_hand.was.clone() }
+    if part < s.song.parts.len() { s.song.parts[part].notes.clone() } else { Vec.new() }
+}
+
+fn alike(a: live.NoteInfo, b: live.NoteInfo) -> bool { a.key == b.key && a.vel == b.vel && (a.beat - b.beat).abs() < 0.002 && (a.len - b.len).abs() < 0.002 }
+
+/// The saved song has its notes in order: what was picked, and what is in the hand, is found again there.
+fn find_notes_again(mut s: StudioState, before: Vec<live.NoteInfo>) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return }
+    let now = s.song.parts[part].notes.clone()
+    let old = if s.notes_held() { s.notes_hand.movers.clone() } else { s.notes_hand.picked.clone() }
+    let next = Vec.filled<bool>(now.len(), false)
+    for i in 0..before.len() {
+        let grabbed = s.notes_held() && i == s.notes_hand.grabbed
+        if !has(old, i) { continue }
+        for j in 0..now.len() { if !next[j] && alike(before[i], now[j]) {
+            next[j] = true
+            if grabbed { s.notes_hand.grabbed = j }
+            break
+        } }
+    }
+    if s.notes_held() {
+        s.notes_hand.movers = next.clone()
+        let (i, gives) = (s.notes_hand.gives, std.u64.MAX)
+        if s.notes_hand.hold is .Write && i < before.len() { for j in 0..now.len() { if alike(before[i], now[j]) { gives = j } } }
+        s.notes_hand.gives = gives
+        s.notes_hand.was = move now
+    }
+    s.notes_hand.picked = move next
+    show_notes_hand(mut s)
+}

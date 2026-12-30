@@ -1,0 +1,77 @@
+namespace app_ui
+
+// Record is always there, and an empty song offers the two ways to begin. What is missing is made, or said in one sentence.
+// Nothing here opens an input: the person chooses it, in the window that this leads to.
+
+/// Record needs a track, and there is none that could be meant: it is made first.
+fn wants_a_take_track(s: StudioState) -> bool {
+    if !s.rec.there || s.song.parts.len() >= live.PARTS_MOST { return false }
+    for p in s.song.parts { if p.records { return false } }
+    true
+}
+
+/// The track first, and then the take as if it had been there: on to the input if none is chosen.
+fn take_on_a_new_track(mut s: StudioState, from: Option<f64>) {
+    new_part(mut s, live.NEW_SOUNDS.len())
+    if s.pending_commits.is_empty() { return }
+    s.rec.made = true
+    waits_with_take(mut s, from)
+}
+
+/// Write Notes: a track that plays notes, and its notes open with the pencil as soon as it is there.
+fn notes_on_a_new_track(mut s: StudioState) {
+    if s.song.parts.len() >= live.PARTS_MOST { s.notice_text = "The song has as many tracks as it can have"; return }
+    let asked = s.pending_commits.len()
+    new_part(mut s, PLAIN_SOUND)
+    s.notes_next = s.pending_commits.len() > asked
+}
+
+fn notes_come(mut s: StudioState) {
+    if !s.notes_next { return }
+    s.notes_next = false
+    let i = selected_index(s)
+    if i >= s.song.parts.len() || note_part_readonly(s.song.parts[i]) { return }
+    // From the line on.
+    opens_notes(mut s, 0.0, s.view.from_beat, s.view.from_beat)
+    s.notes.tool = .Pencil
+}
+
+/// How high the two rows are, for the ground below them.
+fn first_steps_h(s: StudioState) -> f32 { if s.song.parts.is_empty() { 2.0 * ROW_H } else { 0.0 } }
+
+/// What stands in place of the rows in a song without a track: one for each way to begin.
+fn draw_first_steps(s: StudioState, mut v: ui.View<StudioMsg>, lane_w: f32, th: ui.tokens.Theme) {
+    first_step(mut v, "first_record", "Voice or instrument", .Voice, 0u64, "Record", "Sing or play", if s.rec.there { "make a track and record onto it" } else { record_waits(s) }, lane_w, th, StudioMsg.Record { step: RecStep.Press })
+    first_step(mut v, "first_notes", "Notes", .Notes, 8u64, "Write Notes", "Draw them with the mouse", "make a track and open its notes", lane_w, th, StudioMsg.NotesBegin)
+}
+
+priv fn first_step(mut v: ui.View<StudioMsg>, key: str, name: str, kind: TrackKind, ink: u64, word: str, about: str, says: str, lane_w: f32, th: ui.tokens.Theme, move msg: StudioMsg) {
+    let day = TRACK_INKS[ink]
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(ROW_H) }) { mut v =>
+        v.row("head", ui.Box { style: v.style(ui.Style { bg: .Some(head_ground(th, false)), pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0 } }), w: .Fixed(MIX_W), h: .Fixed(ROW_H), gap: 8.0, align: .Center }) { mut v =>
+            let plate = ui.Color.from_rgb(plate_rgb(day, th), 1.0)
+            let sign = ui.Color.from_rgb(sign_rgb(day, th), 1.0)
+            v.stack("plate", ui.Box { style: v.style(ui.Style { bg: .Some(plate), radius: 7.0, corners: .Rounded }), w: .Fixed(PLATE), h: .Fixed(PLATE) }) { mut v =>
+                v.canvas("sign", ui.Size { w: PLATE, h: PLATE }) { mut c, _t => draw_track_sign(mut c, kind, PLATE * 0.5, PLATE * 0.5, sign, plate) }
+            }
+            v.text("name", name, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(track_soft(th)) }))
+        }
+        v.row("lane", ui.Box { style: v.style(ui.Style { bg: .Some(song_paper(th)), pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 } }), w: .Fixed(lane_w), h: .Fixed(ROW_H), gap: 16.0, align: .Center }) { mut v =>
+            word_key(mut v, "key", word, .None, .Pale, 120.0, 32.0, 13.0, th, msg)
+            v.describe(0u8, says)
+            v.text("about", about, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(track_soft(th)) }))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- one is heard
+
+/// Whether the person is heard from this program now.
+pub fn StudioState.hears_a_person(s: StudioState) -> bool { s.rec.way is .Through }
+
+/// In the bar, whatever track is picked, while somebody is heard through PHYZOME; a press ends that.
+fn draw_heard_sign(s: StudioState, mut v: ui.View<StudioMsg>, short: bool) {
+    if !s.hears_a_person() { return }
+    word_key(mut v, "heard", if short { "Hearing you" } else { "You hear yourself: turn off" }, .None, .On, 0.0, 28.0, 12.0, s.theme, StudioMsg.Record { step: RecStep.Hear { way: .Off } })
+    v.describe(ui.SELECTED, "you hear yourself through ${brand.NAME}; press to turn it off")
+}

@@ -1,0 +1,188 @@
+namespace app
+
+// A recorded block that a hand has moved, cut or taken out, as changes to the song. What a person sang stays in its
+// file and in the song's list of recordings; only the piece in the line changes. It is never marked as chosen by a
+// person: a piece that is marked stays when somebody records over it, and the new take would have a hole there.
+
+// The pieces of a line as the window shows them. The song was read before, so what is not said is what `one` takes for it.
+fn pieces_told(v: std.json.Value, line: str, plan: one.Plan) -> Vec<live.PieceInfo> {
+    let out: Vec<live.PieceInfo> = []
+    let .Some(lines) = v.get_view("lines") else { return out }
+    let .Some(list) = lines.get_view(line) else { return out }
+    if list is .List { items } { for i in 0..items.len() {
+        let of = word_in(items[i], "of")
+        let whole = 0.0
+        for r in plan.recordings { if r.id == of && r.rate > 0u64 { whole = r.seconds() } }
+        let from = number_in(items[i], "from") ?? 0.0
+        // Of a take cut in two the first half as far as the second begins, without the 3 ms they share.
+        let to = seam_of(items, i, plan.bpm) ?? number_in(items[i], "to") ?? whole
+        let (comes, goes) = fades_shown(fade_in(items[i], 0u64), fade_in(items[i], 1u64), (to - from) * 1000.0)
+        out.push(live.PieceInfo { id: word_in(items[i], "as"), of, at: number_in(items[i], "at") ?? 0.0, beats: (to - from) * plan.bpm / 60.0, from, to, whole, by_person: word_in(items[i], "who") == "person", late: late_of(v, of), gain: number_in(items[i], "gain") ?? 1.0, comes, goes })
+    } }
+    out
+}
+/// Fades longer than the piece, together: both give way alike, as the engine plays them (one/src/pieces.blood). The song keeps its own.
+fn fades_shown(comes: f64, goes: f64, long: f64) -> (f64, f64) {
+    if comes + goes <= long || (comes <= FADE_LEAST && goes <= FADE_LEAST) || long < 2.0 * FADE_LEAST { return (comes, goes) }
+    let a = std.f64.min(long - FADE_LEAST, std.f64.max(FADE_LEAST, comes * long / (comes + goes)))
+    (a, long - a)
+}
+// In seconds; 0 for a recording that is no take, or whose card is unknown.
+fn late_of(v: std.json.Value, of: str) -> f64 {
+    let .Some(all) = v.get_view("takes") else { return 0.0 }
+    let .Some(take) = all.get_view(of) else { return 0.0 }
+    let .Some(sessions) = v.get_view("sessions") else { return 0.0 }
+    let .Some(one) = sessions.get_view(word_in(take, "session")) else { return 0.0 }
+    (number_in(one, "late_ms") ?? 0.0) / 1000.0
+}
+fn number_in(v: std.json.Value, key: str) -> Option<f64> { match v.get_view(key) { .Some(x) => x.as_f64(), .None => .None } }
+
+fn piece_changes(song: std.json.Value, info: live.SongInfo, edit: app_ui.PendingFileEdit, mut out: NewEdit) fails { live.LiveError } {
+    let _ = part_in(info, edit.part_id)?
+    let line = name_at(song, ["parts", edit.part_id.clone(), "line"])
+    let words: Vec<str> = edit.word_val.split("|")
+    if goes_over(edit.word_val) { piece_over(song, info, edit.part_id, line, words, mut out)?; return }
+    if words[0] == "copy" || words[0] == "paste" { one_more(song, info, edit.part_id, line, words, mut out)?; return }
+    if words[0] == "level" || words[0] == "fade" { piece_shape(song, info, edit.part_id, line, words, mut out)?; return }
+    let want = match words[0] { "move" => 3u64, "trim" => 5u64, "delete" => 2u64, "cut" => 3u64, _ => 0u64 }
+    if line == "" || want == 0u64 || words.len() != want { fail live.LiveError { why: "a take that cannot be read" } }
+    let n: [f64; 3] = [0.0; 3]
+    for i in 2..words.len() { n[i - 2] = std.num.parse_f64(words[i]) catch { _ => fail live.LiveError { why: "a take that cannot be read" } } }
+    let (texts, found, faded): (str, bool, bool) = ("", false, false)
+    if song.get_view("lines") is .Some(lines) && lines.get_view(line) is .Some(list) && list is .List { items } {
+        for i in 0..items.len() {
+            let said = items[i].encode()
+            if word_in(items[i], "as") == words[1] {
+                found = true
+                if words[0] == "delete" { continue }
+                if words[0] == "cut" {
+                    let (at, from, to) = (number_in(items[i], "at") ?? 0.0, number_in(items[i], "from") ?? 0.0, number_in(items[i], "to") ?? 0.0)
+                    let there = second_at(at, from, info.bpm, n[0])
+                    if !(there > from + SEAM && there < to - 2.0 * SEAM) { fail live.LiveError { why: "the line is not inside this take" } }
+                    faded = (there - from) * 1000.0 < fade_in(items[i], 0u64) - 0.001 || (to - there) * 1000.0 < fade_in(items[i], 1u64) - 0.001
+                    // Both halves say all the take says: how loud, whose choice.
+                    let first = piece_put(items[i], at, .Some((from, to_micro(there + SEAM))), "", 1u64)
+                    said = "$first,${piece_put(items[i], n[0], .Some((there, to)), free_name(items, words[1]), 2u64)}"
+                    texts = "$texts${if texts == "" { "" } else { "," }}$said"
+                    continue
+                }
+                said = piece_put(items[i], n[0], if words[0] == "trim" { .Some((n[1], n[2])) } else { .None })
+            }
+            texts = "$texts${if texts == "" { "" } else { "," }}$said"
+        }
+    }
+    if !found { fail live.LiveError { why: "this take is no longer there" } }
+    out.changes.push("{\"set\":\"=lines.$line\",\"to\":${seams_kept(song, line, "[$texts]", info.bpm, words[1])}}")
+    out.also = who_else(song, line, edit.part_id)
+    if faded { out.also = "${CUT_IN_A_FADE}${if out.also == "" { "" } else { ", ${out.also}" }}" }
+}
+
+/// A block as the song says it, and the name of the line it is in; both empty if it is not there.
+fn piece_text(song: std.json.Value, part: str, id: str) -> (str, str) {
+    let line = name_at(song, ["parts", part.clone(), "line"])
+    if line != "" && song.get_view("lines") is .Some(lines) && lines.get_view(line) is .Some(list) && list is .List { items } {
+        for i in 0..items.len() { if id != "" && word_in(items[i], "as") == id { return (line, without_seam(items, i, number_in(song, "bpm") ?? 0.0)) } }
+    }
+    ("", "")
+}
+
+// `copy|piece|at`, or `paste|at|seconds|line|what it says, in hex|track`: one block more in the line, with all the first says and a name of
+// its own, on the track it came from or on another one for recordings. The recording is not copied; the song names it once more. `copy|piece|behind` puts it
+// right behind the first. Where another block lies a copy that was pulled there is refused; the others go behind that block.
+priv fn one_more(song: std.json.Value, info: live.SongInfo, part: str, line: str, words: Vec<str>, mut out: NewEdit) fails { live.LiveError } {
+    let p = info.parts[part_in(info, part)?]
+    let copy = words[0] == "copy"
+    if words.len() != (if copy { 3u64 } else { 6u64 }) { fail live.LiveError { why: "a take that cannot be read" } }
+    // Onto another track as when it is pulled there, with the same refusals.
+    if !copy { let why = app_ui.no_takes_on(p); if why != "" { fail live.LiveError { why } } }
+    if line == "" || line == "always" { fail live.LiveError { why: "a take that cannot be read" } }
+    let again = copy && words[2] == RIGHT_BEHIND
+    let at = if again { 0.0 } else { std.num.parse_f64(words[if copy { 2u64 } else { 1u64 }]) catch { _ => fail live.LiveError { why: "a take that cannot be read" } } }
+    let (text, beats) = ("", 0.0f64)
+    if copy {
+        let (_, said) = piece_text(song, part, words[1])
+        text = said
+        for x in p.pieces { if x.id == words[1] { beats = x.beats; if again { at = x.at + x.beats } } }
+        if text == "" { fail live.LiveError { why: "this take is no longer there" } }
+    } else {
+        text = of_hex(words[4]) catch { _ => fail live.LiveError { why: "a take that cannot be read" } }
+        // The song may have another tempo by now: a take is as long as it was sung.
+        let seconds = std.num.parse_f64(words[2]) catch { _ => fail live.LiveError { why: "a take that cannot be read" } }
+        beats = seconds * info.bpm / 60.0
+    }
+    let piece = std.json.Value.parse(text) catch { _ => fail live.LiveError { why: "a take that cannot be read" } }
+    if !(beats > 0.0) || !(at >= 0.0) { fail live.LiveError { why: "a take that cannot be read" } }
+    // Undo may have taken the recording out again since.
+    if word_at(song, ["recordings", word_in(piece, "of")]) == "" { fail live.LiveError { why: "this recording is not in the song any more" } }
+    let asked = at
+    if again || !copy { at = free_place(p.pieces, at, beats) }
+    if at >= info.beats { fail live.LiveError { why: "the song ends there" } }
+    for x in p.pieces { if x.at < at + beats - 0.001 && x.at + x.beats > at + 0.001 { fail live.LiveError { why: "a take lies there" } } }
+    let (said, texts) = ("", "")
+    if song.get_view("lines") is .Some(lines) && lines.get_view(line) is .Some(list) && list is .List { items } {
+        said = piece_put(piece, at, .None, free_name(items, word_in(piece, "as")))
+        for i in 0..items.len() { texts = "$texts${items[i].encode()}," }
+    }
+    if said == "" { fail live.LiveError { why: "a take that cannot be read" } }
+    out.changes.push("{\"set\":\"=lines.$line\",\"to\":[$texts$said]}")
+    out.also = if at + beats > info.beats + 0.001 { "the song ends before it does" } else if at > asked + 0.001 { "behind the take that lies there" } else { who_else(song, line, part) }
+}
+
+priv const PIECE_NAME_MOST: u64 = 24
+fn free_name(items: buf<std.json.Value>, of: str) -> str {
+    // one, one_2, one_3: a half of a half counts on. And never longer than the engine takes a name.
+    let stem = of.len()
+    while stem > 0 && "0123456789".contains(of[stem - 1..stem]) { stem = stem - 1 }
+    stem = if stem == of.len() || stem < 2 || of[stem - 1..stem] != "_" { of.len() } else { stem - 1 }
+    let n = 2u64
+    while true {
+        let end = "_$n"
+        let (name, free) = ("${of[0..std.num.min(stem, PIECE_NAME_MOST - end.len())]}$end", true)
+        for i in 0..items.len() { if word_in(items[i], "as") == name { free = false } }
+        if free { return name }
+        n = n + 1u64
+    }
+    ""
+}
+// The same piece at another beat, and with `cut` another stretch of the take; everything else it says stays, in its order.
+// `half`: 1 and 2 are the two of a take cut in two; where they meet each has the shortest fade there is, one over the other.
+// Fades that are too long for what is left become shorter, so that they never run over each other.
+fn piece_put(v: std.json.Value, at: f64, cut: Option<(f64, f64)>, name: str = "", half: u64 = 0u64) -> str {
+    let out = "{"
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let said = match keys[i] {
+                "at" => plain_number(at),
+                "as" => if name == "" { values[i].encode() } else { std.json.encode(name) },
+                "from" => match cut { .Some((a, _)) => plain_number(a), .None => values[i].encode() },
+                "to" => match cut { .Some((_, b)) => plain_number(b), .None => values[i].encode() },
+                "fades" => match cut { .Some((a, b)) => fades_of_a_part(v, b - a, half, values[i].encode()), .None => values[i].encode() },
+                _ => values[i].encode(),
+            }
+            out = "$out${if i == 0u64 { "" } else { "," }}${std.json.encode(keys[i])}:$said"
+        }
+    }
+    "$out}"
+}
+
+/// The changes for the takes of a song that is opened, one in each line; see `record.rights`.
+fn takes_right(json: str, path: str) -> str needs { std.sys.Fs } {
+    let v = std.json.Value.parse(json) catch { _ => return "" }
+    let out = ""
+    for c in record.rights(v, path) { if out != "" { out.push("\n") }; out.push(c) }
+    out
+}
+
+/// The one take that a step brought back or put elsewhere, with its track. None: there is none, or it is about several at once.
+fn piece_back(was: live.SongInfo, now: live.SongInfo) -> Option<(str, str)> {
+    let (came, other): (Vec<(str, str)>, Vec<(str, str)>) = ([], [])
+    for p in now.parts { for x in p.pieces {
+        let (known, same) = (false, false)
+        for q in was.parts { if q.id == p.id { for y in q.pieces { if y.id == x.id {
+            known = true
+            same = (y.at - x.at).abs() < 0.001 && (y.from - x.from).abs() < 0.001 && (y.to - x.to).abs() < 0.001 && y.gain == x.gain && y.comes == x.comes && y.goes == x.goes
+        } } } }
+        if !known { came.push((p.id.clone(), x.id.clone())) } else if !same { other.push((p.id.clone(), x.id.clone())) }
+    } }
+    if came.len() == 1u64 { .Some((came[0].0.clone(), came[0].1.clone())) } else if came.is_empty() && other.len() == 1u64 { .Some((other[0].0.clone(), other[0].1.clone())) } else { .None }
+}

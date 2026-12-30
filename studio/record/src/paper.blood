@@ -1,0 +1,255 @@
+namespace record
+
+// The take's paper and its files on the disk: heads, names, room, and what is written down.
+
+fn head_of(rate: u64, channels: u64, frames: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let size = 3 * channels * frames
+    text_in(mut b, "RIFF")
+    number_in(mut b, 36 + size + size % 2, 4)
+    text_in(mut b, "WAVEfmt ")
+    number_in(mut b, 16, 4)
+    number_in(mut b, 1, 2)
+    number_in(mut b, channels, 2)
+    number_in(mut b, rate, 4)
+    number_in(mut b, 3 * channels * rate, 4)
+    number_in(mut b, 3 * channels, 2)
+    number_in(mut b, 24, 2)
+    text_in(mut b, "data")
+    number_in(mut b, size, 4)
+    b
+}
+priv fn text_in(mut b: Vec<u8>, t: str) {
+    let x: [u8] = t
+    for c in x { b.push(c) }
+}
+priv fn number_in(mut b: Vec<u8>, x: u64, n: u64) { for k in 0..n { b.push(((x >> (8 * k)) & 255).to_u8()) } }
+priv fn number_at(b: [u8], i: u64, n: u64) -> u64 {
+    let x = 0u64
+    for k in 0..n { x = x | (b[i + k].to_u64() << (8 * k)) }
+    x
+}
+/// Seconds, for a person.
+priv fn secs(frames: u64, rate: u64) -> str { "${tenth(frames.to_f64() / rate.to_f64())} s" }
+priv fn says(mut note: str, more: str) {
+    if more != "" {
+        if note != "" { note.push(" ") }
+        note.push(more)
+    }
+}
+
+// ---- the paper
+
+// Lines, each whole or not there: the first when the take begins, the others when something is known of it. Later ones count.
+priv struct Paper {
+    want: Option<Want>,
+    rate: u64,
+    channels: u64,
+    part: str,
+    file: str,
+    sum: str,
+    sung: u64,
+    note: str,
+    of: str,
+    ours: bool,
+    longer: f64 = 1.0
+}
+priv fn paper_text(w: Want, rate: u64, channels: u64) -> str {
+    let level = if w.level is .Some(x) { if x - x == 0.0 { ",\"level\":$x" } else { "" } } else { "" }
+    if w.level_from != "" { level.push(",\"level_from\":${quoted(w.level_from)}") }
+    "{\"one_take\":1,\"rate\":$rate,\"channels\":$channels,\"part\":${quoted(w.part)},\"line\":${quoted(w.line)},\"start\":${w.start},\"beat\":${w.beat},\"bpm\":${w.bpm},\"session\":${quoted(w.session)},\"title\":${quoted(w.title)},\"late_ms\":${w.late_ms},\"late_from\":${quoted(w.late_from)}$level}\n"
+}
+// "hook" for "hook.again_2", which is another try of it.
+priv fn base_of(id: str) -> str {
+    let at = std.text.rfind(id, ".again_") catch { std.NotFound { .. } => return id.clone() }
+    if is_number(id[at + 7..id.len()].clone()) { id[0..at].clone() } else { id.clone() }
+}
+// Whether a name in a paper is one of this folder; no more than that.
+priv fn is_name(t: str) -> bool { t.ends_with(".wav") && !t.contains("/") && !t.starts_with(".") }
+priv fn paper_of(dir: str, id: str, mut bad: Vec<str>) -> Paper needs { std.sys.Fs } { paper_in(id, read_of(dir, "$id.take.json", mut bad)[..]) }
+// The paper names another growing file, and what lies there is none of ours, but the first one is: then it is that one. The
+// answer: the name of the one it is not, if it lies there.
+priv fn finds_part(dir: str, id: str, mut p: Paper, mut bad: Vec<str>, mut near: Vec<str>) -> str needs { std.sys.Fs } {
+    let (named, first) = (p.part.clone(), "$id.part.wav")
+    if named == first { return "" }
+    let (b, c) = (read_of(dir, first, mut near), read_of(dir, named, mut bad))
+    if our_head(b[..]).is_some() && b.len() > HEAD && our_head(c[..]).is_none() { p.part = first.clone() }
+    let other = if p.part == first { named } else { first }
+    if folder.is_there("$dir/$other") { other } else { "" }
+}
+priv fn paper_in(id: str, b: [u8]) -> Paper {
+    let p = Paper {
+        want: .None,
+        rate: 0,
+        channels: 0,
+        part: "$id.part.wav",
+        file: "",
+        sum: "",
+        sung: 0,
+        note: "",
+        of: "",
+        ours: b.len > 0 && b.len <= 1048576 && b[b.len - 1] == '\n'
+    }
+    if b.len > 1048576 { return p }
+    let (from, first) = (0u64, true)
+    for i in 0..b.len + 1 {
+        if i < b.len && b[i] != '\n' { continue }
+        let row = b[from..i]
+        from = i + 1
+        if row.len == 0 { continue }
+        let read: Option<std.json.Value> = try {
+            let t = str.from_utf8(row.to_vec())?
+            .Some(std.json.Value.parse(t)?)
+        } catch { _ => .None }
+        let .Some(v) = move read else {
+            p.ours = false
+            continue
+        }
+        // How this line would be written here.
+        let good = ""
+        if number(v, "one_take") == 1.0 && number(v, "bpm") > 0.0 && number(v, "rate") >= 0.0 && number(v, "rate") < 1000000.0 && number(v, "channels") >= 0.0 && number(v, "channels") < 1000.0 {
+            let w = Want {
+                name: id.clone(),
+                part: text(v, "part"),
+                line: text(v, "line"),
+                start: number(v, "start"),
+                beat: number(v, "beat"),
+                bpm: number(v, "bpm"),
+                session: text(v, "session"),
+                title: text(v, "title"),
+                late_ms: number(v, "late_ms"),
+                late_from: text(v, "late_from"),
+                level: match v.get_view("level") { .Some(x) => x.as_f64(), .None => .None },
+                level_from: text(v, "level_from")
+            }
+            p.rate = number(v, "rate").to_u64()
+            p.channels = number(v, "channels").to_u64()
+            good = paper_text(w, p.rate, p.channels)
+            p.want = .Some(move w)
+        } else if text(v, "grows") != "" {
+            let name = text(v, "grows")
+            if is_name(name) && name.ends_with(".part.wav") && name.starts_with("${base_of(id)}.") {
+                p.part = name.clone()
+                if !first { good = "{\"grows\":${quoted(name)}}\n" }
+            }
+        } else if v.get_view("longer").is_some() {
+            if is_longer(number(v, "longer")) {
+                p.longer = number(v, "longer")
+                if !first { good = longer_row(p.longer) }
+            }
+        } else if text(v, "of") != "" {
+            p.of = text(v, "of")
+            good = "{\"of\":\"${p.of}\"}\n"
+        }
+        else if text(v, "sum") != "" && number(v, "sung") >= 0.0 && number(v, "sung") < 1000000000000.0 {
+            p.sum = text(v, "sum")
+            p.sung = number(v, "sung").to_u64()
+            p.note = text(v, "note")
+            if text(v, "file") == "" { if !first { good = "{\"sum\":\"${p.sum}\",\"sung\":${p.sung}}\n" } }
+            else if is_name(text(v, "file")) {
+                p.file = text(v, "file")
+                good = file_row(p.file, p.sum, p.sung, p.note)
+            }
+        }
+        if "${str.from_utf8(row.to_vec()) catch { _ => "" }}\n" != good { p.ours = false }
+        first = false
+    }
+    p
+}
+priv fn longer_row(x: f64) -> str { "{\"longer\":$x}\n" }
+// What a song takes.
+priv fn is_longer(x: f64) -> bool { x >= 0.99 && x <= 1.01 }
+priv fn file_row(file: str, sum: str, sung: u64, note: str) -> str { "{\"file\":${quoted(file)},\"sum\":\"$sum\",\"sung\":$sung,\"note\":${quoted(note)}}\n" }
+// One more line, at the end, and on the disk.
+priv fn notes_down(paper: std.os.Fd, row: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // One that was torn before ends here.
+    writes_at(paper, std.sys.Fs.size(paper)?, std.bytes.of_str("\n$row\n")[..])?
+    std.sys.Fs.sync(paper, .Stable)?
+}
+
+// ---- files
+
+priv fn gone(path: str) needs { std.sys.Fs } { let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} } }
+// Only what this open file is. A path says little: the folder may have been renamed and another one stand in its place. When
+// that cannot be made out, the file stays: rather one of ours too many than one of somebody else gone.
+priv fn is_own(path: str, fd: std.os.Fd) -> bool needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.file_id() == std.sys.Fs.stat_fd(fd)?.file_id() } catch { std.sys.IoError { .. } => false } }
+priv fn gone_own(path: str, fd: std.os.Fd) needs { std.sys.Fs } { if is_own(path, fd) { gone(path) } }
+// Rate, channels and bytes of sound, if this begins with a head as it is written here.
+priv fn our_head(b: [u8]) -> Option<(u64, u64, u64)> {
+    if b.len < HEAD || (number_at(b, 22, 2) != 1 && number_at(b, 22, 2) != 2) { return .None }
+    let (rate, channels, size) = (number_at(b, 24, 4), number_at(b, 22, 2), number_at(b, 40, 4))
+    if b[0..HEAD] == head_of(rate, channels, size / (3 * channels))[..] { .Some((rate, channels, size)) } else { .None }
+}
+priv fn on_disk(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+// A new file that is whole on the disk before it has its name; locked, if wanted. None: the name is taken.
+priv fn new_file(dir: str, name: str, bytes: [u8], locked: bool) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed("take")
+    let beside = "$dir/.$pid-$seed-$name"
+    // Left behind by another run.
+    for k in 1..100u64 {
+        if !folder.is_there(beside) { break }
+        beside = "$dir/.$pid-$seed-$k-$name"
+    }
+    let fd = std.sys.Fs.open(beside, .ReadWriteCreateNew)?
+    let good: Result<bool, std.sys.IoError> = try {
+        if locked { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? }
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+        let mine = folder.named(beside, "$dir/$name")?
+        // The name too is on the disk before anything else is begun, and it is the only one.
+        gone(beside)
+        if mine { on_disk(dir)? }
+        .Ok(mine)
+    } catch { err => .Err(err) }
+    gone(beside)
+    match good {
+        .Ok(true) => .Some(move fd),
+        .Ok(false) => {
+            std.sys.Fs.close_quiet(move fd)
+            .None
+        },
+        .Err(err) => {
+            gone_own("$dir/$name", fd)
+            std.sys.Fs.close_quiet(move fd)
+            fail err.clone()
+        },
+    }
+}
+priv fn writes_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done = 0u64
+    while done < bytes.len {
+        let n = std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len])?
+        if n == 0 { fail std.sys.IoError { kind: .Other { code: 5 }, path: "" } }
+        done = done + n
+    }
+}
+// 28: no space left.
+// Its sound is in the file.
+priv fn no_room(part: str) -> str { "The disk is full. The take is kept in the song's folder as $part. Make room, then it can be brought in." }
+priv fn is_full(kind: std.sys.IoKind) -> bool { if kind is .Other { code } { code == 28 } else { false } }
+
+// How many frames a take may have beside the other recordings of the song, so that the song can still be played.
+priv fn room_for(song: str, rate: u64, channels: u64) -> u64 needs { std.sys.Fs } {
+    let (much, sums): (u64, std.Set<str>) = (0, std.Set.new())
+    let plan: Option<one.Plan> = try { .Some(one.plan_of(std.json.Value.parse(std.sys.Fs.read_text(versions.real_song(song))?)?)?) } catch { _ => .None }
+    if plan is .Some(p) { for r in p.recordings { if r.used && sums.insert(r.mark()) { much = much + 4 * r.channels * r.frames_48k() } } }
+    if much >= folder.MOST { return 0 }
+    // At 48 kHz, and then in the card's own frames; one less, for what is rounded.
+    // With two devices the song may turn out a little longer than the file (`longer` below 1), and nobody knows that yet: so there is room for the most that can be.
+    let most = (folder.MOST - much) / (4 * channels) * rate * 99 / 4800000
+    while most > 0 && 4 * channels * takes.frames_as_long(most, rate, 0.99) + much > folder.MOST { most = most - 1 }
+    most
+}
+
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { all.push(e.name.clone()) }
+    all
+}
+// A name for a new take: the song has none of it, and nothing in the folder belongs to one of it, whatever its end is.
+priv fn is_free(dir: str, names: Vec<str>, taken: Vec<str>, id: str) -> bool needs { std.sys.Fs } {
+    if taken.contains(id) { return false }
+    for n in names { if n.starts_with("$id.") { return false } }
+    // Large and small letters are the same to most disks.
+    !folder.is_there("$dir/$id.wav") && !folder.is_there("$dir/$id.part.wav") && !folder.is_there("$dir/$id.take.json")
+}

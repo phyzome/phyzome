@@ -1,0 +1,160 @@
+namespace one
+
+// Sines of 1 kHz on both sides: how loud in dB and for how long.
+priv fn l_sines(all: Vec<(f64, f64)>, block: u64) -> Loudness {
+    let m = loudness_new()
+    let (l, at) = (Vec.filled(block, 0.0f32), 0u64)
+    for (db, seconds) in all {
+        let much = std.f64.pow(10.0, db / 20.0)
+        let left = (seconds * 48000.0).round().to_u64()
+        while left > 0 {
+            let n = std.num.min(block, left)
+            for i in 0..n { l[i] = (much * std.f64.sin(2.0 * std.f64.PI * ((at + i) % 48).to_f64() / 48.0)).to_f32() }
+            loudness_hears(mut m, l[0..n], l[0..n])
+            at = at + n
+            left = left - n
+        }
+    }
+    loudness_ends(mut m)
+    m
+}
+test "the cases of EBU Tech 3341 read as published" {
+    // Its cases 1 to 5: each within 0.1 of what the table says.
+    let text = ""
+    let cases: Vec<(Vec<(f64, f64)>, f64)> = []
+    cases.push(([(-23.0, 20.0)], -23.0))
+    cases.push(([(-33.0, 20.0)], -33.0))
+    cases.push(([(-36.0, 10.0), (-23.0, 60.0), (-36.0, 10.0)], -23.0))
+    cases.push(([(-72.0, 10.0), (-36.0, 10.0), (-23.0, 60.0), (-36.0, 10.0), (-72.0, 10.0)], -23.0))
+    cases.push(([(-26.0, 20.1), (-20.0, 20.2), (-26.0, 20.1)], -23.0))
+    for (all, says) in cases {
+        let got = loudness_all(l_sines(all, 256)) ?? 0.0
+        if (got - says).abs() > 0.1 { text = "$text $says is $got;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "silence, what is too short and what is too soft have no loudness" {
+    assert(loudness_all(l_sines([(-6.0, 0.3999)], 64)).is_none() && loudness_all(l_sines([(-6.0, 0.4)], 64)).is_some())
+    assert(loudness_all(l_sines([(-75.0, 2.0)], 64)).is_none())
+    let m = loudness_new()
+    loudness_hears(mut m, [0.0f32; 512][..], [0.0f32; 512][..])
+    loudness_ends(mut m)
+    assert(loudness_all(m).is_none() && highest_point(m).is_none())
+    let none = loudness_new()
+    loudness_ends(mut none)
+    assert(loudness_all(none).is_none() && highest_point(none).is_none())
+}
+test "a stretch is measured by itself, and blocks of any size give the same" {
+    let all: Vec<(f64, f64)> = [(-30.0, 5.0), (-12.0, 5.0)]
+    let (a, b) = (l_sines(all, 256), l_sines(all, 37))
+    let (soft, loud) = (loudness_in(a, 0, 240000) ?? 0.0, loudness_in(a, 240000, 480000) ?? 0.0)
+    std.test.assert_eq("$soft $loud", (soft + 30.0).abs() < 0.1 && (loud + 12.0).abs() < 0.1, true)
+    assert(loudness_all(a) == loudness_all(b) && highest_point(a) == highest_point(b))
+    assert(loudness_in(a, 480000, 960000).is_none() && loudness_in(a, 9000, 4000).is_none())
+}
+test "the highest point between samples is found, at every place of the look and at both ends" {
+    // A quarter of the rate, 45 degrees off: every sample is 3 dB under the top of the wave.
+    let m = loudness_new()
+    let x: Vec<f32> = []
+    for n in 0..4800u64 { let soft = std.f64.min(1.0, std.f64.min(n.to_f64(), (4799 - n).to_f64()) / 480.0); x.push((0.5 * soft * std.f64.sin(std.f64.PI * (n.to_f64() / 2.0 + 0.25))).to_f32()) }
+    loudness_hears(mut m, x[..], x[..])
+    loudness_ends(mut m)
+    let (db, _) = highest_point(m) ?? (0.0, 0)
+    std.test.assert_eq("$db", (db + 6.0206).abs() < 0.05, true)
+    let text = ""
+    for at in 0..600u64 {
+        let m = loudness_new()
+        let y = Vec.filled(600, 0.0f32)
+        // Two high ones side by side: the top is between them.
+        y[at] = 0.8
+        if at + 1 < 600 { y[at + 1] = 0.8 }
+        loudness_hears(mut m, [0.0f32; 600][..], y[..])
+        loudness_ends(mut m)
+        let (db, place) = highest_point(m) ?? (0.0, 0)
+        if place != at || (at < 599 && (db - 0.17).abs() > 0.05) || (at == 599 && (db + 1.938).abs() > 0.01) { text = "$text $at: $db at $place;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a song says its loudness, its highest point, its sections and what is cut off" {
+    let v = m_song(false, "", ",\"mix\":{\"gain\":0.1}")
+    let loud = h_after(v, ["{\"set\":\"parts.master.mix.gain\",\"to\":4}"])?
+    let (p, q) = (plan_of(v)?, plan_of(loud)?)
+    let shelf = h_tone()
+    let (a, b) = (measures(p, shelf), measures(q, shelf))
+    while !measures_on(mut a, p, shelf, 5000) {}
+    while !measures_on(mut b, q, shelf, 7777) {}
+    let (x, y) = (loudness_all(a.meter) ?? 0.0, loudness_all(b.meter) ?? 0.0)
+    off(move shelf)
+    let text = measures_say(a, p, v)?
+    let more = measures_say(b, q, loud)?
+    std.test.assert_eq("$x $y $text $more", (y - x - 32.04).abs() < 0.5 && h_json(text).get_view("lufs").is_some() && text.contains("\"cut_off\":0") && h_json(more).get_view("sections").is_some(), true)
+}
+
+// A sine: pitch, how loud in dB, for how long, on which sides, and how far along it begins, in turns.
+priv fn l_tone(hz: f64, all: Vec<(f64, f64)>, left: bool, right: bool, begins: f64) -> Loudness {
+    let m = loudness_new()
+    let at = 0u64
+    for (db, seconds) in all {
+        let much = std.f64.pow(10.0, db / 20.0)
+        for _ in 0..(seconds * 48000.0).round().to_u64() {
+            let x = (much * std.f64.sin(2.0 * std.f64.PI * std.f64.fract(at.to_f64() * hz / 48000.0 + begins))).to_f32()
+            loudness_hears(mut m, [if left { x } else { 0.0f32 }][..], [if right { x } else { 0.0f32 }][..])
+            at = at + 1
+        }
+    }
+    loudness_ends(mut m)
+    m
+}
+test "low, high, one-sided, two-part and too loud tones read as two other meters read them" {
+    // The numbers are those of a meter written apart from this one and of ffmpeg's; the last one is cut off, as in a file.
+    let text = ""
+    let cases: Vec<(str, Loudness, f64)> = []
+    cases.push(("60 Hz", l_tone(60.0, [(-12.0, 4.0)], true, true, 0.0), -15.59))
+    cases.push(("10 kHz", l_tone(10000.0, [(-20.0, 4.0)], true, true, 0.0), -16.65))
+    cases.push(("left", l_tone(997.0, [(-18.0, 4.0)], true, false, 0.0), -21.01))
+    cases.push(("right", l_tone(997.0, [(-18.0, 4.0)], false, true, 0.0), -21.01))
+    cases.push(("two parts", l_tone(1000.0, [(-20.0, 10.0), (-29.0, 10.0)], true, true, 0.0), -22.49))
+    // Worked out by hand; with the gate at 7 instead of 10 under the mean, the soft part would not count.
+    cases.push(("far apart", l_tone(1000.0, [(-20.0, 10.0), (-31.0, 10.0)], true, true, 0.0), -22.67))
+    cases.push(("over", l_tone(300.0, [(12.0, 4.0)], true, true, 0.0), 1.88))
+    cases.push(("over, right", l_tone(300.0, [(12.0, 4.0)], false, true, 0.0), -1.13))
+    for (name, m, says) in cases { let got = loudness_all(m) ?? 100.0; if (got - says).abs() > 0.03 { text = "$text $name $got;" } }
+    for (name, m, says) in [("left", l_tone(997.0, [(-18.0, 1.0)], true, false, 0.0), -18.0f64), ("right", l_tone(997.0, [(-18.0, 1.0)], false, true, 0.0), -18.0), ("over", l_tone(300.0, [(12.0, 1.0)], true, true, 0.0), 12.0)] {
+        let (db, _) = highest_point(m) ?? (100.0, 0)
+        if (db - says).abs() > 0.03 { text = "$text $name top $db;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "the top of a high tone reads at most 0.12 dB too low, wherever it lies between two samples" {
+    // 19.2 kHz: its tops come back to the same five places. It begins and ends softly, or the edge is the highest.
+    let text = ""
+    for k in 0..16u64 {
+        let m = loudness_new()
+        for n in 0..9600u64 {
+            let soft = std.f64.min(1.0, std.f64.min(n.to_f64(), (9599 - n).to_f64()) / 2400.0)
+            let x = (0.5 * soft * std.f64.cos(2.0 * std.f64.PI * 0.4 * ((n % 5).to_f64() - k.to_f64() / 80.0))).to_f32()
+            loudness_hears(mut m, [x][..], [x][..])
+        }
+        loudness_ends(mut m)
+        let (db, _) = highest_point(m) ?? (100.0, 0)
+        if db > -6.0 || db < -6.0206 - 0.12 { text = "$text $k: $db;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+priv fn l_one_bad(x: f32) -> Loudness {
+    let m = loudness_new()
+    for n in 0..48000u64 { let y = if n == 24000 { x } else { 0.1f32 }; loudness_hears(mut m, [y][..], [y][..]) }
+    loudness_ends(mut m)
+    m
+}
+test "what is huge counts as cut off, and what is no number is told" {
+    let (big, no_end, none) = (l_one_bad(2000000.0), l_one_bad(1.0 / 0.0), l_one_bad(0.0 / 0.0))
+    let (a, b) = (highest_point(big) ?? (0.0, 0), highest_point(no_end) ?? (0.0, 0))
+    std.test.assert_eq("${a.0} ${a.1} ${b.0} ${b.1}", (a.0 - 126.02).abs() < 0.01 && a.1 == 24000 && b.0 > 700.0 && b.1 == 24000, true)
+    assert(loudness_all(big).is_some() && loudness_all(big) == loudness_all(no_end) && loudness_broken(big) == 0 && loudness_broken(no_end) == 0)
+    assert(loudness_all(none).is_none() && loudness_in(none, 0, 24000).is_none() && loudness_broken(none) == 1)
+    let all = loudness_new()
+    for _ in 0..48000u64 { loudness_hears(mut all, [2000000.0f32][..], [2000000.0f32][..]) }
+    loudness_ends(mut all)
+    assert(loudness_all(all).is_some())
+}

@@ -1,0 +1,91 @@
+namespace app
+
+// Export of the loop alone. The song is played from its first beat, and the file begins on the very sample on which the loop
+// begins: what rang there from before is in it, as one hears it.
+
+/// From beat to beat. How it ends is a choice: **Exact** is one time round as it sounds while the loop goes on, see loop_round.blood:
+/// put behind itself, in another program or on a pad, it stays in time for ever, and nothing clicks. **Rings out** is the loop cut
+/// out of the song, and behind it what still rings, until it is silent, 12 seconds at most: for listening, and for a last time round.
+@derive(Copy)
+struct AudioLoop { from: f64, to: f64, rings: bool = false }
+
+/// The loop of the window; none where there is none.
+fn loop_asked(app: app_ui.StudioState, rings: bool) -> Option<AudioLoop> { if app.has_loop() { .Some(AudioLoop { from: app.loop_start_beat, to: app.loop_end_beat, rings }) } else { .None } }
+
+/// The frames on which it begins and ends, as the player turns on them.
+fn AudioLoop.frames(q: AudioLoop, info: live.SongInfo) -> (u64, u64) { (live.song_frame_at_beat(info, q.from), live.song_frame_at_beat(info, q.to)) }
+
+/// What the panel says of the two, before anything is made.
+fn AudioLoop.words(q: AudioLoop, info: live.SongInfo) -> str {
+    let (from, to) = q.frames(info)
+    let long = "${((std.num.max(from, to) - from).to_f64() / 4800.0).round() / 10.0} s"
+    if q.rings { "The loop, $long, and behind it what still rings" } else { "The loop, exactly $long, to be put behind itself" }
+}
+
+/// A song may not go over a song file, nor between the recordings of one.
+fn may_be_audio(job: AudioJob) needs { std.sys.Fs } fails { live.LiveError } {
+    if job.to.lower().ends_with(".json") || real_song(job.to) == real_song(job.song) { fail live.LiveError { why: "this is a song file" } }
+    if among_recordings(job.song, job.to) { fail live.LiveError { why: "this folder keeps the recordings of the song" } }
+}
+
+fn write_loop(job: AudioJob, q: AudioLoop, way: AudioWay) -> AudioEnd needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError } {
+    may_be_audio(job)?
+    let (from, to) = q.frames(read_song(job.text)?)
+    // Shorter than that the player does not turn either.
+    if to < from + 960 { return .No { why: "the loop is too short" } }
+    let lacks = ""
+    let band = band_of(job.text, job.song, mut lacks, if q.rings { .Some(to) } else { .None })?
+    defer band.unmake()
+    if lacks != "" && lacks != job.told { return AudioEnd.Lacks { what: lacks.clone() } }
+    band.alone(job.solo)
+    if !q.rings { return write_round(job, mut band, from, to, way, lacks)? }
+    let ring = one.RING_MOST
+    way.all.store(to + ring, .Release)
+    let file = std.sys.AtomicFile.create(job.to, 0o644u32)?
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(PIECE, 0.0f32), Vec.filled(PIECE, 0.0f32))
+    let (more_l, more_r): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(ring), Vec.with_capacity(ring))
+    let (left, right) = (peak_new(), peak_new())
+    let data = one.audio_head(to - from)
+    let (at, faded) = (0u64, false)
+    let wrong: Option<std.sys.IoError> = .None
+    let all = to + ring
+    while at < all {
+        if way.stopped.load(.Acquire) >= job.number { std.sys.AtomicFile.abort(move file); return .Stopped }
+        let n = std.num.min(PIECE, all - at)
+        band.fill(mut l[0..n], mut r[0..n])
+        let (a, b) = (std.num.max(at, from) - at, std.num.min(at + n, to) - std.num.min(at, to))
+        if a < b {
+            left.hear(l[a..b])
+            right.hear(r[a..b])
+            one.audio_frames(mut data, l[a..b], r[a..b])
+        }
+        for i in b..n { more_l.push(l[i]); more_r.push(r[i]) }
+        at = at + n
+        let whole: Option<u64> = .None
+        if at == all {
+            let end = one.ring_ends(mut more_l, mut more_r)
+            faded = end.faded
+            whole = .Some(to - from + end.frames)
+            left.hear(more_l[0..end.frames])
+            right.hear(more_r[0..end.frames])
+            one.audio_frames(mut data, more_l[0..end.frames], more_r[0..end.frames])
+        }
+        try {
+            file.write_all(data.view_of())?
+            if whole is .Some(frames) { head_again(file, one.audio_head(frames).view_of())? }
+        } catch { std.sys.IoError { kind, path } => { wrong = .Some(std.sys.IoError { kind, path }) } }
+        if wrong.is_some() { std.sys.AtomicFile.abort(move file); fail (move wrong) ?? std.sys.IoError { kind: .Invalid, path: "" } }
+        data.clear()
+        way.done.store(at, .Release)
+    }
+    let top = std.f32.max(left.end(), right.end())
+    if top < AUDIO_QUIET { std.sys.AtomicFile.abort(move file); return .No { why: "nothing sounds in the loop" } }
+    into_place(move file)?
+    .Whole { over: over_db(top), faded, lacks: move lacks, silent: false }
+}
+
+/// To the disk first, then into its place: what was there before is there until this one is whole.
+/// The folder took the new file; if only the last step is refused, it is the old one that cannot be replaced.
+fn into_place(move file: std.sys.AtomicFile) needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError } {
+    try { std.sys.AtomicFile.commit_with(move file, .Some(.Ordered))? } catch { std.sys.IoError { kind, path } => { if kind == .Denied { fail live.LiveError { why: "the old file with this name is locked" } }; fail std.sys.IoError { kind, path } } }
+}

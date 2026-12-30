@@ -1,0 +1,188 @@
+namespace player
+
+// What recording asks of the player: that the song stands still, that it is counted in, and that it goes on where it
+// is on another sound card. The window's side; what the sound does is in one_side.blood.
+
+/// Somebody has waited for `take_begins` long enough: where another program changes the song all the time there is always a newer one, and it would
+/// never begin. While this is on, the one that is on its way still comes, the next one waits as during a take, and the take begins without it.
+/// Only for a song at the tempo of the window's: the clicks and the take are counted at that. False: no longer.
+pub fn Player.take_waits(mut p: Player, on: bool) { p.soon = on && !p.take }
+
+/// Whether the sound has a song of this tempo and this length, and stands in it at `frame`, all counted at `per` frames a beat. Asked before a take
+/// begins: what is counted in, what the take is written down with and what sounds are then the same song's.
+pub fn Player.stands_in(p: Player, per: f64, long: u64, frame: u64) -> bool {
+    p.is_as_long(per, long) && (p.per_beat - per).abs() < 0.000001 * per && std.num.max(p.frame, frame) - std.num.min(p.frame, frame) <= 48
+}
+pub fn Player.is_as_long(p: Player, per: f64, long: u64) -> bool { (p.goes_per - per).abs() < 0.000001 * per && std.num.max(p.long, long) - std.num.min(p.long, long) <= 48 }
+
+/// Somebody is about to record onto `part` (empty: onto none that is there). From now on a changed song waits, what the
+/// agent or the window writes is kept for later, the part is not heard and the loop is off. False: a change is still on
+/// its way to the sound, ask again after the next look; or a take onto another part is on.
+pub fn Player.take_begins(mut p: Player, part: str) -> bool needs { Desk } {
+    if p.take { return p.quiet == part }
+    if p.away || (p.wants && !p.soon) || !p.late.is_empty() { return false }
+    p.take = true
+    p.soon = false
+    p.quiet = part.clone()
+    if p.quiet_part() is .Some(j) { if !p.mutes[j] && !p.muted[j] { p.mutes[j] = true; p.ask(MUTE, j, 1, 0, 0, 0.0, 0.0) } }
+    p.loop_range(false, 0, 0)
+    true
+}
+
+/// The take is over: the part is heard again unless a hand has muted it, and what waited comes with the next `follow`
+/// and the next `job`. A count-in that still runs ends, and the song stands.
+/// The loop stays off until the window asks for it. `muted`: whether the window's own switch mutes the part.
+pub fn Player.take_ends(mut p: Player, muted: bool) needs { Desk } {
+    p.soon = false
+    if !p.take { return }
+    if p.quiet_part() is .Some(j) { if p.mutes[j] != muted && !p.muted[j] { p.mutes[j] = muted; p.ask(MUTE, j, if muted { 1 } else { 0 }, 0, 0, 0.0, 0.0) } }
+    // Only the count-in: the picture is a little old, and the song may have begun meanwhile.
+    if p.counting() > 0 { p.ask(PAUSE, 0, 1, 0, 0, 0.0, 0.0) }
+    p.take = false
+    p.quiet = ""
+    let lets = move p.lets
+    p.lets = []
+    for l in lets {
+        if l.did is .LetsAllGo { p.knobs_go(); continue }
+        for i in 0..p.names.len() {
+            if p.names[i] != l.part { continue }
+            match l.did {
+                .LetsGo => p.let_go(i, l.knob),
+                .Turns(value) => { for k in 0..p.knobs[i].len() { if p.knobs[i][k] == l.knob && (p.wants || p.can_turn(i, k.to_i64())) { p.turn(i, k, value) } } },
+                .LetsAllGo => {},
+            }
+            break
+        }
+    }
+}
+// Of one knob only the last turn counts.
+fn Player.keep_for_later(mut p: Player, part: str, knob: str, value: f32) {
+    p.lets.retain(|l| !(l.did is .Turns(_) && l.part == part && l.knob == knob))
+    p.lets.push(Kept { part: part.clone(), knob: knob.clone(), did: .Turns(value) })
+}
+priv fn Player.quiet_part(p: Player) -> Option<u64> {
+    for j in 0..p.parts.len() { if p.parts[j] == p.quiet { return .Some(j) } }
+    .None
+}
+pub fn Player.takes_now(p: Player) -> bool { p.take }
+/// The song was changed meanwhile, and the change is not heard yet.
+pub fn Player.waits_for_take(p: Player) -> bool { p.take && p.wants }
+
+/// From where the song stands: `beats` clicks, whether the metronome is on or not, then it plays, on the frame. Anything
+/// that plays, pauses or stops ends it. A song that still plays fades first. After a pause
+/// in the middle of the song it comes in within 10 ms, since notes may stand there half played.
+pub fn Player.count_in(mut p: Player, beats: u64) needs { Desk } { p.count_onto(beats, 0.0) }
+/// The same where the song stands between two beats: `short` of a beat before the next one. The clicks fall on the song's
+/// own beats, and the last is that much nearer to where the song goes on.
+pub fn Player.count_onto(mut p: Player, beats: u64, short: f64) needs { Desk } { if !p.names.is_empty() { p.ask(COUNT, 0, std.num.min(beats, 64), std.f64.to_bits(short), 0, 0.0, 0.0); p.count_beats = std.num.min(beats, 64); p.count_asked = p.asked } }
+// Clicks over a song that stands: one on each beat, the last bar before it with its first beat high.
+fn one_counts(mut s: OneSide, from: u64, n: u64) {
+    let (here, per) = (one.place(s.song), 2880000.0 / s.plan.bpm)
+    let beats = s.count_beats
+    for i in from..from + n {
+        let gone = s.count_all - s.count
+        let k = (gone.to_f64() / per).round().to_u64()
+        if k < beats && frame_of(k, per) == gone { s.beats.at = 0; s.beats.high = (beats - k) % 4 == 0; s.beats.ago = 0 }
+        s.left[i] = 0.0
+        s.right[i] = 0.0
+        s.places[i] = 2 * here
+        s.clicks[i] = 0.0
+        if s.beats.at < CLICK { s.clicks[i] = if s.beats.high { s.beats.bar[s.beats.at] } else { s.beats.beat[s.beats.at] }; s.beats.at = s.beats.at + 1 }
+        if s.beats.ago < APART { s.beats.ago = s.beats.ago + 1 }
+        s.count = s.count - 1
+    }
+}
+
+/// Beats of it still to come, the one that sounds now included; 0: none, or the song plays. A changed song waits meanwhile.
+pub fn Player.counting(p: Player) -> u64 { if p.done < p.count_asked { p.count_beats } else { p.picture[COUNTS].to_u64() } }
+
+/// `filled`: frames any sound card has asked for since the song was opened, silent ones too; `frame`: the frame of the
+/// song that comes with the next one. While it plays, without a loop or a jump, both go on in step, so one pair is
+/// enough to say which frame of the song went out with which frame of the card. At another tempo
+/// `frame` is counted anew with the first look after the change; until then `place` still says where the beat is.
+@derive(Copy)
+pub struct Step { pub filled: u64, pub frame: u64, pub plays: bool }
+pub fn Player.step(p: Player) -> Step {
+    let filled = p.picture[FILLED].to_u64() + (p.picture[FILLED + 1].to_u64() << 16) + (p.picture[FILLED + 2].to_u64() << 32)
+    Step { filled, frame: p.frame, plays: p.playing }
+}
+/// The frame of `filled` with which the song began after the last count-in; none while it counts, and if it was ended before. It stays
+/// when the song has come to its end meanwhile, where `step` no longer says it.
+pub fn Player.sang_from(p: Player) -> Option<u64> {
+    if p.counting() != 0 || p.picture.len() < PICTURE_ONE || p.picture[SANG] == NOT { return .None }
+    .Some(p.picture[SANG].to_u64() + (p.picture[SANG + 1].to_u64() << 16) + (p.picture[SANG + 2].to_u64() << 32))
+}
+
+// ---- To another sound card and back
+//
+//     leaves, look until has_left, hands_on     the desk's card is closed; the other one calls the same function
+//     comes                                     when that card runs
+//     leaves, look until has_left, close that card, home
+//
+// The song stands from the frame where it was heard last, with all that rings in it. Nothing in it ends or begins anew.
+
+/// Lets everything fade within 10 ms. While a changed song is being made this waits for it: go on taking what was made
+/// (`take`) between the looks, or `has_left` never comes. False: none is played on a card.
+pub fn Player.leaves(mut p: Player) -> bool needs { Desk } {
+    if !p.runs { return false }
+    p.asks_to_leave()
+    true
+}
+// Each time has a number, so that a picture of the time before says nothing.
+fn Player.asks_to_leave(mut p: Player) needs { Desk } {
+    p.left_no = p.left_no % 60000 + 1
+    p.going = true
+    p.ask(LEAVE, 0, p.left_no, 0, 0, 0.0, 0.0)
+}
+/// Nothing is heard any more, and what the card had taken has gone out. What else was asked for may still wait: it goes
+/// along to the other card.
+pub fn Player.has_left(p: Player) -> bool { p.going && p.picture[LEFT] == p.left_no.to_f32() }
+
+/// What another card needs: `pz_fill_one(side, desk, out, n)`, `n` numbers, left and right in turn, at 48 kHz, one call at
+/// a time. `filled`: of `step`, before its first call.
+@derive(Copy)
+pub struct Handed { pub side: u64, pub desk: u64, pub filled: u64 }
+/// Closes the desk's own card, for one that opens an input. Only after `has_left`; none: not yet.
+/// Before `close`, that card must have stopped.
+pub fn Player.hands_on(mut p: Player) -> Option<Handed> needs { Desk } {
+    if p.abroad || !p.runs || !p.has_left() { return .None }
+    Desk.stop(p.desk)
+    // Nobody calls the side now, so it is all as it was left.
+    let .Some(s) = std.hot.try_box_take<OneSide>(p.side) else { return .None }
+    let filled = s.filled
+    s.first = filled
+    std.hot.box_put<OneSide>(p.side, move s)
+    p.abroad = true
+    .Some(Handed { side: p.side, desk: p.desk, filled })
+}
+pub fn one_fill_symbol() -> std.ffi.CFn<FillShape> needs { Desk } { Desk.fill_one_symbol() }
+/// `pz_where`, for that card: which frame of the song sounded when.
+pub fn one_where_symbol() -> std.ffi.CFn<WhereShape> needs { Desk } { Desk.where_symbol() }
+pub fn Player.is_abroad(p: Player) -> bool { p.abroad }
+
+/// The song goes on from where it stands, within 10 ms.
+pub fn Player.comes(mut p: Player) needs { Desk } { p.going = false; p.ask(COME, 0, 0, 0, 0, 0.0, 0.0) }
+/// The other card has stopped, never began or is gone: the desk's own again, softly also when the other one broke off.
+/// The other card must have stopped: this notices only a call that happens to run right now. False: it did, or the desk's
+/// own is being opened or cannot be; ask again.
+pub fn Player.home(mut p: Player, block: u32, silent: bool) -> bool needs { Desk } {
+    if !p.abroad && p.runs { return true }
+    // Tried before and a changed song is being made meanwhile, which counts on there being no card.
+    if !p.abroad && p.away { return false }
+    if p.abroad && !p.takes_back() { return false }
+    let runs = p.opens(block, silent)
+    if runs { p.comes() }
+    runs
+}
+// The song belongs to the desk again and stands in silence, wherever the other card broke off.
+fn Player.takes_back(mut p: Player) -> bool {
+    let .Some(s) = std.hot.try_box_take<OneSide>(p.side) else { return false }
+    s.leaves = true
+    s.aloud = 0
+    s.held = DRAINS
+    s.first = s.filled
+    std.hot.box_put<OneSide>(p.side, move s)
+    p.abroad = false
+    p.runs = false
+    true
+}

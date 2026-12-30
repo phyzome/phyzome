@@ -1,0 +1,118 @@
+namespace doubles
+
+// A made-up voice: five partials on one note, or gliding by `slide` octaves a second.
+priv fn sung(hz: f64, slide: f64, count: u64) -> Vec<f32> {
+    let x: Vec<f32> = Vec.with_capacity(count)
+    let p = 0.0f64
+    for n in 0..count {
+        p = p + hz * std.f64.exp2(slide * n.to_f64() / 48000.0) / 48000.0
+        let v = 0.0f64
+        for k in 1..6u64 { v = v + std.f64.sin(2.0 * std.f64.PI * k.to_f64() * p) / k.to_f64() }
+        x.push((0.1 * v).to_f32())
+    }
+    x
+}
+// How many times a second a wave repeats, by counting where a smoothed one goes up through 0.
+priv fn repeats(x: [f32]) -> f64 {
+    let (a, b, first, last, n) = (0.0f64, 0.0f64, -1.0f64, 0.0f64, 0u64)
+    for i in 1..x.len {
+        let was = b
+        a = a + 0.02 * (x[i].to_f64() - a)
+        b = b + 0.02 * (a - b)
+        if was <= 0.0 && b > 0.0 {
+            let t = i.to_f64() - b / (b - was)
+            if first < 0.0 { first = t } else { n = n + 1 }
+            last = t
+        }
+    }
+    n.to_f64() * 48000.0 / (last - first)
+}
+
+test "rows of any length, the same samples" {
+    let x = sung(220.0, 0.3, 48000)
+    let (a, b) = (new(), new())
+    let (l, r, p, q) = (x.clone(), x.clone(), x.clone(), x.clone())
+    let (add, low) = (Vec.filled(48000, 0.45f32), Vec.filled(48000, 200.0f32))
+    play(mut a, add, low, mut l, mut r)
+    let i = 0u64
+    let size = 1u64
+    while i < 48000 {
+        let n = std.num.min(size, 48000 - i)
+        play(mut b, add[i..i + n], low[i..i + n], mut p[i..i + n], mut q[i..i + n])
+        i = i + n
+        size = size * 7 % 613 + 1
+    }
+    for n in 0..48000u64 { assert l[n] == p[n] && r[n] == q[n] }
+}
+
+test "low, middle and high voices keep their note, a few cents off" {
+    for hz in [75.0f64, 130.0, 330.0, 700.0] {
+        let x = sung(hz, 0.0, 192000)
+        let (a, b) = (x.clone(), x.clone())
+        play_two(mut new(), x, mut a, mut b)
+        let (p, q) = (1200.0 * std.f64.log2(repeats(a[48000..192000]) / hz), 1200.0 * std.f64.log2(repeats(b[48000..192000]) / hz))
+        // One lower, one higher; the pitch found for 700 Hz lies some 12 cents high, which both share.
+        assert q - p > 10.0 && q - p < 20.0
+        assert (0.5 * (p + q)).abs() < (if hz > 600.0 { 16.0 } else { 5.0 })
+    }
+}
+
+test "the voice itself is not touched" {
+    let x = sung(220.0, 0.0, 9600)
+    let (l, r) = (x.clone(), x.clone())
+    play(mut new(), Vec.filled(9600, 0.0f32), Vec.filled(9600, 200.0f32), mut l, mut r)
+    for n in 0..9600u64 { assert l[n] == x[n] && r[n] == x[n] }
+}
+
+test "it comes to rest, and fresh is as new" {
+    let x = sung(180.0, 0.5, 24000)
+    let s = new()
+    let (add, low) = (Vec.filled(96000, 0.45f32), Vec.filled(96000, 200.0f32))
+    let (l, r) = (x.clone(), x.clone())
+    play(mut s, add[0..24000], low[0..24000], mut l, mut r)
+    assert !rests(s)
+    let (p, q) = (Vec.filled(96000, 0.0f32), Vec.filled(96000, 0.0f32))
+    play(mut s, add, low, mut p, mut q)
+    assert rests(s)
+    fresh(mut s)
+    let (u, v) = (x.clone(), x.clone())
+    play(mut s, add[0..24000], low[0..24000], mut u, mut v)
+    for n in 0..24000u64 { assert l[n] == u[n] && r[n] == v[n] }
+}
+
+test "a bad sample does not stay" {
+    let x = sung(220.0, 0.0, 48000)
+    x[100] = 0.0 / 0.0
+    x[200] = 1.0 / 0.0
+    let r = x.clone()
+    play(mut new(), Vec.filled(48000, 1.0f32), Vec.filled(48000, 200.0f32), mut x, mut r)
+    for n in 0..48000u64 { assert x[n].abs() < 1.0 && r[n].abs() < 1.0 }
+}
+
+test "a click at the very beginning comes once on each side, later" {
+    let (l, r) = (Vec.filled(4800, 0.0f32), Vec.filled(4800, 0.0f32))
+    l[0] = 1.0
+    r[0] = 1.0
+    play(mut new(), Vec.filled(4800, 1.0f32), Vec.filled(4800, 20.0f32), mut l, mut r)
+    assert (l[0] - 1.0).abs() < 0.0001 && (r[0] - 1.0).abs() < 0.0001
+    let (loud_l, loud_r) = (0u64, 0u64)
+    for n in 1..4800u64 {
+        if l[n].abs() > 0.5 { loud_l = n }
+        if r[n].abs() > 0.5 { loud_r = n }
+        assert n > 380 || (l[n].abs() < 0.05 && r[n].abs() < 0.05)
+    }
+    assert loud_l > 380 && loud_l < 1160 && loud_r > 800 && loud_r < 1600
+}
+
+test "below `low` the doubles are thinned out, 12 dB an octave" {
+    let x: Vec<f32> = Vec.with_capacity(96000)
+    for n in 0..96000u64 { x.push((0.2 * std.f64.sin(2.0 * std.f64.PI * 100.0 * n.to_f64() / 48000.0)).to_f32()) }
+    let sides: [f64; 2] = [0.0; 2]
+    for k in 0..2u64 {
+        let (l, r) = (x.clone(), x.clone())
+        play(mut new(), Vec.filled(96000, 1.0f32), Vec.filled(96000, if k == 0 { 20.0f32 } else { 400.0 }), mut l, mut r)
+        for n in 48000..96000u64 { let d = (l[n] - x[n]).to_f64(); sides[k] = sides[k] + d * d }
+    }
+    // Two octaves down: 24 dB, a little of it already lost at 20 Hz.
+    assert (10.0 * std.f64.log10(sides[0] / sides[1]) - 24.0).abs() < 0.6
+}

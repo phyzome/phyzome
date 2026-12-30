@@ -1,0 +1,200 @@
+namespace app_ui
+
+// How knobs and their values are called and written.
+
+/// The names of what stands in small values.
+priv fn small_label(w: str) -> str {
+    for (key, label) in [("mod_attack_ms", "Mod attack"), ("mod_decay_ms", "Mod decay"), ("mod_sustain", "Mod sustain"), ("mod_release_ms", "Mod release"), ("noise_attack_ms", "Noise attack"), ("noise_decay_ms", "Noise decay"),
+        ("mod_cutoff_octaves", "Mod opens it"), ("mod_fm_index", "Mod amount"), ("delay_level", "Echo level"), ("room_level", "Room level"), ("delay_hz", "Echo tone"), ("delay_sync_beats", "Sync"), ("pass_resonance", "Cut resonance")] {
+        if w == key { return label.clone() }
+    }
+    ""
+}
+
+priv fn default_label_for_param(w: str) -> str {
+    let small = small_label(w)
+    if small != "" { return small }
+    if w == "cutoff_hz" { "Cutoff" }
+    else if w == "fm_index" { "FM amount" }
+    else if w == "mod_ratio" { "FM ratio" }
+    else if w == "resonance" { "Resonance" }
+    else if w == "drive" { "Drive" }
+    else if w == "lfo_hz" { "Speed" }
+    else if w == "lfo_depth" { "Depth" }
+    else if w == "glide_ms" { "Glide" }
+    else if w == "tone" { "Tone" }
+    else if w == "gain" { "Level" }
+    else if w == "drop_db" { "Duck" }
+    else if w == "low_pass_hz" { "High cut" }
+    else if w == "high_pass_hz" { "Low cut" }
+    else if w == "decay_ms" { "Length" }
+    else if w == "sweep_semitones" { "Fall" }
+    else if w == "sweep_ms" { "Fall time" }
+    else if w == "strike" { "Click" }
+    else if w == "noise" { "Noise" }
+    else if w == "tune_semitones" { "Tune" }
+    else if w == "room_send" { "Room" }
+    else if w == "attack_ms" { "Attack" }
+    else if w == "release_ms" { "Release" }
+    else if w == "pitch_semitones" { "Pitch" }
+    else if w == "width" { "Width" }
+    else if w == "space" { "Space" }
+    else if w == "delay_send" { "Echo" }
+    else if w == "room_decay" { "Room decay" }
+    else if w == "room_damping" { "Damping" }
+    else if w == "chorus_send" { "Chorus" }
+    else if w == "delay_feedback" { "Feedback" }
+    else if w == "eq_db" { "EQ gain" }
+    else if w == "eq_hz" { "EQ place" }
+    else if w == "eq_q" { "EQ width" }
+    else if w == "comp_mix" { "Comp amount" }
+    else if w == "threshold_db" { "Comp from" }
+    else if w == "ratio" { "Comp ratio" }
+    else if w == "comp_attack_ms" { "Comp attack" }
+    else if w == "comp_release_ms" { "Comp release" }
+    else if w == "makeup_db" { "Makeup" }
+    else if w == "lfo2_hz" { "LFO 2 rate" }
+    else if w == "lfo2_depth" { "LFO 2 depth" }
+    else if w == "lfo_wave" { "LFO wave" }
+    else if w == "filter_mode" { "Filter kind" }
+    else if w == "body" { "Body" }
+    else if w == "damping" { "Damping" }
+    else if w == "detune_cents" { "Detune" }
+    else if w == "sustain" { "Sustain" }
+    else if w == "pan" { "Pan" }
+    else if w == "noise_highpass_hz" { "Low cut" }
+    else if w == "noise_lowpass_hz" { "High cut" }
+    else { w.clone() }
+}
+
+/// The words of a saved change as the window names things: "kick decay_ms" is "kick Length". Studio writes such words no more,
+/// but Undo and Redo still say them for changes that an earlier Studio or another program has written down.
+pub fn said(label: str) -> str {
+    if label.starts_with("wish: ") { return "the agent's change" }
+    if label == "changed by another program" { return "the change by another program" }
+    let words: Vec<str> = label.split(" ")
+    if words.len() == 3u64 && words[1] == "lane" && words[2] == "point" { return "${words[0]} peak" }
+    if words.len() == 3u64 && words[1] == "lane" && words[2] == "transform" { return "${words[0]} movement" }
+    if words.len() != 2u64 { return label.clone() }
+    if words[1] == "__lock__" { return "${words[0]} lock" }
+    "${words[0]} ${if words[1] == "performance.decay_ms" { "Decay" } else { default_label_for_param(wire_param_name(words[1])) }}"
+}
+
+// ---------------------------------------------------------------- formatting
+
+pub fn fmt_f64_6(val: f64) -> str {
+    if !std.f64.is_finite(val) { return "0.0" }
+    let r = (val * 1000000.0).round()
+    let neg = r < 0.0
+    let abs_r = if neg { -r } else { r }
+    let whole = (abs_r / 1000000.0).floor().to_u64()
+    let frac = (abs_r - whole.to_f64() * 1000000.0).round().to_u64()
+    let pfx = if neg && (whole > 0u64 || frac > 0u64) { "-" } else { "" }
+    let f_s = if frac < 10u64 { "00000${frac}" }
+        else if frac < 100u64 { "0000${frac}" }
+        else if frac < 1000u64 { "000${frac}" }
+        else if frac < 10000u64 { "00${frac}" }
+        else if frac < 100000u64 { "0${frac}" }
+        else { "${frac}" }
+    "${pfx}${whole}.${f_s}"
+}
+
+priv fn fmt_trim_2(val: f64) -> str {
+    let r = (val * 100.0).round()
+    let neg = r < 0.0
+    let abs_r = if neg { -r } else { r }
+    let whole = (abs_r / 100.0).floor().to_u64()
+    let frac = (abs_r - whole.to_f64() * 100.0).round().to_u64()
+    let pfx = if neg && (whole > 0u64 || frac > 0u64) { "-" } else { "" }
+    if frac == 0u64 {
+        "${pfx}${whole}"
+    } else if frac % 10u64 == 0u64 {
+        let d = frac / 10u64
+        "${pfx}${whole}.${d}"
+    } else if frac < 10u64 {
+        "${pfx}${whole}.0${frac}"
+    } else {
+        "${pfx}${whole}.${frac}"
+    }
+}
+
+priv fn inst_fmt_fixed_2(val: f64) -> str {
+    let r = (val * 100.0).round()
+    let neg = r < 0.0
+    let abs_r = if neg { -r } else { r }
+    let whole = (abs_r / 100.0).floor().to_u64()
+    let frac = (abs_r - whole.to_f64() * 100.0).round().to_u64()
+    let pfx = if neg && (whole > 0u64 || frac > 0u64) { "-" } else { "" }
+    if frac < 10u64 { "${pfx}${whole}.0${frac}" } else { "${pfx}${whole}.${frac}" }
+}
+
+priv fn inst_fmt_fixed_1(val: f64) -> str {
+    let r = (val * 10.0).round()
+    let neg = r < 0.0
+    let abs_r = if neg { -r } else { r }
+    let whole = (abs_r / 10.0).floor().to_u64()
+    let frac = (abs_r - whole.to_f64() * 10.0).round().to_u64()
+    let pfx = if neg && (whole > 0u64 || frac > 0u64) { "-" } else { "" }
+    "${pfx}${whole}.${frac}"
+}
+
+pub fn format_inst_hz(hz: f64) -> str {
+    if !std.f64.is_finite(hz) { return "0 Hz" }
+    if hz < 9.995 {
+        "${fmt_trim_2(hz)} Hz"
+    } else if hz < 999.5 {
+        let whole = hz.round().to_u64()
+        "${whole} Hz"
+    } else {
+        let khz = hz / 1000.0
+        let tenths = (khz * 10.0).round().to_u64()
+        let w = tenths / 10u64
+        let f = tenths % 10u64
+        if f == 0u64 { "${w} kHz" } else { "${w}.${f} kHz" }
+    }
+}
+
+pub fn format_inst_db(gain: f64) -> str {
+    if !std.f64.is_finite(gain) || !(gain > 1.0e-5) {
+        return "-inf dB"
+    }
+    let db = 20.0 * std.f64.log10(if gain > 1000.0 { 1000.0 } else { gain })
+    if db.abs() < 0.05 { return "0.0 dB" }
+    "${inst_fmt_fixed_1(db)} dB"
+}
+
+pub fn format_inst_val(unit: RailUnit, real: f64, is_range: bool) -> str {
+    if !std.f64.is_finite(real) { return "0" }
+    match unit {
+        .Hertz => format_inst_hz(real),
+        .HertzOrOff => if real <= 40.5 { "off" } else { format_inst_hz(real) },
+        .Percent => {
+            let pct = (real * 100.0).round().to_i64()
+            "${pct}%"
+        },
+        .Times => if is_range { fmt_trim_2(real) } else { inst_fmt_fixed_2(real) },
+        .Gain => format_inst_db(real),
+        .Millis => {
+            let ms = real.round().to_i64()
+            "${ms} ms"
+        },
+        .Decibel => {
+            if real <= -59.9 { "-inf dB" } else { "${inst_fmt_fixed_1(real)} dB" }
+        },
+        .Octaves => {
+            if real.abs() < 0.05 { "0%" } else { format_knob_val(.Octaves, real) }
+        },
+        .Semitones => {
+            let r = (real * 10.0).round()
+            if r.abs() < 0.5 { "0 st" }
+            else if (real - real.round()).abs() < 0.05 {
+                let st = real.round().to_i64()
+                if st > 0i64 { "+${st} st" } else { "${st} st" }
+            } else {
+                let s = inst_fmt_fixed_1(real)
+                if real > 0.0 { "+${s} st" } else { "${s} st" }
+            }
+        },
+        _ => format_knob_val(unit, real),
+    }
+}

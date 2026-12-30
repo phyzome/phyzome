@@ -1,0 +1,53 @@
+namespace app
+
+// Solo of the window, for Export Song. It is only for listening, and not in the song.
+
+struct HeardNow {
+    /// The tracks on Solo.
+    solo: Vec<str> = []
+    /// Those that are heard, and whether they are fewer than the song has.
+    heard: Vec<str> = [], differs: bool = false
+    /// Those, as they are called.
+    called: Vec<str> = []
+}
+fn HeardNow.same(q: HeardNow) -> HeardNow { HeardNow { solo: q.solo.clone(), heard: q.heard.clone(), differs: q.differs, called: q.called.clone() } }
+/// Whether the song still has them: while the panel was open one may have gone, or got another name.
+fn HeardNow.still_there(q: HeardNow, app: app_ui.StudioState) -> bool {
+    for id in q.heard {
+        let there = false
+        for p in app.song.parts { if p.id == id { there = true } }
+        if !there { return false }
+    }
+    true
+}
+
+fn heard_now(app: app_ui.StudioState) -> HeardNow {
+    let (q, muted) = (HeardNow {}, muted_in_song(app))
+    for i in 0..std.num.min(32u64, app.song.parts.len()) {
+        let p = app.song.parts[i]
+        if app.part_solo[i] { q.solo.push(p.id.clone()) }
+        let in_song = !p.is_group && !p.mute_in_song && !(p.group is .Some(g) && muted.contains(g))
+        if !in_song { continue }
+        if app.is_heard(i) { q.heard.push(p.id.clone()) } else { q.differs = true }
+    }
+    q.called = all_read(app.song, q.heard)
+    q
+}
+
+/// The tracks and groups that the song itself mutes: they are in no file.
+fn muted_in_song(app: app_ui.StudioState) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in app.song.parts { if p.mute_in_song { out.push(p.id.clone()) } }
+    move out
+}
+
+/// These tracks as they are called.
+fn all_read(song: live.SongInfo, ids: Vec<str>) -> Vec<str> { let out: Vec<str> = []; for id in ids { out.push(live.cut_name(live.read_by(song.parts, id))) }; out }
+
+/// "Bass, Kick and Pad"; more than four are counted.
+fn listed(names: Vec<str>) -> str {
+    if names.len() > 4u64 { return "${names.len()} tracks" }
+    let out = ""
+    for i in 0..names.len() { out = if i == 0u64 { names[i].clone() } else { "$out${if i + 1u64 == names.len() { " and " } else { ", " }}${names[i]}" } }
+    move out
+}

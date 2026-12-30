@@ -1,0 +1,278 @@
+namespace one
+
+// Cards pulled past one that holds the sound back: what is still inside it went through them already.
+priv const V_UP: str = "{\"as\":\"up\",\"do\":\"lift\",\"db\":12}"
+priv const V_BEND: str = "{\"as\":\"bend\",\"do\":\"push\",\"amount\":0.4}"
+priv const V_TUNES: str = "{\"as\":\"tunes\",\"do\":\"retune\",\"to\":0}"
+priv const V_CLIP: str = "{\"as\":\"clip\",\"do\":\"clip\",\"amount\":0.5}"
+priv fn v_orders(a: str, b: str, c: str) -> Vec<str> { ["$a,$b,$c", "$a,$c,$b", "$b,$a,$c", "$b,$c,$a", "$c,$a,$b", "$c,$b,$a"] }
+// Every change of order, once, in a group and in a part.
+priv fn v_all(cards: Vec<str>, event: u64, limit: f32) -> str fails { Wrong } {
+    let text = ""
+    for group in [true, false] {
+        let (plans, own): (Vec<Plan>, Vec<f32>) = ([], [])
+        for row in cards {
+            let p = plan_of(if group { c2_late(THIRD_NO, "[[0,1]]", row) } else { c2_late(row, "[[0,1]]", "") })?
+            own.push(h_step(c5_run(p, p, 0, 8000, event), 30000, 56000))
+            plans.push(move p)
+        }
+        for i in 0..plans.len() { for j in 0..plans.len() {
+            if i == j { continue }
+            let most = h_step(c5_run(plans[i], plans[j], 1, 8000, event), 30000, 56000) / std.f32.max(own[i], own[j])
+            if most > limit { text = "$text ${if group { "group" } else { "part" }} $i>$j x${(most * 100.0).round() / 100.0};" }
+        } }
+    }
+    text
+}
+test "lift, push and retune in every order, pulled into every other while a tone sounds: no step" {
+    let text = v_all(v_orders(V_UP, V_BEND, V_TUNES), 0, 1.5)?
+    std.test.assert_eq(text, text == "", true)
+}
+test "clip, lift and retune, and clip, lift and push, in every order: no step" {
+    let text = "${v_all(v_orders(V_CLIP, V_UP, V_TUNES), 0, 1.5)?} |${v_all(v_orders(V_CLIP, V_UP, V_BEND), 0, 1.5)?}"
+    std.test.assert_eq(text, text == " |", true)
+}
+test "a card pulled past the retune beside a jump, a loop's turn and a stop, and with an echo behind: no step" {
+    let text = ""
+    for event in 1..5u64 { text = "$text $event:${v_all(["$V_UP,$V_BEND,$V_TUNES", "$V_TUNES,$V_UP,$V_BEND", "$V_CLIP,$V_TUNES,$V_UP"], event, 1.5)?}" }
+    text = "$text echo:${v_all(["$V_UP,$V_TUNES${c6_echo("e", "0.25")}", "$V_TUNES,$V_UP${c6_echo("e", "0.25")}"], 0, 1.5)?}"
+    std.test.assert_eq(text, text == " 1: 2: 3: 4: echo:", true)
+}
+test "cards pulled about by chance past one that holds back, as the player asks for it: no step" {
+    let (text, bad) = ("", 0u64)
+    for own in [THIRD_NO, THIRD_PUSH] {
+        let states: Vec<Plan> = []
+        for row in v_orders(V_UP, V_BEND, V_TUNES) { states.push(plan_of(c2_late(own, "[[0,1]]", row))?) }
+        for seed in 1..9u64 {
+            let (most, quiet, how) = r_run(states, seed * 104729, 30)
+            if most > 1.5 * quiet { bad = bad + 1; text = "$text x${(most / quiet * 100.0).round() / 100.0} $how;" }
+        }
+    }
+    std.test.assert_eq("$bad of 16$text", bad, 0u64)
+}
+test "a tape, a card of any kind and a push, and a card pulled past them: no step that the same has not without the push" {
+    let text = ""
+    for (k, more) in [("cut", ""), ("press", ""), ("tone", ""), ("tremble", ""), ("hush", ",\"below\":-80"), ("crush", ",\"amount\":0.1"), ("fold", ",\"amount\":0.1"), ("center", ",\"below\":100"), ("tamer", ",\"over\":-30"), ("chorus", ""), ("worn_echo", ""), ("opening", ",\"usual\":-20"), ("opening", ",\"usual\":-20,\"hears\":\"dry\"")] {
+        let row = "{\"as\":\"t\",\"do\":\"worn_tape\"},{\"as\":\"k\",\"do\":\"$k\"$more}"
+        // Pulled out from before the tape, the loud card finds its own sound still on it, with a push or without.
+        for group in [false, true] { for (from, to) in [(".", "^"), ("^", ".")] {
+            let most: Vec<f32> = []
+            for late in ["", ",$V_BEND"] {
+                let (a, b) = (if from == "^" { "$V_UP,$row$late" } else { "$row$late,$V_UP" }, if to == "^" { "$V_UP,$row$late" } else { "$row$late,$V_UP" })
+                let (p, q) = if group { (plan_of(c2_late(THIRD_NO, "[[0,1]]", a))?, plan_of(c2_late(THIRD_NO, "[[0,1]]", b))?) } else { (plan_of(c2_late(a, "[[0,1]]", ""))?, plan_of(c2_late(b, "[[0,1]]", ""))?) }
+                let own = std.f32.max(h_step(c5_run(p, p, 0, 8000, 0), 30000, 56000), h_step(c5_run(q, q, 0, 8000, 0), 30000, 56000))
+                most.push(h_step(c5_run(p, q, 1, 8000, 0), 30000, 56000) / own)
+            }
+            if most[1] > 1.3 * std.f32.max(1.15, most[0]) { text = "$text ${if group { "group" } else { "part" }} $k$from ${(most[1] * 100.0).round()} without ${(most[0] * 100.0).round()};" }
+        } }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a part that sounds goes into a new group with a push and out of it, also beside a jump: no step" {
+    let text = ""
+    for own in [V_UP, C5_PUSH, "{\"as\":\"t\",\"do\":\"worn_tape\"}", M_ECHO] { for event in 0..5u64 { for (name, from, to) in [("in", "", V_BEND), ("out", V_BEND, "")] {
+        let (p, q) = (plan_of(c2_late(own, "[[0,1]]", from))?, plan_of(c2_late(own, "[[0,1]]", to))?)
+        let was = std.f32.max(h_step(c5_run(p, p, 0, 8000, event), 30000, 56000), h_step(c5_run(q, q, 0, 8000, event), 30000, 56000))
+        for many in [1u64, 3] {
+            let most = h_step(c5_run(p, q, many, 8000, event), 30000, 56000) / was
+            if most > 1.5 { text = "$text $name ${own[7..9]} e$event n$many x${(most * 100.0).round() / 100.0};" }
+        }
+    } } }
+    std.test.assert_eq(text, text == "", true)
+}
+test "an opening that would hear what lies too far back is refused in words" {
+    let far = "{\"as\":\"a\",\"do\":\"retune\",\"to\":0},{\"as\":\"b\",\"do\":\"retune\",\"to\":0},{\"as\":\"c\",\"do\":\"retune\",\"to\":0}"
+    let got = try { let _ = h_after(h_song(), ["{\"set\":\"sounds.mine.after\",\"to\":[$far,{\"as\":\"o\",\"do\":\"opening\",\"usual\":-20,\"hears\":\"dry\"}]}"])?; "nothing" } catch { Wrong { at, why } => "$at $why" }
+    std.test.assert_eq(got, got.contains("lies too far back"), true)
+}
+test "a worn tape beside a push goes on through a change: no hole" {
+    let text = ""
+    for group in [false, true] { for wobble in ["0", "0.4", "1"] { for late in [V_BEND, V_TUNES] {
+        let tape = "{\"as\":\"t\",\"do\":\"worn_tape\",\"drive\":0.1,\"wobble\":$wobble}"
+        let soft = "{\"as\":\"up\",\"do\":\"lift\",\"db\":0}"
+        for (name, from, to) in [("before", "$tape,$late,$soft", "$soft,$tape,$late"), ("behind", "$late,$tape,$soft", "$soft,$late,$tape"), ("more", "$tape,$late", "$tape,$late,{\"as\":\"q\",\"do\":\"push\",\"amount\":0}")] {
+            let (p, q) = if group { (plan_of(c2_late(THIRD_NO, "[[0,1]]", from))?, plan_of(c2_late(THIRD_NO, "[[0,1]]", to))?) } else { (plan_of(c2_late(from, "[[0,1]]", ""))?, plan_of(c2_late(to, "[[0,1]]", ""))?) }
+            let x = c5_run(p, q, 1, 8000, 0)
+            // The loudest of every 240 frames, more than half a turn of the tone, around the change.
+            let (low, high) = (10.0f32, 0.0f32)
+            for n in 150..230u64 { let m = 0.0f32; for k in 0..240u64 { m = std.f32.max(m, x[2 * (n * 240 + k)].abs()) }; low = std.f32.min(low, m); high = std.f32.max(high, m) }
+            if low < 0.7 * high { text = "$text ${if group { "group" } else { "part" }} $wobble ${late[7..9]} $name $low of $high;" }
+        }
+    } } }
+    std.test.assert_eq(text, text == "", true)
+}
+test "an echo and a room that hear what stands in front of a push or a retune, and a card pulled past it: no step" {
+    let text = ""
+    for late in [V_BEND, V_TUNES] { for from in ["up", "dry"] { for ear in ["{\"as\":\"e\",\"do\":\"echo\",\"beats\":0.25,\"again\":0.4,\"hears\":\"$from\"}", "{\"as\":\"e\",\"do\":\"room\",\"hears\":\"$from\"}"] {
+        let up = "{\"as\":\"up\",\"do\":\"lift\",\"db\":3}"
+        let got = v_all(["$up,$late,$ear", "$late,$up,$ear", "$up,$ear,$late"], 0, 1.5)?
+        if got != "" { text = "$text ${late[7..9]} ${ear[14..18]} $from$got |" }
+    } } }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a gain card pulled past a retune or a push is not heard twice" {
+    let text = ""
+    for group in [false, true] { for late in [V_TUNES, V_BEND.replace("0.4", "0")] {
+        let up = "{\"as\":\"up\",\"do\":\"lift\",\"db\":24}"
+        let rows = ["$up,$late", "$late,$up"]
+        for (from, to) in [(0u64, 1u64), (1, 0)] {
+            let plans: Vec<Plan> = []
+            for row in rows { plans.push(plan_of(if group { c2_late(THIRD_NO, "[[0,1]]", row) } else { c2_late(row, "[[0,1]]", "") })?) }
+            let (still, then, moved) = (c5_run(plans[from], plans[from], 0, 8000, 0), c5_run(plans[to], plans[to], 0, 8000, 0), c5_run(plans[from], plans[to], 1, 8000, 0))
+            let (own, most) = (0.0f32, 0.0f32)
+            for n in 60000..x_min(still.len(), moved.len()) { own = std.f32.max(own, std.f32.max(still[n].abs(), then[n].abs())); most = std.f32.max(most, moved[n].abs()) }
+            if most > 1.1 * own { text = "$text ${if group { "group" } else { "part" }} ${late[7..9]} $from: $own to $most;" }
+        }
+    } }
+    std.test.assert_eq(text, text == "", true)
+}
+priv fn x_min(a: u64, b: u64) -> u64 { std.num.min(a, b) }
+test "a quiet card pulled past worn tapes and late cards, in a part and in a group: no step" {
+    let text = ""
+    for tape in ["{\"as\":\"t\",\"do\":\"worn_tape\"}", "{\"as\":\"t\",\"do\":\"worn_tape\",\"drive\":0,\"wobble\":1,\"rate\":0}"] {
+        // One that stands still, always far behind, is the hardest: there a little more may stay.
+        let limit = if tape.contains("rate") { 2.5f32 } else { 1.5 }
+        let soft = "{\"as\":\"up\",\"do\":\"lift\",\"db\":0}"
+        let two = tape.replace("\"t\"", "\"u\"").replace("\"wobble\":1", "\"wobble\":0.5")
+        let press = "{\"as\":\"p\",\"do\":\"press\"}"
+        for (name, row) in [("tape push", "$tape,$V_BEND"), ("push tape", "$V_BEND,$tape"), ("tape retune", "$tape,$V_TUNES"), ("retune tape", "$V_TUNES,$tape"), ("tape press push", "$tape,$press,$V_BEND"), ("tape tape push", "$tape,$two,$V_BEND"), ("tape push tape", "$tape,$V_BEND,$two")] {
+            let got = v_all(["$soft,$row", "$row,$soft"], 0, limit)?
+            if got != "" { text = "$text ${if tape.contains("rate") { "still" } else { "usual" }} $name:$got" }
+        }
+        for (name, late) in [("push", V_BEND), ("retune", V_TUNES)] {
+            let got = v_all(["$tape,$late", "$late,$tape"], 0, limit)?
+            if got != "" { text = "$text ${if tape.contains("rate") { "still" } else { "usual" }} past $name:$got" }
+        }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a retune or a push put in front of a chorus, doubles, a room or an echo: no step" {
+    let text = ""
+    for ring in ["chorus", "doubles", "room", "echo", "space", "worn_echo"] { for (name, late) in [("retune", V_TUNES), ("push", V_BEND)] {
+        let card = "{\"as\":\"r\",\"do\":\"$ring\",\"add\":1${if ring == "echo" { ",\"beats\":0.03" } else if ring == "worn_echo" { ",\"seconds\":0.02,\"wobble\":0" } else { "" }}}"
+        for group in [true, false] {
+            let (p, q) = if group { (plan_of(c2_late(THIRD_NO, "[[0,1]]", card))?, plan_of(c2_late(THIRD_NO, "[[0,1]]", "$late,$card"))?) } else { (plan_of(c2_late(card, "[[0,1]]", ""))?, plan_of(c2_late("$late,$card", "[[0,1]]", ""))?) }
+            let own = std.f32.max(h_step(c5_run(p, p, 0, 8000, 0), 30000, 56000), h_step(c5_run(q, q, 0, 8000, 0), 30000, 56000))
+            let most = h_step(c5_run(p, q, 1, 8000, 0), 30000, 56000) / own
+            if most > 1.5 { text = "$text $name $ring ${if group { "group" } else { "part" }} x${(most * 100.0).round() / 100.0};" }
+        }
+    } }
+    std.test.assert_eq(text, text == "", true)
+}
+// The largest mean of 96 frames: a slow push, which a high tone has not itself.
+priv fn v_thump(x: Vec<f32>) -> f32 {
+    let (most, sum) = (0.0f32, 0.0f32)
+    for n in 38000..58000u64 { sum = sum + x[2 * n]; if n >= 38096 { sum = sum - x[2 * (n - 96)]; most = std.f32.max(most, sum.abs() / 96.0) } }
+    most
+}
+test "worn tapes, late cards and a tone of 10 kHz, a card pulled: no thump" {
+    let text = ""
+    for more in ["", ",\"drive\":0,\"wobble\":1,\"rate\":0"] {
+        let (tape, two, soft) = ("{\"as\":\"t\",\"do\":\"worn_tape\"$more}", "{\"as\":\"u\",\"do\":\"worn_tape\"$more}", "{\"as\":\"up\",\"do\":\"lift\",\"db\":0}")
+        for (name, from, to) in [("tape push", "$tape,$V_BEND,$soft", "$soft,$tape,$V_BEND"), ("push tape", "$V_BEND,$tape,$soft", "$soft,$V_BEND,$tape"), ("past push", "$tape,$V_BEND", "$V_BEND,$tape"), ("past retune", "$tape,$V_TUNES", "$V_TUNES,$tape"), ("two", "$tape,$two,$V_BEND,$soft", "$soft,$tape,$two,$V_BEND")] { for group in [false, true] {
+            let (p, q) = if group { (plan_of(c2_late(THIRD_NO, "[[0,1]]", from))?, plan_of(c2_late(THIRD_NO, "[[0,1]]", to))?) } else { (plan_of(c2_late(from, "[[0,1]]", ""))?, plan_of(c2_late(to, "[[0,1]]", ""))?) }
+            let own = std.f32.max(v_thump(c5_run_of(p, p, 0, 8000, 0, 10000.0)), v_thump(c5_run_of(q, q, 0, 8000, 0, 10000.0)))
+            let most = v_thump(c5_run_of(p, q, 1, 8000, 0, 10000.0))
+            // Why not nothing: in a group the largest is 0.034 where the row has 0.013 itself, and only beside a push. Its
+            // bend leans to one side, so it makes a constant that it takes out again slowly; where it begins anew that
+            // has to settle, one swing of about 6 ms. Past a retune, which has no such bend, there is none.
+            // What 0.03 is: with the row's own at most 0.043, 13 dB under the peak of the tone (0.2), for a few
+            // milliseconds, once at the change. The fault this looks for was 0.53, 8 dB over it. Nobody has tried
+            // by ear whether 0.034 is heard.
+            if most > own + 0.03 { text = "$text $name ${if group { "group" } else { "part" }}${if more == "" { "" } else { " still" }} $own to $most;" }
+        } }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "another tempo with a push in front of a chorus or doubles, in a part and in a group: no step" {
+    let text = ""
+    for ring in ["chorus", "doubles"] { for late in [V_BEND, V_TUNES] { for group in [true, false] {
+        let row = "$late,{\"as\":\"r\",\"do\":\"$ring\",\"add\":1}"
+        let song = if group { c2_late(THIRD_NO, "[[0,1]]", row) } else { c2_late(row, "[[0,1]]", "") }
+        let p = plan_of(song)?
+        let q = plan_of(h_after(song, ["{\"set\":\"bpm\",\"to\":121}"])?)?
+        let own = std.f32.max(h_step(c5_run(p, p, 0, 8000, 0), 30000, 56000), h_step(c5_run(q, q, 0, 8000, 0), 30000, 56000))
+        let most = h_step(c5_run(p, q, 1, 8000, 0), 30000, 56000) / own
+        if most > 1.5 { text = "$text ${late[7..9]} $ring ${if group { "group" } else { "part" }} x${(most * 100.0).round() / 100.0};" }
+    } } }
+    std.test.assert_eq(text, text == "", true)
+}
+priv const V_SOFT: str = "{\"as\":\"soft\",\"do\":\"lift\",\"db\":0}"
+priv fn v_big(group: bool, s: std.json.Value) -> std.json.Value {
+    let (at, more) = if group { ("\"g\":{", "\"g\":{\"mix\":{\"bigger\":0.6},") } else { ("\"lead\":{", "\"lead\":{\"mix\":{\"bigger\":0.6},") }
+    h_json(s.encode().replace(at, more))
+}
+test "a retune or a push put into a row with Bigger, once and quickly in and out: no loud step" {
+    let text = ""
+    for (name, late) in [("retune", V_TUNES), ("push", V_BEND)] { for group in [true, false] {
+        let (p, q) = if group { (plan_of(v_big(group, c2_late(THIRD_NO, "[[0,1]]", V_SOFT)))?, plan_of(v_big(group, c2_late(THIRD_NO, "[[0,1]]", "$late,$V_SOFT")))?) } else { (plan_of(v_big(group, c2_late(V_SOFT, "[[0,1]]", "")))?, plan_of(v_big(group, c2_late("$late,$V_SOFT", "[[0,1]]", "")))?) }
+        let own = std.f32.max(h_step(c5_run(p, p, 0, 8000, 0), 30000, 56000), h_step(c5_run(q, q, 0, 8000, 0), 30000, 56000))
+        for (changes, wait) in [(1u64, 8000u64), (3, 64)] {
+            let most = h_step(c5_run(p, q, changes, wait, 0), 30000, 56000) / own
+            // Without the mend 3.8 and 4.3. Taken out again after a while it is still up to 4, at seven pitches from 137 to
+            // 1001 Hz; without `bigger_breaks` there up to 5.6, though at 220 Hz alone it looks better so.
+            if most > (if changes == 1 { 1.6f32 } else { 2.0 }) { text = "$text $name ${if group { "group" } else { "part" }} $changes/$wait x${(most * 100.0).round() / 100.0};" }
+        }
+    } }
+    std.test.assert_eq(text, text == "", true)
+}
+// The loudest from the change on, against the louder of the two rows by themselves.
+priv fn v_loudest(p: Plan, q: Plan) -> f32 {
+    let (still, then, moved) = (c5_run(p, p, 0, 8000, 0), c5_run(q, q, 0, 8000, 0), c5_run(p, q, 1, 8000, 0))
+    let (own, most) = (0.0f32, 0.0f32)
+    for n in 60000..x_min(still.len(), moved.len()) { own = std.f32.max(own, std.f32.max(still[n].abs(), then[n].abs())); most = std.f32.max(most, moved[n].abs()) }
+    most / own
+}
+test "a loud gain card pulled past what remembers sound: its old sound is not heard at the new loudness" {
+    let text = ""
+    for ring in ["echo", "room", "space", "chorus", "doubles", "worn_echo", "worn_tape"] {
+        let card = "{\"as\":\"r\",\"do\":\"$ring\"${if ring == "worn_tape" { "" } else { ",\"add\":0.6" }}${if ring == "echo" { ",\"beats\":0.1,\"again\":0.5" } else { "" }}}"
+        for (db, front) in [("24", true), ("-24", false)] { for group in [false, true] { for late in ["", ",$V_BEND"] {
+            let up = "{\"as\":\"up\",\"do\":\"lift\",\"db\":$db}"
+            let (from, to) = if front { ("$up,$card$late", "$card$late,$up") } else { ("$card$late,$up", "$up,$card$late") }
+            let (p, q) = if group { (plan_of(c2_late(THIRD_NO, "[[0,1]]", from))?, plan_of(c2_late(THIRD_NO, "[[0,1]]", to))?) } else { (plan_of(c2_late(from, "[[0,1]]", ""))?, plan_of(c2_late(to, "[[0,1]]", ""))?) }
+            let most = v_loudest(p, q)
+            if most > 1.3 { text = "$text $ring $db ${if group { "group" } else { "part" }}${if late == "" { "" } else { " push" }} x${(most * 100.0).round() / 100.0};" }
+        } } }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a gain card pulled past a worn tape leaves no hole, and is not heard twice" {
+    let text = ""
+    for (hz, group) in [(220.0f64, false), (313.0, true)] { for more in [",\"drive\":0,\"wobble\":0.4,\"rate\":0", ",\"drive\":0"] { for db in ["5", "7", "24", "-7", "-24"] { for back in [false, true] {
+        let up = "{\"as\":\"up\",\"do\":\"lift\",\"db\":$db}"
+        let tape = "{\"as\":\"t\",\"do\":\"worn_tape\"$more}"
+        let rows = if back { ["$tape,$up", "$up,$tape"] } else { ["$up,$tape", "$tape,$up"] }
+        let plans: Vec<Plan> = []
+        for row in rows { plans.push(plan_of(if group { c2_late(THIRD_NO, "[[0,1]]", row) } else { c2_late(row, "[[0,1]]", "") })?) }
+        let (still, moved) = (c5_run_of(plans[0], plans[0], 0, 8000, 0, hz), c5_run_of(plans[0], plans[1], 1, 8000, 0, hz))
+        let then = c5_run_of(plans[1], plans[1], 0, 8000, 0, hz)
+        let (own, soft, most, least) = (0.0f32, 0.0f32, 0.0f32, 99.0f32)
+        for n in 60000..61200u64 { own = std.f32.max(own, still[n].abs()); soft = std.f32.max(soft, then[n].abs()) }
+        if soft > own { std.mem.swap(mut soft, mut own) }
+        let n = 60000u64
+        while n + 480 < x_min(still.len(), moved.len()) {
+            let top = 0.0f32
+            for k in n..n + 480 { top = std.f32.max(top, moved[k].abs()) }
+            most = std.f32.max(most, top)
+            least = std.f32.min(least, top)
+            n = n + 48
+        }
+        if most > 1.15 * own || least < 0.75 * soft { text = "$text $db ${if back { "to the front" } else { "back" }} ${if group { "group" } else { "part" }} ${if more.contains("rate") { "still" } else { "sways" }}: ${(least / soft * 100.0).round()} to ${(most / own * 100.0).round()} %;" }
+    } } } }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a gain card pulled past a worn tape and quickly back, turned too: not too loud and no step" {
+    let text = ""
+    for group in [false, true] { for (from, to) in [("24", "24"), ("-24", "-24"), ("7", "7"), ("-3", "-3"), ("0", "24"), ("24", "0"), ("0", "-24")] { for (changes, wait) in [(2u64, 16u64), (2, 64), (3, 64), (3, 112)] {
+        let tape = "{\"as\":\"t\",\"do\":\"worn_tape\",\"drive\":0,\"wobble\":0.4,\"rate\":0}"
+        let plans: Vec<Plan> = []
+        for row in ["{\"as\":\"up\",\"do\":\"lift\",\"db\":$from},$tape", "$tape,{\"as\":\"up\",\"do\":\"lift\",\"db\":$to}"] { plans.push(plan_of(if group { c2_late(THIRD_NO, "[[0,1]]", row) } else { c2_late(row, "[[0,1]]", "") })?) }
+        let (still, then, moved) = (c5_run_of(plans[0], plans[0], 0, 8000, 0, 313.0), c5_run_of(plans[1], plans[1], 0, 8000, 0, 313.0), c5_run_of(plans[0], plans[1], changes, wait, 0, 313.0))
+        let (own, most) = (0.0f32, 0.0f32)
+        for n in 60000..x_min(still.len(), moved.len()) { own = std.f32.max(own, std.f32.max(still[n].abs(), then[n].abs())); most = std.f32.max(most, moved[n].abs()) }
+        let step = h_step(moved, 30000, 56000) / std.f32.max(h_step(still, 30000, 56000), h_step(then, 30000, 56000))
+        if most > 1.25 * own || step > 1.6 { text = "$text ${if group { "group" } else { "part" }} $from to $to $changes/$wait x${(most / own * 100.0).round() / 100.0} step ${(step * 100.0).round() / 100.0};" }
+    } } }
+    std.test.assert_eq(text, text == "", true)
+}

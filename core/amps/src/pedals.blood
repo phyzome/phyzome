@@ -1,0 +1,88 @@
+namespace amps
+
+// The pedals as one thing, for the engine: one state for whichever it is, one
+// way in. A new pedal is a name here and a line in each function.
+
+@derive(Copy, Eq)
+pub enum Pedal { Tone, Lift, Touch, Tremble, Hush, WornEcho, Speaker, Highs, Lows, Squeeze }
+/// What a pedal remembers. Only what belongs to its kind is ever used; the tape of
+/// `worn_echo`, a megabyte, is there only for one of these.
+pub struct PedalState { kind: Pedal, bank: Bank, lift: Lift, touch: Touch, tremble: Tremble, hush: Hush, squeeze: Squeeze, echo: Vec<WornEcho>, lows: Vec<Lows> }
+pub fn pedal_new(kind: Pedal) -> PedalState {
+    let echo: Vec<WornEcho> = []
+    if kind == .WornEcho { echo.push(worn_echo_new()) }
+    let lows: Vec<Lows> = []
+    if kind == .Lows { lows.push(lows_new()) }
+    PedalState { kind: kind, bank: bank_new(), lift: lift_new(), touch: touch_new(), tremble: tremble_new(), hush: hush_new(), squeeze: squeeze_new(), echo: move echo, lows: move lows }
+}
+/// What it does right now, for a picture; see the table of `one`. Only read.
+///   Squeeze    how many dB it takes away, how loud it hears the sound in dB
+///   Touch      where the filter stands in Hz, 0 before the first note
+///   Hush       how loud it hears the sound in dB, how far it is open
+///   WornEcho   how many ms behind it is heard, how much of that is the sway
+pub fn pedal_tells(q: PedalState) -> [f32; 4] {
+    if q.kind == .Squeeze { let (less, level) = squeeze_tells(q.squeeze); return [less, level, 0.0, 0.0] }
+    if q.kind == .Touch { return [if q.touch.bank.at[0] > 0.0 { std.f32.max(hz_of(q.touch.bank.at[0]).to_f32(), 80.0) } else { 0.0 }, 0.0, 0.0, 0.0] }
+    if q.kind == .Hush { let (level, open) = hush_tells(q.hush); return [level, open, 0.0, 0.0] }
+    if q.kind == .WornEcho && !q.echo.is_empty() { let (late, sway) = worn_echo_tells(q.echo[0]); return [late, sway, 0.0, 0.0] }
+    if q.kind == .Tremble { let (phase, much) = tremble_tells(q.tremble); return [phase, much, 0.0, 0.0] }
+    [0.0; 4]
+}
+/// How many times as loud a `Lift` makes the sound now.
+pub fn pedal_lifts(q: PedalState) -> f32 { lift_now(q.lift) }
+/// Makes `to`, of the same kind, the same as `from`. Takes no memory.
+pub fn pedal_into(from: PedalState, mut to: PedalState) {
+    to.bank = from.bank.clone(); to.lift = from.lift.clone(); to.touch = from.touch.clone(); to.tremble = from.tremble.clone(); to.hush = from.hush.clone(); to.squeeze = from.squeeze.clone(); if !from.lows.is_empty() { lows_over(mut to.lows[0], from.lows[0]) }
+    if !from.echo.is_empty() { worn_echo_into(from.echo[0], mut to.echo[0]) }
+}
+/// `to`, of the same kind and as new, becomes what `from` is, in the memory it has.
+pub fn pedal_over(mut to: PedalState, from: PedalState) {
+    pedal_stands(mut to, from)
+    if !from.echo.is_empty() { worn_echo_over(mut to.echo[0], from.echo[0]) }
+}
+// All but the tape. Every field has to stand here.
+priv fn pedal_stands(mut to: PedalState, from: PedalState) { to.bank = from.bank.clone(); to.lift = from.lift.clone(); to.touch = from.touch.clone(); to.tremble = from.tremble.clone(); to.hush = from.hush.clone(); to.squeeze = from.squeeze.clone(); if !from.lows.is_empty() { lows_over(mut to.lows[0], from.lows[0]) } }
+/// Lending: `pedal_stood`, `pedal_lends`, `from` plays at most 192 frames, `pedal_fetches`, `pedal_back`.
+pub fn pedal_stood(mut to: PedalState, from: PedalState) {
+    pedal_stands(mut to, from)
+    if !from.echo.is_empty() { worn_echo_stood(mut to.echo[0], from.echo[0]) }
+}
+pub fn pedal_lends(mut from: PedalState) { if !from.echo.is_empty() { worn_echo_lends(mut from.echo[0]) } }
+pub fn pedal_fetches(mut from: PedalState) { if !from.echo.is_empty() { worn_echo_fetches(mut from.echo[0]) } }
+pub fn pedal_back(mut to: PedalState, mut from: PedalState) { if !from.echo.is_empty() { worn_echo_back(mut to.echo[0], mut from.echo[0]) } }
+/// As if it had never been played. Takes no memory.
+pub fn pedal_fresh(mut q: PedalState) {
+    match q.kind {
+        .Tone | .Speaker | .Highs => bank_fresh(mut q.bank), .Lows => lows_fresh(mut q.lows[0]), .Squeeze => squeeze_fresh(mut q.squeeze), .Lift => lift_fresh(mut q.lift), .Touch => touch_fresh(mut q.touch),
+        .Tremble => tremble_fresh(mut q.tremble), .Hush => hush_fresh(mut q.hush), .WornEcho => worn_echo_fresh(mut q.echo[0]),
+    }
+}
+/// Whether nothing of what went in is still to come out.
+pub fn pedal_empty(q: PedalState) -> bool {
+    match q.kind {
+        .Tone | .Speaker | .Highs => bank_rests(q.bank), .Lows => lows_rests(q.lows[0]), .Squeeze => q.squeeze.dry, .Lift => lift_rests(q.lift), .Touch => bank_rests(q.touch.bank),
+        .Tremble => tremble_rests(q.tremble), .Hush => q.hush.dry > 0, .WornEcho => worn_echo_rests(q.echo[0]),
+    }
+}
+/// Whether it may be left out while nothing goes in. `touch` and `hush` know a while
+/// longer how loud it was.
+pub fn pedal_rests(q: PedalState) -> bool {
+    match q.kind { .Touch => touch_rests(q.touch), .Hush => hush_rests(q.hush), .Squeeze => squeeze_rests(q.squeeze), _ => pedal_empty(q) }
+}
+/// One row. `k` holds the inputs of the pedal in the order of the table in `one/src/blocks.blood`;
+/// `at` is its first frame in the song, or NOWHERE; `l` and `r` are what `hush` and
+/// `lows` listen to, and `late` how much later the sound has become since then.
+pub fn pedal_row(mut q: PedalState, k: [[f32; 16]], at: u64, late: u64, l: [f32; 16], r: [f32; 16], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    match q.kind {
+        .Tone => tone_row(mut q.bank, k, count, mut left, mut right),
+        .Speaker => speaker_row(mut q.bank, k, count, mut left, mut right),
+        .Highs => highs_row(mut q.bank, k, count, mut left, mut right),
+        .Lows => lows_row(mut q.lows[0], k, late, l, r, count, mut left, mut right),
+        .Squeeze => squeeze_row(mut q.squeeze, k, count, mut left, mut right),
+        .Lift => lift_row(mut q.lift, k, count, mut left, mut right),
+        .Touch => touch_row(mut q.touch, k, count, mut left, mut right),
+        .Tremble => tremble_row(mut q.tremble, k, at, count, mut left, mut right),
+        .Hush => hush_row(mut q.hush, k, l, r, count, mut left, mut right),
+        .WornEcho => worn_echo_row(mut q.echo[0], k, count, mut left, mut right),
+    }
+}

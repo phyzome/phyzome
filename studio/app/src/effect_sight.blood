@@ -1,0 +1,335 @@
+namespace app
+
+// The engine beside the window: while a page with a picture of an effect is open, it plays the part of that page once
+// more, in silence and on the window's own thread, up to the beat that is heard. What it says of the effect goes to the
+// picture. It is the same engine with the same song, so the picture is true, and the thread that is heard does nothing
+// for it. Nothing is made while no such page is open.
+
+/// The row gets this before the effect: it changes nothing, and what goes in can be read behind it.
+const SIGHT_IN: str = "sight_in"
+/// So far behind it catches up in one picture; further off it goes there at once.
+const SIGHT_CATCH: u64 = 9600
+
+/// So long it may take in one picture; what is left waits for the next. After so many pictures in a row that were not
+/// enough the picture rests for two seconds: no sound, however it was made, holds the window.
+const SIGHT_MOST_NS: u64 = 3000000
+const SIGHT_TIRED: u64 = 30
+
+/// One of them: `clean` is the same part whose drives bend nothing.
+struct SightBand { plan: one.Plan, player: one.Player, part: u64, turned: Vec<Option<f32>>, stands: bool }
+/// What is to be made beside the window, and the old one that is let go there. `of`: for which song and card.
+linear struct SightJob { of: str, text: str, clean: str, part: str, first: str, last: str, teller: str, path: str, old: SightMade, note: Option<NoteJob> }
+/// Two engines, or none, with their recordings.
+/// `only_note`: a note was asked for and nothing else; the engines stay as they are.
+linear struct SightMade { of: str, shelf: takes.Shelf, main: Vec<SightBand>, clean: Vec<SightBand>, note: Option<app_ui.NoteSeen>, only_note: bool }
+linear struct Sighting { has: SightMade, of: str, text: str, waits: bool, tells: bool, seen_ns: u64, due: u64, wave: Vec<f32>, l: Vec<f32>, r: Vec<f32>, keys: Vec<(f32, u64)>, tired: u64, rests_until: u64, most_ns: u64,
+    /// The knobs of an open tab where they add nothing, for the clean one; and what came out since the last step.
+    rest: Vec<(u64, f32)>, mono: Vec<f32>, bare: Vec<f32>,
+    /// How long each picture took it, for the bench of a written hand.
+    took: Vec<u64> }
+
+fn sight_nothing() -> SightMade { SightMade { of: "", shelf: takes.Shelf.new(), main: [], clean: [], note: .None, only_note: false } }
+fn SightMade.unmake(move m: SightMade) { let SightMade { shelf, .. } = move m; shelf.unmake(takes.Watch.new()) }
+fn SightJob.unmake(move j: SightJob) { let SightJob { old, .. } = move j; old.unmake() }
+fn sighting_new() -> Sighting { Sighting { has: sight_nothing(), of: "", text: "", waits: false, tells: false, seen_ns: 0u64, due: app_ui.SIGHT_FRAMES, wave: Vec.filled(one.WAVE, 0.0f32), l: Vec.filled(256, 0.0f32), r: Vec.filled(256, 0.0f32), keys: [], tired: 0u64, rests_until: 0u64, most_ns: SIGHT_MOST_NS, took: [], rest: [], mono: [], bare: [] } }
+fn Sighting.unmake(move g: Sighting) { let Sighting { has, .. } = move g; has.unmake() }
+
+/// Beside the window: lets the old one go and makes the new one. It never sounds and knows no sound card.
+fn sight_make(move j: SightJob, tapes: std.sync.Shared<std.sync.Mutex<Tapes>>) -> SightMade needs { std.sys.Fs } {
+    let SightJob { of, text, clean, part, first, last, teller, path, old, note } = move j
+    old.unmake()
+    if note is .Some(n) {
+        let why = ""
+        let shelf = shelf_of(tapes, n.text, path, mut why)
+        let seen = note_make(n, shelf)
+        return SightMade { of: "", shelf: move shelf, main: [], clean: [], note: .Some(move seen), only_note: true }
+    }
+    if text == "" { let none = sight_nothing(); none.of = move of; return move none }
+    let why = ""
+    let shelf = shelf_of(tapes, text, path, mut why)
+    let (main, bare): (Vec<SightBand>, Vec<SightBand>) = ([], [])
+    if sight_band(text, part, shelf) is .Some(b) {
+        let b = move b
+        if one.eye_of(b.plan, part, SIGHT_IN, SIGHT_IN) is .Some(eye) { b.watch(0, eye) }
+        if one.eye_of(b.plan, part, first, last) is .Some(eye) { b.watch(1, eye) }
+        if teller != "" { if one.eye_of(b.plan, part, teller, teller) is .Some(eye) { b.watch(2, eye) } }
+        main.push(move b)
+    }
+    if clean != "" { if sight_band(clean, part, shelf) is .Some(b) {
+        let b = move b
+        if one.eye_of(b.plan, part, first, last) is .Some(eye) { b.watch(1, eye) }
+        bare.push(move b)
+    } }
+    SightMade { of: move of, shelf: move shelf, main: move main, clean: move bare, note: .None, only_note: false }
+}
+
+/// The song with this part alone, or with the parts that run through it, and the row of its sound up to this card.
+/// `clean`: the drives in it bend nothing. "": it cannot be told alone.
+fn sight_song(song: std.json.Value, part: str, card: str, clean: bool) -> (str, str, str) {
+    let none = ("", "", "")
+    if part == one.MASTER { return none }
+    let (.Some(parts), .Some(sounds)) = (song.get_view("parts"), song.get_view("sounds")) else { return none }
+    let which: Vec<str> = [part.clone()]
+    let k = 0u64
+    while k < which.len() { for id in keys_at(song, "parts") { if name_at(song, ["parts", id.clone(), "into"]) == which[k] && !holds(which, id) { which.push(id.clone()) } }; k = k + 1u64 }
+    let (bodies, tones, lines, tone_names, line_names): (str, str, str, Vec<str>, Vec<str>) = ("", "", "", [], [])
+    let (first, last) = ("", "")
+    for id in which {
+        let .Some(p) = parts.get_view(id) else { return none }
+        let .Object { keys, values } = p else { return none }
+        let name = word_in(p, "sound")
+        let .Some(sound) = sounds.get_view(name) else { return none }
+        // The picked one has a sound of its own here: another part may have the same.
+        let called = if id == part { "sight_sound" } else { name.clone() }
+        let body = "\"sound\":\"$called\""
+        for i in 0..keys.len() { if holds(if card == "" { ["line", "set", "drawn", "off", "mix", "even"] } else { ["line", "set", "drawn", "off"] }, keys[i]) || (keys[i] == "into" && id != part) { body.push(",\"${keys[i]}\":${values[i].encode()}") } }
+        bodies.push("${if bodies == "" { "" } else { "," }}\"$id\":{$body}")
+        let line = word_in(p, "line")
+        if line != "" && !holds(line_names, line) { if song.get_view("lines") is .Some(all) && all.get_view(line) is .Some(x) { lines.push("${if lines == "" { "" } else { "," }}\"$line\":${x.encode()}"); line_names.push(line.clone()) } }
+        if holds(tone_names, called) { continue }
+        let text = sound.encode()
+        if id == part {
+            let row = row_of(sound)
+            let cards = one.cards_of(sound)
+            let (from, to) = (row.len(), 0u64)
+            for c in cards { if c.name == card { from = c.from; to = c.from + c.count } }
+            if from == row.len() && card != "" { return none }
+            if card == "" { to = row.len() }
+            let after = ""
+            for i in 0..to {
+                if i == from { after.push("${if after == "" { "" } else { "," }}{\"as\":\"$SIGHT_IN\",\"do\":\"lift\",\"db\":0${if row[i].hears == "" || only_listens(row[i].text) { "" } else { ",\"hears\":\"${row[i].hears}\"" }}}") }
+                let block = row[i].text.encode()
+                if clean && word_in(row[i].text, "do") == "push" { block = sight_with(row[i].text, "mix", "0") }
+                after.push("${if after == "" { "" } else { "," }}$block")
+            }
+            if card != "" { first = row[from].id.clone(); last = row[to - 1u64].id.clone() }
+            text = sight_with(sound, "after", "[$after]")
+        }
+        tones.push("${if tones == "" { "" } else { "," }}\"$called\":$text")
+        tone_names.push(called)
+    }
+    let out = "{\"one\":1,\"title\":\"sight\",\"bpm\":${word_at(song, ["bpm"])},\"beats\":${word_at(song, ["beats"])},\"sounds\":{$tones},\"lines\":{$lines},\"parts\":{$bodies}"
+    for key in ["recordings", "sessions"] { if song.get_view(key) is .Some(x) { out.push(",\"$key\":${x.encode()}") } }
+    ("$out}", first, last)
+}
+// The same with another value under one key.
+priv fn sight_with(v: std.json.Value, key: str, text: str) -> str {
+    let .Object { keys, values } = v else { return v.encode() }
+    let out = "\"$key\":$text"
+    for i in 0..keys.len() { if keys[i] != key { out.push(",\"${keys[i]}\":${values[i].encode()}") } }
+    "{$out}"
+}
+
+priv fn sight_band(text: str, part: str, shelf: takes.Shelf) -> Option<SightBand> {
+    let v = std.json.Value.parse(text) catch { _ => return .None }
+    let plan = one.plan_of(v) catch { _ => return .None }
+    let player = one.player_with(plan, shelf, false)
+    one.for_hands(mut player, plan)
+    let at = 0u64
+    for i in 0..plan.parts.len() { if plan.parts[i].id == part { at = i } }
+    let turned: Vec<Option<f32>> = []
+    for _ in plan.parts[at].knobs { turned.push(.None) }
+    .Some(SightBand { plan: move plan, player: move player, part: at, turned: move turned, stands: false })
+}
+
+/// Asks for another one when the page, the song or the card is another, and for the note a page shows. None: nothing is
+/// to be made.
+fn Sighting.asks(mut g: Sighting, mut app: app_ui.StudioState, json: str, revision: str, path: str) -> Option<SightJob> {
+    if g.waits { return .None }
+    let takes = app.rec.busy()
+    let page: Option<app_ui.NotePage> = if takes { .None } else { app.sight_wants() }
+    let .Some(w) = page else {
+        app.sight_ends()
+        if g.of != "" {
+            g.of = ""; g.text = ""; g.keys = []; g.waits = true
+            return .Some(SightJob { of: "", text: "", clean: "", part: "", first: "", last: "", teller: "", path: "", old: std.mem.replace(mut g.has, sight_nothing()), note: .None })
+        }
+        return if takes { .None } else { g.asks_note(app, json, path) }
+    }
+    let part = w.part
+    let id = app.song.parts[part].id.clone()
+    let of = "$revision $id ${w.own}"
+    if app.sight.part != id || app.sight.id != w.own { app.sight_begins(id, w.own) }
+    if of == g.of { return g.asks_note(app, json, path) }
+    let same = g.of.ends_with(" ${w.own}")
+    g.of = of.clone()
+    let song = std.json.Value.parse(json) catch { _ => return .None }
+    let card = if w.effect is .Some(_) { w.own.clone() } else { "" }
+    let (text, first, last) = sight_song(song, id, card, false)
+    let rest = if card == "" { app.note_rest(part, w.tab) } else { [] }
+    if text == g.text && same { return .None }
+    g.text = text.clone()
+    g.rest = move rest
+    g.keys = []
+    g.waits = true
+    // Of a card made of several the one that says something.
+    let teller = ""
+    let clean = if !g.rest.is_empty() { text.clone() } else { "" }
+    if w.effect is .Some(e) {
+        let kind = app_ui.sight_kind(app.song.parts[part].effects[e])
+        for b in app.song.parts[part].effects[e].blocks { if teller == "" && !one.tells_of(b.does).is_empty() { teller = b.name.clone() } }
+        if text != "" && (kind == .Drive || kind == .Amp) { clean = sight_song(song, id, card, true).0 }
+    }
+    g.tells = teller != ""
+    .Some(SightJob { of: move of, text: move text, clean: move clean, part: move id, first: move first, last: move last, teller: move teller, path: path.clone(), old: std.mem.replace(mut g.has, sight_nothing()), note: .None })
+}
+priv fn Sighting.asks_note(mut g: Sighting, app: app_ui.StudioState, json: str, path: str) -> Option<SightJob> {
+    if !app.note_wanted() { return .None }
+    let song = std.json.Value.parse(json) catch { _ => return .None }
+    let .Some(n) = note_asks(app, song) else { return .None }
+    g.waits = true
+    .Some(SightJob { of: "", text: "", clean: "", part: "", first: "", last: "", teller: "", path: path.clone(), old: sight_nothing(), note: .Some(n) })
+}
+fn Sighting.comes(mut g: Sighting, mut app: app_ui.StudioState, move m: SightMade) {
+    g.waits = false
+    if m.only_note {
+        let SightMade { shelf, note, .. } = move m
+        shelf.unmake(takes.Watch.new())
+        if note is .Some(n) { app.note_comes(n) }
+        return
+    }
+    let old = std.mem.replace(mut g.has, move m)
+    old.unmake()
+}
+
+/// Before each picture; `now`: the clock of the window. During a take it does nothing at all.
+fn Sighting.sees(mut g: Sighting, mut app: app_ui.StudioState, now: u64) {
+    let from = std.perf.now_ns()
+    let .Some(w) = app.sight_wants() else { return }
+    if app.rec.busy() || g.of == "" { return }
+    let part = w.part
+    let whole = w.effect.is_none()
+    let kind: app_ui.SightKind = if w.effect is .Some(e) { app_ui.sight_kind(app.song.parts[part].effects[e]) } else { .None }
+    let gone = std.num.min((now - std.num.min(now, g.seen_ns)) * 48u64 / 1000000u64, SIGHT_CATCH)
+    g.seen_ns = now
+    if g.has.main.is_empty() { return }
+    if now < g.rests_until { return }
+    if app.sight_key is .Some(k) {
+        app.sight_key = .None
+        if k.part == part {
+            for b in mut g.has.main { b.press(k.key.to_f32(), k.vel.to_f32()) }
+            for b in mut g.has.clean { b.press(k.key.to_f32(), k.vel.to_f32()) }
+            g.keys.push((k.key.to_f32(), (k.length * 2880000.0 / app.song.bpm).to_u64()))
+        }
+    }
+    let frames = 0u64
+    for b in mut g.has.main { frames = sight_follows(mut b, app, part, gone, []) }
+    for b in mut g.has.clean { let _ = sight_follows(mut b, app, part, gone, g.rest) }
+    let kept: Vec<(f32, u64)> = []
+    for (key, left) in g.keys {
+        if left > frames { kept.push((key, left - frames)); continue }
+        for b in mut g.has.main { b.release(key) }
+        for b in mut g.has.clean { b.release(key) }
+    }
+    g.keys = move kept
+    let left = frames
+    let (left_most, right_most, bare) = (0.0f32, 0.0f32, 0.0f32)
+    let (l, r): (Vec<f32>, Vec<f32>) = (std.mem.replace(mut g.l, []), std.mem.replace(mut g.r, []))
+    while left > 0 {
+        // The rest waits for the next picture.
+        if std.perf.now_ns() - from > g.most_ns { break }
+        let n = std.num.min(256u64, std.num.min(left, g.due))
+        bands_go(mut g.has.main, g.has.shelf, mut l[0..n], mut r[0..n])
+        if whole { for k in 0..n { g.mono.push(0.5 * (l[k] + r[k])); left_most = std.f32.max(left_most, l[k].abs()); right_most = std.f32.max(right_most, r[k].abs()) } }
+        bands_go(mut g.has.clean, g.has.shelf, mut l[0..n], mut r[0..n])
+        if whole && !g.has.clean.is_empty() { for k in 0..n { g.bare.push(0.5 * (l[k] + r[k])); bare = std.f32.max(bare, std.f32.max(l[k].abs(), r[k].abs())) } }
+        left = left - n
+        g.due = g.due - n
+        if g.due > 0 { continue }
+        g.due = app_ui.SIGHT_FRAMES
+        let wave: Vec<f32> = std.mem.replace(mut g.wave, [])
+        let (came, went, says) = (0.0f32, 0.0f32, [0.0f32; 4])
+        for b in mut g.has.main {
+            came = b.sheet(0, mut wave).most_in
+            app_ui.sight_wave(mut app.sight.wave_in, wave)
+            went = b.sheet(1, mut wave).most_out
+            app_ui.sight_wave(mut app.sight.wave_out, wave)
+            if g.tells { says = b.tells() }
+        }
+        for b in mut g.has.clean { let _ = b.sheet(1, mut wave).most_out; app_ui.sight_wave(mut app.sight.clean, wave) }
+        g.wave = move wave
+        // A whole sound: what comes out of it, beside the same without what the page adds.
+        if whole {
+            went = std.f32.max(left_most, right_most)
+            came = if g.has.clean.is_empty() { went } else { bare }
+            says[0] = left_most
+            says[1] = right_most
+            app_ui.sight_wave(mut app.sight.wave_out, g.mono)
+            app_ui.sight_wave(mut app.sight.wave_in, if g.has.clean.is_empty() { g.mono } else { g.bare })
+            app_ui.sight_wave(mut app.sight.clean, if g.has.clean.is_empty() { g.mono } else { g.bare })
+            g.mono = []; g.bare = []; left_most = 0.0; right_most = 0.0; bare = 0.0
+        }
+        for b in g.has.main { app.sight.frame = one.place(b.player) }
+        app.sight_step(app_ui.SeenStep { i: came, o: went, a: says[0], b: says[1] })
+    }
+    // One that fell so far behind that it went on from another place did not catch up by that.
+    if left > 0 { g.tired = g.tired + 1 } else if frames > 0 { g.tired = 0 }
+    if g.tired >= SIGHT_TIRED { g.tired = 0; g.rests_until = now + 2000000000; let (id, card) = (app.sight.part.clone(), app.sight.id.clone()); app.sight_begins(id, card) }
+    g.l = move l
+    g.r = move r
+    if frames > 0 && (kind == .Wah || kind == .Amp || kind == .Tones || kind == .None) { app.sight_tones() }
+    if g.took.len() < 100000 { g.took.push(std.perf.now_ns() - from) }
+}
+
+fn bands_go(mut bands: Vec<SightBand>, shelf: takes.Shelf, mut l: [f32], mut r: [f32]) { for b in mut bands { b.go(shelf, mut l, mut r) } }
+fn SightBand.press(mut b: SightBand, key: f32, vel: f32) { let _ = one.press(mut b.player, b.plan, b.part, key, vel) }
+fn SightBand.release(mut b: SightBand, key: f32) { one.release(mut b.player, b.part, key) }
+fn SightBand.watch(mut b: SightBand, n: u64, eye: one.Eye) { let _ = one.watch(mut b.player, b.plan, n, eye) }
+fn SightBand.go(mut b: SightBand, shelf: takes.Shelf, mut l: [f32], mut r: [f32]) { one.fill_with(mut b.player, b.plan, shelf, mut l, mut r) }
+fn SightBand.sheet(mut b: SightBand, n: u64, mut wave: Vec<f32>) -> one.Seen { one.look(mut b.player, b.plan, n, mut wave[..]) }
+fn SightBand.tells(mut b: SightBand) -> [f32; 4] { let none: [f32; 1] = [0.0]; one.look(mut b.player, b.plan, 2, mut none[..]).tells }
+
+/// The knobs a hand holds go along, and the place. So many frames it has to play now.
+priv fn sight_follows(mut b: SightBand, app: app_ui.StudioState, part: u64, gone: u64, rest: Vec<(u64, f32)>) -> u64 {
+    let p = app.song.parts[part]
+    for i in 0..p.knobs.len() {
+        let held: Option<f32> = app.held_knob(part, i)
+        for (at, y) in rest { if at == i { held = .Some(y) } }
+        let .Some(x) = held else { continue }
+        for k in 0..b.plan.parts[b.part].knobs.len() {
+            if b.plan.parts[b.part].knobs[k].id != p.knobs[i].id || b.turned[k] == .Some(x) { continue }
+            b.turned[k] = .Some(x)
+            one.turn(mut b.player, b.plan, b.part, k, x) catch { _ => {} }
+        }
+    }
+    if !app.playing {
+        if !b.stands { b.stands = true; one.stand(mut b.player) }
+        // What rang out and stands still needs no more work.
+        for n in 0..200u64 { if app.sight.back(n) is .Some(x) { if x.i > 0.00001 || x.o > 0.00001 { return gone } } else { return gone } }
+        return 0u64
+    }
+    let (to, at) = (app.head_frame, one.place(b.player))
+    if !b.stands && to >= at && to - at <= SIGHT_CATCH { return to - at }
+    one.seek(mut b.player, b.plan, to)
+    if b.stands { b.stands = false; one.go(mut b.player, b.plan) }
+    0u64
+}
+
+/// For the bench: how long the engine beside the window took of each picture.
+fn Sighting.took_words(mut g: Sighting) -> Option<str> {
+    let n = g.took.len()
+    if n == 0 { return .None }
+    g.took.sort_by { a, b => if a < b { std.Ordering.Less } else { std.Ordering.Greater } }
+    .Some("beside: $n, half within ${g.took[n / 2] / 1000} us, 99 of 100 within ${g.took[n * 99 / 100] / 1000} us, the longest ${g.took[n - 1] / 1000} us")
+}
+
+/// The way to the helper that makes the engines, and back.
+fn sights_end(move jobs: std.sync.Channel<SightJob>, move back: std.sync.Channel<SightMade>) {
+    std.sync.Channel.close_drain(move jobs) { move j => j.unmake() }
+    std.sync.Channel.close_drain(move back) { move m => m.unmake() }
+}
+fn sights_are_made(jobs: std.sync.Channel<SightJob>, back: std.sync.Channel<SightMade>, tapes: std.sync.Shared<std.sync.Mutex<Tapes>>) needs { std.sys.Fs } {
+    while true {
+        let .Ok(j) = try jobs.recv() else { break }
+        match back.try_send(sight_make(move j, tapes)) { .Ok(_) => {}, .Err(.Full { item }) => item.unmake(), .Err(.Closed { item }) => item.unmake() }
+    }
+}
+/// One round of the window: takes what was made, asks for what is wanted, and goes on. A written hand waits for it, so
+/// that it always sees the same.
+fn Sighting.turns(mut g: Sighting, mut app: app_ui.StudioState, jobs: std.sync.Channel<SightJob>, back: std.sync.Channel<SightMade>, json: str, revision: str, tapes: std.sync.Shared<std.sync.Mutex<Tapes>>, path: str, by_hand: bool, now: u64) needs { std.sys.Fs } {
+    if back.try_recv() is .Ok(m) { g.comes(mut app, move m) }
+    if g.asks(mut app, json, revision, path) is .Some(j) {
+        if by_hand { g.comes(mut app, sight_make(move j, tapes)) } else { match jobs.try_send(move j) { .Ok(_) => {}, .Err(.Full { item }) => g.comes(mut app, sight_make(move item, tapes)), .Err(.Closed { item }) => g.comes(mut app, sight_make(move item, tapes)) } }
+    }
+    g.sees(mut app, now)
+}

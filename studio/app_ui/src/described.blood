@@ -1,0 +1,346 @@
+namespace app_ui
+
+// Sounds that bring their own knobs. Every sound is a description: it says which
+// knobs it has, how they are called and between which ends they go. The window shows those and knows no sound
+// by name. A knob is called "one." and its id here, and
+// its place in the part's list is its slot on the bus.
+
+priv const OWN: str = "one."
+
+priv fn is_own_key(key: str) -> bool { key.starts_with(OWN) }
+
+/// A number of an effect that the sound has fixed: a knob of the window only, until it is turned.
+fn is_fixed(id: str) -> bool { id.starts_with("fix.") }
+/// A fixed number and the knob its first turn makes are one and the same for the hand: they share where it began.
+fn same_knob(a: str, b: str) -> bool { a == b || a.replace("one.fix.", "one.") == b.replace("one.fix.", "one.") }
+/// The first turn of a fixed number is written into the sound, and the lock of another part holds that.
+fn held_words(p: live.PartInfo, e: live.EffectInfo) -> str {
+    if e.held == "" { return "" }
+    let (fixed, all) = (0u64, e.knobs.len())
+    for k in e.knobs { if is_fixed(k) { fixed = fixed + 1 } }
+    if fixed == 0 { "" } else if fixed == all { " But ${e.held} is locked: unlock it first." } else { " But ${e.held} is locked: unlock it before you turn a knob for the first time." }
+}
+
+/// The name of a knob as the sound has it.
+pub fn sound_param_name(key: str) -> str { if is_own_key(key) { key[OWN.len()..key.len()].clone() } else { key.clone() } }
+
+priv fn own_slot(p: live.PartInfo, key: str) -> Option<u64> { if is_own_key(key) { p.knob_slot(sound_param_name(key)) } else { .None } }
+
+/// Where a knob stands: as the hand left it, or as the song has it.
+priv fn own_value(s: StudioState, part: u64, key: str) -> f64 {
+    if part >= s.song.parts.len() { return 0.0 }
+    let .Some(slot) = own_slot(s.song.parts[part], key) else { return 0.0 }
+    if has_edit(s, part, slot) { s.part_edit[part * SLOT_COUNT + slot].to_f64() } else { s.song.parts[part].knobs[slot].now }
+}
+
+// ---------------------------------------------------------------- turning
+
+// The one way a knob of a new sound gets a new value: its own slot, and the lines that move it go with it.
+priv fn turn_own(mut s: StudioState, part: u64, slot: u64, real: f64) {
+    if part >= 32u64 || part >= s.song.parts.len() || slot >= s.song.parts[part].knobs.len() || slot >= SLOT_BUS_END || !std.f64.is_finite(real) { return }
+    let k = s.song.parts[part].knobs[slot]
+    if !k.hand { return }
+    let v = real.clamp(k.low, k.high).to_f32()
+    let is_gain = k.id == "mix.gain"
+    s.part_edit[part * SLOT_COUNT + slot] = v
+    if is_fixed(k.id) {
+        // The sound has no such knob yet: it hears of it when the turn is written.
+        if slot < 64u64 { s.part_edit_mask[part] = s.part_edit_mask[part] | (1u64 << slot.to_u32()) } else { s.part_edit_mask_hi[part] = s.part_edit_mask_hi[part] | (1u64 << (slot - 64u64).to_u32()) }
+        return
+    }
+    if slot < 64u64 {
+        let bit = 1u64 << slot.to_u32()
+        s.part_edit_mask[part] = s.part_edit_mask[part] | bit
+        s.pending_mask[part] = s.pending_mask[part] | bit
+    } else {
+        let bit = 1u64 << (slot - 64u64).to_u32()
+        s.part_edit_mask_hi[part] = s.part_edit_mask_hi[part] | bit
+        s.pending_mask_hi[part] = s.pending_mask_hi[part] | bit
+    }
+    // The fader in the row shows the same number.
+    if is_gain { s.part_gain[part] = v }
+    if s.song.parts[part].lanes.is_empty() { return }
+    let now = own_now_all(s, part)
+    s.song.parts[part].put_lines(now[..])
+}
+
+// Where each knob of the part stands, turned by hand or not.
+priv fn own_now_all(s: StudioState, part: u64) -> Vec<f64> {
+    let now: Vec<f64> = Vec.with_capacity(s.song.parts[part].knobs.len())
+    for i in 0..s.song.parts[part].knobs.len() { now.push(if has_edit(s, part, i) { s.part_edit[part * SLOT_COUNT + i].to_f64() } else { s.song.parts[part].knobs[i].now }) }
+    now
+}
+
+// The fader and the pan of a row are the knobs of the mix.
+priv fn turn_mix(mut s: StudioState, part: u64, id: str, real: f32) {
+    if s.song.parts[part].knob_slot(id) is .Some(slot) { remember_own(mut s, part, "$OWN$id"); turn_own(mut s, part, slot, real.to_f64()) }
+}
+
+// Where a knob stood before the first hand on it: a double click brings it there.
+priv fn remember_own(mut s: StudioState, part: u64, key: str) {
+    if home_index(s, part, key) is .Some(_) { return }
+    s.homes.push(KnobHome { part_id: s.song.parts[part].id.clone(), key: key.clone(), val: own_value(s, part, key), points: [], ways: [] })
+}
+
+/// A double click brings the pan of a row to the middle, and its fader to 0 dB.
+fn mix_goes_home(mut s: StudioState, part: u64, is_pan: bool) {
+    if part >= 32u64 || part >= s.song.parts.len() { return }
+    let .Some(slot) = s.song.parts[part].knob_slot(if is_pan { "mix.pan" } else { "mix.gain" }) else { return }
+    let home = if is_pan { 0.0 } else { 1.0 }
+    turn_own(mut s, part, slot, home)
+    push_num_commit(mut s, part, if is_pan { "one.mix.pan" } else { "one.mix.gain" }, home)
+    if is_pan { s.part_pan[part] = home.to_f32() } else { s.part_gain[part] = home.to_f32() }
+}
+
+priv fn turn_own_key(mut s: StudioState, part: u64, key: str, real: f32) {
+    let .Some(slot) = own_slot(s.song.parts[part], key) else { return }
+    // As in the row: the middle of the pan holds.
+    if key == "one.mix.pan" { set_part_pan(mut s, part, real) } else { turn_own(mut s, part, slot, real.to_f64()) }
+}
+
+// What the hand turned goes to the slots of this sound, and nothing else does: every slot means another knob here.
+priv fn flush_own(mut s: StudioState, part: u64, settings: live.SettingsBus) {
+    let (lo, hi) = (s.pending_mask[part], s.pending_mask_hi[part])
+    if lo == 0u64 && hi == 0u64 { return }
+    for slot in 0..std.num.min(SLOT_BUS_END, s.song.parts[part].knobs.len()) {
+        let is_set = if slot < 64u64 { (lo & (1u64 << slot.to_u32())) != 0u64 } else { (hi & (1u64 << (slot - 64u64).to_u32())) != 0u64 }
+        if is_set { settings.set_slot(part, slot, s.part_edit[part * SLOT_COUNT + slot]) }
+    }
+    s.pending_mask[part] = 0u64
+    s.pending_mask_hi[part] = 0u64
+}
+
+/// Where the sound has the knobs of the open part now, its lines included; None where it does not say.
+pub fn StudioState.sync_own_knobs(mut s: StudioState, part: u64, move now: Vec<Option<f32>>) {
+    s.own_part = part
+    s.own_now = move now
+}
+
+/// What stands on the bus for a control.
+pub fn any_bus_value(settings: live.SettingsBus, song: live.SongInfo, part: u64, key: str) -> Option<f32> {
+    match own_slot(song.parts[part], key) { .Some(slot) => settings.get_slot(part, slot), .None => .None }
+}
+
+// ---------------------------------------------------------------- knobs and tabs
+
+priv fn own_unit(k: live.KnobInfo) -> RailUnit {
+    if k.id == "mix.gain" { .Gain } else if k.id == "mix.pan" { .Pan } else if k.unit == "Hz" { .Hertz } else if k.unit == "ms" { .Millis }
+        else if k.unit == "cents" { .Cents } else if k.unit == "beats" { .Beats } else if k.unit == "keys" { .Semitones } else if k.unit == "octaves" { .Octaves }
+        else if k.unit == "" && k.low == 0.0 && k.high <= 1.0 && k.high >= 0.95 { .Percent } else { .Times }
+}
+
+priv fn own_spec(p: live.PartInfo, key: str, label: Option<str>) -> InstKnobSpec {
+    let .Some(slot) = p.knob_slot(sound_param_name(key)) else { return make_inst_knob(label ?? key, key, .Linear { min: 0.0, max: 1.0 }, .Times, 0.0, true) }
+    let k = p.knobs[slot]
+    let scale: RailScale = if k.id == "mix.gain" { .Gain { max: k.high } } else if k.log { .Log { min: k.low, max: k.high } } else { .Linear { min: k.low, max: k.high } }
+    make_inst_knob(label ?? k.name, "${OWN}${k.id}", scale, own_unit(k), k.start, !k.hand)
+}
+
+/// The number on a knob, in the unit of the description.
+pub fn own_words(k: live.KnobInfo, v: f64) -> str {
+    let unit = own_unit(k)
+    if unit is .Millis && v < 9.95 { return "${fmt_trim_2(v)} ms" }
+    if !(unit is .Times || unit is .Semitones || unit is .Octaves) { return format_inst_val(unit, v, false) }
+    let wide = k.high - k.low
+    let n = if wide >= 200.0 { "${v.round().to_i64()}" } else { fmt_trim_2(if wide >= 20.0 { (v * 10.0).round() / 10.0 } else { v }) }
+    if k.unit == "" { n } else { "$n ${k.unit}" }
+}
+
+// The description's own list, most important first. Without one: the first knobs a hand may turn, and the level.
+pub fn own_main(p: live.PartInfo) -> Vec<InstKnobSpec> {
+    let out: Vec<InstKnobSpec> = Vec.with_capacity(6u64)
+    for place in 1..7u64 { for k in p.knobs { if k.main == place { out.push(own_spec(p, k.id, .None)) } } }
+    if !out.is_empty() { return out }
+    for k in p.knobs { if out.len() < 5u64 && k.hand && !k.id.starts_with("mix.") && !is_fixed(k.id) { out.push(own_spec(p, k.id, .None)) } }
+    for id in ["mix.gain", "mix.pan", "mix.width", "mix.bigger"] { if out.len() < 4u64 || id == "mix.gain" { out.push(own_spec(p, id, .None)) } }
+    out
+}
+
+/// The effect whose page this is.
+fn effect_on(p: live.PartInfo, stage: str) -> Option<u64> { for i in 0..p.effects.len() { if stage != "" && p.effects[i].side == stage { return .Some(i) } }; .None }
+
+/// The effects whose pages are open, by their names in the song: a turn may change the title of one, "High cut" to "Low
+/// and high cut", and the page goes along.
+pub fn StudioState.open_pages(s: StudioState) -> (str, str) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return ("", "") }
+    let p = s.song.parts[part]
+    let of = [s.active_stage.clone(), s.second_stage.clone()]
+    let ids: Vec<str> = []
+    for name in of { ids.push(match effect_on(p, name) { .Some(i) => p.effects[i].id.clone(), .None => "" }) }
+    (ids[0].clone(), ids[1].clone())
+}
+pub fn StudioState.follow_pages(mut s: StudioState, ids: (str, str)) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return }
+    let has = (ids.0 == "", ids.1 == "")
+    for e in s.song.parts[part].effects {
+        if e.id == ids.0 { s.active_stage = e.side.clone() }
+        if e.id == ids.1 { s.second_stage = e.side.clone() }
+        if e.id == ids.0 { has.0 = true }
+        if e.id == ids.1 { has.1 = true }
+    }
+    // The effect is gone: its page must not go on under its title, or show another one of that name.
+    if !has.1 { s.second_stage = "" }
+    if !has.0 { s.active_stage = "Main"; s.second_stage = ""; s.picked_knob = 0u64 }
+}
+
+// The knobs of a tab, or all of an effect.
+fn ids_on(p: live.PartInfo, stage: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if effect_on(p, stage) is .Some(i) { for id in p.effects[i].knobs { out.push(id.clone()) }; return out }
+    for k in p.knobs { if k.group == stage { out.push(k.id.clone()) } }
+    out
+}
+
+// One tab: six knobs, and what is left as small values under them.
+priv fn own_controls(p: live.PartInfo, stage: str) -> StageControlSet {
+    let small_vals: Vec<InstSmallValSpec> = Vec.new()
+    if stage == "" || stage == "Main" { return StageControlSet { knobs: own_main(p), small_vals: move small_vals } }
+    let knobs: Vec<InstKnobSpec> = Vec.with_capacity(6u64)
+    for id in ids_on(p, stage) {
+        let spec = own_spec(p, id, .None)
+        if knobs.len() < 6u64 { knobs.push(move spec) } else { small_vals.push(knob_to_small_val(spec)) }
+    }
+    StageControlSet { knobs: move knobs, small_vals: move small_vals }
+}
+
+// The effect whose page this is, as a bit of `off_mask`.
+pub fn own_effects(p: live.PartInfo, stage: str) -> u32 {
+    match effect_on(p, stage) { .Some(i) => if i < 32u64 { 1u32 << i.to_u32() } else { 0u32 }, .None => 0u32 }
+}
+
+// The tabs that this sound has knobs or effects for, always in the same order.
+pub fn own_cards(p: live.PartInfo, knob_count: u64) -> Vec<StageCard> {
+    let cards: Vec<StageCard> = Vec.with_capacity(12u64)
+    cards.push(StageCard { id: "main", title: "Main", subtitle: "${knob_count} knobs", active: true, has_moving: false })
+    for name in [live.TAB_DRUMS, "Tone", "FM", "Noise", "Filter", "Drive", "Envelope", "Movement", "EQ", "Comp", "Space", "Level"] {
+        if name == "Level" { for e in p.effects {
+            let many = e.knobs.len()
+            cards.push(StageCard { id: ascii_lower(e.side), title: e.side.clone(), subtitle: if many == 0u64 { "no knobs" } else { "$many ${if many == 1u64 { "knob" } else { "knobs" }}" }, active: false, has_moving: own_line_on(p, e.side).is_some(), flat: many == 0u64 })
+        } }
+        for part in 1..5u64 {
+            let title = if part == 1u64 { name.clone() } else { "$name $part" }
+            // The pages of the effects come after the tabs, in the order of the row.
+            if effect_on(p, title).is_some() { continue }
+            let many = 0u64
+            for k in p.knobs { if k.group == title { many = many + 1u64 } }
+            if many == 0u64 { continue }
+            cards.push(StageCard { id: ascii_lower(title), title: title.clone(), subtitle: "$many ${if many == 1u64 { "knob" } else { "knobs" }}", active: false, has_moving: own_line_on(p, title).is_some() })
+        }
+    }
+    cards
+}
+
+// ---------------------------------------------------------------- lines that move a knob
+
+priv fn lane_of_slot(p: live.PartInfo, slot: u64) -> Option<u64> {
+    for i in 0..p.lanes.len() { if p.lanes[i].is_moving && p.lanes[i].line is .Some(l) && l.knob == slot { return .Some(i) } }
+    .None
+}
+
+// The line to draw on this tab: of its first knob that moves.
+priv fn own_line_on(p: live.PartInfo, stage: str) -> Option<u64> {
+    let first = stage == "" || stage == "Main"
+    if first {
+        for place in 1..7u64 { for i in 0..p.knobs.len() { if p.knobs[i].main == place && lane_of_slot(p, i) is .Some(l) { return .Some(l) } } }
+    }
+    if first { return .None }
+    let ids = ids_on(p, stage)
+    for i in 0..p.knobs.len() { if ids.contains(p.knobs[i].id) && lane_of_slot(p, i) is .Some(l) { return .Some(l) } }
+    .None
+}
+
+// The side of the picture says which tab it belongs to.
+priv fn line_in_picture(s: StudioState, p: live.PartInfo, side: Option<u8>) -> Option<u64> {
+    own_line_on(p, if side is .Some(1u8) { canon_stage_name(s.second_stage) } else { canon_stage_name(s.active_stage) })
+}
+
+// The line a hand bends: the one that is drawn.
+priv fn bent_line(s: StudioState, part: u64) -> Option<u64> { line_in_picture(s, s.song.parts[part], .None) }
+
+priv fn lane_goes_log(lane: live.LaneInfo) -> bool { if lane.line is .Some(l) { l.log } else { false } }
+
+priv fn own_line_title(p: live.PartInfo, lane: live.LaneInfo) -> str {
+    let name = match p.knob_slot(lane.param) { .Some(i) => p.knobs[i].name.clone(), .None => lane.param.clone() }
+    "$name of ${live.track_read(p)} in the song"
+}
+
+priv fn own_shown(s: StudioState, p: live.PartInfo, key: str, scale: RailScale) -> KnobShown {
+    let still = own_value(s, p.index, key)
+    let .Some(slot) = own_slot(p, key) else { return KnobShown { val: 0.0, text: "", shows_range: false, min_turn: 0.0, max_turn: 0.0 } }
+    let k = p.knobs[slot]
+    let .Some(li) = lane_of_slot(p, slot) else { return KnobShown { val: still, text: own_words(k, still), shows_range: false, min_turn: 0.0, max_turn: 0.0 } }
+    let lane = p.lanes[li]
+    let val = eval_lane_at_beat(lane, s.head_beat)
+    if s.playing && s.own_part == p.index && slot < s.own_now.len() { if s.own_now[slot] is .Some(x) { val = x.to_f64() } }
+    KnobShown { val, text: "${own_words(k, lane.min_val)} to ${own_words(k, lane.max_val)}", shows_range: true, min_turn: scale_turn(scale, lane.min_val).to_f32(), max_turn: scale_turn(scale, lane.max_val).to_f32() }
+}
+
+// ---------------------------------------------------------------- what cannot be done yet, in words
+
+// For how loud a sound a pedal, an amp or a voice chain was set.
+fn made_words(s: StudioState, e: live.EffectInfo) -> str {
+    let what = if e.piece == "voice" { "a voice" } else { "a sound" }
+    if e.made_for is .Some(x) { return "made for $what at about ${if x < 0.0 { "\u{2212}" } else { "" }}${plain_tenth(x.abs())} dB" }
+    // Those that stand ready were set by ear, not for a number.
+    if e.piece == "voice" { for r in s.ready_chains { if r.kind == "voice" && r.title == e.title { return "made for a voice of usual loudness" } } }
+    ""
+}
+fn plain_tenth(x: f64) -> str { let t = (x * 10.0).round().to_i64(); if t % 10i64 == 0i64 { "${t / 10i64}" } else { "${t / 10i64}.${t % 10i64}" } }
+
+// The large picture of a page: that of its effect, or the sound itself. One that is off keeps it, faint and still.
+priv fn draw_own_picture(s: StudioState, mut v: ui.View<StudioMsg>, p: live.PartInfo, off: u32, stage: str, side: Option<u8>, big_w: f32, big_h: f32, th: ui.tokens.Theme) {
+    let bits = own_effects(p, stage)
+    let is_off = bits != 0u32 && off & bits == bits
+    let .Some(i) = effect_on(p, stage) else { if draw_struck_large(s, p, stage, side, mut v, big_w, big_h, th) { return }; draw_note_large(s, p, stage, "", false, side, mut v, big_w, big_h, th); return }
+    let e = p.effects[i]
+    let also = if e.also == "" { "" } else { live.line_read("${e.also} ${if e.also.contains(" and ") { "have" } else { "has" }} the same sound. What you turn here changes only ${live.track_read(p)}.${held_words(p, e)}", s.song.parts) }
+    if sight_kind(e) != .None { draw_sight_large(s, p, e, also, is_off, side, mut v, big_w, big_h, th) }
+    else if e.drawn { draw_effect_large(s, p, e, also, is_off, side, mut v, big_w, big_h, th) }
+    else { draw_note_large(s, p, stage, also, is_off, side, mut v, big_w, big_h, th) }
+}
+
+const NO_PART_YET: str = "The song has no track yet. Press New Track"
+
+// In a song without a part there is nothing for most steps to be done with.
+priv fn wants_a_part(msg: StudioMsg) -> bool {
+    match msg {
+        .TogglePlay | .Stop | .ToggleLoop | .ToggleMetronome | .ToggleFollow | .ZoomIn | .ZoomOut | .ToggleAll | .ToggleTheme | .Look { .. } | .StepBack | .StepForward => false,
+        .Undo | .Redo | .HoldBefore { .. } | .KeepChanges | .RefuseChanges | .ToggleKeysSheet | .HandleEscape | .PartNew { .. } | .NotesBegin | .ClipPaste | .PartTyped { .. } | .PartNamed { .. } => false,
+        .Ruler { .. } | .Overview { .. } | .Wheel { .. } | .PullTempo { .. } | .TypeTempo | .Master { .. } | .OpenMenu { .. } | .CloseInstrument | .Quit | .Saving { .. } => false,
+        // The song is as long as one likes, and fades, before anything is in it.
+        .Song { .. } => false,
+        // A take that runs can be stopped and one that waits be put back, whatever became of the parts. Record itself says what it needs.
+        .Record { .. } => false,
+        // The panel at the left is opened and closed all the same.
+        .Panel { step } => match step { .Toggle | .Ends { .. } | .Fold { .. } => false, _ => true },
+        _ => true,
+    }
+}
+
+// What a hand asks for that a new song cannot do yet. It is said when the hand comes down, and nothing happens.
+priv fn refused_here(mut s: StudioState, msg: StudioMsg) -> bool {
+    if s.song.parts.is_empty() && wants_a_part(msg) {
+        // Said for a key or an item of the menus, not for the mouse that only leaves a place.
+        let asked = match msg {
+            .SelectPrev | .SelectNext | .ToggleMuteSelected | .ToggleSoloSelected | .ToggleNotes | .OpenSelectedInstrument | .ToggleLock { .. } => true,
+            .ClipCut | .ClipCopy | .PartCopy | .PartDelete | .PartName | .NotesPickAll | .NotesQuantize | .NotesDeleteSelected => true,
+            _ => false,
+        }
+        if asked { s.notice_text = NO_PART_YET }
+        return true
+    }
+    let why: str = match msg {
+        .InstToggleMain { .. } => "The knobs on Main are set in the sound itself, not here yet",
+        .InstPeakPointer { phase, .. } => {
+            let part = selected_index(s)
+            let made = if part < s.song.parts.len() && (phase == 0u8 || phase == 4u8) { if bent_line(s, part) is .Some(li) { if s.song.parts[part].lanes[li].line is .Some(l) { !l.drawn } else { false } } else { false } } else { false }
+            if !made { return false }
+            "Words at the notes make this line. It cannot be pulled here"
+        },
+        _ => return false,
+    }
+    s.notice_text = why.clone()
+    true
+}

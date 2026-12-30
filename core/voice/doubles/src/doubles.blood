@@ -1,0 +1,168 @@
+namespace doubles
+
+// Two doubles of a voice, one on each side, as if it had been sung twice more:
+// never quite as late, as high and as large as the voice. Pieces of two periods
+// are laid down anew behind the voice (PSOLA). A double comes later than the
+// voice anyway, so everything it needs has been sung by then: no delay for the
+// voice, nothing read ahead. Frame by frame: any length of rows gives the same samples.
+
+/// So many frames later than it came in does the voice come out, whatever the knobs say.
+pub const LATE: u64 = 0
+/// The most a try may hold the voice back: 20 ms.
+pub const MOST: u64 = 960
+
+/// A slow walk between -1 and 1.
+@derive(Copy)
+priv struct Walk { long: u64, a: f64, b: f64, step: u64 }
+priv fn chance(mut s: u64) -> f64 {
+    s = s ^ (s << 13u32)
+    s = s ^ (s >> 7u32)
+    s = s ^ (s << 17u32)
+    (s >> 11u32).to_f64() / 9007199254740992.0
+}
+priv fn walk_new(long: u64, mut seed: u64) -> Walk { let a = 2.0 * chance(mut seed) - 1.0; Walk { long, a, b: 2.0 * chance(mut seed) - 1.0, step: 0 } }
+priv fn walk_at(mut w: Walk, mut seed: u64, frame: u64) -> f64 {
+    let step = frame / (w.long * sung.HOP)
+    while w.step < step { w.a = w.b; w.b = 2.0 * chance(mut seed) - 1.0; w.step = w.step + 1 }
+    let t = (frame - step * w.long * sung.HOP).to_f64() / (w.long * sung.HOP).to_f64()
+    w.a + (w.b - w.a) * t * t * (3.0 - 2.0 * t)
+}
+
+priv struct Second { pair: sung.Pair, late: Walk, off: Walk, seed: u64, behind: f64, keys: f64, size: f64, b: f32, l: f32, high: f64 }
+
+pub struct State {
+    priv voice: sung.Voice, priv quiet: u64,
+    priv back_l: Vec<f32>, priv back_r: Vec<f32>,
+    priv two: [Second; 2], priv look: u64,
+}
+
+/// Makes `to` the same as `from`. Takes no memory.
+pub fn into(from: State, mut to: State) {
+    sung.voice_into(from.voice, mut to.voice)
+    let _ = std.slice.copy_from(mut to.back_l[..], from.back_l[..])
+    let _ = std.slice.copy_from(mut to.back_r[..], from.back_r[..])
+    to.quiet = from.quiet; to.two = from.two.clone(); to.look = from.look
+}
+
+priv fn second_new(which: u64) -> Second {
+    let seed: u64 = if which == 1 { 88172645463325252 } else { 2463534242946121 }
+    let late = walk_new(47, mut seed)
+    let off = walk_new(23, mut seed)
+    let pair = sung.pair_new()
+    pair.old.from = -4000.0
+    pair.new.from = -4000.0
+    Second { pair, late, off, seed, behind: if which == 1 { 25.0 } else { 16.0 }, keys: if which == 1 { 0.07 } else { -0.06 }, size: if which == 1 { 1.03 } else { 0.97 }, b: 0.0, l: 0.0, high: 0.0 }
+}
+pub fn new() -> State { looking(LATE) }
+/// For tries: the voice is held back by so many frames, so that more is known.
+pub fn looking(look: u64) -> State {
+    assert look <= MOST
+    State { voice: sung.voice_new(), quiet: sung.RING, back_l: lanes.zeros(1024), back_r: lanes.zeros(1024), two: [second_new(0), second_new(1)], look }
+}
+/// Whether nothing is left in it to be heard. How late and how high the doubles are goes on from there; `fresh` begins it anew.
+pub fn rests(s: State) -> bool { s.quiet >= sung.RING && s.two[0].b == 0.0 && s.two[1].b == 0.0 && s.two[0].l == 0.0 && s.two[1].l == 0.0 }
+/// As if it had never been played, when nothing is left in it.
+pub fn fresh(mut s: State) {
+    sung.voice_fresh(mut s.voice)
+    for n in 0..1024 { s.back_l[n] = 0.0; s.back_r[n] = 0.0 }
+    s.quiet = sung.RING
+    s.two = [second_new(0), second_new(1)]
+}
+/// `to`, which is new, becomes what `from` is, in the memory it has. Every field has to stand here.
+pub fn over(mut to: State, from: State) {
+    sung.voice_over(mut to.voice, from.voice)
+    for n in 0..1024 { to.back_l[n] = from.back_l[n]; to.back_r[n] = from.back_r[n] }
+    to.quiet = from.quiet; to.two = from.two.clone(); to.look = from.look
+}
+
+/// Where each of the two stands now: how many ms behind the voice, and how many keys above it. For a window to show.
+pub fn stands(s: State) -> [f32; 4] {
+    let out: [f32; 4] = [0.0; 4]
+    for i in 0..2u64 {
+        let q = s.two[i]
+        // Before anything was sung.
+        if q.pair.new.from < 0.0 { continue }
+        out[2 * i] = ((q.pair.new.u - s.look.to_f64() - q.pair.new.from) / 48.0).to_f32()
+        out[2 * i + 1] = q.high.to_f32()
+    }
+    out
+}
+
+// The next piece of one double: `u` is where the one before has its middle.
+priv fn next(mut s: State, which: u64) {
+    let q = s.two[which]
+    let u = q.pair.new.u + q.pair.step
+    // Before anything was sung it is quiet there, so nothing is held at 0.
+    let place = u - s.look.to_f64() - 48.0 * (q.behind + 8.0 * walk_at(mut q.late, mut q.seed, std.num.max(u, 0.0).to_u64()))
+    let keys = q.keys + 0.09 * walk_at(mut q.off, mut q.seed, std.num.max(u, 0.0).to_u64())
+    let m = sung.near(mut s.voice, place)
+    q.pair.old = q.pair.new
+    q.pair.new = sung.Piece { u, from: m.from, size: if m.long > 0.0 { q.size } else { 1.0 } }
+    q.high = if m.long > 0.0 { keys } else { 0.0 }
+    q.pair.step = if m.long > 0.0 { m.long * std.f64.exp2(-keys / 12.0) } else { 240.0 }
+    s.two[which] = q
+}
+
+// One frame in, one of each double out.
+@inline(always)
+priv fn frame(mut s: State, x: f32) -> [f32; 2] {
+    sung.hear(mut s.voice, x)
+    let t = (s.voice.now - 1).to_f64()
+    let out: [f32; 2] = [0.0; 2]
+    for i in 0..2u64 {
+        while s.two[i].pair.new.u <= t { next(mut s, i) }
+        out[i] = sung.pair_at(s.voice, s.two[i].pair, t).to_f32()
+    }
+    out
+}
+
+// A knob inside its ends; what is no number is `none`, so that it cannot stay in here.
+@inline(always)
+priv fn held(x: f32, low: f32, high: f32, none: f32) -> f32 { if x > high { high } else if x >= low { x } else if x < low { low } else { none } }
+
+@inline(always)
+priv fn usable(x: f32) -> f32 { if x.abs() < 1000000.0 { x } else { 0.0 } }
+
+/// The two doubles alone, for a chain that treats them on its own. `x` is one voice.
+pub fn play_two(mut s: State, x: [f32], mut a: [f32], mut b: [f32]) {
+    for n in 0..x.len {
+        let v = usable(x[n])
+        s.quiet = if v != 0.0 { 0 } else { std.num.min(s.quiet + 1, sung.RING) }
+        if s.quiet >= sung.RING && v == 0.0 && s.voice.now == 0 { a[n] = 0.0; b[n] = 0.0; continue }
+        let y = frame(mut s, v)
+        a[n] = y[0]
+        b[n] = y[1]
+    }
+}
+
+/// Changes a stretch of stereo sound in place: the voice stays, its doubles come to it.
+///   add   0 to 1 (0.45): how loud they are
+///   low   20 to 1000 Hz (200): below this they are thinned out, so that the voice stays alone there
+pub fn play(mut s: State, add: [f32], low: [f32], mut left: [f32], mut right: [f32]) {
+    for n in 0..left.len {
+        let (l, r) = (usable(left[n]), usable(right[n]))
+        let v = 0.5 * (l + r)
+        if l != 0.0 || r != 0.0 { s.quiet = 0 } else if rests(s) { left[n] = 0.0; right[n] = 0.0; continue } else { s.quiet = std.num.min(s.quiet + 1, sung.RING) }
+        s.back_l[s.voice.now % 1024] = l
+        s.back_r[s.voice.now % 1024] = r
+        let then = (s.voice.now + 1024 - s.look) % 1024
+        let y = frame(mut s, v)
+        // 12 dB an octave from below.
+        let g = std.f32.tan(3.1415927 * held(low[n], 20.0, 1000.0, 200.0) / 48000.0)
+        let much = held(add[n], 0.0, 1.0, 0.0)
+        let one = 1.0 / (1.0 + g * (g + 1.4142135))
+        for i in 0..2u64 {
+            let e = y[i] - s.two[i].l
+            let band = one * (s.two[i].b + g * e)
+            let deep = s.two[i].l + g * band
+            s.two[i].b = small(2.0 * band - s.two[i].b)
+            s.two[i].l = small(2.0 * deep - s.two[i].l)
+            y[i] = y[i] - 1.4142135 * band - deep
+        }
+        // Each on its side, a little of it on the other.
+        left[n] = s.back_l[then] + much * (y[0] + 0.12 * y[1])
+        right[n] = s.back_r[then] + much * (y[1] + 0.12 * y[0])
+    }
+}
+@inline(always)
+priv fn small(x: f32) -> f32 { if x.abs() < 0.0000000001 { 0.0 } else { x } }

@@ -1,0 +1,41 @@
+namespace app
+
+// Every track that comes has a sound of its own.
+
+priv fn ow_sound(path: str, part: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError, live.LiveError } {
+    let v = std.json.Value.parse(read_song_file(path)?) catch { _ => fail live.LiveError { why: "unread" } }
+    let name = name_at(v, ["parts", part.clone(), "sound"])
+    (name.clone(), word_at(v, ["sounds", name]))
+}
+
+test "a new, a copied, a pasted and an opened track has a sound of its own: an effect on one is not on the other, and one Undo takes track and sound" {
+    provide { std.sys.Host } {
+        let path = es_new("own-sounds")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        for kind in [live.NEW_SOUNDS.len(), 0u64] {
+            assert put(mut sess, es_part(sess.part_now, "new|$kind")) == ""
+            let first = sess.part_now.clone()
+            let clip = as_clip(read_song_file(path)?, first)?
+            let before = read_song_file(path)?
+            for word in ["new|$kind", "copy", "paste|$clip"] {
+                assert put(mut sess, es_part(first, word)) == ""
+                let second = sess.part_now.clone()
+                let ((a, was), (b, own)) = (ow_sound(path, first)?, ow_sound(path, second)?)
+                std.test.assert_eq("$kind ${word[0..3]}: $a and $b", first != second && a != b && was == own && was != "", true)
+                assert put(mut sess, step(0u64, second, app_ui.CHAIN_EDIT_KEY, 0.0, "add|room|0")) == "" && sess.adds == ""
+                assert ow_sound(path, first)?.1 == was && ow_sound(path, second)?.1 != was
+                // Its own sound goes with it, that of the other stays.
+                assert put(mut sess, es_part(second, "delete")) == "" && read_song_file(path)? == before
+                assert sess.undo().is_some() && sess.undo().is_some() && sess.undo().is_some() && read_song_file(path)? == before
+            }
+        }
+        let opened = opens_beside(os_made("s * amp * vel * 0.2", "[[0,1,60,100]]"))
+        let .Some(it) = opened.opened else { assert false; return }
+        assert put(mut sess, es_part(sess.part_now, it.word)) == ""
+        let first = sess.part_now.clone()
+        assert put(mut sess, es_part(first, it.word)) == "" && sess.part_now != first
+        assert ow_sound(path, first)?.0 != ow_sound(path, sess.part_now)?.0 && ow_sound(path, first)?.1 == ow_sound(path, sess.part_now)?.1
+    }
+}
+priv fn as_clip(json: str, id: str) -> str fails { live.LiveError } { part_text(std.json.Value.parse(json) catch { _ => fail live.LiveError { why: "unread" } }, id) }

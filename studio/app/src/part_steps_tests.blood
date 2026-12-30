@@ -1,0 +1,167 @@
+namespace app
+
+// Whole parts, from the hand to the file, to the sound and back, as the program goes it.
+
+priv fn ps_say(mut m: NotesProgram, msg: app_ui.StudioMsg) {
+    ui.App.on(mut m.app, msg, mut ui.Cmds.new<app_ui.StudioMsg>())
+    ps_see(mut m)
+}
+
+priv fn ps_see(mut m: NotesProgram) {
+    for _ in 0..4 { m.app.bring_chosen_row(mut m.w, m.t); np_see(mut m) }
+}
+
+priv fn ps_key(mut m: NotesProgram, key: ui.KeyIn, mods: ui.Mods) { m.w.input(mut m.app, ui.Input.Key { key, mods }); ps_see(mut m) }
+
+priv fn ps_ids(m: NotesProgram) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let out = ""
+    for p in read_song(read_song_file(m.sess.path)?)?.parts { out = "$out ${p.id}" }
+    let seen = ""
+    for p in m.app.song.parts { seen = "$seen ${p.id}" }
+    assert out == seen
+    out.trim()
+}
+
+test "a new part, a copy, a name and a deletion are each one step: the file, the window and the sound agree, and Undo brings all back" {
+    provide { std.sys.Host, player.Desk, ui.WindowHost } {
+        let path = bed("part-steps")?
+        defer away(path)
+        let m = notes_program(path)?
+        ps_do(mut m, .ToggleMute { index: 0 })
+        ps_say(mut m, .PartCopy)
+        let _ = np_round(mut m)
+        assert ps_ids(m)? == "a a2" && m.app.selected_part == 1 && m.app.song.parts[1].notes.len() == 1 && m.p.has_parts(m.app.song)
+        std.test.assert_eq("after the copy ${ps_lit(m)} ${m.app.notice_text}", "${ps_lit(m)} ${m.app.notice_text}", "a:M a2:M Copy track: A 2")
+        for i in 0..live.NEW_SOUNDS.len() {
+            ps_say(mut m, .PartNew { sound: i })
+            let _ = np_round(mut m)
+            assert m.p.has_parts(m.app.song) && m.p.not_played() == ""
+        }
+        assert ps_ids(m)? == "a a2 bass keys pad lead kick snare hat"
+        // The name, typed over: no letter does anything else.
+        let _ = m.app.set_selected_part_by_name("a")
+        ps_say(mut m, .PartName)
+        ps_key(mut m, .Char { ch: 97 }, ui.Mods { cmd: true })
+        let (playing, notes, loop_on) = (m.app.playing, m.app.notes.open, m.app.loop_enabled)
+        for ch in [77u32, 121, 32, 112, 108, 109, 116, 113] { if ch == 32 { ps_key(mut m, .Space, ui.Mods {}) } else { ps_key(mut m, .Char { ch }, ui.Mods {}) } }
+        assert m.app.naming is .Some(n) && n.text == "My plmtq"
+        assert m.app.playing == playing && m.app.notes.open == notes && m.app.loop_enabled == loop_on && m.app.part_mute[0] && m.app.notes.list == 0u8
+        ps_key(mut m, .Enter, ui.Mods {})
+        assert m.app.naming is .None
+        let _ = np_round(mut m)
+        assert ps_ids(m)?.starts_with("my_plmtq a2") && m.app.selected_part == 0 && m.app.part_mute[0] && m.p.has_parts(m.app.song)
+        // Esc takes the letters back.
+        ps_say(mut m, .PartName)
+        ps_key(mut m, .Char { ch: 120 }, ui.Mods {})
+        ps_key(mut m, .Escape, ui.Mods {})
+        assert m.app.naming is .None && m.app.pending_commits.is_empty()
+        ps_say(mut m, .PartDelete)
+        let _ = np_round(mut m)
+        assert ps_ids(m)?.starts_with("a2 bass") && m.app.selected_part == 0 && m.p.has_parts(m.app.song)
+        assert m.app.notice_text == "Deleted My plmtq"
+        let steps = 0u64
+        let said = ""
+        while m.sess.undo() is .Some(back) { steps = steps + 1; said = "$said ${back.label}," }
+        std.test.assert_eq("the steps", "$steps$said", "11 My plmtq: Delete track, a: Rename track, hat: New track, snare: New track, kick: New track, lead: New track, pad: New track, keys: New track, bass: New track, a: Copy track, a: muted,")
+        let left = read_song(read_song_file(path)?)?
+        assert left.parts.len() == 1 && left.parts[0].id == "a" && !left.parts[0].mute_in_song
+        m.p.close()
+    }
+}
+
+// Undo or Redo as the program does it, and a few rounds of its loop.
+priv fn ps_step(mut m: NotesProgram, undo: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, player.Desk } {
+    let came = if undo { m.sess.undo() } else { m.sess.redo() }
+    let .Some(o) = came else { assert "nothing to go back to" == ""; return }
+    bus_after(mut m.settings, mut m.p)
+    let back = follow_parts(mut m.app, o.info)
+    apply_session_reload_to_app(mut m.app, m.sess, move o.info, [false; 32], Vec.new(), Vec.new(), "", "")
+    if back != "" { m.app.show_part(back) }
+    m.p.song(m.sess.history.current_json(), m.sess.current_info)
+    for _ in 0..4 { let _ = np_round(mut m) }
+}
+
+priv fn ps_do(mut m: NotesProgram, msg: app_ui.StudioMsg) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, player.Desk } {
+    ps_say(mut m, msg)
+    for _ in 0..4 { let _ = np_round(mut m) }
+}
+
+// Names, with M and S where they are lit.
+priv fn ps_lit(m: NotesProgram) -> str {
+    let out = ""
+    for i in 0..m.app.song.parts.len() { out = "$out ${m.app.song.parts[i].id}${if m.app.part_mute[i] { ":M" } else { "" }}${if m.app.part_solo[i] { ":S" } else { "" }}" }
+    out.trim()
+}
+
+test "mute and solo come back with the very part that had them, also when two had one name" {
+    provide { std.sys.Host, player.Desk, ui.WindowHost } {
+        let path = bed("part-marks")?
+        defer away(path)
+        // The first bass was never muted, the second was.
+        let m = notes_program(path)?
+        ps_do(mut m, .PartNew { sound: 0 })
+        ps_do(mut m, .PartDelete)
+        ps_do(mut m, .PartNew { sound: 0 })
+        ps_do(mut m, .ToggleMute { index: 1 })
+        assert ps_lit(m) == "a bass:M"
+        // The mute is a step of its own: it stands in the song.
+        ps_step(mut m, true)
+        assert ps_lit(m) == "a bass"
+        ps_step(mut m, true)
+        assert ps_lit(m) == "a"
+        ps_step(mut m, true)
+        assert ps_lit(m) == "a bass"
+        ps_step(mut m, true)
+        assert ps_lit(m) == "a"
+        for _ in 0..4 { ps_step(mut m, false) }
+        assert ps_lit(m) == "a bass:M"
+        m.p.close()
+        // The first was muted and alone, the second not.
+        let n = notes_program(path)?
+        ps_do(mut n, .PartNew { sound: 0 })
+        ps_do(mut n, .ToggleMute { index: 1 })
+        n.app.part_solo[1] = true
+        ps_do(mut n, .PartDelete)
+        ps_do(mut n, .PartNew { sound: 0 })
+        assert ps_lit(n) == "a bass"
+        ps_step(mut n, true)
+        ps_step(mut n, true)
+        assert ps_lit(n) == "a bass:M:S"
+        // The solo is only the window's. Changed meanwhile, Redo and Undo bring back what it was last.
+        n.app.part_solo[1] = false
+        ps_step(mut n, false)
+        ps_step(mut n, true)
+        assert ps_lit(n) == "a bass:M"
+        n.p.close()
+    }
+}
+
+// The loudest frame around the one note, which stands at beat 40.
+priv fn ps_loud(mut m: NotesProgram) -> f32 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, player.Desk } {
+    m.p.play(true)
+    m.p.seek((39.9 * m.p.per_beat).to_u64())
+    let top = 0.0f32
+    for _ in 0..80 { let (t, _) = np_round(mut m); top = std.f32.max(top, t) }
+    top
+}
+
+test "a part that comes back muted is silent in the engine's own frames, and sounds once M is off" {
+    provide { std.sys.Host, player.Desk, ui.WindowHost } {
+        let path = bed("part-heard")?
+        defer away(path)
+        let m = notes_program(path)?
+        ps_do(mut m, .PartCopy)
+        // Only the copy could be heard, and it is muted too.
+        ps_do(mut m, .ToggleMute { index: 0 })
+        assert ps_loud(mut m) > 0.01
+        ps_do(mut m, .ToggleMute { index: 1 })
+        ps_do(mut m, .PartDelete)
+        assert ps_lit(m) == "a:M"
+        ps_step(mut m, true)
+        assert ps_lit(m) == "a:M a2:M" && m.p.has_parts(m.app.song)
+        assert ps_loud(mut m) == 0.0
+        ps_do(mut m, .ToggleMute { index: 1 })
+        assert ps_loud(mut m) > 0.01
+        m.p.close()
+    }
+}

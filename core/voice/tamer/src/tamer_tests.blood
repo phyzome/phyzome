@@ -1,0 +1,111 @@
+namespace tamer
+
+// A steady tone of 8 kHz at -20 dB (its power) and what comes out of it.
+priv fn run(mut s: State, over: f32, amount: f32, level: f64, from: u64, count: u64) -> Vec<f32> {
+    let l: Vec<f32> = []
+    for n in from..from + count { l.push((level * std.f64.sin(2.0 * std.f64.PI * 8000.0 * n.to_f64() / 48000.0)).to_f32()) }
+    let r = l.clone()
+    play(mut s, Vec.filled(count, over), Vec.filled(count, amount), mut l, mut r)
+    for n in 0..count { assert l[n] == r[n] }
+    l
+}
+priv fn power_db(x: [f32]) -> f64 {
+    let p = 0.0f64
+    for v in x { p = p + v.to_f64() * v.to_f64() / x.len.to_f64() }
+    10.0 * std.f64.log10(p + 1e-30)
+}
+
+test "a tone in the band goes down by its share of what is over" {
+    let s = new()
+    let dry = 0.1414213562
+    let _ = run(mut s, -30.0, 0.5, dry, 0, 24000)
+    let y = run(mut s, -30.0, 0.5, dry, 24000, 4800)
+    assert (power_db(y[..]) + 25.0).abs() < 0.1
+    let _ = run(mut s, -30.0, 1.0, dry, 28800, 24000)
+    let z = run(mut s, -30.0, 1.0, dry, 52800, 4800)
+    assert (power_db(z[..]) + 30.0).abs() < 0.2
+    // Nothing over it, or no share: the sound as it came, to the bit.
+    let t = new()
+    let u = run(mut t, 0.0, 0.5, dry, 0, 4800)
+    let v = run(mut new(), -30.0, 0.0, dry, 0, 4800)
+    for n in 0..4800u64 { let x = (dry * std.f64.sin(2.0 * std.f64.PI * 8000.0 * n.to_f64() / 48000.0)).to_f32(); assert u[n] == x && v[n] == x }
+}
+
+test "it comes to rest, and fresh is as new" {
+    let s = new()
+    let first = run(mut s, -40.0, 0.5, 0.3, 0, 9600)
+    assert !rests(s)
+    let (o, a) = (Vec.filled(96000, -40.0f32), Vec.filled(96000, 0.5f32))
+    let (l, r) = (Vec.filled(96000, 0.0f32), Vec.filled(96000, 0.0f32))
+    play(mut s, o, a, mut l, mut r)
+    assert rests(s)
+    for v in l { assert v == 0.0 }
+    fresh(mut s)
+    let again = run(mut s, -40.0, 0.5, 0.3, 0, 9600)
+    for n in 0..9600u64 { assert first[n] == again[n] }
+}
+
+test "a bad sample does not stay" {
+    let s = new()
+    let l: [f32; 4] = [0.1, 0.0 / 0.0, 1.0 / 0.0, 0.1]
+    let r: [f32; 4] = [0.1, 0.1, 0.1, 0.1]
+    play(mut s, [-30.0f32; 4][..], [0.5f32; 4][..], mut l[..], mut r[..])
+    for v in l { assert v.abs() <= 0.1001 }
+    let y = run(mut s, -30.0, 0.5, 0.1, 4, 4800)
+    for v in y { assert v.abs() <= 0.1001 }
+}
+
+test "a knob that jumps does not click" {
+    let s = new()
+    let _ = run(mut s, 0.0, 0.5, 0.1, 0, 9600)
+    let y = run(mut s, -60.0, 1.0, 0.1, 9600, 960)
+    // From one top of the wave to the next, six frames on, it falls by no more than the 2 ms allow.
+    let last = 0.1f32
+    let i = 0u64
+    while i + 6 <= 960 {
+        let top = 0.0f32
+        for k in 0..6 { top = std.f32.max(top, y[i + k].abs()) }
+        assert top <= last * 1.001 && top > last * 0.6
+        last = top
+        i = i + 6
+    }
+}
+
+test "either side can be the loud one, and each keeps its own sound" {
+    for right in [false, true] {
+        let s = new()
+        let (l, r): (Vec<f32>, Vec<f32>) = ([], [])
+        for n in 0..48000u64 {
+            let t = 2.0 * std.f64.PI * n.to_f64() / 48000.0
+            l.push((0.1414213562 * std.f64.sin(8000.0 * t)).to_f32())
+            r.push((0.2 * std.f64.sin(300.0 * t)).to_f32())
+        }
+        let (o, a) = (Vec.filled(48000, -30.0f32), Vec.filled(48000, 0.5f32))
+        if right { play(mut s, o, a, mut r, mut l) } else { play(mut s, o, a, mut l, mut r) }
+        assert (power_db(l[24000..48000]) + 25.0).abs() < 0.1
+        assert (power_db(r[24000..48000]) + 16.9897 + 5.0).abs() < 0.1
+    }
+}
+
+test "back in 50 ms" {
+    let s = new()
+    let _ = run(mut s, -30.0, 0.5, 0.1414213562, 0, 24000)
+    // Nothing is over it any more: 5 dB become 5 / e.
+    let y = run(mut s, 0.0, 0.5, 0.1414213562, 24000, 2520)
+    assert (power_db(y[2400..2520]) + 20.0 + 5.0 / 2.718281828).abs() < 0.1
+}
+
+test "fresh in the middle of a sound, and knobs that are no numbers" {
+    let s = new()
+    let first = run(mut s, -40.0, 0.5, 0.3, 0, 9600)
+    fresh(mut s)
+    let again = run(mut s, -40.0, 0.5, 0.3, 0, 9600)
+    for n in 0..9600u64 { assert first[n] == again[n] }
+    let (none, much) = (0.0f32 / 0.0, 1.0f32 / 0.0)
+    for k in [(none, 0.5f32), (much, 0.5), (-much, 0.5), (-30.0, none), (-30.0, much), (-30.0, -much)] {
+        let _ = run(mut s, k.0, k.1, 0.3, 0, 10)
+        let _ = run(mut s, 0.0, 0.5, 0.3, 10, 48000)
+        let y = run(mut s, 0.0, 0.5, 0.3, 48010, 4800)
+        assert (power_db(y[..]) + 13.468).abs() < 0.1
+    }
+}

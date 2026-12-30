@@ -1,0 +1,112 @@
+namespace app_ui
+
+// What every picture of a stage has around it: its head, its words, and the round keys beside it.
+
+/// The sign of the program in plain ink, drawn on its own ground: package brand has its strokes.
+pub fn draw_brand(mut c: ui.canvas.Ctx, th: ui.tokens.Theme) {
+    let k = std.f32.min(c.bounds.w, c.bounds.h) / 50.0
+    let mx = c.bounds.w * 0.5
+    let my = c.bounds.h * 0.5
+    for i in 0..brand.STROKES {
+        let s = brand.stroke(i)
+        c.line(ui.canvas.Pt.new(mx + s.from.0 * k, my + s.from.1 * k), ui.canvas.Pt.new(mx + s.to.0 * k, my + s.to.1 * k), ui.canvas.StrokeStyle { width: s.width * k, ink: if s.ink { b3_ink(th) } else { b3_enamel(th) }, caps: ui.CAP_ROUND })
+    }
+}
+
+/// What a line does in the two bars on screen, when there is no peak to pull: nothing is said that is not so.
+fn how_it_goes(lane: live.LaneInfo, from: f64, span: f64) -> str {
+    let was = value_from(lane, from)
+    let (least, most) = (was, was)
+    let (up, down) = (0.0f64, 0.0f64)
+    for i in 1..129u64 {
+        let v = eval_lane_at_beat(lane, from + i.to_f64() / 16.0 - if i == 128u64 { 0.001 } else { 0.0 })
+        least = std.f64.min(least, v)
+        most = std.f64.max(most, v)
+        if v > was { up = up + v - was } else { down = down + was - v }
+        was = v
+    }
+    if up + down == 0.0 { "it stands still in these two bars" }
+        else if most - least < span * 0.01 { "" }
+        else if down == 0.0 { "it rises in these two bars" }
+        else if up == 0.0 { "it falls in these two bars" }
+        else { "" }
+}
+
+/// On and off as the bar over the song says it.
+pub fn loop_key(s: StudioState, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    round_key(mut v, "loop", if s.loop_enabled { "Loop, on" } else { "Loop, off" }, if s.loop_enabled { .LoopOn } else { .Loop }, if s.loop_enabled { .On } else { .Pale }, 36.0, th, StudioMsg.ToggleLoop)
+}
+
+/// A click on each beat. It belongs to the window, not to the song.
+pub fn beat_key(s: StudioState, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    round_key(mut v, "metronome", if s.metronome { "Metronome, on" } else { "Metronome, off" }, .Beat, if s.metronome { .On } else { .Pale }, 36.0, th, StudioMsg.ToggleMetronome)
+}
+
+priv fn draw_oled_close_x(mut v: ui.View<StudioMsg>, side: u8, th: ui.tokens.Theme) {
+    bare_key(mut v, "close_x", "Close this side", .Close, 28.0, 26.0, false, th, StudioMsg.InstCloseStage { side })
+}
+
+/// The name of a picture and, softer, what the hand can do in it.
+fn draw_picture_words(mut v: ui.View<StudioMsg>, title: str, hint: str, th: ui.tokens.Theme) {
+    v.text("title", title, v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(screen_ink(th), 1.0)) }))
+    if hint != "" { v.text("hint", hint, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(ui.Color.from_rgb(screen_soft(th), 1.0)) })) }
+}
+
+priv fn draw_oled_header(
+    mut v: ui.View<StudioMsg>,
+    title: str,
+    hint: str,
+    hdr_h: f32,
+    close_side: Option<u8>,
+    th: ui.tokens.Theme,
+) {
+    let right_pad: f32 = if close_side is .Some(_) { 12.0 } else { 22.0 }
+    let hdr_st = v.style(ui.Style { pad: ui.Insets { left: 22.0, top: hdr_h - 32.0, right: right_pad, bottom: 0.0 } })
+    v.row("title_row", ui.Box { style: hdr_st, w: .Fill, h: .Fixed(hdr_h), gap: 14.0, align: .Center }) { mut v =>
+        draw_picture_words(mut v, title, hint, th)
+        if close_side is .Some(side) {
+            v.space()
+            draw_oled_close_x(mut v, side, th)
+        }
+    }
+}
+
+priv fn draw_oled_plot_label(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    text: str,
+    x: f32,
+    y: f32,
+    w_pt: f32,
+    align: ui.TextAlign,
+    rgb: u32,
+) {
+    let wrap = v.style(ui.Style { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    v.col(key, ui.Box { style: wrap, w: .Fill, h: .Fill }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, align),
+            color: .Some(ui.Color.from_rgb(rgb, 1.0)),
+        })
+        v.text_box("lbl", text, .Fixed(w_pt), .Fixed(16.0), st)
+    }
+}
+
+priv fn draw_oled_plot_caption(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    text: str,
+    x: f32,
+    y: f32,
+    w_pt: f32,
+    align: ui.TextAlign,
+    th: ui.tokens.Theme,
+) {
+    let wrap = v.style(ui.Style { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    v.col(key, ui.Box { style: wrap, w: .Fill, h: .Fill }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.aligned(12.0, ui.FACE_REGULAR, align),
+            color: .Some(ui.Color.from_rgb(screen_soft(th), 1.0)),
+        })
+        v.text_box("lbl", text, .Fixed(w_pt), .Fixed(16.0), st)
+    }
+}

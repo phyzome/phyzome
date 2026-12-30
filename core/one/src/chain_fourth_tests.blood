@@ -1,0 +1,144 @@
+namespace one
+
+// The amp exchanged, highs and lows in a group and under a line, the cues.
+test "the amp exchanged: listeners behind the new one hear it, those before it something that is there, and all goes back" {
+    let (text, tried) = ("", 0u64)
+    let ears = "{\"as\":\"E1\",\"do\":\"room\",\"hears\":\"amp\"},{\"as\":\"E2\",\"do\":\"hush\",\"below\":-60,\"hears\":\"amp\"},{\"as\":\"E3\",\"do\":\"lows\",\"hz\":200,\"hears\":\"amp\"}"
+    for front in [true, false] {
+        let base = if front { h_add(h_song(), H_DRIVE, "drive", "pedal", "")? } else { h_song() }
+        let v = h_add(h_add(base, H_BASS, "amp", "amp", "")?, H_SWING, "swing", "pedal", "")?
+        for (i, id) in [(1u64, "e_one"), (2, "e_two"), (3, "e_three")] {
+            let item = if i == 1 { "\"do\":\"room\"" } else if i == 2 { "\"do\":\"hush\",\"below\":-60" } else { "\"do\":\"lows\",\"hz\":200" }
+            v = h_after(v, ["{\"add\":\"sounds.mine.after\",\"item\":{\"as\":\"$id\",$item,\"hears\":\"amp\"}}"])?
+        }
+        // One of them straight behind the amp.
+        v = h_after(v, card_moved(v, "mine", "e_two", "swing")?)?
+        for to in ["", "amp", "drive", "swing", "e_one", "e_two", "e_three"] { for name in ["amp", "heavy"] {
+            if to == "drive" && !front { continue }
+            let (c, called) = card_added(v, "mine", h_json(H_HEAVY), name, "amp", to)?
+            let (w, back, p) = changed_back(v, c) catch { Wrong { at, why } => { text = "$text $front '$to': $at $why;"; continue } }
+            tried = tried + 1
+            let _ = p
+            let seen = false
+            for card in cards_of(h_sound(w)) {
+                if card.name == called { seen = true }
+                if card.piece { continue }
+                let ear = c_text(c_items(h_sound(w))[card.from], "hears")
+                if seen && ear != called { text = "$text $front '$to' $called: ${card.name} hears '$ear';" }
+                if !seen && ear == called { text = "$text $front '$to' $called: ${card.name} hears ahead;" }
+            }
+            let (was, _) = changed_all(w, back)?
+            if was.encode() != v.encode() { text = "$text $front '$to' not back;" }
+        } }
+    }
+    let _ = ears
+    std.test.assert_eq("$tried tried:$text", text == "" && tried == 26, true)
+}
+test "highs and lows in a late group, and under a drawn line, through a change: no rough step" {
+    let (text, tried, worst) = ("", 0u64, 0.0f32)
+    let cases: Vec<C3Case> = []
+    let row = "$C3_UP$C3_HI$C3_DRIVE$C3_MORE$C3_LOW".replace("HZ", "250").replace("EAR", "up")
+    for own in [THIRD_NO, THIRD_TUNE] {
+        let v = c2_late(own, "[[0,1]]", row)
+        for off_ in ["bend", "above", "below", "up", "bend\",\"bend2"] { cases.push(C3Case { name: "group $off_", p: plan_of(v)?, q: plan_of(h_after(v, ["{\"set\":\"g.off\",\"to\":[\"$off_\"]}"])?)? }) }
+    }
+    for late in ["", "$THIRD_TUNE,"] {
+        let knobs = "\"split\":{\"low\":100,\"high\":2000,\"start\":250,\"scale\":\"log\"},\"much\":{\"low\":0,\"high\":2,\"start\":1}"
+        let line = "$late$C3_UP$C3_HI$C3_DRIVE$C3_MORE$C3_LOW".replace("\"hz\":HZ", "\"hz\":\"split\"").replace("\"hears\":\"EAR\"", "\"hears\":\"up\",\"add\":\"much\"")
+        let v = h_after(c3_of(knobs, "", line, ""), ["{\"set\":\"parts.lead.drawn\",\"to\":{\"split\":[[0,120],[1.6,300],[1.7,900],[4,150]],\"much\":[[0,0.2],[1.65,1],[1.75,0.3],[4,1.5]]}}"])?
+        for off_ in ["bend", "above", "up", "bend\",\"bend2"] { cases.push(C3Case { name: "line ${late.len > 0} $off_", p: plan_of(v)?, q: plan_of(h_after(v, ["{\"set\":\"lead.off\",\"to\":[\"$off_\"]}"])?)? }) }
+    }
+    for c in cases { for (wait, jump) in [(80u64, 0u64), (400, 0), (80, 1), (80, 2)] {
+        let (most, plain) = c3_rough(c.p, c.q, wait, jump)
+        tried = tried + 1
+        worst = std.f32.max(worst, most / plain)
+        if most > 1.3 * plain + 0.002 { text = "$text ${c.name} $wait $jump;" }
+    } }
+    std.test.assert_eq("$tried, worst $worst:$text", text == "", true)
+}
+
+// Off and, `wait` frames later, on again: the largest step, that without any change, and how many frames after the second it comes.
+priv fn c4_again(p: Plan, q: Plan, wait: u64) -> (f32, f32, i64) {
+    let shelf = h_tone()
+    let a = player_with(p, shelf, false)
+    let x = hear(mut a, p, shelf, 40000, 16)
+    let b = c2_next(mut a, p, q, shelf)
+    for y in hear(mut b, q, shelf, wait, 16) { x.push(y) }
+    let c = c2_next(mut b, q, p, shelf)
+    for y in hear(mut c, p, shelf, 30000, 16) { x.push(y) }
+    // The other sound by itself, without any change: it may be the steeper one.
+    let d = player_with(q, shelf, false)
+    let other = h_step(hear(mut d, q, shelf, 70000, 16), 30000, 69000)
+    off(move shelf)
+    let (most, at) = (0.0f32, 0u64)
+    for n in 39990u64..40000 + wait + 12000 { let d = (x[2 * n + 2] - x[2 * n]).abs(); if d > most { most = d; at = n } }
+    (most, std.f32.max(other, std.f32.max(h_step(x, 30000, 39990), h_step(x, 40000 + wait + 14000, 40000 + wait + 29000))), at.to_i64() - 40000 - wait.to_i64())
+}
+test "a push in a group switched off and on again behind highs makes no step" {
+    let (text, bad) = ("", 0u64)
+    for (name, first) in [("none", ""), ("highs", "{\"as\":\"first\",\"do\":\"highs\",\"hz\":250},"), ("cut", "{\"as\":\"first\",\"do\":\"cut\",\"from\":250},")] {
+        for group in [true, false] { for wait in [80u64, 400, 1008, 4000, 20000] {
+            let row = "$C3_UP$first{\"as\":\"bend\",\"do\":\"push\",\"amount\":0.4}"
+            let v = if group { c2_late(THIRD_NO, "[[0,1]]", row) } else { c2_late(row, "[[0,1]]", "") }
+            let w = h_after(v, ["{\"set\":\"${if group { "g" } else { "lead" }}.off\",\"to\":[\"bend\"]}"])?
+            for back in [false, true] {
+                let (most, plain, at) = if back { c4_again(plan_of(w)?, plan_of(v)?, wait) } else { c4_again(plan_of(v)?, plan_of(w)?, wait) }
+                let more = (most / plain * 100.0).round() / 100.0
+                if most > 1.3 * plain + 0.002 { bad = bad + 1; text = "$text $name ${if group { "group" } else { "part" }} $wait $back: x$more at $at;" }
+            }
+        } }
+    }
+    std.test.assert_eq("$bad:$text", bad, 0)
+}
+
+// ---- cues
+priv fn c4_first(v: std.json.Value, list: str, bar: u64) -> Vec<std.json.Value> fails { Wrong } { q_items(q_get(q_items(q_get(h_json(cues_of(v, bar)?), "parts"))[0], list)) }
+test "a piece on the first beat of a bar is said to stand in that bar, at any tempo" {
+    let (text, bad, tried) = ("", 0u64, 0u64)
+    for bpm in ["120", "97.3", "133.7", "101", "89", "174"] { for at in [4u64, 8, 12] {
+        let v = h_after(h_song(), ["{\"set\":\"beats\",\"to\":16}", "{\"set\":\"bpm\",\"to\":$bpm}", "{\"set\":\"lines.riff\",\"to\":[{\"as\":\"a\",\"at\":$at,\"of\":\"memo\",\"from\":0,\"to\":0.1}]}"])?
+        let c = c4_first(v, "pieces", 4)?[0].clone()
+        let (bar, inside) = (number_of(c, "", "bar")?, number_of(c, "", "beat_in_bar")?)
+        tried = tried + 1
+        if bar != (at / 4 + 1).to_f64() { bad = bad + 1; if bad < 4 { text = "$text $bpm beat $at: bar $bar, in it $inside;" } }
+    } }
+    std.test.assert_eq("$bad of $tried:$text", bad, 0)
+}
+test "a note a hair before the bar is not beat 5 of 4" {
+    let c = c4_first(q_song("120", "[3.9999999,0.5,45,100]", ""), "notes", 4)?[0].clone()
+    std.test.assert_eq("${c.encode()}", number_of(c, "", "beat_in_bar")? < 5.0, true)
+}
+test "a part that goes into a muted group cannot be heard" {
+    let v = h_after(c2_late(THIRD_NO, "[[0,1]]", THIRD_NO), ["{\"set\":\"g.mute\",\"to\":true}"])?
+    let parts = q_items(q_get(h_json(cues_of(v, 4)?), "parts"))
+    std.test.assert_eq("part and group", "${q_get(parts[0], "audible").encode()} ${q_get(parts[1], "audible").encode()}", "false false")
+}
+test "a group all of whose parts are muted cannot be heard" {
+    let v = h_after(c2_late(THIRD_NO, "[[0,1]]", THIRD_NO), ["{\"set\":\"lead.mute\",\"to\":true}"])?
+    let parts = q_items(q_get(h_json(cues_of(v, 4)?), "parts"))
+    std.test.assert_eq("part and group", "${q_get(parts[0], "audible").encode()} ${q_get(parts[1], "audible").encode()}", "false false")
+}
+test "keys, titles, bars and always-on parts in the cues" {
+    let v = h_after(q_song("97.3", "[0.5,0.5,60.1,100]", ""), ["{\"set\":\"title\",\"to\":\"a\\\\ \\\" \\n \\u0001 \\u00f6\"}", "{\"set\":\"beats\",\"to\":17.5}"])?
+    let c = h_json(cues_of(v, 4)?)
+    std.test.assert_eq("title", text_of(c, "", "title")?, text_of(v, "", "title")?)
+    for bar in [1u64, 3, 5, 7, 16] {
+        let d = h_json(cues_of(v, bar)?)
+        let (bars, beats) = (q_items(q_get(d, "bars")), q_items(q_get(d, "beats")))
+        std.test.assert_eq("beats", beats.len(), 18)
+        std.test.assert_eq("bars of $bar", bars.len(), (17 + bar) / bar)
+        for i in 0..beats.len() {
+            std.test.assert_eq("bar", number_of(beats[i], "", "bar")?, (i / bar + 1).to_f64())
+            std.test.assert_eq("in it", number_of(beats[i], "", "beat_in_bar")?, (i % bar + 1).to_f64())
+        }
+        for i in 0..bars.len() { std.test.assert_eq("its beat", bars[i].encode(), beats[i * bar].encode()) }
+    }
+    for bar in [0u64, 17] { std.test.assert_eq("refused", try { let _ = cues_of(v, bar)?; false } catch { Wrong { .. } => true }, true) }
+    let w = h_after(v, ["{\"set\":\"parts.p.line\",\"to\":\"always\"}"])?
+    let n = c4_first(w, "notes", 4)?
+    std.test.assert_eq("always", "${n.len()} ${number_of(n[0], "", "frame")?.to_u64()} ${number_of(n[0], "", "end_frame")?.to_u64()}", "1 0 ${plan_of(w)?.frames}")
+}
+test "a key between two keys is given as it was written" {
+    let c = c4_first(q_song("120", "[0.5,0.5,60.1,100]", ""), "notes", 4)?[0].clone()
+    std.test.assert_eq("key ${number_of(c, "", "key")?}", number_of(c, "", "key")? == 60.1, true)
+}

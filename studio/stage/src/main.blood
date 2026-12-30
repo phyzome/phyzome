@@ -1,0 +1,159 @@
+namespace stage
+
+// Plays a made-up song with a long made-up recording while it is changed, in step with a sound card
+// that is not there:   stage MINUTES CHANGES paced|fast [fault]
+// Or plays songs from their files:   stage songs FILE...
+// Or tries what stands in trials.blood:   stage jumps   and   stage parts
+// Or sings a made-up take into an empty folder:   stage take FOLDER SECONDS
+// Nothing is heard, and no other file is written.
+
+@derive(Copy)
+pub struct Heard { pub blocks: u64, pub allocs: u64, pub copies: u64, pub late: u64, pub worst: u64, pub silent: u64, pub sounds: bool, pub times: [u64; 6] }
+/// The playing thread: block after block until the player is closed.
+pub fn playing(side: u64, door: Door, paced: bool) -> Heard needs { std.sys.Clock } {
+    let h = Heard { blocks: 0, allocs: 0, copies: 0, late: 0, worst: 0, silent: 0, sounds: false, times: [0; 6] }
+    let (l, r): ([f32; 256], [f32; 256]) = ([0.0; 256], [0.0; 256])
+    let start = std.perf.now_ns()
+    loop {
+        if paced {
+            let (turn, t) = (start + h.blocks * 5333333, std.perf.now_ns())
+            if t < turn { std.time.sleep(std.time.Duration { ns: (turn - t).to_i64() }) }
+        }
+        let (allocs, copies, t) = (std.perf.heap_allocs(), std.perf.buffer_copies(), std.perf.now_ns())
+        let more = fill(side, door, mut l[..], mut r[..])
+        let took = std.perf.now_ns() - t
+        h.allocs = h.allocs + std.perf.heap_allocs() - allocs
+        h.copies = h.copies + std.perf.buffer_copies() - copies
+        if !more { return h }
+        // The recording never comes to nothing, from the first sound on. Before it the player may wait: a song that it has
+        // not looked at yet is taken out of the door again when the next one is sent, and for that moment there is none.
+        for x in l { if x > 0.1 { h.sounds = true } else if h.sounds { h.silent = h.silent + 1 } }
+        h.worst = std.num.max(h.worst, took)
+        if took > 5333333 { h.late = h.late + 1 }
+        // How many took longer than 10, 30, 100, 300, 1000, 3000 us.
+        for k in 0..6u64 { if took > [10000u64, 30000, 100000, 300000, 1000000, 3000000][k] { h.times[k] = h.times[k] + 1 } }
+        h.blocks = h.blocks + 1
+    }
+}
+
+/// A level that is always above zero, and a sum of its own for each.
+pub fn tape(id: u64, frames: u64) -> takes.Tape {
+    let l: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames { l.push(0.3 + ((i * 7919 + id * 1299709) % 65536).to_f32() / 1048576.0) }
+    takes.Tape { sum: sum(id), of: takes.Facts.none(), l: move l, r: [] }
+}
+pub fn sum(id: u64) -> str { let t = "$id"; while t.len() < 64 { t.push("0") }; t }
+
+/// Recording `id` from beginning to end, a kick another part gives way to, and a room behind it.
+pub fn song(id: u64, frames: u64, gain: f64, room: bool) -> one.Plan fails { one.Wrong } {
+    let long = frames.to_f64() / 48000.0
+    let after = if room { ",\"after\":[{\"as\":\"hall\",\"do\":\"room\",\"add\":0.1,\"time\":0.5}]" } else { "" }
+    let t = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":${std.f64.min(4096.0, 2.0 * long)},\"sounds\":{\"near\":{\"title\":\"Near\",\"knobs\":{}$after}},\"recordings\":{\"r$id\":{\"file\":\"r$id.wav\",\"sha256\":\"${sum(id)}\",\"rate\":48000,\"channels\":1,\"frames\":$frames,\"peak\":-8}},\"lines\":{\"words\":[{\"as\":\"a\",\"at\":0,\"of\":\"r$id\",\"from\":0,\"to\":$long,\"gain\":$gain,\"fades\":[0,0]}]},\"parts\":{\"lead\":{\"sound\":\"near\",\"line\":\"words\"}}}"
+    plan_of_text(t)?
+}
+fn plan_of_text(t: str) -> one.Plan fails { one.Wrong } { one.plan_of(std.json.Value.parse(t) catch { std.json.Bad { .. } => fail one.Wrong { at: "song", why: "is not readable" } })? }
+fn planned_text(t: str) -> Option<one.Plan> { try { .Some(plan_of_text(t)?) } catch { one.Wrong { .. } => .None } }
+fn planned(id: u64, frames: u64, gain: f64, room: bool) -> Option<one.Plan> { try { .Some(song(id, frames, gain, room)?) } catch { one.Wrong { .. } => .None } }
+/// With handles of its own to what the library has.
+pub fn ready(library: takes.Library, move p: one.Plan) -> one.Song {
+    let s = takes.Shelf.new()
+    for r in p.recordings { s.put(library.get(r.sum)) }
+    one.Song.new(move p, move s, false)
+}
+
+@derive(Copy)
+pub struct Did { pub heard: Heard, pub count: Count, pub made: u64, pub tapes: u64, pub songs: u64, pub unmade: u64, pub inside: u64, pub lost: u64, pub refused: u64, pub longest: u64 }
+pub fn Did.good(d: Did) -> bool { d.heard.allocs + d.heard.copies + d.heard.silent + d.inside + d.lost + d.count.lost + d.refused == 0 && d.made == d.tapes && d.songs == d.unmade }
+
+/// The hand: changes the song, jumps, sets a loop, now and then brings another recording, and closes.
+pub fn hand(frames: u64, changes: u64, paced: bool, fault: bool) -> Did needs { std.tasks.Tasks, std.sys.Clock } {
+    let (door, side, library) = (Door.new(), side_new(fault), takes.Library.new())
+    let (id, songs, refused, longest) = (1u64, 0u64, 0u64, 0u64)
+    let heard = Heard { blocks: 0, allocs: 0, copies: 0, late: 0, worst: 0, silent: 0, sounds: false, times: [0; 6] }
+    let count = Count { songs: 0, waited: 0, kept: 0, lost: 0 }
+    library.keep(tape(1, frames))
+    // One song before the first block, and round and round, so that there is always something to hear. It turns
+    // 10 ms before the recording is over: one that is cut off on the turn has nothing left to go out with when
+    // another song comes in the 4 ms before, and the level drops for as long.
+    let turn = frames - 480
+    go_round(door, true, 0, turn)
+    if planned(1, frames, 1.0, false) is .Some(p) { songs = 1; if !send(door, ready(library, move p)) { refused = 1 } }
+    scope {
+        let player = fork { playing(side, door, paced) }
+        for k in 1..changes + 1 {
+            if k % 100 == 0 {
+                id = id + 1
+                library.keep(tape(id, frames))
+                let now: std.Set<str> = std.Set.new()
+                let _ = now.insert(sum(id))
+                library.only(now, door.watch)
+            }
+            let t = std.perf.now_ns()
+            if planned(id, frames, 0.6 + (k % 40).to_f64() / 100.0, k % 3 == 0) is .Some(p) { songs = songs + 1; if !send(door, ready(library, move p)) { refused = refused + 1 } }
+            longest = std.num.max(longest, std.perf.now_ns() - t)
+            let at = (k * 7919 * 480) % (frames / 2)
+            if k % 7 == 0 { seek(door, at) }
+            if k % 31 == 0 { if k % 62 == 0 { go_round(door, true, at, at + 4801) } else { go_round(door, true, 0, turn) } }
+            while fetch(door) {}
+            // On a busy computer the player comes late. The next change waits for it then, but not for ever.
+            if paced { for _ in 0..1000u64 { std.time.sleep(std.time.Duration { ns: 7000000 }); if door.to.load(.Acquire) == 0 { break } } }
+        }
+        count = close(side, door) ?? count
+        heard = std.tasks.Task.join_ok(move player)
+    }
+    library.unmake(door.watch)
+    Did { heard, count, made: id, tapes: door.watch.tapes.load(.Relaxed), songs, unmade: door.songs.load(.Relaxed), inside: door.watch.tapes_inside.load(.Relaxed) + door.songs_inside.load(.Relaxed), lost: door.lost.load(.Relaxed), refused, longest }
+}
+
+// Half a minute of a song in blocks of 256; every `every` blocks another one comes, `fresh` or, in between, `p`.
+priv fn played(p: one.Plan, fresh: one.Plan, every: u64) -> (Vec<f32>, u64, u64) needs { std.sys.Clock } {
+    let (door, side, out, worst) = (Door.new(), side_new(false), Vec.with_capacity<f32>(2880000), 0u64)
+    let (l, r): ([f32; 256], [f32; 256]) = ([0.0; 256], [0.0; 256])
+    let _ = send(door, one.Song.new(p.clone(), takes.Shelf.new(), true))
+    for k in 0..5625u64 {
+        if every > 0 && k % every == every - 1 { let _ = send(door, one.Song.new(if k / every % 2 == 0 { fresh.clone() } else { p.clone() }, takes.Shelf.new(), true)) }
+        let (allocs, t) = (std.perf.heap_allocs() + std.perf.buffer_copies(), std.perf.now_ns())
+        let _ = fill(side, door, mut l[..], mut r[..])
+        worst = std.num.max(worst, std.perf.now_ns() - t)
+        if std.perf.heap_allocs() + std.perf.buffer_copies() != allocs { worst = 1000000000000 }
+        for x in l { out.push(x) }
+        for x in r { out.push(x) }
+        while fetch(door) {}
+    }
+    let count = close(side, door) ?? Count { songs: 0, waited: 0, kept: 0, lost: 1 }
+    (move out, worst, count.songs)
+}
+// The same song again and again must change nothing; at another tempo every part is another one.
+priv fn with_changes(file: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, one.Wrong } {
+    let text = str.from_utf8(std.sys.Fs.read(file)?)?
+    let p = plan_of_text(text)?
+    let per = p.bpm.to_u64()
+    let (calm, usual, _) = played(p, p, 0)
+    let (same, again, songs) = played(p, p, 3)
+    let slower = plan_of_text(text.replace("\"bpm\": $per", "\"bpm\": ${per + 1}").replace("\"bpm\":$per", "\"bpm\":${per + 1}"))?
+    let (_, all, _) = played(p, slower, 3)
+    std.sys.Stdio.eprintln("$file: $songs changes of nothing: ${if same == calm { "not a sample differs" } else { "IT DIFFERS" }}; worst block ${usual / 1000} us, with these changes ${again / 1000}, with all parts changed ${if slower.bpm == p.bpm { "not tried" } else { "${all / 1000}" }}")
+    same == calm
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        try {
+            if args.len() > 0 && args[0] == "jumps" { return if all_jumps() { 0 } else { 1 } }
+            if args.len() > 0 && args[0] == "parts" { let good = true; for room in [false, true] { for n in [2u64, 8, 28, 64] { if !many_parts(n, room) { good = false } } }; return if good { 0 } else { 1 } }
+            if args.len() > 1 && args[0] == "left" { let _ = tells_left("${args[1]}/song.json"); return 0 }
+            if args.len() > 1 && args[0] == "after" { let good = provide { record.RealDrive } { after_there(args[1]) }; return if good { 0 } else { 1 } }
+            if args.len() > 2 && args[0] == "take" { let seconds = std.num.parse_u64(args[2])?; let good = provide { record.RealDrive } { take_there(args[1], seconds, args.len() > 3 && args[3] == "again")? }; return if good { 0 } else { 1 } }
+            if args.len() > 1 && args[0] == "songs" { let good = true; for i in 1..args.len() { if !with_changes(args[i])? { good = false } }; return if good { 0 } else { 1 } }
+            let minutes = if args.len() > 0 { std.num.parse_u64(args[0])? } else { 10 }
+            let changes = if args.len() > 1 { std.num.parse_u64(args[1])? } else { 1000 }
+            let d = hand(minutes * 60 * 48000, changes, args.len() > 2 && args[2] == "paced", args.len() > 3 && args[3] == "fault")
+            let (h, c) = (d.heard, d.count)
+            std.sys.Stdio.eprintln("recordings of $minutes min: ${d.made} made, ${d.tapes} let go; songs: ${d.songs} made, ${d.unmade} let go, ${c.songs} played, ${d.refused} not taken; the longest took the hand ${d.longest.to_f64() / 1000.0} us")
+            std.sys.Stdio.eprintln("playing thread: ${h.blocks} blocks of 256, ${h.silent} silent frames, memory taken ${h.allocs} times, buffers copied ${h.copies} times, worst block ${h.worst.to_f64() / 1000.0} us, ${h.late} too late; over 10, 30, 100, 300, 1000, 3000 us: ${h.times[0]} ${h.times[1]} ${h.times[2]} ${h.times[3]} ${h.times[4]} ${h.times[5]}")
+            std.sys.Stdio.eprintln("a new song waited in ${c.waited} blocks, an old one in ${c.kept}; let go inside the playing call: ${d.inside}; numbers without a song: ${d.lost + c.lost}")
+            if d.good() { 0 } else { 1 }
+        } catch { std.Malformed { .. } => 2, std.Overflow { .. } => 2, std.sys.IoError { .. } => 2, one.Wrong { .. } => 2, _ => 2 }
+    }
+}

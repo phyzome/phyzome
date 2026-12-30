@@ -1,0 +1,215 @@
+namespace app_ui
+
+// Cut, copy and paste. What counts is what the hand picked last: a part, notes, the bars of a block, whose notes are meant, or a take.
+// What was cut or copied stays with this window; it is not put with the Mac's own, where another program could not read it.
+
+/// What the hand picked last.
+@derive(Copy, Eq)
+pub enum LastPick { Nothing, Part, Notes, Bars, Card, Take, Master, Volume }
+
+pub enum Clip {
+    Nothing
+    /// Notes, with their beats counted from the place that comes to the playhead, and the word of each, or "".
+    Notes { notes: Vec<live.NoteInfo>, says: Vec<str> }
+    /// A part as it stood in the song, in the song's own words. The app keeps and reads them.
+    Part { id: str, text: str }
+    /// A block of a take as it stood in the song, with all it says; the recording itself is not copied. The app keeps and reads it.
+    /// `line`: where it comes from, by the name that stays when the track gets another; `seconds`: how long it is.
+    Take { track: str, line: str, seconds: f64, text: str }
+}
+
+/// What Cut, Copy and Delete are about now.
+@derive(Copy, Eq)
+pub enum ClipFrom { Nothing, Part, Notes, Bars, Take }
+
+/// What is outlined, asked in the order in which Delete takes it: never something that is only behind it. An effect cannot be
+/// cut or copied, and once a take, notes or bars are gone the track is not meant.
+pub fn StudioState.clip_from(s: StudioState) -> ClipFrom {
+    if selected_index(s) >= s.song.parts.len() || s.last_pick is .Card || s.last_pick is .Master { return .Nothing }
+    if s.picked_piece().is_some() { return .Take }
+    if s.last_pick is .Take { return .Nothing }
+    if s.picked_block().is_some() { return .Bars }
+    if s.notes.open && s.picked_notes() > 0u64 { return .Notes }
+    if s.picked_track().is_some() { .Part } else { .Nothing }
+}
+/// As the menus say it, behind "Cut " and the others; "" where nothing is outlined.
+fn clip_word(from: ClipFrom) -> str { match from { .Nothing => "", .Part => "Track", .Notes => "Notes", .Bars => "Bars", .Take => "Take" } }
+
+fn many_notes(n: u64) -> str { if n == 1u64 { "1 note" } else { "$n notes" } }
+
+/// The notes that are meant, by their places in the part, and the beat they are counted from.
+fn clip_notes(s: StudioState, from: ClipFrom) -> (Vec<u64>, f64) {
+    let notes = s.song.parts[selected_index(s)].notes
+    let out: Vec<u64> = []
+    if from is .Bars {
+        let (a, b) = s.picked_block() ?? (0.0, 0.0)
+        for i in 0..notes.len() { let at = notes[i].beat.to_f64(); if at >= a - 1.0 / 960.0 && at < b - 1.0 / 960.0 { out.push(i) } }
+        return (out, a)
+    }
+    let first = 1.0e30f64
+    for i in 0..notes.len() { if has(s.notes_hand.picked, i) { out.push(i); first = std.f64.min(first, notes[i].beat.to_f64()) } }
+    (out, first)
+}
+
+/// One of these keys, pressed while the take was still on its way, with what it was about then: the hand may go on before its turn comes.
+/// `sung`: the take itself. `beat`: where the line was.
+pub struct Waiting { which: u8, held: SideHeld, sung: bool, beat: f64 }
+
+/// The take that was sung just now is not in the song yet: Cut, Copy, Paste and Delete wait for it. False: this is none of them.
+fn waits_for_take(mut s: StudioState, msg: StudioMsg) -> bool {
+    if !(s.rec.phase is .Ends) || s.rec.stuck || s.rec.then.len() > 7u64 { return false }
+    let which: u8 = match msg { .ClipCut => 1u8, .ClipCopy => 2u8, .ClipPaste => 3u8, .NotesDeleteSelected => 4u8, .ClipRepeat => 5u8, _ => 0u8 }
+    if which == 0u8 { return false }
+    // A Paste is about a track and a place, and about nothing that is picked there.
+    let what = if which == 3u8 { SideThing.Volume } else { meant_now(s) }
+    s.rec.then.push(Waiting { which, held: s.side_held(what), sung: which != 3u8 && s.last_pick is .Nothing && !s.rec.elsewhere, beat: s.head_beat })
+    true
+}
+/// What is outlined, as a right click would call it.
+priv fn meant_now(s: StudioState) -> SideThing {
+    if s.last_pick is .Card { return .Effect }
+    match s.clip_from() { .Take => .Take, .Bars => .Bars, .Notes => .Note, .Part => .Track, .Nothing => .Nothing }
+}
+fn after_the_take(mut s: StudioState) {
+    let all = move s.rec.then
+    s.rec.then = []
+    let gone: Vec<SideHeld> = []
+    for w in all {
+        let now = s.side_held(meant_now(s))
+        let (part, id) = s.rec.came ?? ("", "")
+        let same = if w.sung { s.last_pick is .Nothing || now.what is .Take && now.part == part && now.id == id } else { now.same(w.held) }
+        // A key that is held down, or pressed twice, means it once.
+        let twice = false
+        for q in gone { if q.same(if w.sung { take_held(part, id) } else { w.held }) && w.which != 3u8 { twice = true } }
+        if twice { continue }
+        // The take came, or not: nothing else is meant instead.
+        let there = if w.sung { id != "" && s.side_again(take_held(part, id)) } else { !(w.held.what is .Nothing) && s.side_again(w.held) }
+        if there {
+            let line = s.head_beat
+            if w.which == 3u8 { s.head_beat = w.beat }
+            ui.App.on(mut s, if w.which == 1u8 { StudioMsg.ClipCut } else if w.which == 2u8 { StudioMsg.ClipCopy } else if w.which == 3u8 { StudioMsg.ClipPaste } else if w.which == 5u8 { StudioMsg.ClipRepeat } else { StudioMsg.NotesDeleteSelected }, mut ui.Cmds.new<StudioMsg>())
+            if w.which == 3u8 { s.head_beat = line }
+            if w.which == 1u8 || w.which == 4u8 { gone.push(if w.sung { take_held(part, id) } else { w.held.twin() }) }
+        }
+        // The hand keeps what it went on to.
+        if !same && w.which != 3u8 && !(now.what is .Nothing) { let _ = s.side_again(now) }
+        if !there { s.notice_text = "Not ${if w.which == 1u8 { "cut" } else if w.which == 2u8 { "copied" } else if w.which == 3u8 { "pasted" } else if w.which == 5u8 { "repeated" } else { "deleted" }}: ${if w.sung { "the take is not there any more" } else if w.held.what is .Nothing { "nothing was picked" } else { "what you meant is not there any more" }}" }
+    }
+}
+
+// The take is over: what was picked before it is not meant any more, and the take itself comes in hand as soon as the song has it,
+// see `take_is_in`. Who went on to another track meanwhile keeps that one.
+fn lets_go_for_take(mut s: StudioState, part: str) {
+    let i = selected_index(s)
+    if i >= s.song.parts.len() || s.song.parts[i].id != part { return }
+    pick_none(mut s)
+    s.block_pick = .None
+    s.piece_pick = .None
+    s.row_pick = ""
+    s.last_pick = .Nothing
+}
+/// The song has the new take: it is the picked one, unless the hand has picked something since.
+pub fn StudioState.take_is_in(mut s: StudioState, part: str, id: str) {
+    s.rec.came = .Some((part.clone(), id.clone()))
+    if s.last_pick is .Nothing && !s.rec.elsewhere { s.show_piece(part, id) }
+    if !s.rec.elsewhere { sees_the_take(mut s, part, id) }
+}
+
+/// Cut or Copy begins: what it does not bring must not be in the clip afterwards, or Paste would bring something older. Whatever
+/// refuses it then, the clip is empty. Only a Cut with nothing picked asks for nothing, as the second of two quick ones: the first holds.
+fn clip_begins(mut s: StudioState, cut: bool) {
+    if cut && s.clip_from() is .Nothing && !(s.last_pick is .Card) && !(s.last_pick is .Master) { return }
+    s.clip = .Nothing
+    // One that is still on its way is not awaited any more, unless a Paste behind it wants it.
+    for e in s.pending_commits { if (e.param_key == PART_EDIT_KEY || e.param_key == PIECE_EDIT_KEY) && e.word_val.starts_with("paste|") { return } }
+    let all = move s.pending_commits
+    s.pending_commits = []
+    for e in all { if !clip_keeps(e) { s.pending_commits.push(e.clone()) } }
+}
+fn clip_keeps(e: PendingFileEdit) -> bool { (e.param_key == PART_EDIT_KEY && e.word_val == "keep") || (e.param_key == PIECE_EDIT_KEY && e.word_val.starts_with("keep|")) }
+
+/// What Paste would bring now, also what was cut or copied a moment ago and is on its way: the app fills it in when its turn comes.
+pub fn StudioState.clip_comes(s: StudioState) -> ClipFrom {
+    let out: ClipFrom = match s.clip { .Nothing => .Nothing, .Notes { .. } => .Notes, .Part { .. } => .Part, .Take { .. } => .Take }
+    for e in s.pending_commits { if clip_keeps(e) { out = if e.param_key == PIECE_EDIT_KEY { .Take } else { .Part } } }
+    out
+}
+
+fn cut_or_copy(mut s: StudioState, cut: bool) {
+    if !hands_off(mut s) { s.notice_text = "Not ${if cut { "cut" } else { "copied" }}: let go first"; return }
+    let i = selected_index(s)
+    let from = s.clip_from()
+    if from is .Nothing { s.notice_text = if i >= s.song.parts.len() { NO_PART_YET } else if s.last_pick is .Notes { "No note is picked" } else if s.last_pick is .Card { "An effect cannot be ${if cut { "cut" } else { "copied" }}" } else if s.last_pick is .Take { "No take is picked" } else { "Nothing is picked. To ${if cut { "cut" } else { "copy" }} a track, click its name first" }; return }
+    if from is .Take {
+        if cut && refuse_locked(mut s, i) { return }
+        let .Some(n) = s.picked_piece() else { return }
+        let id = s.song.parts[i].pieces[n].id.clone()
+        ask_piece(mut s, i, "keep|$id", if cut { "Cut take" } else { "Copy take" })
+        if cut { s.piece_pick = .None; ask_piece(mut s, i, "delete|$id", "Cut take") }
+        return
+    }
+    if from is .Part {
+        if s.song.parts[i].is_group { s.notice_text = "A group cannot be ${if cut { "cut" } else { "copied" }}"; return }
+        if cut && refuse_locked(mut s, i) { return }
+        ask_part(mut s, "keep", "Copy track")
+        // The next part comes in hand by itself; Cut pressed once more does not mean that one.
+        if cut { ask_part(mut s, "cut", "Cut track"); s.last_pick = .Nothing; s.row_pick = "" }
+        return
+    }
+    if cut && refuse_notes(mut s, i) { return }
+    let (which, first) = clip_notes(s, from)
+    let (kept, left): (Vec<live.NoteInfo>, Vec<live.NoteInfo>) = ([], [])
+    let says: Vec<str> = []
+    let word = ""
+    let k = 0u64
+    for j in 0..s.song.parts[i].notes.len() {
+        let n = s.song.parts[i].notes[j]
+        if k >= which.len() || which[k] != j { left.push(n); continue }
+        k = k + 1
+        kept.push(live.NoteInfo { beat: (n.beat.to_f64() - first).to_f32(), len: n.len, key: n.key, vel: n.vel })
+        says.push(word_of_note(s.song.parts[i], n))
+        word = joined(word, format_note_edit_word("del", n, NO_NOTE))
+    }
+    let many = many_notes(kept.len())
+    s.clip = Clip.Notes { notes: move kept, says: move says }
+    if !cut { s.notice_text = "Copied $many"; return }
+    s.song.parts[i].notes = move left
+    s.block_pick = .None
+    pick_none(mut s)
+    sync_lane_from_part_notes(mut s, i)
+    write_notes_as(mut s, i, word, "Cut notes", "Cut $many")
+}
+
+/// The word that stands with a note in a song, or "".
+fn word_of_note(p: live.PartInfo, n: live.NoteInfo) -> str {
+    for w in p.says { if w.key == n.key && (w.beat - n.beat).abs() < 0.001 { return w.say.clone() } }
+    ""
+}
+
+// Any letters may stand in such a word; the steps have signs of their own.
+pub fn as_hex(text: str) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..text.len() { let b = std.text.byte(text, i).to_u64(); out = "$out${digits[b / 16..b / 16 + 1]}${digits[b % 16..b % 16 + 1]}" }
+    out
+}
+
+/// Pasted: notes at the playhead on the picked part, on the nearest line of Snap; a part as a new one under the picked one.
+fn paste_clip(mut s: StudioState) {
+    if !hands_off(mut s) { return }
+    let i = selected_index(s)
+    let comes = s.clip_comes()
+    if comes is .Part { ask_part(mut s, "paste|", "Paste track"); s.last_pick = .Part; return }
+    if comes is .Take { paste_take(mut s); return }
+    let (copied, says): (Vec<live.NoteInfo>, Vec<str>) = match s.clip {
+        .Notes { notes, says } => (notes.clone(), says.clone()),
+        _ => { s.notice_text = "Nothing was cut or copied yet"; return },
+    }
+    if i >= s.song.parts.len() { s.notice_text = NO_PART_YET; return }
+    if refuse_notes(mut s, i) { return }
+    let step = s.notes.step
+    let asked = if step > 0.0 { (s.head_beat / step + 0.000001).round() * step } else { s.head_beat }
+    // A second time it goes behind the first, in time with it.
+    let at = live.notes_free(s.song.parts[i].notes[..], copied[..], asked, live.notes_span(copied[..], step), StudioState.total_beats(s))
+    puts_notes(mut s, i, copied, says, at, "Paste notes", "Pasted", at > asked + 0.001)
+}

@@ -1,0 +1,52 @@
+namespace app
+
+// How loud a take is, and how it comes in and goes out. The song form has had both since its takes: `gain`, a factor from 0 to 4,
+// and `fades`, [in, out] in ms. What is as usual is not written, so that going back leaves the file as it was.
+//   level|piece|factor     1 is as it was sung
+//   fade|piece|in|out      in ms; 3 at least, which is what every take has, so that no end clicks
+
+const FADE_LEAST: f64 = app_ui.FADE_LEAST
+const FADE_MOST: f64 = app_ui.FADE_MOST
+const LEVEL_MOST: f64 = 4.0
+
+/// The fade in (0) or out (1) a piece says, in ms.
+fn fade_in(piece: std.json.Value, which: u64) -> f64 {
+    if piece.get_view("fades") is .Some(f) && f is .List { items } && items.len() == 2u64 { items[which].as_f64() ?? FADE_LEAST } else { FADE_LEAST }
+}
+
+priv fn piece_shape(song: std.json.Value, info: live.SongInfo, part: str, line: str, words: Vec<str>, mut out: NewEdit) fails { live.LiveError } {
+    let level = words[0] == "level"
+    if line == "" || words.len() != (if level { 3u64 } else { 4u64 }) { fail live.LiveError { why: "a take that cannot be read" } }
+    let a = std.num.parse_f64(words[2]) catch { _ => fail live.LiveError { why: "a take that cannot be read" } }
+    let b = if level { 0.0 } else { std.num.parse_f64(words[3]) catch { _ => fail live.LiveError { why: "a take that cannot be read" } } }
+    if level && !(a >= 0.0 && a <= LEVEL_MOST) { fail live.LiveError { why: "a take can be at most 4 times as loud (12 dB)" } }
+    if !level && !(a >= FADE_LEAST && b >= FADE_LEAST && a <= FADE_MOST && b <= FADE_MOST) { fail live.LiveError { why: "a fade is 3 ms at least and 60 s at most" } }
+    if !level {
+        // Of the take as it lies there; the file may not say where it ends.
+        for x in info.parts[part_in(info, part)?].pieces { if x.id == words[1] && a + b > (x.to - x.from) * 1000.0 + 0.001 && (a > FADE_LEAST || b > FADE_LEAST) { fail live.LiveError { why: "the two fades are longer than the take" } } }
+    }
+    let (key, said) = if level { ("gain", if a == 1.0 { "" } else { plain_number(a) }) } else { ("fades", if a == FADE_LEAST && b == FADE_LEAST { "" } else { "[${plain_number(a)},${plain_number(b)}]" }) }
+    let (texts, found) = ("", false)
+    if song.get_view("lines") is .Some(lines) && lines.get_view(line) is .Some(list) && list is .List { items } {
+        for i in 0..items.len() {
+            let here = word_in(items[i], "as") == words[1]
+            if here { found = true }
+            texts = "$texts${if i == 0u64 { "" } else { "," }}${if here { piece_says(items[i], key, said) } else { items[i].encode() }}"
+        }
+    }
+    if !found { fail live.LiveError { why: "this take is no longer there" } }
+    out.changes.push("{\"set\":\"=lines.$line\",\"to\":[$texts]}")
+    out.also = who_else(song, line, part)
+}
+
+// The piece with this said of it, all else as it was; "": it is not said any more.
+priv fn piece_says(v: std.json.Value, key: str, said: str) -> str {
+    let (out, there) = ("", false)
+    if v is .Object { keys, values } { for i in 0..keys.len() {
+        let one = values[i].encode()
+        if keys[i] == key { there = true; one = said.clone(); if said == "" { continue } }
+        out = "$out${if out == "" { "" } else { "," }}${std.json.encode(keys[i])}:$one"
+    } }
+    if !there && said != "" { out = "$out,${std.json.encode(key)}:$said" }
+    "{$out}"
+}

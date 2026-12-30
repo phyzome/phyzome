@@ -1,0 +1,365 @@
+namespace app
+
+// What the hand changed goes into the song's file, and what the file says comes back into the window and the player.
+
+priv struct DrainCommitOutcome {
+    force_poll: bool,
+    needs_engine_rebuild: bool,
+    failed_parts: Vec<u64>,
+}
+
+/// Studio or this song was to close and the last step is not saved: why, and how it goes all the same. See closing.blood.
+const AGAIN: str = " again to go"
+fn stays_open(lost: str, again: str) -> str {
+    let at = std.text.find(lost, ": ") catch { std.NotFound { .. } => lost.len() }
+    let (what, why) = (lost[0..at].clone(), lost[at..lost.len()].clone())
+    if what == "save failed" || what == "Not saved" { what = "The last step is not saved" }
+    with_reason("$what. $again$AGAIN", why)
+}
+/// So long the sentence before going is at most: two lines of the whole strip in the smallest window, see `draw_warning`.
+const WARNING_MOST: u64 = 160
+/// The reason behind what has to be read, as far as it has room.
+fn with_reason(what: str, why: str) -> str {
+    let q = why.clone()
+    for p in ["save failed: ", "Not saved: ", ": "] { if q.starts_with(p) { q = q[p.len()..q.len()].clone() } }
+    if q == "" { return what.clone() }
+    "$what. ${fits(upper_first(q), WARNING_MOST - what.len() - 2u64)}"
+}
+/// A first letter such as an umlaut is more than one byte, and stays as it is; so does a name out of the file, that is still to be read.
+fn upper_first(q: str) -> str { if q != "" && !q.split(" ")[0].contains("_") && std.text.is_char_boundary(q, 1) { "${q[0..1].upper()}${q[1..q.len()]}" } else { q.clone() } }
+/// A step, an Undo or a Redo was saved, or not, and why. What could not be done at all is no loss.
+fn SongSession.weighs(mut sess: SongSession, saved: bool, why: str) {
+    if saved { sess.unsaved = "" } else if why != "" && !why.starts_with("Not done") && !why.starts_with("Nothing to") && !why.ends_with("cannot be played") { sess.unsaved = why.clone(); sess.desk.gone_n = sess.desk.gone_n + 1u64 }
+}
+
+priv fn revert_part_on_failed_commit(
+    sess: SongSession,
+    mut app: app_ui.StudioState,
+    bus: live.SettingsBus,
+    part_idx: u64,
+) {
+    let has_part = part_idx < sess.current_info.parts.len()
+    app.sync_part_committed(part_idx, clone_song_info(sess.current_info))
+    if !has_part { return }
+    // Every slot is a knob of this sound. All it had on the bus is what the file says again.
+    let q = sess.current_info.parts[part_idx]
+    if app.part_mute[part_idx] != q.mute_in_song {
+        app.part_mute[part_idx] = q.mute_in_song
+        app.mixer_dirty = true
+    }
+    for slot in 0..std.num.min(live.PARAM_COUNT, q.knobs.len()) {
+        if bus.get_slot(part_idx, slot) is .Some(_) { bus.set_slot(part_idx, slot, q.knobs[slot].now.to_f32()) }
+    }
+}
+
+priv fn told(what: str, more: str) -> str { if more == "" { what.clone() } else { fits("$what, $more", NOTICE_MOST) } }
+
+priv fn same_knobs(a: live.PartInfo, b: live.PartInfo) -> bool {
+    if a.knobs.len() != b.knobs.len() { return false }
+    for i in 0..a.knobs.len() { if a.knobs[i].id != b.knobs[i].id { return false } }
+    true
+}
+
+priv fn same_notes(a: live.PartInfo, b: live.PartInfo) -> bool {
+    if a.notes.len() != b.notes.len() { return false }
+    for i in 0..a.notes.len() {
+        let (x, y) = (a.notes[i], b.notes[i])
+        if x.beat != y.beat || x.len != y.len || x.key != y.key || x.vel != y.vel { return false }
+    }
+    true
+}
+
+priv fn drain_pending_commits(mut sess: SongSession, mut app: app_ui.StudioState)
+    -> DrainCommitOutcome needs { std.sys.Fs, std.sys.Clock }
+{
+    sess.together.given_up = false
+    if app.pending_commits.is_empty() {
+        return DrainCommitOutcome { force_poll: false, needs_engine_rebuild: false, failed_parts: Vec.new() }
+    }
+    let pages = app.open_pages()
+    sess.together.tracks = []
+    for p in sess.current_info.parts { sess.together.tracks.push(p.id.clone()) }
+    let commits = move app.pending_commits
+    app.pending_commits = Vec.new()
+    let force_poll = false
+    let needs_engine_rebuild = false
+    let any_saved = false
+    let takes_moved = false
+    let brought = false
+    let failed_parts: Vec<u64> = Vec.new()
+    let (not_kept, lost) = (false, "")
+    let landed: Option<(str, str)> = .None
+    let taken: Option<(str, str)> = .None
+    let bars: Option<(str, f64, f64)> = .None
+    let other_track = false
+    // All of one movement of the hand is one Undo, also what was put off.
+    let (new_hand, hands) = (std.sys.Clock.wall().ns.to_u64(), move sess.together.hands)
+    while hands.len() < commits.len() { hands.push(new_hand) }
+    sess.together.hands = hands[commits.len()..hands.len()].to_vec()
+    for ci in 0..commits.len() {
+        if commits[ci].hand != 0u64 { hands[ci] = commits[ci].hand }
+        sess.hand = hands[ci]
+        // What Paste brings is looked up here: a Copy just before it has filled the clip by now. Once: a step that was put off has it.
+        if commits[ci].param_key == app_ui.PART_EDIT_KEY && commits[ci].word_val == "paste|" {
+            let text = match app.clip { .Part { id: _, text } => text.clone(), _ => "" }
+            if text == "" { continue }
+            commits[ci].word_val = "paste|$text"
+            // The part it was to stand under may be the one that was just cut.
+            let there = false
+            for p in sess.current_info.parts { if p.id == commits[ci].part_id { there = true } }
+            if !there {
+                commits[ci].part_id = sess.part_now.clone()
+                commits[ci].part_idx = 0u64
+                for i in 0..sess.current_info.parts.len() { if sess.current_info.parts[i].id == sess.part_now { commits[ci].part_idx = i } }
+            }
+        }
+        if commits[ci].param_key == app_ui.PIECE_EDIT_KEY && commits[ci].word_val.starts_with("paste|") && commits[ci].word_val.split("|").len() == 2u64 {
+            let app_ui.Clip.Take { track, line, seconds, text } = app.clip else { app.notice_text = "Nothing was cut or copied yet"; continue }
+            commits[ci].word_val = "${commits[ci].word_val}|$seconds|$line|${app_ui.as_hex(text)}|$track"
+        }
+        let edit = commits[ci]
+        // What could not be kept is not cut either.
+        if edit.param_key == app_ui.PIECE_EDIT_KEY && edit.word_val.starts_with("keep|") { not_kept = !keep_take(mut app, sess, edit); continue }
+        if not_kept && edit.called == "Cut take" { not_kept = false; continue }
+        if edit.param_key == app_ui.PART_EDIT_KEY && edit.word_val == "keep" {
+            keep_part(mut app, sess, edit.part_id)
+            continue
+        }
+        // A take is tried again, and says itself when it is not in the song.
+        let sung = edit.param_key == app_ui.TAKE_EDIT_KEY && !edit.called.starts_with(BRINGS_IN)
+        let is_note_edit = edit.param_key == "__note_edit__"
+        let is_block_edit = edit.param_key == app_ui.BLOCK_EDIT_KEY
+        let is_lane_edit = edit.param_key == "__lane_point__" || edit.param_key == "__lane_transform__" || edit.param_key == "__lane_values__"
+        let is_tempo = edit.param_key == app_ui.TEMPO_KEY
+        let is_master = edit.param_key == app_ui.MASTER_KEY
+        // The sound gets a knob, or loses some: its slots mean others from now on.
+        let is_new_knob = edit.param_key == app_ui.CHAIN_EDIT_KEY || app_ui.sound_param_name(edit.param_key).starts_with(FIXED)
+        let part_idx = edit.part_idx
+        let prev_info = clone_song_info(sess.current_info)
+        let res = committed(mut sess, edit)
+        match after_try(mut sess, mut app, edit, mut prev_info, mut res) {
+            .Mine => {},
+            .Theirs => {
+                needs_engine_rebuild = true
+                // Not saved: then every track is as the file has it, also for the ear.
+                if res is .Ok(.Stale { .. }) || res is .Err(_) { for i in 0..sess.current_info.parts.len() { failed_parts.push(i) } }
+            },
+            .Later => {
+                for k in ci..commits.len() { app.pending_commits.push(commits[k].clone()) }
+                sess.together.hands = hands[ci..hands.len()].to_vec()
+                break
+            },
+        }
+        // Not written: the song keeps the tempo of its file.
+        if is_tempo && !(res is .Ok(.Saved { .. })) { app.put_tempo(sess.current_info.bpm) }
+        if is_master && !(res is .Ok(.Saved { .. })) { app.song.master_gain = sess.current_info.master_gain }
+        if is_block_edit && !(res is .Ok(.Saved { .. })) { app.block_not_moved() }
+        match res {
+            .Ok(.Saved { label }) => {
+                any_saved = true
+                if edit.param_key == app_ui.TAKE_EDIT_KEY || edit.param_key == app_ui.PIECE_EDIT_KEY { takes_moved = true }
+                // From a file: it lies on another track than the picked one, or on a new one.
+                if edit.param_key == app_ui.TAKE_EDIT_KEY && edit.called.starts_with(BRINGS_IN) { brought = true; sess.files_in = sess.files_in + 1 }
+                if edit.param_key == app_ui.PIECE_EDIT_KEY && (edit.word_val.starts_with("paste|") || edit.word_val.starts_with("copy|") || edit.word_val.starts_with("cut|")) {
+                    if new_piece(prev_info, sess.current_info, edit.part_id) is .Some(id) { landed = .Some((edit.part_id.clone(), id)) }
+                }
+                // Of a take that was sung just now the one it adds, on whichever track it lies: its own may have been gone.
+                if edit.param_key == app_ui.TAKE_EDIT_KEY { for p in sess.current_info.parts { if new_piece(prev_info, sess.current_info, p.id) is .Some(id) { taken = .Some((p.id.clone(), id)) } } }
+                if goes_over(edit.word_val) {
+                    let onto = last_word(edit.word_val)
+                    if edit.param_key == app_ui.PIECE_EDIT_KEY { if new_piece(prev_info, sess.current_info, onto) is .Some(id) { landed = .Some((onto.clone(), id)); other_track = true } }
+                    if edit.param_key == app_ui.BLOCK_EDIT_KEY { if over_bars(edit.word_val) is .Some((from, to)) { bars = .Some((onto.clone(), from, to)) } }
+                }
+                if edit.param_key == app_ui.BLOCK_EDIT_KEY && edit.word_val.ends_with("|$RIGHT_BEHIND") { bars = bars_behind(prev_info, edit) }
+                app.can_undo = sess.can_undo()
+                app.can_redo = sess.can_redo()
+                app.notice_text = if edit.tells != "" { edit.tells.clone() } else { "${if sess.desk.beside { SAVING } else { "Saved" }} ${app_ui.said(label)}" }
+                if sess.adds != "" { app.notice_text = fits("${app.notice_text}, ${sess.adds}", NOTICE_MOST) }
+                app.changed_parts = [false; 32]
+                app.fresh_notes.clear()
+                app.removed_notes.clear()
+                app.change_summary = ""
+                app.has_external_changes = false
+                if edit.param_key == app_ui.PART_EDIT_KEY {
+                    needs_engine_rebuild = true
+                    // The window finds everything of a part by its name: a renamed one has the new name first.
+                    if edit.word_val.starts_with("name|") || edit.word_val.starts_with("sound|") {
+                        for i in 0..app.song.parts.len() { if app.song.parts[i].id == edit.part_id { app.song.parts[i].id = sess.part_now.clone() } }
+                        if app.rec.waits_part == edit.part_id { app.rec.waits_part = sess.part_now.clone() }
+                    }
+                    let also = if sess.adds == "" || sess.adds.starts_with(";") { sess.adds.clone() } else { ", ${sess.adds}" }
+                    apply_session_reload_to_app(mut app, sess, clone_song_info(sess.current_info), [false; 32], Vec.new(), Vec.new(), "", fits(if edit.word_val == "delete" { "Deleted ${live.cut_name(part_read(prev_info, edit.part_id))}$also" } else if edit.word_val == "cut" { "Cut ${live.cut_name(part_read(prev_info, edit.part_id))}$also" } else if edit.word_val.starts_with("file|") { "New track: ${live.cut_name(part_read(sess.current_info, sess.part_now))}$also" } else { "${label}: ${live.cut_name(part_read(sess.current_info, sess.part_now))}$also" }, NOTICE_MOST))
+                    app.show_part(sess.part_now)
+                    // One that was just made, copied or named is the picked one, for every command; one that only moved up is not.
+                    if edit.word_val != "delete" && edit.word_val != "cut" { app.picks_new_track() }
+                } else if edit.param_key == app_ui.TAKE_EDIT_KEY && sess.current_info.parts.len() != prev_info.parts.len() {
+                    // It brought a part of its own: the rows behind it are others now.
+                    needs_engine_rebuild = true
+                    apply_session_reload_to_app(mut app, sess, clone_song_info(sess.current_info), [false; 32], Vec.new(), Vec.new(), "", app.notice_text.clone())
+                } else if edit.param_key == app_ui.SONG_EDIT_KEY {
+                    needs_engine_rebuild = true
+                    let whole = app.view.shows_all()
+                    apply_session_reload_to_app(mut app, sess, clone_song_info(sess.current_info), [false; 32], Vec.new(), Vec.new(), "", "${app.notice_text}${if sess.current_info.beats < prev_info.beats { held_over(sess.current_info) } else { "" }}")
+                    if whole && !app.view.shows_all() { app.view.toggle_all(app.head_beat) }
+                } else if is_note_edit || is_block_edit {
+                    needs_engine_rebuild = true
+                    // Tracks may share their notes.
+                    for i in 0..sess.current_info.parts.len() {
+                        if i != part_idx && i < prev_info.parts.len() && !same_notes(prev_info.parts[i], sess.current_info.parts[i]) {
+                            app.sync_part_committed(i, clone_song_info(sess.current_info))
+                        }
+                    }
+                    app.sync_part_committed(part_idx, clone_song_info(sess.current_info))
+                } else if is_new_knob {
+                    needs_engine_rebuild = true
+                    // Also those of every other part with this sound.
+                    for i in 0..sess.current_info.parts.len() {
+                        if i < prev_info.parts.len() && !same_knobs(prev_info.parts[i], sess.current_info.parts[i]) {
+                            app.sync_part_committed(i, clone_song_info(sess.current_info))
+                        }
+                    }
+                }
+            },
+            .Ok(.Unchanged) => {
+                app.can_undo = sess.can_undo()
+                app.can_redo = sess.can_redo()
+                if is_note_edit || is_lane_edit {
+                    app.sync_part_committed(part_idx, clone_song_info(sess.current_info))
+                }
+            },
+            .Ok(.Stale { why }) => {
+                if !sung { lost = why.clone() }
+                app.notice_text = why
+                force_poll = true
+                if is_lane_edit {
+                    needs_engine_rebuild = true
+                }
+                if !is_tempo && !is_master { failed_parts.push(part_idx) }
+            },
+            .Err(msg) => {
+                if !sung { lost = msg.clone() }
+                app.notice_text = msg
+                if is_lane_edit {
+                    needs_engine_rebuild = true
+                }
+                if !is_tempo && !is_master { failed_parts.push(part_idx) }
+            },
+        }
+    }
+    // A take that got in on the way out does not make up for a step that did not.
+    sess.weighs(any_saved && lost == "" && taken.is_none(), lost)
+    // One of the lines that are left from the opening, after the last edit of the round, so that nothing goes over it.
+    if any_saved && failed_parts.is_empty() && sess.adds == "" && !app.rec.take_step && !app.notice_text.starts_with("save failed") && !app.notice_text.starts_with("Not done") {
+        app.notice_text = sess.with_next_line(app.notice_text)
+    }
+    sess.said_of_it(app.notice_text)
+    if any_saved {
+        let pulled = app.song.bpm
+        app.song = clone_song_info(sess.current_info)
+        app.follow_pages(pages)
+        app.keep_tempo(pulled)
+        app.song_saved()
+        if taken.is_some() { app.take_landed() } else { app.step_landed() }
+        if takes_moved { app.takes_changed() }
+        if landed is .Some((part, id)) { if other_track { app.show_part(part) }; app.show_piece(part, id) }
+        if taken is .Some((part, id)) { if brought && app.last_pick is .Nothing { app.show_part(part); app.show_piece(part, id) }; app.take_is_in(part, id) }
+        if bars is .Some((part, from, to)) { app.show_bars(part, from, to) }
+    }
+    DrainCommitOutcome { force_poll, needs_engine_rebuild, failed_parts: move failed_parts }
+}
+
+/// Undo and Redo of whole parts. One other name in the same place is the same part, with its mute and its window. One part more: its name, to be picked.
+fn follow_parts(mut app: app_ui.StudioState, info: live.SongInfo) -> str {
+    let (was, now) = (app.song.parts.len(), info.parts.len())
+    if now == was {
+        let (other, at) = (0u64, 0u64)
+        for i in 0..now {
+            if app.song.parts[i].id != info.parts[i].id {
+                other = other + 1u64
+                at = i
+            }
+        }
+        if other == 1u64 {
+            let was = app.song.parts[at].id.clone()
+            app.song.parts[at].id = info.parts[at].id.clone()
+            app.name_follows(was, info.parts[at].id)
+        }
+        return ""
+    }
+    if now != was + 1u64 { return "" }
+    for q in info.parts {
+        let known = false
+        for p in app.song.parts { if p.id == q.id { known = true } }
+        if !known { return q.id.clone() }
+    }
+    ""
+}
+
+/// Whether the part `id` had its solo when `step` took it away; forgotten then.
+priv fn take_marks(mut app: app_ui.StudioState, step: u64, id: str) -> bool {
+    let found = false
+    let left: Vec<app_ui.GoneMark> = []
+    for g in app.gone_marks {
+        if g.step == step && g.id == id {
+            found = g.solo
+        } else {
+            left.push(app_ui.GoneMark { step: g.step, id: g.id.clone(), solo: g.solo })
+        }
+    }
+    app.gone_marks = move left
+    found
+}
+
+fn apply_session_reload_to_app(
+    mut app: app_ui.StudioState,
+    sess: SongSession,
+    move info: live.SongInfo,
+    changed_parts: [bool; 32],
+    move fresh: Vec<app_ui.FreshNoteMark>,
+    move removed: Vec<app_ui.FreshNoteMark>,
+    summary: str,
+    notice: str,
+) {
+    app.note_turns()
+    // Solo goes with the part, by its name, also when others come or go before it.
+    let ids: Vec<str> = []
+    for q in app.song.parts { ids.push(q.id.clone()) }
+    let solos = app.part_solo
+    // A pull ends with the old song; the bar says so, before what else it has to say.
+    let held = app.hand_holds()
+    app.apply_reloaded_song(move info, changed_parts, move fresh, move removed, summary)
+    let let_go = if held && !app.hand_holds() { "Your pull was let go: the song changed.${if summary == "" && notice == "" { "" } else { " " }}" } else { "" }
+    if summary != "" { app.change_summary = "$let_go${app.change_summary}" }
+    // A part that goes leaves it with the step that took it, and one that this step brings back has it again.
+    let step = sess.crossed()
+    for j in 0..std.num.min(32u64, ids.len()) {
+        let here = false
+        for q in app.song.parts { if q.id == ids[j] { here = true } }
+        if here { continue }
+        let _ = take_marks(mut app, step, ids[j])
+        if solos[j] { app.gone_marks.push(app_ui.GoneMark { step, id: ids[j].clone(), solo: solos[j] }) }
+    }
+    for i in 0..32u64 {
+        let s = false
+        if i < app.song.parts.len() {
+            let id = app.song.parts[i].id.clone()
+            let known = false
+            for j in 0..std.num.min(32u64, ids.len()) {
+                if ids[j] == id {
+                    s = solos[j]
+                    known = true
+                }
+            }
+            if !known { s = take_marks(mut app, step, id) }
+        }
+        // M is in the file, and the file counts.
+        let m = i < app.song.parts.len() && app.song.parts[i].mute_in_song
+        if m != app.part_mute[i] || s != app.part_solo[i] { app.mixer_dirty = true }
+        app.part_mute[i] = m
+        app.part_solo[i] = s
+    }
+    app.can_undo = sess.can_undo()
+    app.can_redo = sess.can_redo()
+    app.turns_stand()
+    app.notice_text = "$let_go$notice"
+}

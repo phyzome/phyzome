@@ -1,0 +1,208 @@
+namespace app
+
+// How long an exported file is, known before it is made: the song is played through once, unheard, while the panel is open. The
+// file ends at the end of the song, with what still rings behind it, but not after minutes of nothing: where the music died away
+// long before, it ends a second later. That is so in a song that was made with New here and has the end that New gave it. Any other end
+// may be meant, also one with a fade: it is kept, and the panel offers the shorter file.
+
+/// Below it nothing counts as sound: -80 dB, as behind the last beat.
+const AUDIO_QUIET: f32 = 0.0001
+/// So much silence before the song's end is still the song's own: a last bar that rests, a loop.
+const AUDIO_REST: u64 = 192000
+/// So much is left behind the last sound, if there was more.
+const AUDIO_AFTER: u64 = 48000
+
+/// Where the last sound was, counted in frames from the beginning.
+struct LastSound { at: u64 = 0u64 }
+fn LastSound.hear(mut q: LastSound, at: u64, l: [f32], r: [f32]) {
+    let i = std.num.min(l.len, r.len)
+    while i > 0u64 { if l[i - 1].abs() >= AUDIO_QUIET || r[i - 1].abs() >= AUDIO_QUIET { q.at = at + i; return }; i = i - 1u64 }
+}
+
+/// All frames of the file. `ring`: those that still sound behind the song's `song` frames.
+fn audio_whole(song: u64, last: u64, ring: u64, keeps: bool) -> u64 {
+    if ring > 0u64 || keeps || last == 0u64 || song <= last + AUDIO_REST { song + ring } else { last + AUDIO_AFTER }
+}
+
+/// What may not come into the file: the silence since the last sound. Many frames of true nothing are only counted.
+struct Held { bytes: std.bytes.Bytes, nothing: u64 }
+fn no_held() -> Held { Held { bytes: std.bytes.Bytes.with_capacity(0), nothing: 0u64 } }
+fn Held.keep(mut h: Held, l: [f32], r: [f32]) {
+    let none = true
+    for i in 0..l.len { if l[i] != 0.0 || r[i] != 0.0 { none = false } }
+    if none { h.nothing = h.nothing + l.len; return }
+    for _ in 0..h.nothing * 6u64 { h.bytes.push_byte(0u8) }
+    h.nothing = 0u64
+    one.audio_frames(mut h.bytes, l, r)
+}
+/// So many frames of it go into the file after all; the rest is let go.
+fn Held.write(mut h: Held, file: std.sys.AtomicFile, frames: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = std.num.min(h.bytes.len(), frames * 6u64)
+    file.write_all(h.bytes.view_of()[0..first])?
+    let left = std.num.min(h.nothing * 6u64, frames * 6u64 - first)
+    let none: [u8; 4096] = [0u8; 4096]
+    while left > 0u64 { let n = std.num.min(4096u64, left); file.write_all(none[0..n])?; left = left - n }
+    h.bytes.clear()
+    h.nothing = 0u64
+}
+
+/// The song played through, for its length alone.
+fn audio_length(job: AudioJob, way: AudioWay) -> AudioEnd needs { std.sys.Fs } fails { live.LiveError } {
+    if way.stopped.load(.Acquire) >= job.number { return .Stopped }
+    let lacks = ""
+    let band = band_of(job.text, job.song, mut lacks)?
+    defer band.unmake()
+    band.alone(job.solo)
+    let song = band.frames()
+    let ring = one.RING_MOST
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(PIECE, 0.0f32), Vec.filled(PIECE, 0.0f32))
+    let (more_l, more_r): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(ring), Vec.with_capacity(ring))
+    let (at, last) = (0u64, LastSound {})
+    while at < song + ring {
+        if way.stopped.load(.Acquire) >= job.number { return .Stopped }
+        let n = std.num.min(PIECE, (if at < song { song } else { song + ring }) - at)
+        band.fill(mut l[0..n], mut r[0..n])
+        if at < song { last.hear(at, l[0..n], r[0..n]) } else { for i in 0..n { more_l.push(l[i]); more_r.push(r[i]) } }
+        at = at + n
+    }
+    let after = one.ring_ends(mut more_l, mut more_r).frames
+    let frames = audio_whole(song, last.at, after, job.keeps)
+    let short = audio_whole(song, last.at, after, false)
+    .Long { frames, short: if short < frames { short } else { 0u64 }, silent: last.at == 0u64 && after == 0u64 }
+}
+
+/// "1:07"
+fn time_words(frames: u64) -> str {
+    let s = (frames + 24000u64) / 48000u64
+    "${s / 60u64}:${if s % 60u64 < 10u64 { "0" } else { "" }}${s % 60u64}"
+}
+
+// ---------------------------------------------------------------- the panel
+
+/// What the panel knows of the file: one for all tracks, one for what is heard now.
+struct AudioLong { number: u64 = 0u64, frames: u64 = 0u64, short: u64 = 0u64, silent: bool = false, known: bool = false }
+
+/// `what`: the tracks that are in it.
+fn AudioLong.words(q: AudioLong, what: str, more: str) -> str {
+    let long = if !q.known { ". How long it will be comes in a moment." } else if q.silent { ". Nothing sounds in it yet, so there is nothing to save." } else { ", ${time_words(q.frames)} long." }
+    "$what$long${if more == "" { "" } else { " $more" }}"
+}
+
+/// The same without the silence at the end, a "-" as long as that is not known, or empty: there is nothing to leave out.
+fn AudioLong.short_words(q: AudioLong, what: str, more: str, keeps: bool) -> str {
+    if !keeps { return "" }
+    if !q.known { return "-" }
+    if q.short == 0u64 || q.silent { return "" }
+    AudioLong { number: 0u64, frames: q.short, short: 0u64, silent: false, known: true }.words(what, more)
+}
+
+/// The text of the panel, a line each: the name it suggests, what it says of all tracks, and of what is heard now if that is another song;
+/// then the same two without the silence at the end; then of the loop, if there is one, exactly and ringing out.
+fn AudioDesk.panel(d: AudioDesk) -> str {
+    let any = d.now.differs
+    let all = if any { "All tracks, also those you do not hear now, as a WAV file" } else { "The whole song as a WAV file" }
+    let heard = "Only what you hear now${if d.now.heard.is_empty() { "" } else { ": ${listed(d.now.called)}" }}, as a WAV file"
+    let lines: Vec<str> = [d.long.words(all, d.more), if any { d.long_solo.words(heard, d.more) } else { "" }, d.long.short_words(all, d.more, d.keeps), if any { d.long_solo.short_words(heard, d.more, d.keeps) } else { "" }]
+    for q in d.loops { lines.push("$q.${if any { " All tracks are in it, also those you do not hear now." } else { "" }}${if d.more == "" { "" } else { " ${d.more}" }}") }
+    let last = 0u64
+    for k in 0..lines.len() { if lines[k] != "" { last = k } }
+    let out = d.name.clone()
+    for k in 0..last + 1u64 { out.push("\n${lines[k]}") }
+    out
+}
+
+/// The panel is about to open: what the file will lack, and the helper goes to find out how long it will be.
+fn AudioDesk.opens(mut d: AudioDesk, jobs: std.sync.Channel<AudioJob>, way: AudioWay, app: app_ui.StudioState, sess: SongSession) needs { std.sys.Fs } {
+    let text = sess.history.current_json()
+    d.asks(text, sess.path)
+    let asks: Vec<str> = audio_asks(sess.path, d.lacks, all_read(app.song, muted_in_song(app))).split("\n")
+    d.name = asks[0].clone()
+    d.more = if asks.len() > 1u64 { asks[1].clone() } else { "" }
+    d.now = heard_now(app)
+    d.loops = []
+    if loop_asked(app, false) is .Some(q) { d.loops.push(q.words(sess.current_info)) }
+    if loop_asked(app, true) is .Some(q) { d.loops.push(q.words(sess.current_info)) }
+    d.long = AudioLong {}
+    d.long_solo = AudioLong {}
+    // One that is still being counted for a panel before is not wanted any more.
+    way.stopped.store(d.number, .Release)
+    d.number = d.number + 1u64
+    d.long.number = d.number
+    let keeps = !sess.end_is_open()
+    d.keeps = keeps
+    let _ = jobs.try_send(AudioJob { number: d.number, text: text.clone(), song: sess.path.clone(), to: "", told: "", keeps })
+    if !d.now.differs { return }
+    d.number = d.number + 1u64
+    d.long_solo.number = d.number
+    let _ = jobs.try_send(AudioJob { number: d.number, text: text.clone(), song: sess.path.clone(), to: "", told: "", keeps, solo: d.now.solo.clone() })
+}
+
+/// The panel was answered. True: with a file for the song that is open.
+fn AudioDesk.answered(mut d: AudioDesk, p: Picked, mut app: app_ui.StudioState, sess: SongSession) -> bool {
+    d.solo = p.id == FROM_PANEL_SOLO || p.id == FROM_PANEL_SOLO_SHORT
+    d.short = p.id == FROM_PANEL_SHORT || p.id == FROM_PANEL_SOLO_SHORT
+    d.part = .None
+    if p.about != sess.path { app.notice_text = "Not saved: another song is open now"; return false }
+    // Why the last one was not made is not said any more.
+    if app.notice_text.starts_with("Not saved") { app.notice_text = "" }
+    if d.solo && !d.now.still_there(app) { app.notice_text = "Not saved: the tracks are others now"; return false }
+    if p.id != FROM_PANEL_LOOP && p.id != FROM_PANEL_LOOP_RINGS { return true }
+    d.part = loop_asked(app, p.id == FROM_PANEL_LOOP_RINGS)
+    if d.part.is_none() { app.notice_text = "Not saved: there is no loop now"; return false }
+    true
+}
+
+/// The helper has counted. True: the panel has something new to say.
+fn AudioDesk.counted(mut d: AudioDesk, number: u64, end: AudioEnd) -> bool {
+    let .Long { frames, short, silent } = end else { return false }
+    let q = AudioLong { number, frames, short, silent, known: true }
+    if number == d.long.number { d.long = move q; true } else if number == d.long_solo.number { d.long_solo = move q; true } else { false }
+}
+
+/// Whether nothing at all is in the song yet: no note and no take.
+fn nothing_yet(app: app_ui.StudioState) -> bool {
+    for p in app.song.parts { if !p.notes.is_empty() || !p.pieces.is_empty() { return false } }
+    true
+}
+
+/// Whether nobody has said where the song ends: it was made with New here, and its end is the one that New gave it. Its kept versions say
+/// so. A copy, a song from elsewhere or one whose first versions are lost cannot say it.
+fn SongSession.end_is_open(sess: SongSession) -> bool needs { std.sys.Fs } {
+    let .Some(log) = sess.log else { return false }
+    let first = false
+    for e in log.list() { if e.n == 1u64 && e.made == "first" { first = true } }
+    if !first || sess.end_by_hand() { return false }
+    // Beside the one who writes nothing is read: how it began is known from the opening, or from its first step.
+    if sess.desk.beside { return if sess.desk.first is .Some(text) { ends_as_begun(text, sess.current_info.beats) } else { false } }
+    let ahead = versions.Ahead.of(versions.versions_folder(sess.path)) catch { std.sys.IoError { .. } => return false }
+    let text = match ahead.text(1u64) { .Text { text } => text.clone(), _ => return false }
+    ends_as_begun(text, sess.current_info.beats)
+}
+
+/// `first`: the song as it began; `beats`: how long it is now.
+fn ends_as_begun(first: str, beats: f64) -> bool {
+    let began = read_song(first) catch { live.LiveError { .. } => return false }
+    began.parts.is_empty() && began.beats == NEW_BEATS && beats == NEW_BEATS
+}
+
+/// Whether a hand gave the song the end it has: by a step of the menu, or by a fade.
+fn SongSession.end_by_hand(sess: SongSession) -> bool {
+    if sess.current_info.fades { return true }
+    let .Some(log) = sess.log else { return false }
+    for e in log.list() { if step_ends_at(e.what, sess.current_info.beats) { return true } }
+    false
+}
+
+/// "Song 64 to 28 bars": true if the song still ends there. A step that was taken back is in the list too, and its end is another one now.
+fn step_ends_at(step: str, beats: f64) -> bool {
+    let w: Vec<str> = step.split(" ")
+    if w.len() != 5u64 || w[0] != "Song" || w[2] != "to" || !w[4].starts_with("bar") { return false }
+    (std.num.parse_u64(w[3]) catch { _ => 0u64 }).to_f64() == beats / one.BAR.to_f64()
+}
+
+/// The place of the file is chosen. The written hand has seen no panel: it is told now.
+fn AudioDesk.goes(mut d: AudioDesk, jobs: std.sync.Channel<AudioJob>, way: AudioWay, sess: SongSession, app: app_ui.StudioState, to: str, by_hand: bool) needs { std.sys.Fs } {
+    if by_hand { d.asks(sess.history.current_json(), sess.path); d.now = heard_now(app) }
+    let told = d.lacks.clone()
+    d.begin(jobs, way, sess.history.current_json(), sess.path, to, told, !d.short && !sess.end_is_open(), if d.solo { d.now.same() } else { HeardNow {} }, d.part)
+}

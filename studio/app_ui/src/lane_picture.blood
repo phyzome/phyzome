@@ -1,0 +1,365 @@
+namespace app_ui
+
+// The big picture of a knob that moves: its line over the beats and the points a hand can take.
+
+priv const INST_MAX_CURVE_SEGS: u64 = 55u64
+priv const INST_MAX_PEAKS: u64 = 32u64
+priv const INST_PEAK_HIT_R: f32 = 16.0
+pub struct BigPictureGeom {
+    pub w: f32
+    pub h: f32
+    pub plot_x0: f32
+    pub plot_x1: f32
+    pub plot_y0: f32
+    pub plot_y1: f32
+    pub plot_y_top: f32
+}
+
+pub fn big_picture_geom(w: f32, h: f32) -> BigPictureGeom {
+    let gw = if w > 200.0 { w } else { 1304.0 }
+    let gh = if h > 100.0 { h } else { 320.0 }
+    let x0: f32 = 70.0
+    let x1 = if gw - 30.0 > x0 + 40.0 { gw - 30.0 } else { x0 + 40.0 }
+    let y0: f32 = 50.0
+    let y1 = if gh - 40.0 > y0 + 40.0 { gh - 40.0 } else { y0 + 40.0 }
+    let y_top = y0 + 10.0
+    BigPictureGeom {
+        w: gw,
+        h: gh,
+        plot_x0: x0,
+        plot_x1: x1,
+        plot_y0: y0,
+        plot_y1: y1,
+        plot_y_top: y_top,
+    }
+}
+
+pub fn big_picture_window_start(s: StudioState, lane: live.LaneInfo) -> f64 {
+    if s.head_beat > 0.0 || s.playing {
+        (s.head_beat / 8.0).floor() * 8.0
+    } else if first_peak_beat(lane) is .Some(b) {
+        (b / 8.0).floor() * 8.0
+    } else {
+        0.0
+    }
+}
+
+pub fn lane_val_to_y(val: f64, lo: f64, hi: f64, is_log: bool, g: BigPictureGeom) -> f32 {
+    let span_y = g.plot_y1 - g.plot_y_top
+    let norm = if is_log && lo > 0.0 && hi > lo {
+        let denom = std.f64.ln(hi / lo)
+        if denom.abs() < 1.0e-9 { 0.5 } else { std.f64.ln(std.f64.max(1.0e-6, val) / lo) / denom }
+    } else if hi > lo + 1.0e-9 {
+        (val - lo) / (hi - lo)
+    } else {
+        0.5
+    }
+    let y = g.plot_y1 - norm.to_f32() * span_y
+    y.clamp(g.plot_y0, g.plot_y1)
+}
+
+pub fn big_picture_y_to_val(py: f32, lo: f64, hi: f64, is_log: bool, bounds: (f64, f64), g: BigPictureGeom) -> f64 {
+    let span_y = if g.plot_y1 - g.plot_y_top > 1.0 { g.plot_y1 - g.plot_y_top } else { 1.0 }
+    let norm = ((g.plot_y1 - py) / span_y).to_f64()
+    let raw = if is_log && lo > 0.0 && hi > lo {
+        lo * std.f64.pow(hi / lo, norm)
+    } else if hi > lo + 1.0e-9 {
+        lo + (hi - lo) * norm
+    } else {
+        lo + (bounds.1 - bounds.0) * (norm - 0.5)
+    }
+    raw.clamp(bounds.0, bounds.1)
+}
+
+pub fn beat_to_plot_x(beat: f64, win_start: f64, g: BigPictureGeom) -> f32 {
+    let u = ((beat - win_start) / 8.0).clamp(0.0, 1.0).to_f32()
+    g.plot_x0 + u * (g.plot_x1 - g.plot_x0)
+}
+
+// Whether this is the line whose peak a hand holds; beside it another line may be drawn.
+priv fn is_pulled(s: StudioState, lane: live.LaneInfo) -> bool {
+    let part = selected_index(s)
+    s.peak_drag_on && part < s.song.parts.len() && s.peak_drag_lane_idx < s.song.parts[part].lanes.len() && s.song.parts[part].lanes[s.peak_drag_lane_idx].param == lane.param
+}
+
+/// Bottom and top of the moving picture.
+pub fn lane_axis(s: StudioState, lane: live.LaneInfo) -> (f64, f64) {
+    // While a hand holds a peak the scale stands still.
+    if s.peak_drag_moved && is_pulled(s, lane) { return (s.peak_drag_y_lo, s.peak_drag_y_hi) }
+    if s.axis_part == selected_index(s) && s.axis_param == lane.param && s.axis_lo <= lane.min_val && s.axis_hi >= lane.max_val { (s.axis_lo, s.axis_hi) }
+    else { (lane.min_val, lane.max_val) }
+}
+
+priv fn hold_axis(mut s: StudioState) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() || s.peak_drag_on { return }
+    let .Some(li) = bent_line(s, part) else {
+        s.axis_param = ""
+        return
+    }
+    let lo = s.song.parts[part].lanes[li].min_val
+    let hi = s.song.parts[part].lanes[li].max_val
+    if s.axis_part == part && s.axis_param == s.song.parts[part].lanes[li].param {
+        s.axis_lo = std.f64.min(s.axis_lo, lo)
+        s.axis_hi = std.f64.max(s.axis_hi, hi)
+    } else {
+        s.axis_part = part
+        s.axis_param = s.song.parts[part].lanes[li].param.clone()
+        s.axis_lo = lo
+        s.axis_hi = hi
+    }
+}
+
+pub fn find_peak_at_pos(
+    s: StudioState,
+    lane: live.LaneInfo,
+    win_start: f64,
+    g: BigPictureGeom,
+    x: f32,
+    y: f32,
+) -> Option<u64> {
+    let is_log = lane_goes_log(lane)
+    let (lo, hi) = lane_axis(s, lane)
+    let win_end = win_start + 8.0
+    let best_idx: Option<u64> = .None
+    let best_d2: f32 = INST_PEAK_HIT_R * INST_PEAK_HIT_R + 0.01
+    for i in 0..lane.points.len() {
+        let pt = lane.points[i]
+        if pt.beat >= win_start - 1.0e-6 && pt.beat < win_end - 1.0e-6 {
+            let is_peak = is_handle(s, selected_index(s), lane, i)
+            if is_peak {
+                let px = beat_to_plot_x(pt.beat, win_start, g)
+                let py = lane_val_to_y(pt.value, lo, hi, is_log, g)
+                let dx = x - px
+                let dy = y - py
+                let d2 = dx * dx + dy * dy
+                if d2 <= best_d2 {
+                    best_d2 = d2
+                    best_idx = .Some(i)
+                }
+            }
+        }
+    }
+    best_idx
+}
+
+// Where a line is from this beat on: a jump on the beat is done.
+priv fn value_from(lane: live.LaneInfo, beat: f64) -> f64 {
+    let v = eval_lane_at_beat(lane, beat)
+    for pt in lane.points { if (pt.beat - beat).abs() <= 1.0e-6 { v = pt.value } }
+    v
+}
+
+/// How high the line stands at the beat of now, in the picture that begins at this beat.
+fn now_height(s: StudioState, lane: live.LaneInfo, from: f64, g: BigPictureGeom) -> f32 {
+    let (lo, hi) = lane_axis(s, lane)
+    lane_val_to_y(eval_lane_at_beat(lane, std.f64.min(s.head_beat, from + 8.0 - 1.0e-6)), lo, hi, lane_goes_log(lane), g)
+}
+
+pub fn draw_big_picture_movement(
+    s: StudioState,
+    lane: live.LaneInfo,
+    win_start: f64,
+    g: BigPictureGeom,
+    mut c: ui.canvas.Ctx,
+    th: ui.tokens.Theme,
+) {
+    let bar_grid = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(screen_bar(th), 1.0), caps: ui.CAP_ROUND }
+    let beat_grid = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(screen_grid(th), 1.0), caps: ui.CAP_ROUND }
+    let plot_w = g.plot_x1 - g.plot_x0
+    for bi in 0..9u64 {
+        let gx = g.plot_x0 + (bi.to_f32() / 8.0) * plot_w
+        let st = if bi % 4u64 == 0u64 { bar_grid } else { beat_grid }
+        c.line(ui.canvas.Pt.new(gx, g.plot_y0), ui.canvas.Pt.new(gx, g.plot_y1), st)
+    }
+
+    let is_log = lane_goes_log(lane)
+    let (lo, hi) = lane_axis(s, lane)
+    let win_end = win_start + 8.0
+
+    // Collect window curve points, keeping <= INST_MAX_CURVE_SEGS + 1 points (peaks preserved).
+    // The last number is the height at which the line comes to the point: another one where it held until then and jumps.
+    let raw_pts: Vec<(f32, f32, bool, f32)> = Vec.with_capacity(64u64)
+    let y_start = lane_val_to_y(value_from(lane, win_start), lo, hi, is_log, g)
+    raw_pts.push((g.plot_x0, y_start, false, y_start))
+    for i in 0..lane.points.len() {
+        let pt = lane.points[i]
+        if pt.beat > win_start + 1.0e-6 && pt.beat < win_end - 1.0e-6 {
+            let pk = is_handle(s, selected_index(s), lane, i)
+            let y = lane_val_to_y(pt.value, lo, hi, is_log, g)
+            let comes = if i > 0u64 && lane.points[i - 1u64].curve == 1u8 { lane_val_to_y(lane.points[i - 1u64].value, lo, hi, is_log, g) } else { y }
+            raw_pts.push((beat_to_plot_x(pt.beat, win_start, g), y, pk, comes))
+        }
+    }
+    // One on the beat behind the picture is not there yet.
+    let y_end = lane_val_to_y(eval_lane_at_beat(lane, win_end - 1.0e-6), lo, hi, is_log, g)
+    raw_pts.push((g.plot_x1, y_end, false, y_end))
+
+    let max_pts = INST_MAX_CURVE_SEGS + 1u64
+    let draw_pts: Vec<ui.canvas.Pt> = Vec.with_capacity(max_pts)
+    let comes: Vec<f32> = Vec.with_capacity(max_pts)
+    if raw_pts.len() <= max_pts {
+        for r in raw_pts {
+            draw_pts.push(ui.canvas.Pt.new(r.0, r.1))
+            comes.push(r.3)
+        }
+    } else {
+        let stride = (raw_pts.len() + INST_MAX_CURVE_SEGS - 1u64) / INST_MAX_CURVE_SEGS
+        let last_i = raw_pts.len() - 1u64
+        for i in 0..last_i {
+            let keep = i == 0u64 || raw_pts[i].2 || (i % stride == 0u64)
+            if keep && draw_pts.len() + 1u64 < max_pts {
+                draw_pts.push(ui.canvas.Pt.new(raw_pts[i].0, raw_pts[i].1))
+                comes.push(raw_pts[i].3)
+            }
+        }
+        draw_pts.push(ui.canvas.Pt.new(raw_pts[last_i].0, raw_pts[last_i].1))
+        comes.push(raw_pts[last_i].3)
+    }
+
+    let fill_ink = ui.Color.from_rgb(ACCENT, 0.14)
+    let segs = if draw_pts.len() > 1u64 {
+        let s0 = draw_pts.len() - 1u64
+        if s0 > INST_MAX_CURVE_SEGS { INST_MAX_CURVE_SEGS } else { s0 }
+    } else {
+        0u64
+    }
+    for i in 0..segs {
+        let p0 = draw_pts[i]
+        let p1 = ui.canvas.Pt.new(draw_pts[i + 1u64].x, comes[i + 1u64])
+        if p0.y < g.plot_y1 - 0.5 || p1.y < g.plot_y1 - 0.5 {
+            let b0 = ui.canvas.Pt.new(p0.x, g.plot_y1)
+            let b1 = ui.canvas.Pt.new(p1.x, g.plot_y1)
+            c.tri_solid(p0, p1, b1, fill_ink, ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA)
+            c.tri_solid(p0, b1, b0, fill_ink, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        }
+    }
+
+    let curve_st = ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.from_rgb(moving_line(th), 1.0), caps: ui.CAP_ROUND }
+    for i in 0..segs {
+        let to = draw_pts[i + 1u64]
+        let p1 = ui.canvas.Pt.new(to.x, comes[i + 1u64])
+        c.line(draw_pts[i], p1, curve_st)
+        if p1.y != to.y { c.line(p1, to, curve_st) }
+    }
+
+    let amber_dot = ui.canvas.StrokeStyle { width: 15.0, ink: ui.Color.from_rgb(ACCENT, 1.0), caps: ui.CAP_ROUND }
+    let cream_dot = ui.canvas.StrokeStyle { width: 9.0, ink: ui.Color.from_rgb(screen(th), 1.0), caps: ui.CAP_ROUND }
+    let drawn_peaks: u64 = 0u64
+    for i in 0..lane.points.len() {
+        if drawn_peaks >= INST_MAX_PEAKS { break }
+        let pt = lane.points[i]
+        if pt.beat >= win_start - 1.0e-6 && pt.beat < win_end - 1.0e-6 {
+            let pk = is_handle(s, selected_index(s), lane, i)
+            if pk {
+                let hp = ui.canvas.Pt.new(beat_to_plot_x(pt.beat, win_start, g), lane_val_to_y(pt.value, lo, hi, is_log, g))
+                c.line(hp, hp, amber_dot)
+                c.line(hp, hp, cream_dot)
+                drawn_peaks = drawn_peaks + 1u64
+            }
+        }
+    }
+
+    if s.head_beat >= win_start - 1.0e-6 && s.head_beat <= win_end + 1.0e-6 {
+        let hx = beat_to_plot_x(s.head_beat, win_start, g)
+        c.line(
+            ui.canvas.Pt.new(hx, g.plot_y0),
+            ui.canvas.Pt.new(hx, g.plot_y1),
+            ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(screen_ink(th), 1.0), caps: ui.CAP_ROUND },
+        )
+        // On the line, at the value of now.
+        draw_now_dot(mut c, ui.canvas.Pt.new(hx, now_height(s, lane, win_start, g)), th)
+    }
+}
+
+priv fn draw_inst_movement(
+    s: StudioState,
+    p: live.PartInfo,
+    li: u64,
+    mut v: ui.View<StudioMsg>,
+    big_w: f32,
+    big_h: f32,
+    close_side: Option<u8>,
+    th: ui.tokens.Theme,
+) {
+    let g = big_picture_geom(big_w, big_h)
+    let lane = p.lanes[li]
+    let win_start = big_picture_window_start(s, lane)
+    let is_log = lane_goes_log(lane)
+    let clear = v.style(ui.Style { clip_children: true })
+    v.canvas_styled("canvas", ui.Size { w: big_w, h: big_h }, clear) { mut c, _t =>
+        draw_big_picture_movement(s, lane, win_start, g, mut c, th)
+    }
+    // The hand bends the line of the first picture.
+    let bends = !(close_side is .Some(1u8))
+    if bends { v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        match ev.kind {
+            .Down { button: _, clicks } => ui.Reply.Send(StudioMsg.InstPeakPointer {
+                phase: if clicks >= 2u8 { 4u8 } else { 0u8 },
+                x: ev.x,
+                y: ev.y,
+                w: big_w,
+                h: big_h
+            }),
+            .Move => ui.Reply.Send(StudioMsg.InstPeakPointer { phase: 1u8, x: ev.x, y: ev.y, w: big_w, h: big_h }),
+            .Up { button: _ } => ui.Reply.Send(StudioMsg.InstPeakPointer { phase: 2u8, x: ev.x, y: ev.y, w: big_w, h: big_h }),
+            .Cancel => ui.Reply.Send(StudioMsg.InstPeakPointer { phase: 3u8, x: ev.x, y: ev.y, w: big_w, h: big_h }),
+            _ => ui.Reply.Pass,
+        }
+    }) }
+
+    let unit = own_spec(p, lane.param, .None).unit
+    let (lo, hi) = lane_axis(s, lane)
+    let mid_val = if is_log && lo > 0.0 && hi > lo { std.f64.sqrt(lo * hi) } else { (lo + hi) * 0.5 }
+    let max_lbl = format_inst_val(unit, hi, true)
+    let mid_lbl = format_inst_val(unit, mid_val, true)
+    let min_lbl = format_inst_val(unit, lo, true)
+    let handles: u64 = 0u64
+    for i in 0..lane.points.len() {
+        if lane.points[i].beat >= win_start - 1.0e-6 && lane.points[i].beat < win_start + 8.0 - 1.0e-6 && is_handle(s, selected_index(s), lane, i) {
+            handles = handles + 1u64
+        }
+    }
+    let hint = if is_pulled(s, lane) && s.peak_drag_point_idx < lane.points.len() { "this peak: ${format_inst_val(unit, lane.points[s.peak_drag_point_idx].value, true)}" }
+        else if bends && handles > 0u64 { "pull a peak up or down" } else { how_it_goes(lane, win_start, hi - lo) }
+    let bar0 = (win_start / 4.0).floor().to_u64() + 1u64
+    let bar1 = bar0 + 1u64
+
+    let title_text = own_line_title(p, lane)
+
+    let right_pad: f32 = if close_side is .Some(_) { 12.0 } else { 22.0 }
+    v.col("overlay", ui.Box { w: .Fixed(big_w), h: .Fixed(big_h), gap: 0.0 }) { mut v =>
+        let hdr_st = v.style(ui.Style { pad: ui.Insets { left: 22.0, top: 12.0, right: right_pad, bottom: 0.0 } })
+        v.row("title_row", ui.Box { style: hdr_st, w: .Fill, h: .Fixed(g.plot_y_top - 6.0), gap: 14.0, align: .Start }) { mut v =>
+            draw_picture_words(mut v, title_text, if big_w >= 500.0 { hint } else { "" }, th)
+            if close_side is .Some(side) {
+                v.space()
+                draw_oled_close_x(mut v, side, th)
+            }
+        }
+        let y_lbl_st = v.style(ui.Style {
+            font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right),
+            color: .Some(ui.Color.from_rgb(screen_soft(th), 1.0)),
+        })
+        let plot_span = g.plot_y1 - g.plot_y_top
+        let mid_gap = std.f32.max(0.0, plot_span * 0.5 - 15.0)
+        let bot_gap = std.f32.max(0.0, plot_span - mid_gap - 30.0 - 15.0)
+        v.col("y_labels", ui.Box { w: .Fixed(58.0), h: .Fixed(plot_span), gap: 0.0 }) { mut v =>
+            v.text_box("ymax", max_lbl, .Fixed(58.0), .Fixed(15.0), y_lbl_st)
+            if mid_gap > 0.5 { v.rect("g1", ui.Box { w: .Fixed(1.0), h: .Fixed(mid_gap) }) }
+            v.text_box("ymid", mid_lbl, .Fixed(58.0), .Fixed(15.0), y_lbl_st)
+            if bot_gap > 0.5 { v.rect("g2", ui.Box { w: .Fixed(1.0), h: .Fixed(bot_gap) }) }
+            v.text_box("ymin", min_lbl, .Fixed(58.0), .Fixed(15.0), y_lbl_st)
+        }
+        let bar_pad = v.style(ui.Style { pad: ui.Insets { left: g.plot_x0 + 4.0, top: 18.0, right: 0.0, bottom: 0.0 } })
+        let half_w = (g.plot_x1 - g.plot_x0) * 0.5
+        v.row("bar_labels", ui.Box { style: bar_pad, w: .Fill, h: .Fill, gap: 0.0, align: .Start }) { mut v =>
+            let b_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+                color: .Some(ui.Color.from_rgb(screen_soft(th), 1.0)),
+            })
+            v.text_box("bar0", "bar ${bar0}", .Fixed(half_w), .Fixed(18.0), b_st)
+            v.text_box("bar1", "bar ${bar1}", .Fixed(half_w), .Fixed(18.0), b_st)
+        }
+    }
+}

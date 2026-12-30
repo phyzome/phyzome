@@ -1,0 +1,38 @@
+namespace one
+
+priv const LACK_KEYS: str = "{\"title\":\"K\",\"rules\":2,\"knobs\":{\"bell\":{\"low\":0,\"high\":1,\"start\":0.5}},\"voice\":[{\"as\":\"keys\",\"do\":\"BLOCK\",\"bell\":\"bell\"}],\"out\":\"keys\",\"after\":[{\"as\":\"hall\",\"do\":\"room\",\"add\":0.2,\"time\":0.5}]}"
+priv fn lack_sounds(v: std.json.Value) -> str { match v.get_view("sounds") { .Some(s) => s.encode(), .None => "none" } }
+priv fn lack_song(block: str, with: bool) -> str {
+    let (sound, line, part) = if with { ("\"k\":${LACK_KEYS.replace("BLOCK", block)},", "\"n\":[[0,1,60,100],[1,1,64,100]],", "\"keys\":{\"sound\":\"k\",\"line\":\"n\"},") } else { ("", "", "") }
+    "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":8,\"sounds\":{$sound\"b\":{\"title\":\"B\",\"rules\":2,\"knobs\":{},\"voice\":[{\"as\":\"open\",\"do\":\"gate\"},{\"as\":\"wave\",\"do\":\"saw\"}],\"out\":\"wave * open * 0.1\",\"ends\":\"open\"}},\"lines\":{$line\"m\":[[0,2,40,100],[4,2,43,100]]},\"parts\":{$part\"bass\":{\"sound\":\"b\",\"line\":\"m\"}}}"
+}
+priv fn lack_played(p: Plan) -> Vec<f32> {
+    let a = player_new(p, false)
+    play(mut a, p, p.frames, 64)
+}
+
+test "a song with an instrument that is not here: its part is silent, the others sound to the bit as without it" {
+    for block in ["tine", "bar", "strings"] {
+        let song = json(lack_song(block, true))
+        let p = plan_of(song)?
+        let q = plan_of(json(lack_song(block, false)))?
+        std.test.assert_eq(block, lack_played(p).view_of() == lack_played(q).view_of(), true)
+        let lacks = song_lacks(song)
+        assert lacks.len() == 1 && lacks[0].0 == "keys" && lacks[0].1 == lacking(block)
+        // Played by hand it is silent too.
+        let c = player_ready(p, false)
+        let _ = press(mut c, p, 0, 60.0, 1.0)
+        // A change beside it, and its own knob: the sound stays as it was written, and the way back is the song from before.
+        for change in ["{\"set\":\"=parts.bass.mix.gain\",\"to\":0.5}", "{\"set\":\"=parts.keys.set.bell\",\"to\":0.9}"] {
+            let (next, undo, _) = changed(song, json(change))?
+            std.test.assert_eq("$block sound", lack_sounds(next), lack_sounds(song))
+            let (back, _, _) = changed(next, undo)?
+            std.test.assert_eq("$block back", back.encode(), song.encode())
+        }
+    }
+}
+
+test "a block that nobody knows is refused, also here" {
+    let why = try { let _ = plan_of(json(lack_song("shell", true)))?; "" } catch { Wrong { why, .. } => why.clone() }
+    assert why.contains("is not a block here")
+}

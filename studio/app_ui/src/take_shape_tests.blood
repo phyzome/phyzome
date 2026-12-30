@@ -1,0 +1,113 @@
+namespace app_ui
+
+// The desk of piece_hand_tests: "one" lies at beats 16 to 24 and is 4 s long; 10 points to a beat, two beats to a second.
+priv fn ts_take(mut s: StudioState, beat: f64, up: f32, y: f32) -> bool {
+    let i = selected_index(s)
+    let g = s.shape_at(i, beat, up, 1000.0)
+    if g is .Some((k, of)) { s.takes_shape(i, k, of, beat, y, false); return true }
+    s.press_piece(i, (beat / 100.0).to_f32(), 1000.0)
+    false
+}
+
+test "the upper corners are the fades, lower down the same edge is the end of the take" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        assert ts_take(mut s, 16.2, 6.0, 100.0) && s.piece.grip is .Comes
+        s.pull_piece(0.18, true)
+        assert s.piece_held() && piece_words(s.piece, 120.0) == "Fade in: 903 ms"
+        std.test.assert_eq("in", ph_word(mut s), "fade|one|903|3")
+        // The pull stops where the other fade begins.
+        s.song.parts[selected_index(s)].pieces[0].goes = 1000.0
+        assert ts_take(mut s, 16.2, 6.0, 100.0)
+        s.pull_piece(0.4, true)
+        std.test.assert_eq("stops", ph_word(mut s), "fade|one|3000|1000")
+        // The handle has gone in with its fade: at the corner itself there is none now, and lower down the edge is as it was.
+        assert !ts_take(mut s, 23.9, 6.0, 100.0) && ts_take(mut s, 22.0, 6.0, 100.0) && s.piece.grip is .Goes
+        assert ph_word(mut s) == "" && !ts_take(mut s, 23.9, 30.0, 100.0) && s.piece.grip is .Right
+        assert ph_word(mut s) == "" && !ts_take(mut s, 20.0, 6.0, 100.0) && s.piece.grip is .Whole
+    }
+}
+
+test "the level is on the picked take alone, goes by half decibels, and two clicks put it back" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        assert !ts_take(mut s, 20.0, 45.0, 100.0)
+        s.drop_piece()
+        assert ts_take(mut s, 20.0, 45.0, 100.0) && s.piece.grip is .Level
+        s.hand_y = 124.0
+        s.pull_piece(0.2, true)
+        assert piece_words(s.piece, 120.0) == "\u{2212}6.0 dB" && ph_word(mut s) == "level|one|0.501"
+        for (y, word) in [(20.0f32, "level|one|3.981"), (400.0f32, "level|one|0"), (100.5f32, "")] {
+            assert ts_take(mut s, 20.0, 45.0, 100.0)
+            s.hand_y = y
+            s.pull_piece(0.2, true)
+            std.test.assert_eq("at $y", ph_word(mut s), word)
+        }
+        s.song.parts[selected_index(s)].pieces[0].gain = 0.0
+        assert ts_take(mut s, 20.0, 45.0, 100.0)
+        s.takes_shape(selected_index(s), 0u64, .Level, 20.0, 100.0, true)
+        assert !s.piece_held() && ph_word(mut s) == "level|one|1"
+    }
+}
+
+test "the wave shows what is heard" {
+    assert shaped(1.0, 0.5, 0.003, 0.003, 4.0) == 0.5 && shaped(0.0, 1.0, 0.003, 0.003, 4.0) == 1.0
+    assert shaped(0.5, 1.0, 1.0, 0.003, 4.0) == 0.5 && shaped(3.5, 2.0, 0.003, 1.0, 4.0) == 1.0
+}
+
+test "a narrow take has its dots beside it once it is picked, and they do the same" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        let i = selected_index(s)
+        // 31 points: the corners are in it.
+        s.song.parts[i].pieces[0].beats = 3.1
+        s.song.parts[i].pieces[0].to = 3.55
+        assert ts_take(mut s, 16.2, 6.0, 100.0) && s.piece.grip is .Comes && ph_word(mut s) == ""
+        assert ts_take(mut s, 18.9, 6.0, 100.0) && s.piece.grip is .Goes && ph_word(mut s) == ""
+        // 15 points: a pull at it moves it, with the dots beside it it fades.
+        s.song.parts[i].pieces[0].beats = 1.5
+        s.song.parts[i].pieces[0].to = 2.75
+        s.piece_pick = .None
+        assert !ts_take(mut s, 15.2, 6.0, 100.0) && !ts_take(mut s, 16.2, 6.0, 100.0) && s.piece.grip is .Whole
+        assert ph_word(mut s) == ""
+        assert ts_take(mut s, 15.2, 6.0, 100.0) && s.piece.grip is .Comes
+        s.pull_piece(0.157, true)
+        std.test.assert_eq("beside it", ph_word(mut s), "fade|one|253|3")
+        assert ts_take(mut s, 18.3, 6.0, 100.0) && s.piece.grip is .Goes && ph_word(mut s) == ""
+        assert ts_take(mut s, 16.7, 45.0, 100.0) && s.piece.grip is .Level && ph_word(mut s) == ""
+    }
+}
+
+test "a hand on a volume is never what Delete takes, and Undo gives back what was picked before" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        let i = selected_index(s)
+        let other = if i == 0u64 { 1u64 } else { 0u64 }
+        let cmds = ui.Cmds.new<StudioMsg>()
+        s.part_gain[other] = 1.0
+        let k = 4.0 + gain_to_turn(1.0).to_f32() * (TRACK_FADER_W - 8.0)
+        s.press_piece(i, 0.17, 1000.0)
+        s.drop_piece()
+        s.pending_commits.clear()
+        let take = s.piece_pick.clone()
+        assert take.is_some()
+        for (phase, x) in [(0u8, k), (1u8, k - 30.0), (2u8, k - 30.0)] { ui.App.on(mut s, StudioMsg.MixDrag { index: other, is_pan: false, phase, x, width: TRACK_FADER_W, fine: false }, mut cmds) }
+        assert s.selected_part == other && s.pending_commits.len() == 1u64 && s.picked_track() is .None && s.last_pick is .Volume
+        s.pending_commits.clear()
+        ui.App.on(mut s, StudioMsg.NotesDeleteSelected, mut cmds)
+        std.test.assert_eq("says", s.notice_text.clone(), "Cmd Delete removes the track")
+        assert s.pending_commits.is_empty()
+        // Delete was something else: that Undo has no way back any more. Pulled again, it has.
+        assert !s.mix_hand_back(true)
+        s.selected_part = i
+        s.piece_pick = take.clone()
+        s.last_pick = .Take
+        for (phase, x) in [(0u8, k - 30.0), (1u8, k), (2u8, k)] { ui.App.on(mut s, StudioMsg.MixDrag { index: other, is_pan: false, phase, x: x + 2.0, width: TRACK_FADER_W, fine: false }, mut cmds) }
+        assert s.mix_hand_back(true) && s.selected_part == i && s.last_pick is .Take && s.piece_pick is .Some(p) && take is .Some(q) && p.id == q.id
+        assert s.mix_hand_back(false) && s.selected_part == other && s.picked_track() is .None && !s.mix_hand_back(false)
+        // Its own name clicked, and then its volume: the track is outlined still, and meant.
+        ui.App.on(mut s, StudioMsg.SelectPart { index: other }, mut cmds)
+        ui.App.on(mut s, StudioMsg.MixDrag { index: other, is_pan: true, phase: 0u8, x: 1.0, width: TRACK_FADER_W, fine: false }, mut cmds)
+        assert s.picked_track() is .Some(_)
+    }
+}

@@ -1,0 +1,71 @@
+namespace app_ui
+
+// Repeat: what is outlined once more, right behind itself or behind what lies there. The new one is picked, so that the next
+// Repeat goes on from it. See `app/src/repeat_paste.blood`.
+
+/// What can be repeated is what can be copied, but no track: that is Duplicate.
+fn StudioState.repeats(s: StudioState) -> bool { match s.clip_from() { .Take | .Bars | .Notes => true, _ => false } }
+
+fn repeat_it(mut s: StudioState) {
+    if !hands_off(mut s) { s.notice_text = "Not repeated: let go first"; return }
+    let i = selected_index(s)
+    if i >= s.song.parts.len() { s.notice_text = NO_PART_YET; return }
+    let from = s.clip_from()
+    if !s.repeats() { s.notice_text = "Pick a take, notes or bars to repeat"; return }
+    if from is .Take {
+        if refuse_locked(mut s, i) { return }
+        let .Some(n) = s.picked_piece() else { return }
+        let id = s.song.parts[i].pieces[n].id.clone()
+        ask_piece(mut s, i, "copy|$id|behind", "Repeated take")
+        return
+    }
+    if refuse_notes(mut s, i) { return }
+    if from is .Bars {
+        let .Some((a, b)) = s.picked_block() else { return }
+        ask_block(mut s, i, "copy|$a|$b|behind", "Repeat bars")
+        return
+    }
+    let (which, first) = clip_notes(s, from)
+    let (copied, says): (Vec<live.NoteInfo>, Vec<str>) = ([], [])
+    for j in which {
+        let n = s.song.parts[i].notes[j]
+        copied.push(live.NoteInfo { beat: (n.beat.to_f64() - first).to_f32(), len: n.len, key: n.key, vel: n.vel })
+        says.push(word_of_note(s.song.parts[i], n))
+    }
+    let span = live.notes_span(copied[..], s.notes.step)
+    let at = live.notes_free(s.song.parts[i].notes[..], copied[..], first + span, span, StudioState.total_beats(s))
+    puts_notes(mut s, i, copied, says, at, "Repeat notes", "Repeated", at > first + span + 0.001)
+}
+
+/// New notes from the beat `at` on, each with its word; they are the picked ones. `behind`: they found their place further on.
+fn puts_notes(mut s: StudioState, i: u64, copied: Vec<live.NoteInfo>, says: Vec<str>, at: f64, called: str, done: str, behind: bool) {
+    let total = StudioState.total_beats(s)
+        let (late, short) = (0u64, 0u64)
+    let word = ""
+    let fresh: Vec<live.NoteInfo> = []
+    for c in 0..copied.len() {
+        let n = copied[c]
+        let beat = at + n.beat.to_f64()
+        let room = total - beat
+        if room < 0.02 { late = late + 1; continue }
+        let len = n.len.to_f64()
+        if len > room + 0.001 { len = room; short = short + 1 }
+        if notes_clash(beat, len, n.key, s.song.parts[i].notes[..], -1i64) {
+            s.notice_text = "Not ${done.lower()}: there are notes at this place already"
+            return
+        }
+        let m = live.NoteInfo { beat: beat.to_f32(), len: len.to_f32(), key: n.key, vel: n.vel }
+        fresh.push(m)
+        word = joined(word, "${format_note_edit_word("put", NO_NOTE, m)}${if says[c] == "" { "" } else { "|${as_hex(says[c])}" }}")
+    }
+    if fresh.is_empty() { s.notice_text = "Not ${done.lower()}: the song ends before these notes"; return }
+    let said = if late > 0 { "$done ${fresh.len()} of ${many_notes(copied.len())}: the song ends before the others" } else { "$done ${many_notes(fresh.len())}" }
+    if short > 0 { said = "$said${if late > 0 { ";" } else { ":" }} $short cut short at the song's end" }
+    full_picking(mut s)
+    for k in 0..s.notes_hand.picked.len() { s.notes_hand.picked[k] = false }
+    for m in fresh { s.song.parts[i].notes.push(m); s.notes_hand.picked.push(true) }
+    s.block_pick = .None
+    s.last_pick = .Notes
+    sync_lane_from_part_notes(mut s, i)
+    write_notes_as(mut s, i, word, called, if behind { "$said, behind those that are there" } else { said })
+}

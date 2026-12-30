@@ -1,0 +1,72 @@
+namespace app_ui
+
+priv fn st_dev(name: str, id: str) -> RecDevice { RecDevice { name: name.clone(), inputs: 2u64, outputs: 2u64, id: id.clone() } }
+// What the player says at `now`, with an input that is open or on its way.
+priv fn st_says(mut s: StudioState, now: u64, open: bool, chosen: bool, move set: SetDevices) {
+    s.rec_news(RecNews { devices: [st_dev("Mic", "m"), st_dev("Box", "b")], outs: [st_dev("Box", "b"), st_dev("Phones", "h")], input: if open { "Input 2" } else { "" }, level: 0.4, set: move set, now })
+    s.rec.chosen = if chosen { .Some((1u64, 1u64)) } else { .None }
+    s.rec.phones = .Some((1u64, 0u64))
+}
+priv fn st_both() -> SetDevices { SetDevices { input: .Some((1u64, 1u64)), ears: .Some((1u64, 0u64)) } }
+priv fn st_desk() -> StudioState needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError, std.Malformed } {
+    let s = rc_new()?
+    s.song.parts[selected_index(s)].records = true
+    st_says(mut s, 1u64, false, false, st_both())
+    s
+}
+priv fn st_pick(mut s: StudioState, title: str) -> bool {
+    for r in menu_rows(s, "", "") { if r.title == title && r.on { if menu_step(s, r.id) is .Some(m) { rc_send(mut s, m); return true } } }
+    false
+}
+priv fn st_ticks(s: StudioState) -> str {
+    let out = ""
+    for r in menu_rows(s, "", "") { if r.tick && (r.title.starts_with("Settings ") || r.title.starts_with("Count In/")) { out = "$out${r.title};" } }
+    out
+}
+
+test "Settings: a device is only written down, Record opens it and begins with it, after as many clicks as were chosen" {
+    provide { std.sys.Host } {
+        let s = st_desk()?
+        assert st_ticks(s) == "Count In/One Bar;Settings Input/Box, Input 2;Settings Headphones/Phones;"
+        assert st_pick(mut s, "Settings Input/Mic, Input 1") && !s.input_open && s.rec.way is .Off
+        let asks = s.take_rec_asks()
+        assert asks.len() == 1u64 && asks[0] is .Set { ears, nth, id } && !ears && nth == 0u64 && id == "m"
+        for (word, clicks) in [("None", 0u64), ("Two Bars", 8u64)] {
+            let s = st_desk()?
+            assert st_pick(mut s, "Count In/$word")
+            rc_do(mut s, RecStep.Press)
+            let first = s.take_rec_asks()
+            assert !s.rec.busy() && first.len() >= 1u64 && first[first.len() - 1u64] is .Last
+            // On its way: nothing begins yet.
+            st_says(mut s, 2u64, false, true, st_both())
+            assert s.take_rec_asks().is_empty() && !s.rec.busy()
+            st_says(mut s, 3u64, true, true, st_both())
+            let then = s.take_rec_asks()
+            assert s.rec.phase is .Counts && s.rec.way is .Off && then[then.len() - 1u64] is .Begin { clicks: n, .. } && n == clicks
+        }
+        // It does not come: no take begins by itself afterwards.
+        let late = st_desk()?
+        rc_do(mut late, RecStep.Press)
+        let _ = late.take_rec_asks()
+        st_says(mut late, 2u64, false, false, st_both())
+        let _ = late.take_rec_asks()
+        st_says(mut late, 3u64, true, true, st_both())
+        assert late.take_rec_asks().is_empty() && !late.rec.busy()
+        // Not connected: said by name, and nothing is opened in its place.
+        let gone = st_desk()?
+        st_says(mut gone, 2u64, false, false, SetDevices { lost_input: "Box" })
+        rc_do(mut gone, RecStep.Press)
+        assert gone.notice_text == "Box is not connected. Choose an input" && gone.input_open && gone.take_rec_asks().is_empty()
+        assert st_ticks(gone) == "Count In/One Bar;Settings Input/Box: not connected;"
+        // It fell away while it was open: another one is asked for, and it is not tried again and again.
+        let fell = st_desk()?
+        st_says(mut fell, 2u64, false, false, SetDevices { input: .Some((1u64, 1u64)), failed: true })
+        rc_do(mut fell, RecStep.Press)
+        assert fell.notice_text == "Choose an input first" && fell.input_open && fell.take_rec_asks().is_empty()
+        // Headphones that are away are named with the take, and what plays instead.
+        let away = st_desk()?
+        st_says(mut away, 2u64, true, true, SetDevices { input: .Some((1u64, 1u64)), lost_ears: "Buds" })
+        rc_do(mut away, RecStep.Press)
+        assert away.rec.busy() && away.notice_text == "Buds is not connected. The song comes out of Phones"
+    }
+}

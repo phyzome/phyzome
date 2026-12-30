@@ -1,0 +1,320 @@
+namespace one
+
+// More tests of the row of cards. Made-up sound only.
+priv fn c2_song(sound: str, parts: str) -> std.json.Value {
+    let sum = "a".repeat(64)
+    h_json("{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":8,\"sounds\":{\"mine\":$sound},\"recordings\":{\"memo\":{\"file\":\"memo.wav\",\"sha256\":\"$sum\",\"rate\":48000,\"channels\":1,\"frames\":192000,\"peak\":0}},\"lines\":{\"riff\":[{\"as\":\"a\",\"at\":0,\"of\":\"memo\",\"from\":0,\"to\":4,\"fades\":[0,0]}]},\"parts\":{$parts}}")
+}
+priv const C2_LEAD: str = "\"lead\":{\"sound\":\"mine\",\"line\":\"riff\"}"
+priv fn c2_knob(more: str) -> str { "{\"low\":0,\"high\":1,\"start\":0.5$more}" }
+priv fn c2_says(song: std.json.Value, changes: Vec<str>) -> str { try { let _ = changed_all(song, changes)?; "" } catch { Wrong { at, why } => "$at $why" } }
+priv fn c2_has(song: std.json.Value, name: str) -> bool { match h_sound(song).get_view("knobs") { .Some(k) => k.get_view(name).is_some(), .None => false } }
+priv fn c2_recipe(knobs: str, main: str, amount: str) -> str { "{\"title\":\"R\",\"knobs\":{$knobs},\"main\":[$main],\"after\":[{\"as\":\"bend\",\"do\":\"push\",\"amount\":\"$amount\"}]}" }
+
+test "a knob goes with its card though its name is also that of an input or of a block" {
+    let text = ""
+    for (name, own, other) in [
+        ("add", "\"do\":\"echo\",\"add\":\"add\"", "\"do\":\"room\",\"add\":0.2"),
+        ("echo", "\"do\":\"echo\",\"add\":\"echo\"", "\"do\":\"echo\",\"add\":0.2"),
+        ("wet", "\"do\":\"echo\",\"add\":\"wet\"", "\"do\":\"room\",\"add\":0.2")] {
+        let v = c2_song("{\"title\":\"M\",\"knobs\":{\"$name\":${c2_knob("")}},\"after\":[{\"as\":\"one_a\",$own},{\"as\":\"two_a\",$other}]}", C2_LEAD)
+        let w = h_after(v, card_gone(v, "mine", "one_a")?)?
+        if c2_has(w, name) { text = "$text $name stays;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a knob that another piece names in its main list stays, and the card can be taken away" {
+    let v = c2_song("{\"title\":\"M\",\"knobs\":{\"tone\":${c2_knob("")}},\"pieces\":{\"x\":{\"title\":\"X\",\"kind\":\"pedal\",\"main\":[\"tone\"]},\"y\":{\"title\":\"Y\",\"kind\":\"pedal\",\"main\":[\"tone\"]}},\"after\":[{\"as\":\"xa\",\"piece\":\"x\",\"do\":\"push\",\"amount\":\"tone\"},{\"as\":\"ya\",\"piece\":\"y\",\"do\":\"push\",\"amount\":0.2}]}", C2_LEAD)
+    let _ = plan_of(v)?
+    let said = c2_says(v, card_gone(v, "mine", "x")?)
+    std.test.assert_eq(said, said == "", true)
+}
+test "drive goes, drive_x stays with all its knobs" {
+    // `spare` is in the main list and in no block, which a recipe may have.
+    let r = c2_recipe("\"dirt\":${c2_knob("")},\"spare\":${c2_knob("")}", "\"dirt\",\"spare\"", "dirt")
+    let v = h_add(h_song(), H_DRIVE, "drive", "pedal", "")?
+    let w = h_add(v, r, "drive_x", "pedal", "")?
+    std.test.assert_eq("row", h_row(w), "drive drive_x")
+    let said = c2_says(w, card_gone(w, "mine", "drive")?)
+    std.test.assert_eq(said, said == "", true)
+}
+test "the same without a main list: nothing of drive_x is lost with drive" {
+    let r = c2_recipe("\"dirt\":${c2_knob("")},\"spare\":${c2_knob("")}", "\"dirt\"", "dirt")
+    let w = h_add(h_add(h_song(), H_DRIVE, "drive", "pedal", "")?, r, "drive_x", "pedal", "")?
+    let x = h_after(w, card_gone(w, "mine", "drive")?)?
+    std.test.assert_eq("drive_x_spare is there", c2_has(x, "drive_x_spare"), true)
+}
+priv fn c2_front(v: std.json.Value) -> f32 fails { Wrong } { strip_of(h_json("{\"bpm\":120,\"level\":-12,\"sound\":${h_sound(v).encode()}}"))?.front }
+test "a second amp made for another level is fed as it was made for" {
+    let a = "{\"title\":\"A\",\"made_for\":{\"peak\":-12},\"knobs\":{},\"after\":[{\"as\":\"bend\",\"do\":\"push\",\"amount\":0.5}]}"
+    let b = a.replace("-12", "-24")
+    let v = h_add(h_song(), a, "amp", "amp", "")?
+    let w = h_add(v, b, "amp", "amp", "")?
+    let alone = h_add(h_song(), b, "amp", "amp", "")?
+    let (x, y) = (c2_front(w)?, c2_front(alone)?)
+    std.test.assert_eq("gain in front $x, alone $y", (x - y).abs() < 0.001, true)
+}
+test "a card added and taken away leaves nothing of it" {
+    let v = h_add(h_song(), H_RADIO, "radio", "effect", "")?
+    let w = h_after(v, card_gone(v, "mine", "radio")?)?
+    std.test.assert_eq("nothing left", h_sound(w).encode(), h_sound(h_song()).encode())
+}
+test "a saved piece can be brought in again, whatever its knobs are called" {
+    let text = ""
+    for (piece, first, second, amount) in [("tune", "tune_key", "", "tune_key"), ("tune", "tune_min", "", "tune_min"), ("drive", "drive_2nd", "", "drive_2nd"), ("drive", "dirt", "drive_dirt", "dirt * drive_dirt")] {
+        let t = ""
+        for k in [first.clone(), second.clone()] { if k == "" { continue }; if t != "" { t.push(",") }; t.push("\"$k\":${c2_knob("")}") }
+        let v = c2_song("{\"title\":\"M\",\"knobs\":{$t},\"pieces\":{\"$piece\":{\"title\":\"X\",\"kind\":\"pedal\"}},\"after\":[{\"as\":\"${piece}_a\",\"piece\":\"$piece\",\"do\":\"push\",\"amount\":\"$amount\"}]}", C2_LEAD)
+        let _ = plan_of(v)?
+        let said = try { let (_, saved) = card_saved(v, "lead", piece)?; let _ = h_add(h_song(), saved, "again", "pedal", "")?; "" } catch { Wrong { at, why } => "$at $why" }
+        if said != "" { text = "$text $first: $said;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a saved piece sounds as it is set in this part, with one of its blocks switched off" {
+    let v = h_after(h_add(h_song(), H_DRIVE, "drive", "pedal", "")?, ["{\"set\":\"lead.off\",\"to\":[\"drive_bend\"]}"])?
+    let (_, saved) = card_saved(v, "lead", "drive")?
+    let x = h_plucks(24000)
+    let s = strip_of(h_json("{\"bpm\":120,\"off\":[\"drive_bend\"],\"sound\":${h_sound(v).encode()}}"))?
+    let (l, r, a) = ([0.0f32; 16], [0.0f32; 16], Vec<f32>.with_capacity(24000))
+    for row in 0..1500u64 { let y = [0.0f32; 16]; for n in 0..16u64 { y[n] = x[16 * row + n] }; strip_row(mut s, y, .None, mut l, mut r); for z in l { a.push(z) } }
+    let (b, _) = h_through(h_json(saved), x, 0)?
+    let d = h_apart(a, b)
+    std.test.assert_eq("apart $d", d < 0.0001, true)
+}
+test "a card named like a movement of the sound gets a number" {
+    let (changes, name) = card_added(song(), "growl", h_json(H_DRIVE), "growl", "pedal", "")?
+    let said = c2_says(song(), changes)
+    std.test.assert_eq("$name: $said", said == "", true)
+}
+test "a good name cut short is no name the engine uses" {
+    let text = ""
+    for (name, knob) in [("minor", "a_name_of_20_letters"), ("voice_chain", "eighteen_letters_x")] {
+        let r = c2_recipe("\"$knob\":${c2_knob("")}", "", knob)
+        let said = try { let _ = h_add(h_song(), r, name, "effect", "")?; "" } catch { Wrong { at, why } => "$at $why" }
+        if said != "" { text = "$text $name: $said;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a gate that says nothing of hears goes on hearing the same when it is moved behind a drive" {
+    let v = h_single("[{\"as\":\"shut\",\"do\":\"hush\",\"below\":-50},{\"as\":\"up\",\"do\":\"lift\",\"db\":24},{\"as\":\"bend\",\"do\":\"push\",\"amount\":0.8}]")
+    let moved = h_after(v, card_moved(v, "mine", "shut", "")?)?
+    let x: Vec<f32> = []
+    let wild = 7u64
+    for _ in 0..96000u64 { wild = (wild * 1103515245 + 12345) % 2147483648; x.push((0.0016 * (wild.to_f64() / 1073741824.0 - 1.0)).to_f32()) }
+    let (a, _) = h_through(h_sound(moved), x, 0)?
+    let loud = loudest_of(a[80000..96000])
+    std.test.assert_eq("${h_ears(moved)}: noise $loud", loud < 0.0001, true)
+}
+test "off and on again leaves the part to the last byte" {
+    for off in ["", ",\"off\":[\"one_a\"]"] {
+        let v = c2_song("{\"title\":\"M\",\"knobs\":{},\"after\":[{\"as\":\"one_a\",\"do\":\"lift\",\"db\":0},{\"as\":\"two_a\",\"do\":\"lift\",\"db\":0}]}", "\"lead\":{\"sound\":\"mine\",\"line\":\"riff\"$off}")
+        let w = h_after(v, card_switched(v, "lead", "two_a", false)?)?
+        let x = h_after(w, card_switched(w, "lead", "two_a", true)?)?
+        std.test.assert_eq("off '$off'", x.encode(), v.encode())
+    }
+}
+test "a second amp stands where the first stood" {
+    let v = h_four()?
+    let w = h_add(v, H_HEAVY, "heavy", "amp", "")?
+    std.test.assert_eq("row ${h_row(w)}", h_row(w) == "gate drive heavy swing", true)
+}
+
+// ---- what is right, as far as it was tried
+priv const C2_ROW: str = "[{\"as\":\"thin\",\"do\":\"cut\",\"from\":200},{\"as\":\"da\",\"piece\":\"d\",\"do\":\"push\",\"amount\":0.6},{\"as\":\"db\",\"piece\":\"d\",\"do\":\"room\",\"hears\":\"dry\"},{\"as\":\"hall\",\"do\":\"room\",\"hears\":\"d\"},{\"as\":\"shut\",\"do\":\"hush\",\"below\":-40,\"hears\":\"thin\"},{\"as\":\"ea\",\"piece\":\"e\",\"do\":\"tone\",\"low\":6},{\"as\":\"eb\",\"piece\":\"e\",\"do\":\"echo\",\"hears\":\"dry\",\"beats\":0.1},{\"as\":\"back\",\"do\":\"echo\",\"hears\":\"hall\",\"beats\":0.2},{\"as\":\"mouth\",\"do\":\"opening\",\"usual\":-20,\"hears\":\"e\"},{\"as\":\"last\",\"do\":\"room\",\"hears\":\"back\"}]"
+priv fn c2_row() -> std.json.Value { c2_song("{\"title\":\"M\",\"knobs\":{},\"pieces\":{\"d\":{\"title\":\"D\",\"kind\":\"pedal\"},\"e\":{\"title\":\"E\",\"kind\":\"pedal\"}},\"after\":$C2_ROW}", C2_LEAD) }
+priv fn c2_off(sound: std.json.Value, off: str, x: Vec<f32>) -> Vec<f32> fails { Wrong } {
+    let s = strip_of(h_json("{\"bpm\":120,\"off\":[$off],\"sound\":${sound.encode()}}"))?
+    let (l, r, a) = ([0.0f32; 16], [0.0f32; 16], Vec<f32>.with_capacity(x.len()))
+    for row in 0..x.len() / 16 { let y = [0.0f32; 16]; for n in 0..16u64 { y[n] = x[16 * row + n] }; strip_row(mut s, y, .None, mut l, mut r); for z in l { a.push(z) } }
+    move a
+}
+test "a card taken away sounds as one switched off, after every single move too" {
+    let x = h_plucks(6400)
+    let (text, tried) = ("", 0u64)
+    let v = c2_row()
+    let names = ["thin", "d", "hall", "shut", "e", "back", "mouth", "last"]
+    for m in 0..8u64 { for to in ["thin", "shut", ""] {
+        let w = h_after(v, card_moved(v, "mine", names[m], to)?)?
+        for n in names {
+            let gone = h_after(w, card_gone(w, "mine", n)?)?
+            let d = h_apart(c2_off(h_sound(gone), "", x)?, c2_off(h_sound(w), "\"$n\"", x)?)
+            tried = tried + 1
+            if d != 0.0 { text = "$text ${names[m]} to '$to', $n: $d;" }
+        }
+    } }
+    std.test.assert_eq("$tried tried:$text", text == "" && tried == 192, true)
+}
+test "wild steps on a sound with a voice and words, and two parts, all go back to the byte" {
+    let v = after(song(), ["{\"set\":\"sounds.growl.title\",\"to\":\"Gr\\u00f6\\\"wl\\\\ \\n\"}", "{\"set\":\"parts.two\",\"to\":{\"sound\":\"growl\",\"line\":\"low\",\"set\":{\"wear\":0.30000000000000004},\"off\":[\"tape\"]}}", "{\"set\":\"sounds.growl.after.tape.rate\",\"to\":1e-1}"])?
+    let first = v.encode()
+    let (texts, backs): (Vec<str>, Vec<Vec<str>>) = ([], [])
+    let wild = 11u64
+    let done = 0u64
+    let recipes = [H_GATE, H_DRIVE, H_AMP, H_HEAVY, H_SWING, H_RADIO]
+    for step in 0..60u64 {
+        wild = (wild * 1103515245 + 12345) % 2147483648
+        let (what, pick, part) = ((wild / 7) % 6, wild / 64, if wild % 3 == 0 { "bass" } else { "two" })
+        let sound: std.json.Value = match v.get_view("sounds") { .Some(all) => match all.get_view("growl") { .Some(x) => x.to_owned(), .None => .Null }, .None => .Null }
+        let cards = cards_of(sound)
+        let many = cards.len()
+        let name = if many == 0 { "" } else { cards[pick % many].name.clone() }
+        let to = if many == 0 || pick % 4 == 0 { "" } else { cards[(pick / 5) % many].name.clone() }
+        let changes: Vec<str> = []
+        if what < 2 || many == 0 { let k = pick % 6; let (c, _) = card_added(v, "growl", h_json(recipes[k]), "drive", if k == 2 || k == 3 { "amp" } else { "pedal" }, to)?; changes = move c }
+        else if what == 2 { changes = card_moved(v, "growl", name, to)? }
+        else if what == 3 { changes = card_switched(v, part, name, pick % 2 == 0)? }
+        else if what == 4 { changes = card_gone(v, "growl", name)? }
+        else { let ks = c_keys(sound, "knobs"); let k = ks[pick % ks.len()].clone(); changes = ["{\"set\":\"parts.$part.drawn\",\"to\":{\"$k\":[],\"mix.gain\":[[0,1]]}}"] }
+        let (next, back, _) = changed_back(v, changes) catch { Wrong { .. } => continue }
+        done = done + 1
+        texts.push(v.encode())
+        backs.push(move back)
+        v = move next
+        let _ = step
+    }
+    std.test.assert_eq("done $done", done > 25, true)
+    for i in 0..backs.len() { let k = backs.len() - 1 - i; let (was, _) = changed_all(v, backs[k])?; v = move was; std.test.assert_eq("step $k", v.encode() == texts[k], true) }
+    std.test.assert_eq("first", v.encode(), first)
+}
+test "too many blocks and too many knobs are refused in words, and 32 are taken" {
+    let v = h_song()
+    let n = 0u64
+    let said = ""
+    while said == "" && n < 12 { let (c, _) = card_added(v, "mine", h_json(H_DRIVE), "drive", "pedal", "")?; said = c2_says(v, c); if said == "" { v = h_after(v, c)?; n = n + 1 } }
+    std.test.assert_eq("$n drives, then $said", n == 8 && said.contains("32 blocks"), true)
+    v = h_song()
+    n = 0
+    said = ""
+    while said == "" && n < 12 { let (c, _) = card_added(v, "mine", h_json(H_TAPE), "tape", "pedal", "")?; said = c2_says(v, c); if said == "" { v = h_after(v, c)?; n = n + 1 } }
+    std.test.assert_eq("$n tapes, then $said", n == 8 && said.contains("40 knobs"), true)
+}
+
+// ---- while it plays
+priv const C2_RING: str = "{\"title\":\"M\",\"knobs\":{},\"pieces\":{\"d\":{\"title\":\"D\",\"kind\":\"pedal\"}},\"after\":[LATE{\"as\":\"da\",\"piece\":\"d\",\"do\":\"push\",\"amount\":0.4},{\"as\":\"dq\",\"piece\":\"d\",\"do\":\"tone\",\"low\":3},{\"as\":\"back\",\"do\":\"echo\",\"beats\":0.25,\"again\":0.6},{\"as\":\"hall\",\"do\":\"room\",\"time\":2},{\"as\":\"shut\",\"do\":\"hush\",\"below\":-70}]}"
+priv fn c2_next(mut a: Player, p: Plan, q: Plan, shelf: takes.Shelf) -> Player { let b = player_bare(q, false); take_over_with(mut b, q, shelf, mut a, p, shelf); move b }
+priv fn c2_twice(p: Plan, q: Plan, shelf: takes.Shelf, wait: u64, jump: u64) -> (f32, f32, f32) {
+    let a = player_with(p, shelf, false)
+    let x = hear(mut a, p, shelf, 40016, 16)
+    if jump == 1 { seek(mut a, p, 60000); if wait > 0 { for y in hear(mut a, p, shelf, wait, 16) { x.push(y) } } }
+    let b = c2_next(mut a, p, q, shelf)
+    if wait > 0 { for y in hear(mut b, q, shelf, wait, 16) { x.push(y) } }
+    if jump == 2 { seek(mut b, q, 60000) }
+    // And back again.
+    let c = c2_next(mut b, q, p, shelf)
+    for y in hear(mut c, p, shelf, 30000, 64) { x.push(y) }
+    (h_step(x, 30000, 40000), h_step(x, 39990, 52000), h_step(x, 55000, 69000))
+}
+test "cards changed twice within 4 ms, beside a jump, with an echo and a room ringing, also late: no rough step" {
+    let (text, tried, worst, bad) = ("", 0u64, 0.0f32, 0u64)
+    let all: Vec<(str, Plan, Plan)> = []
+    for late in ["", "{\"as\":\"tunes\",\"do\":\"retune\",\"to\":0},"] {
+        let v = c2_song(C2_RING.replace("LATE", late), C2_LEAD)
+        let others: Vec<(str, std.json.Value)> = []
+        for (n, to) in [("d", ""), ("back", "d"), ("hall", "back"), ("shut", "d")] { others.push(("$n to $to", h_after(v, card_moved(v, "mine", n, to)?)?)) }
+        for n in ["d", "back", "hall"] { others.push(("$n gone", h_after(v, card_gone(v, "mine", n)?)?)); others.push(("$n off", h_after(v, card_switched(v, "lead", n, false)?)?)) }
+        if late != "" { others.push(("tunes gone", h_after(v, card_gone(v, "mine", "tunes")?)?)); others.push(("tunes last", h_after(v, card_moved(v, "mine", "tunes", "")?)?)) }
+        others.push(("gate added", h_add(v, H_GATE, "gate", "pedal", "back")?))
+        for (name, next) in others { all.push(("${if late == "" { "" } else { "late " }}$name", plan_of(v)?, plan_of(next)?)) }
+    }
+    let shelf = h_tone()
+    for i in 0..all.len() {
+        let (name, p, q) = all[i]
+        for wait in [0u64, 16, 80, 176] { for jump in [0u64, 1, 2] {
+            let (own, most, end) = c2_twice(p, q, shelf, wait, jump)
+            // The same without any change, only the jump: in the first row and in the second.
+            let (_, one_, _) = c2_twice(p, p, shelf, wait, jump)
+            let (_, two_, _) = c2_twice(q, q, shelf, wait, jump)
+            let plain = std.f32.max(std.f32.max(own, end), std.f32.max(one_, two_))
+            tried = tried + 1
+            worst = std.f32.max(worst, most / plain)
+            if most > 1.3 * plain + 0.002 { bad = bad + 1; if bad < 5 { text = "$text $name $wait $jump: $most by $plain;" } }
+        } }
+    }
+    off(move shelf)
+    std.test.assert_eq("$tried tried, $bad bad, worst $worst:$text", text == "", true)
+}
+test "32 blocks, late, through jumps, loops, a stop and a change: whole" {
+    let row = h_many(32).replace("\"do\":\"cut\"", "\"do\":\"retune\",\"to\":0")
+    let v = c2_song("{\"title\":\"M\",\"knobs\":{},\"after\":$row}", C2_LEAD)
+    let w = h_after(v, card_moved(v, "mine", "b31", "b0")?)?
+    let (p, q) = (plan_of(v)?, plan_of(w)?)
+    let shelf = h_tone()
+    let a = player_with(p, shelf, false)
+    let _ = go_round(mut a, p, true, 24000, 48000)
+    let x = hear(mut a, p, shelf, 60000, 64)
+    seek(mut a, p, 30000)
+    for y in hear(mut a, p, shelf, 1000, 64) { x.push(y) }
+    let b = c2_next(mut a, p, q, shelf)
+    for y in hear(mut b, q, shelf, 20000, 64) { x.push(y) }
+    stand(mut b)
+    for y in hear(mut b, q, shelf, 5000, 64) { x.push(y) }
+    go(mut b, q)
+    for y in hear(mut b, q, shelf, 20000, 64) { x.push(y) }
+    off(move shelf)
+    let most = loudest_of(x[..])
+    std.test.assert_eq("loud $most", most > 0.001 && most < 8.0, true)
+}
+
+// ---- a strip that follows
+test "a strip in another order, with less and with more, rings as the old one and takes no memory" {
+    let (echo, hall, tape) = ("{\"as\":\"back\",\"do\":\"echo\",\"beats\":0.5,\"again\":0.7}", "{\"as\":\"hall\",\"do\":\"room\",\"time\":3}", "{\"as\":\"tape\",\"do\":\"worn_echo\"}")
+    let text = ""
+    for (was, now, rings) in [("$echo,$hall", "$hall,$echo", true), ("$echo,$hall,$tape", "$tape,$hall", true), (hall.clone(), "{\"as\":\"new\",\"do\":\"room\"},$echo,$hall", true), (echo.clone(), hall.clone(), false), (echo.clone(), "{\"as\":\"back\",\"do\":\"room\"}", false), ("{\"as\":\"up\",\"do\":\"lift\",\"db\":0},$tape", "$tape,{\"as\":\"up\",\"do\":\"lift\",\"db\":0}", true)] {
+        let a = h_strip(h_json("{\"title\":\"A\",\"knobs\":{},\"after\":[$was]}"))?
+        let b = h_strip(h_json("{\"title\":\"B\",\"knobs\":{},\"after\":[$now]}"))?
+        let (l, r, x) = ([0.0f32; 16], [0.0f32; 16], h_plucks(24000))
+        for row in 0..1500u64 { let y = [0.0f32; 16]; for n in 0..16u64 { y[n] = x[16 * row + n] }; strip_row(mut a, y, .None, mut l, mut r) }
+        let before = std.perf.heap_allocs() + std.perf.buffer_copies()
+        strip_follows(mut b, a)
+        let took = std.perf.heap_allocs() + std.perf.buffer_copies() - before
+        let loud = 0.0f32
+        for _ in 0..3000u64 { strip_row(mut b, [0.0f32; 16], .None, mut l, mut r); for z in l { loud = std.f32.max(loud, z.abs()) } }
+        if took > 0 || loud > 2.0 || (rings && loud < 0.003) || (!rings && loud > 0.00001) { text = "$text [$was] then [$now]: took $took, loud $loud;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+
+// ---- stop and Play of late parts with a drawn line
+priv fn c2_late(it: str, line: str, sum: str) -> std.json.Value {
+    let v = c2_song("{\"title\":\"M\",\"knobs\":{},\"after\":[$it]}", "\"lead\":{\"sound\":\"mine\",\"line\":\"riff\",\"drawn\":{\"mix.gain\":$line}${if sum == "" { "" } else { ",\"into\":\"g\"" }}}${if sum == "" { "" } else { ",\"g\":{\"sound\":\"far\"}" }}")
+    if sum == "" { return v }
+    h_json(v.encode().replace("\"sounds\":{", "\"sounds\":{\"far\":{\"title\":\"F\",\"knobs\":{},\"after\":[$sum]},"))
+}
+test "stop, stop twice, stop beside a jump or a loop's end, and Play again: the line is where it should be, without a step" {
+    let (text, tried, bad) = ("", 0u64, 0u64)
+    let plans: Vec<(str, Plan)> = []
+    let line = "[[0,1],[1.9,1],[2,0.3],[8,0.3]]"
+    for (it, sum) in [(THIRD_NO, ""), (THIRD_TUNE, ""), (THIRD_NO, THIRD_TUNE), (THIRD_TUNE, THIRD_PUSH)] {
+        plans.push(("${if late_of(.Retune) > 0 && it == THIRD_TUNE { "late" } else { "plain" }} into '$sum'", plan_of(c2_late(it, line, sum))?))
+    }
+    let shelf = h_tone()
+    for i in 0..plans.len() {
+        let (called, p) = plans[i]
+        for (what, from) in [("plain", 0u64), ("twice", 0), ("jump", 60000), ("just after", 60000), ("loop", 24000)] { for back in [16u64, 480, 1440, 2400] {
+            let a = player_with(p, shelf, false)
+            if what == "loop" { let _ = go_round(mut a, p, true, 24000, 48000) }
+            let x = hear(mut a, p, shelf, 48000 - back, 16)
+            if what == "jump" { seek(mut a, p, from) }
+            if what == "just after" { seek(mut a, p, from); for y in hear(mut a, p, shelf, back, 16) { x.push(y) } }
+            stand(mut a)
+            if what == "twice" { for y in hear(mut a, p, shelf, 160, 16) { x.push(y) }; stand(mut a) }
+            for y in hear(mut a, p, shelf, 9600, 16) { x.push(y) }
+            let place_ = place(a)
+            go(mut a, p)
+            let z = hear(mut a, p, shelf, 24000, 16)
+            for y in z { x.push(y) }
+            // What Play gives 100 ms on is what a song played through has there.
+            let b = player_with(p, shelf, false)
+            if what == "loop" { let _ = go_round(mut b, p, true, 24000, 48000) }
+            seek(mut b, p, place_)
+            let w = hear(mut b, p, shelf, 24000, 16)
+            let (now, then) = (loudest_of(z[2 * 12000..z.len()]), loudest_of(w[2 * 12000..w.len()]))
+            let most = h_step(x, 30000, x.len() / 2)
+            tried = tried + 1
+            if most > 0.0085 || (now - then).abs() > 0.02 { bad = bad + 1; if bad < 4 { text = "$text [$called] $what $back at $place_: step $most, loud $now, $then;" } }
+        } }
+    }
+    off(move shelf)
+    std.test.assert_eq("$tried tried:$text", text == "", true)
+}

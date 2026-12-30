@@ -1,0 +1,564 @@
+namespace app_ui
+
+// Every button of the window. None has an outline. Three grounds: dark like a knob (Play, and what is latched),
+// pale, and none (a word or a sign on the paper). One of a few is a switch: a pale track, the chosen one raised.
+// A button that shows only a sign still has its word: for a screen reader, and beside it when the pointer rests.
+
+pub enum Sign { None, Play, Pause, Stop, Loop, LoopOn, Back, Next, Up, Down, Undo, Redo, Plus, Minus, Close, Beat, Arrow, Pencil, Scissors, Eraser, Rewind, Forward, ToStart }
+
+@derive(Copy, Eq)
+pub enum Ground { Clear, Pale, Dark, On, Unseen }
+
+pub fn key_pale(th: ui.tokens.Theme) -> u32 { if th is .Dark { 0x43434au32 } else { 0xe6deceu32 } }
+pub fn key_track(th: ui.tokens.Theme) -> u32 { if th is .Dark { 0x27272bu32 } else { 0xe6deceu32 } }
+pub fn key_raised(th: ui.tokens.Theme) -> u32 { if th is .Dark { 0x5b5b65u32 } else { 0xfffdf7u32 } }
+pub fn key_word(th: ui.tokens.Theme) -> u32 { if th is .Dark { 0xd8cdb6u32 } else { 0x4f493fu32 } }
+pub fn key_ink(th: ui.tokens.Theme) -> u32 { if th is .Dark { 0xfaf6eau32 } else { INK } }
+// Latched: the same dark, and at night the same cream, as the bar of a loop that is on.
+priv fn key_on(th: ui.tokens.Theme) -> u32 { if th is .Dark { 0xf0e4ccu32 } else { INK } }
+fn key_on_ink(th: ui.tokens.Theme) -> u32 { if th is .Dark { 0x18181bu32 } else { 0xfbf8f1u32 } }
+
+// The ground at rest, under the pointer and pressed, and what stands on it.
+priv fn full(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+fn grounds(g: Ground, th: ui.tokens.Theme) -> (ui.Color, ui.Color, ui.Color, ui.Color) {
+    let night = th is .Dark
+    match g {
+        .Clear => (ui.Color.from_rgb(key_pale(th), 0.0), ui.Color.from_rgb(key_pale(th), 0.8), full(if night { 0x53535cu32 } else { 0xd9d2c3u32 }), full(key_word(th))),
+        .Pale => (full(key_pale(th)), full(if night { 0x53535cu32 } else { 0xdbd2bfu32 }), full(if night { 0x60606au32 } else { 0xcfc5b0u32 }), full(key_ink(th))),
+        // There for the hand and for screen readers, not for the eye; under the pointer it is drawn as another.
+        .Unseen => (ui.Color.clear(), ui.Color.clear(), ui.Color.clear(), ui.Color.clear()),
+        .Dark => (full(if night { DIAL_NIGHT } else { INK }), full(if night { 0x000001u32 } else { 0x35353du32 }), full(if night { 0x303035u32 } else { 0x4c4c55u32 }), full(0xfbf8f1u32)),
+        .On => (full(key_on(th)), full(if night { 0xfaf6eau32 } else { 0x35353du32 }), full(if night { 0xd8cdb6u32 } else { 0x4c4c55u32 }), full(key_on_ink(th))),
+    }
+}
+
+// The signs are drawn on a square of 20 by 20.
+@derive(Copy)
+struct Grid { x: f32, y: f32, k: f32 }
+priv fn Grid.at(g: Grid, a: f32, b: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(g.x + a * g.k, g.y + b * g.k) }
+priv fn turned(a: f32, undo: bool) -> f32 { if undo { a } else { 20.0 - a } }
+
+fn draw_sign(mut c: ui.canvas.Ctx, sign: Sign, x: f32, y: f32, size: f32, ink: ui.Color) {
+    let k = size / 20.0
+    let g = Grid { x, y, k }
+    let st = ui.canvas.StrokeStyle { width: 1.9 * k, ink, caps: ui.CAP_ROUND }
+    match sign {
+        .None => {},
+        .Play => {
+            let edge = ui.canvas.StrokeStyle { width: 2.4 * k, ink, caps: ui.CAP_ROUND }
+            c.tri_solid(g.at(7.0, 5.0), g.at(7.0, 15.0), g.at(15.5, 10.0), ink, 0u32)
+            c.line(g.at(7.0, 5.0), g.at(7.0, 15.0), edge)
+            c.line(g.at(7.0, 15.0), g.at(15.5, 10.0), edge)
+            c.line(g.at(15.5, 10.0), g.at(7.0, 5.0), edge)
+        },
+        .Pause => {
+            let bar = ui.canvas.StrokeStyle { width: 3.8 * k, ink }
+            c.line(g.at(6.6, 4.0), g.at(6.6, 16.0), bar)
+            c.line(g.at(13.4, 4.0), g.at(13.4, 16.0), bar)
+        },
+        .Stop => c.line(g.at(5.0, 10.0), g.at(15.0, 10.0), ui.canvas.StrokeStyle { width: 10.0 * k, ink }),
+        .Loop | .LoopOn => {
+            c.line(g.at(4.0, 9.0), g.at(4.0, 8.0), st)
+            c.quad_bezier(g.at(4.0, 8.0), g.at(4.0, 5.0), g.at(7.0, 5.0), st)
+            c.line(g.at(7.0, 5.0), g.at(16.0, 5.0), st)
+            c.line(g.at(13.5, 2.5), g.at(16.0, 5.0), st)
+            c.line(g.at(16.0, 5.0), g.at(13.5, 7.5), st)
+            c.line(g.at(16.0, 11.0), g.at(16.0, 12.0), st)
+            c.quad_bezier(g.at(16.0, 12.0), g.at(16.0, 15.0), g.at(13.0, 15.0), st)
+            c.line(g.at(13.0, 15.0), g.at(4.0, 15.0), st)
+            c.line(g.at(6.5, 17.5), g.at(4.0, 15.0), st)
+            c.line(g.at(4.0, 15.0), g.at(6.5, 12.5), st)
+            // On also shows in the shape, not only in light and dark.
+            if sign is .LoopOn { c.line(g.at(10.0, 10.0), g.at(10.01, 10.0), ui.canvas.StrokeStyle { width: 3.6 * k, ink, caps: ui.CAP_ROUND }) }
+        },
+        .Back => { c.line(g.at(12.5, 4.0), g.at(6.5, 10.0), st); c.line(g.at(6.5, 10.0), g.at(12.5, 16.0), st) },
+        .Next => { c.line(g.at(7.5, 4.0), g.at(13.5, 10.0), st); c.line(g.at(13.5, 10.0), g.at(7.5, 16.0), st) },
+        .Up => { c.line(g.at(4.0, 12.5), g.at(10.0, 6.5), st); c.line(g.at(10.0, 6.5), g.at(16.0, 12.5), st) },
+        .Down => { c.line(g.at(4.0, 7.5), g.at(10.0, 13.5), st); c.line(g.at(10.0, 13.5), g.at(16.0, 7.5), st) },
+        .Undo | .Redo => {
+            let u = sign is .Undo
+            c.line(g.at(turned(7.5, u), 4.0), g.at(turned(4.0, u), 7.5), st)
+            c.line(g.at(turned(4.0, u), 7.5), g.at(turned(7.5, u), 11.0), st)
+            c.line(g.at(turned(4.0, u), 7.5), g.at(turned(11.5, u), 7.5), st)
+            c.quad_bezier(g.at(turned(11.5, u), 7.5), g.at(turned(16.0, u), 7.5), g.at(turned(16.0, u), 12.0), st)
+            c.quad_bezier(g.at(turned(16.0, u), 12.0), g.at(turned(16.0, u), 16.5), g.at(turned(11.5, u), 16.5), st)
+            c.line(g.at(turned(11.5, u), 16.5), g.at(turned(8.0, u), 16.5), st)
+        },
+        .Plus => { c.line(g.at(10.0, 4.5), g.at(10.0, 15.5), st); c.line(g.at(4.5, 10.0), g.at(15.5, 10.0), st) },
+        .Minus => c.line(g.at(4.5, 10.0), g.at(15.5, 10.0), st),
+        // A metronome: its case, and the arm that swings.
+        .Beat => {
+            c.line(g.at(7.5, 3.0), g.at(12.5, 3.0), st)
+            c.line(g.at(12.5, 3.0), g.at(15.5, 17.0), st)
+            c.line(g.at(15.5, 17.0), g.at(4.5, 17.0), st)
+            c.line(g.at(4.5, 17.0), g.at(7.5, 3.0), st)
+            c.line(g.at(10.0, 13.5), g.at(16.0, 4.5), st)
+        },
+        // The Mac's pointer, filled.
+        .Arrow => {
+            c.tri_solid(g.at(5.0, 2.5), g.at(5.0, 15.0), g.at(14.0, 11.4), ink, 0u32)
+            c.line(g.at(8.4, 10.5), g.at(10.8, 16.5), ui.canvas.StrokeStyle { width: 2.6 * k, ink, caps: ui.CAP_ROUND })
+        },
+        // Its body, and the tip at the lower left.
+        .Pencil => {
+            c.line(g.at(7.6, 12.4), g.at(14.6, 5.4), ui.canvas.StrokeStyle { width: 4.6 * k, ink })
+            c.tri_solid(g.at(3.4, 16.6), g.at(5.4, 11.4), g.at(8.6, 14.6), ink, 0u32)
+        },
+        // Two blades that cross, and the two rings of the handle.
+        .Scissors => {
+            c.line(g.at(4.8, 2.8), g.at(12.4, 12.8), st)
+            c.line(g.at(15.2, 2.8), g.at(7.6, 12.8), st)
+            for x in [5.6f32, 14.4] {
+                for (ax, ay, bx, by) in [(0.0f32, -2.4f32, 2.4f32, 0.0f32), (2.4, 0.0, 0.0, 2.4), (0.0, 2.4, -2.4, 0.0), (-2.4, 0.0, 0.0, -2.4)] {
+                    c.quad_bezier(g.at(x + ax, 15.0 + ay), g.at(x + ax + bx, 15.0 + ay + by), g.at(x + bx, 15.0 + by), ui.canvas.StrokeStyle { width: 1.7 * k, ink, caps: ui.CAP_ROUND })
+                }
+            }
+        },
+        // A rubber held aslant, and the line it stands on.
+        .Eraser => {
+            c.line(g.at(7.4, 11.4), g.at(13.0, 5.8), ui.canvas.StrokeStyle { width: 7.0 * k, ink })
+            c.line(g.at(4.0, 17.4), g.at(16.0, 17.4), ui.canvas.StrokeStyle { width: 1.6 * k, ink, caps: ui.CAP_ROUND })
+        },
+        // One bar back or on, and all the way to the first.
+        .Rewind | .Forward => {
+            let u = sign is .Rewind
+            for x in [2.6f32, 10.0] { c.tri_solid(g.at(turned(x, u), 10.0), g.at(turned(x + 7.0, u), 4.8), g.at(turned(x + 7.0, u), 15.2), ink, 0u32) }
+        },
+        .ToStart => {
+            c.line(g.at(4.6, 4.8), g.at(4.6, 15.2), ui.canvas.StrokeStyle { width: 2.2 * k, ink })
+            c.tri_solid(g.at(6.6, 10.0), g.at(15.4, 4.4), g.at(15.4, 15.6), ink, 0u32)
+        },
+        .Close => { c.line(g.at(5.5, 5.5), g.at(14.5, 14.5), st); c.line(g.at(14.5, 5.5), g.at(5.5, 14.5), st) },
+    }
+}
+
+/// One of the two tools: its sign, and a small one that says a list opens.
+pub fn tool_button(mut v: ui.View<StudioMsg>, key: str, name: str, sign: Sign, on: bool, th: ui.tokens.Theme, move msg: StudioMsg) {
+    let w = TOOL_BUTTON
+    let h: f32 = 22.0
+    let (rest, hover, press, ink) = grounds(if on { .On } else { .Pale }, th)
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rest), hover_bg: .Some(hover), pressed_bg: .Some(press), radius: 6.0, corners: .Rounded, font: ui.Font.aligned(4.0, ui.FACE_REGULAR, .Center), color: .Some(ui.Color.clear()) })
+        v.button_box("key", name, .Fixed(w), .Fixed(h), st, msg)
+        v.describe(0u8, "opens a list")
+        v.canvas("sign", ui.Size { w, h }) { mut c, _t =>
+            draw_sign(mut c, sign, 6.0, 3.5, 15.0, ink)
+            draw_sign(mut c, .Down, 26.0, 7.0, 9.0, ink)
+        }
+        v.decorative()
+    }
+}
+
+/// A button with a sign and no word on it; `name` is its word.
+priv fn sign_key_as(mut v: ui.View<StudioMsg>, key: str, name: str, sign: Sign, size: f32, ground: Ground, w: f32, h: f32, radius: f32, off: bool, says: u8, th: ui.tokens.Theme, move msg: StudioMsg) {
+    let (rest, hover, press, ink) = grounds(ground, th)
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(rest),
+            hover_bg: .Some(if off { rest } else { hover }),
+            pressed_bg: .Some(if off { rest } else { press }),
+            radius,
+            corners: .Rounded,
+            font: ui.Font.aligned(4.0, ui.FACE_REGULAR, .Center),
+            color: .Some(ui.Color.clear()),
+        })
+        v.button_box("key", name, .Fixed(w), .Fixed(h), st, msg)
+        if off { v.describe(0u8, "nothing to do") } else if says != 0u8 { v.describe(says, "") }
+        let over = v.style(ui.Style { opacity: if off { 0.32 } else { 1.0 } })
+        v.canvas_styled("sign", ui.Size { w, h }, over) { mut c, _t => draw_sign(mut c, sign, (w - size) * 0.5, (h - size) * 0.5, size, ink) }
+        v.decorative()
+    }
+}
+
+priv fn sign_key(mut v: ui.View<StudioMsg>, key: str, name: str, sign: Sign, size: f32, ground: Ground, w: f32, h: f32, radius: f32, off: bool, th: ui.tokens.Theme, move msg: StudioMsg) {
+    sign_key_as(mut v, key, name, sign, size, ground, w, h, radius, off, 0u8, th, msg)
+}
+
+/// A round one: Play is 40 wide, the others 36.
+pub fn round_key(mut v: ui.View<StudioMsg>, key: str, name: str, sign: Sign, ground: Ground, d: f32, th: ui.tokens.Theme, move msg: StudioMsg) {
+    sign_key(mut v, key, name, sign, d * 0.46, ground, d, d, d * 0.5, false, th, msg)
+}
+
+/// A bare sign on the paper.
+pub fn bare_key(mut v: ui.View<StudioMsg>, key: str, name: str, sign: Sign, w: f32, h: f32, off: bool, th: ui.tokens.Theme, move msg: StudioMsg) {
+    sign_key(mut v, key, name, sign, if h < 22.0 { 12.0 } else { 17.0 }, .Clear, w, h, 9.0, off, th, msg)
+}
+
+/// A word, with a sign before it or none. `w` 0: as wide as the word needs.
+pub fn word_key(mut v: ui.View<StudioMsg>, key: str, word: str, sign: Sign, ground: Ground, w: f32, h: f32, size: f32, th: ui.tokens.Theme, move msg: StudioMsg) {
+    let (rest, hover, press, ink) = grounds(ground, th)
+    let font = ui.Font.aligned(size, ui.FACE_SEMIBOLD, .Center)
+    let lead: f32 = match sign { .None => 0.0, _ => size + 6.0 }
+    let side: f32 = if h < 22.0 { 6.0 } else { 9.0 }
+    // Where two lines would fit a word stands on the first of them; this leaves room for one.
+    let air = std.f32.max(0.0, (h - size * 1.5) * 0.5)
+    let wide = if w > 0.0 { w } else { v.measure_text(word, font).ceil() + lead + side * 2.0 + 2.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(rest), hover_bg: .Some(hover), pressed_bg: .Some(press),
+        radius: if h < 22.0 { 6.0 } else { 9.0 },
+        corners: .Rounded,
+        pad: ui.Insets { left: if lead > 0.0 { side + lead } else { 2.0 }, top: air, right: if lead > 0.0 { side } else { 2.0 }, bottom: air },
+        font,
+        color: .Some(ink),
+    })
+    if lead == 0.0 { v.button_box(key, word, .Fixed(wide), .Fixed(h), st, msg); return }
+    v.stack(key, ui.Box { w: .Fixed(wide), h: .Fixed(h) }) { mut v =>
+        v.button_box("key", word, .Fixed(wide), .Fixed(h), st, msg)
+        let over = v.style(ui.Style {})
+        v.canvas_styled("sign", ui.Size { w: side + lead, h }, over) { mut c, _t => draw_sign(mut c, sign, side - 2.0, (h - size - 3.0) * 0.5, size + 3.0, ink) }
+        v.decorative()
+    }
+}
+
+/// A long name gets smaller letters, and then an end: what is written, how large, how wide.
+priv fn fitted(mut v: ui.View<StudioMsg>, name: str, room: f32) -> (str, f32, f32) {
+    let shown = name.clone()
+    let size: f32 = 34.0
+    let need = v.measure_text(name, ui.Font.sized(size, ui.FACE_BOLD))
+    if need > room { size = std.f32.max(18.0, (34.0 * room / need).floor()) }
+    let chars: Vec<std.text.Char> = Vec.new()
+    for c in std.text.chars(name) { chars.push(c) }
+    let left = chars.len()
+    while left > 1u64 && v.measure_text(shown, ui.Font.sized(size, ui.FACE_BOLD)) > room {
+        left = left - 1u64
+        shown = ""
+        for i in 0..left { shown.push_char(chars[i]) }
+        shown.push("…")
+    }
+    let wide = std.f32.min(v.measure_text(shown, ui.Font.sized(size, ui.FACE_BOLD)).ceil(), room)
+    (shown, size, wide)
+}
+
+/// The name of the open sound; a click opens the menu of all tracks, as the small arrow says.
+pub fn name_key(mut v: ui.View<StudioMsg>, key: str, name: str, room: f32, open: bool, th: ui.tokens.Theme, move msg: StudioMsg) {
+    let (rest, hover, press, _) = grounds(if open { .Pale } else { .Clear }, th)
+    let (shown, size, w) = fitted(mut v, name, room)
+    let wide = w + 34.0
+    v.stack(key, ui.Box { w: .Fixed(wide), h: .Fixed(43.0) }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(rest), hover_bg: .Some(hover), pressed_bg: .Some(press),
+            radius: 9.0,
+            corners: .Rounded,
+            pad: ui.Insets { left: 6.0, top: (34.0 - size) * 0.62, right: 28.0, bottom: 0.0 },
+            font: ui.Font.aligned(size, ui.FACE_BOLD, .Left),
+            color: .Some(ui.Color.from_rgb(key_ink(th), 1.0)),
+        })
+        v.button_box("key", shown, .Fixed(wide), .Fixed(43.0), st, msg)
+        v.describe(0u8, "a menu with all tracks")
+        let over = v.style(ui.Style {})
+        v.canvas_styled("sign", ui.Size { w: wide, h: 43.0 }, over) { mut c, _t => draw_sign(mut c, .Down, wide - 24.0, 15.5, 15.0, ui.Color.from_rgb(key_word(th), 1.0)) }
+        v.decorative()
+    }
+}
+
+/// The name of the second of two sounds, paler: a click picks it.
+pub fn other_name_key(mut v: ui.View<StudioMsg>, key: str, name: str, room: f32, th: ui.tokens.Theme, move msg: StudioMsg) {
+    let (rest, hover, press, _) = grounds(.Clear, th)
+    let (shown, size, w) = fitted(mut v, name, room)
+    let st = v.style(ui.Style {
+        bg: .Some(rest), hover_bg: .Some(hover), pressed_bg: .Some(press),
+        radius: 9.0,
+        corners: .Rounded,
+        pad: ui.Insets { left: 6.0, top: (34.0 - size) * 0.62, right: 4.0, bottom: 0.0 },
+        font: ui.Font.aligned(size, ui.FACE_BOLD, .Left),
+        color: .Some(b3_muted(th)),
+    })
+    v.button_box(key, shown, .Fixed(w + 12.0), .Fixed(43.0), st, msg)
+    v.describe(0u8, "turn to this sound")
+}
+
+/// A row of a few, of which one is chosen. Inside it stand `choice`s.
+pub fn switch_track(mut v: ui.View<StudioMsg>, key: str, h: f32, th: ui.tokens.Theme, body: |mut ui.View<StudioMsg>| -> ()) {
+    let inset: f32 = if h < 25.0 { 2.0 } else { 3.0 }
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(key_track(th), 1.0)), radius: if h < 25.0 { 7.0 } else { 9.0 }, corners: .Rounded, pad: ui.Insets.xy(inset, inset) })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed(h), gap: 0.0, align: .Center }) { mut v => body(mut v) }
+}
+
+/// One of a switch. `w` 0: as wide as the word needs.
+pub fn choice(mut v: ui.View<StudioMsg>, key: str, word: str, w: f32, h: f32, size: f32, chosen: bool, th: ui.tokens.Theme, move msg: StudioMsg) {
+    let (_, hover, press, _) = grounds(.Pale, th)
+    let raised = ui.Color.from_rgb(key_raised(th), 1.0)
+    let font = ui.Font.aligned(size, ui.FACE_SEMIBOLD, .Center)
+    let wide = if w > 0.0 { w } else { std.f32.max(h, v.measure_text(word, font).ceil() + if size < 11.0 { 12.0 } else { 26.0 }) }
+    let st = v.style(ui.Style {
+        bg: .Some(if chosen { raised } else { ui.Color.from_rgb(key_track(th), 0.0) }),
+        hover_bg: .Some(if chosen { raised } else { hover }),
+        pressed_bg: .Some(if chosen { raised } else { press }),
+        radius: if h < 22.0 { 5.0 } else { 7.0 },
+        corners: .Rounded,
+        shadow_blur: if chosen { 1.5 } else { 0.0 },
+        shadow_dy: if chosen { 1.0 } else { 0.0 },
+        shadow_alpha: if chosen { 0.16 } else { 0.0 },
+        pad: ui.Insets.xy(2.0, 0.0),
+        font,
+        color: .Some(ui.Color.from_rgb(if chosen { key_ink(th) } else { key_word(th) }, 1.0)),
+    })
+    v.button_box(key, word, .Fixed(wide), .Fixed(h), st, msg)
+    v.describe(if chosen { ui.SELECTED } else { 0u8 }, "")
+}
+
+/// M and S of a part, and the lamp of an effect: small, pale, and dark (S: yellow) when on.
+pub fn small_key(mut v: ui.View<StudioMsg>, key: str, word: str, what: str, on: bool, faint: bool, lit: Option<u32>, w: f32, h: f32, th: ui.tokens.Theme, move msg: StudioMsg) {
+    let (rest, hover, press, ink) = grounds(if on { .On } else { .Pale }, th)
+    let own = if on { lit } else { Option<u32>.None }
+    let st = v.style(ui.Style {
+        bg: .Some(match own { .Some(c) => ui.Color.from_rgb(c, 1.0), .None => rest }),
+        hover_bg: .Some(match own { .Some(c) => ui.Color.from_rgb(c, 0.85), .None => hover }),
+        pressed_bg: .Some(match own { .Some(c) => ui.Color.from_rgb(c, 0.7), .None => press }),
+        radius: 6.0,
+        corners: .Rounded,
+        // Left out, the toolkit takes a margin of its own, too wide for an M.
+        pad: ui.Insets.xy(2.0, std.f32.max(0.0, (h - 16.5) * 0.5)),
+        font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center),
+        color: .Some(match own { .Some(_) => ui.Color.from_rgb(INK, 1.0), .None => if on { ink } else { ui.Color.from_rgb(key_word(th), 1.0) } }),
+        opacity: if faint { 0.45 } else { 1.0 },
+    })
+    v.button_box(key, word, .Fixed(w), .Fixed(h), st, msg)
+    v.describe(if on { ui.CHECKED } else { 0u8 }, what)
+}
+
+// ---------------------------------------------------------------- the word beside a sign
+
+/// The button under a resting pointer that shows only a sign.
+pub struct Rested {
+    on: ui.Id
+    since: u64
+    /// Its word, once the pointer has rested; empty before.
+    pub word: str
+    at: ui.Rect
+    /// The button the keyboard is on.
+    pub focus: ui.Id
+}
+
+pub fn no_rest() -> Rested { Rested { on: ui.Id.none(), since: 0u64, word: "", at: ui.Rect.zero(), focus: ui.Id.none() } }
+
+const REST_NS: u64 = 600000000
+
+/// Called once a picture: after another part was chosen or the space below changed, the rows go so far that the chosen one is seen whole.
+pub fn StudioState.bring_chosen_row(mut s: StudioState, mut w: ui.Scene<StudioMsg>, now_ns: u64) {
+    s.ends_moved(mut w, now_ns)
+    s.master_touched(w.pressed())
+    s.rows_seen(w)
+    // The letters go to the name that is being typed, and the first one takes the place of all of it.
+    if s.naming.is_some() {
+        let field = if s.types_tempo() { tempo_field_at() } else { name_field_at(s.selected_part) }
+        if w.focused() != field && w.rect_of(field).is_some() { w.input(mut s, ui.Input.Focus { id: field }); w.input(mut s, ui.Input.Key { key: .Char { ch: 97u32 }, mods: ui.Mods { cmd: true } }) }
+    }
+    s.brings_tall_row(mut w, now_ns)
+    if s.settling {
+        if s.settled_at == 0u64 {
+            s.settled_at = now_ns + 500000000u64
+            s.settle_x = w.eph.pointer_x
+            s.settle_y = w.eph.pointer_y
+        } else if now_ns >= s.settled_at { s.settling = false }
+    }
+    // Once the closing window is gone the second sound beside it is gone too.
+    if s.instrument_open { s.win.closed_at = 0u64 } else if s.win.closed_at == 0u64 { s.win.closed_at = now_ns } else if s.second_part.is_some() && now_ns > s.win.closed_at + 400000000u64 { close_pair(mut s) }
+    if s.win.waits > 0u8 { s.win.waits = s.win.waits - 1u8; if s.win.waits > 0u8 { return } }
+    if s.bring_row != 0u8 { s.bring_late = 0u64 } else if s.bring_late == 1u64 { s.bring_late = now_ns + 500000000u64 } else if s.bring_late != 0u64 && now_ns >= s.bring_late { s.bring_late = 0u64; s.bring_row = 4u8 }
+    if s.notes.list != 0u8 {
+        let on = ui.key("window").child("root").child("chassis").child("notes_drawer").child("body").child("bar").child(if s.notes.list == 1u8 { "tool" } else { "second" })
+        if w.rect_of(on) is .Some(r) { s.notes.list_x = r.x; s.notes.list_y = r.y + r.h + 4.0 }
+    }
+    // Another size of the whole window, a line over the parts, a new part above: the window finds its place again.
+    if w.rect_of(ui.key("window")) is .Some(all) && w.rect_of(ui.key("window").child("root").child("chassis").child("tracks")) is .Some(r) {
+        s.keep_the_place(all.w, all.h)
+        let room = (s.selected_part, all.w, all.h, r.y, r.h)
+        let was = s.win.room_was
+        let sized = room.1 != was.1 || room.2 != was.2
+        if s.instrument_open && !s.win.placed && s.win.stands && s.bring_row == 0u8 && s.bring_late == 0u64 && (sized || room.0 != was.0 || room.3 != was.3 || room.4 != was.4) {
+            // A list the hand has scrolled away from the row stays where it is, unless the whole window has another size.
+            let top = row_top(s, was.0) - w.scroll_of(ui.key("window").child("root").child("chassis").child("tracks"))
+            if sized || (top >= -1.0 && top + height_of_row(s, was.0) <= was.4 + 1.0) { s.bring_row = 2u8 }
+        }
+        // With the sound closed the Master stands under the list again: the picked row, whole in view before, does not go behind it.
+        if !s.instrument_open && !sized && room.0 == was.0 && room.4 < was.4 - 1.0 && s.bring_row == 0u8 && s.bring_late == 0u64 {
+            let top = row_top(s, was.0) - w.scroll_of(ui.key("window").child("root").child("chassis").child("tracks"))
+            if top >= -1.0 && top + height_of_row(s, was.0) <= was.4 + 1.0 { s.bring_row = 2u8 }
+        }
+        // One rule for the names, two sides, two sounds and all to come: another height, a new place.
+        let need = if s.instrument_open { s.window_need(all.w, all.h) } else { 0.0f32 }
+        if s.instrument_open && !s.win.placed && s.win.stands && s.bring_row == 0u8 && s.bring_late == 0u64 && need != s.win.need_was { s.bring_row = 2u8 }
+        if s.bring_late == 0u64 { s.win.room_was = room; s.win.need_was = need }
+    }
+    if s.bring_row == 0u8 { s.win.stands = s.instrument_open; return }
+    s.bring_row = s.bring_row - 1u8
+    let rows = ui.key("window").child("root").child("chassis").child("tracks")
+    let .Some(r) = w.rect_of(rows) else { return }
+    let most: f32 = rows_h(s) - r.h
+    if s.instrument_open && !s.win.placed {
+        let .Some(all) = w.rect_of(ui.key("window")) else { return }
+        let by = s.free_the_row(r, w.scroll_of(rows), most, all.w, all.h)
+        fill_list(mut w, rows, by, most, now_ns)
+        return
+    }
+    let top = row_top(s, s.selected_part)
+    let at = w.scroll_of(rows)
+    let by = if top < at { top - at } else { std.f32.max(0.0, top + height_of_row(s, s.selected_part) - r.h - at) }
+    fill_list(mut w, rows, by, most, now_ns)
+}
+
+/// A take begins and its row becomes higher: at the end of the list it would stand half behind the Master. It comes into view whole,
+/// once; a hand that scrolls on during the take is left alone.
+priv fn StudioState.brings_tall_row(mut s: StudioState, mut w: ui.Scene<StudioMsg>, now_ns: u64) {
+    let tall = tall_row(s)
+    if tall != s.tall_was { s.tall_was = tall; s.tall_comes = 3u8 }
+    if s.tall_comes == 0u8 { return }
+    s.tall_comes = s.tall_comes - 1u8
+    let rows = ui.key("window").child("root").child("chassis").child("tracks")
+    if s.instrument_open { return }
+    let (.Some(i), .Some(r)) = (tall, w.rect_of(rows)) else { return }
+    let (top, at) = (row_top(s, i), w.scroll_of(rows))
+    fill_list(mut w, rows, if top < at { top - at } else { std.f32.max(0.0, top + TALL_ROW_H - r.h - at) }, rows_h(s) - r.h, now_ns)
+}
+
+/// The list goes `by`, and never so far that there is nothing under its last row, as after the notes below have closed.
+priv fn fill_list(mut w: ui.Scene<StudioMsg>, rows: ui.Id, by: f32, most: f32, now_ns: u64) {
+    let at = w.scroll_of(rows)
+    let last = std.f32.max(0.0, most)
+    let go = (at + by).clamp(0.0, last) - at
+    if go != 0.0 { let _ = w.eph.scroll_by(rows, go, last, now_ns) }
+}
+
+/// Called once a picture: what the pointer rests on. True when the words on screen change.
+pub fn StudioState.pointer_rests(mut s: StudioState, w: ui.Scene<StudioMsg>, now_ns: u64) -> bool {
+    let on = w.hovered()
+    // Not after a click of the mouse, which leaves it there too.
+    let focus = if w.focus_visible() { w.focused() } else { ui.Id.none() }
+    let moved = s.rested.focus != focus
+    s.rested.focus = focus
+    if on != s.rested.on || !w.pressed().is_none() {
+        let was = s.rested.word != ""
+        s.rested = Rested { on, since: now_ns, word: "", at: ui.Rect.zero(), focus }
+        return was || moved
+    }
+    if on.is_none() || now_ns < s.rested.since + REST_NS { return moved }
+    let d = w.slab.v.decl
+    for i in 0..d.id.len() {
+        if d.id[i] != on || !(d.kind[i] is ui.engine.Kind.Button) { continue }
+        // A word that is on the button already is not said twice.
+        if !(d.styles[d.style[i].to_u64()].color is .Some(c) && c.a == 0.0) { return false }
+        let .Some(r) = w.rect_of(on) else { return false }
+        // Read again each time: a key may turn Play into Pause under a resting pointer.
+        let word = node_text(d, i)
+        let other = word != s.rested.word
+        s.rested.word = word
+        s.rested.at = r
+        return other
+    }
+    false
+}
+
+/// The key that does the same as the sign of this name.
+fn key_beside(word: str) -> str {
+    match word {
+        "Play" | "Pause" => "Space", "Stop" | "To the start" => "Shift+Return", "A bar back" => ",", "A bar on" => ".",
+        "Loop, on" | "Loop, off" => "L", "Metronome, on" | "Metronome, off" => "B", "Undo" => "Cmd+Z", "Redo" => "Shift+Cmd+Z",
+        "Show more bars" => "-", "Show fewer bars" => "+", "Follow" => "F", "All" => "Z", "Track panel" => "I", _ => "",
+    }
+}
+
+fn node_text(d: ui.engine.Decl, at: u64) -> str {
+    let out = ""
+    let from = d.text_at[at].to_u64()
+    let i = from
+    while i < from + d.text_len[at].to_u64() {
+        let b = d.bytes[i].to_u32()
+        let more = if b < 0x80u32 { 0u64 } else if b < 0xe0u32 { 1u64 } else if b < 0xf0u32 { 2u64 } else { 3u64 }
+        let c = if more == 0u64 { b } else if more == 1u64 { b & 0x1fu32 } else if more == 2u64 { b & 0x0fu32 } else { b & 0x07u32 }
+        for k in 1..more + 1u64 { c = (c << 6u32) | (d.bytes[i + k].to_u32() & 0x3fu32) }
+        out.push_char(std.text.Char(c))
+        i = i + more + 1u64
+    }
+    out
+}
+
+/// Drawn last, over everything: under its button, or above it at the lower edge of the window.
+pub fn draw_rested(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32, th: ui.tokens.Theme) {
+    if s.rested.word == "" { return }
+    let key = key_beside(s.rested.word)
+    let word = if key == "" { s.rested.word.clone() } else { "${s.rested.word}  (${key})" }
+    let font = ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center)
+    let w = v.measure_text(word, font).ceil() + 18.0
+    let r = s.rested.at
+    let x = (r.x + r.w * 0.5 - w * 0.5).clamp(4.0, std.f32.max(4.0, vw - w - 4.0))
+    let y = if r.y + r.h + 32.0 > vh { std.f32.max(0.0, r.y - 30.0) } else { r.y + r.h + 5.0 }
+    let over = v.style(ui.Style { blocks_input: false, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    v.col("rested", ui.Box { style: over, w: .Fixed(vw), h: .Fixed(vh) }) { mut v =>
+        // A text paints no ground of its own.
+        let ground = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(key_on(th), 1.0)), radius: 6.0, corners: .Rounded, blocks_input: false, pad: ui.Insets.xy(0.0, 5.0) })
+        v.col("ground", ui.Box { style: ground, w: .Fixed(w), h: .Fixed(25.0) }) { mut v =>
+            v.text_box("word", word, .Fixed(w), .Fixed(16.0), v.style(ui.Style { color: .Some(ui.Color.from_rgb(key_on_ink(th), 1.0)), font }))
+            v.decorative()
+        }
+    }
+}
+
+/// The Mac's own buttons, drawn where a real window has them: only on pictures without one.
+pub fn draw_button_marks(s: StudioState, mut v: ui.View<StudioMsg>) {
+    if !s.marks_buttons { return }
+    // Asked for here, the width of each word is known when a check wants it (`button_words`).
+    for i in 0..v.decl.id.len() { if v.decl.kind[i] is ui.engine.Kind.Button {
+        let word = node_text(v.decl, i)
+        let font = v.decl.styles[v.decl.style[i].to_u64()].font
+        let _ = v.measure_text(word, font)
+    } }
+    let at = s.window_buttons
+    let over = v.style(ui.Style { blocks_input: false })
+    v.canvas_styled("mac_buttons", ui.Size { w: 100.0, h: 40.0 }, over) { mut c, _t =>
+        for i in 0..3u64 {
+            let r = at[3u64 * i + 2u64] * 0.5
+            if r > 0.0 { let p = ui.canvas.Pt.new(at[3u64 * i] + r, at[3u64 * i + 1u64] + r); c.line(p, p, ui.canvas.StrokeStyle { width: r * 1.8, ink: ui.Color.from_rgb(0x8f8f8fu32, 0.8), caps: ui.CAP_ROUND }) }
+        }
+    }
+    v.decorative()
+}
+
+/// Left, top, width and height of each button that reaches into the first `high` points of the window; how many.
+/// The rows of the song come after the bar, and those scrolled away lie under it unseen: they are none of it.
+pub fn bar_places(mut w: ui.Scene<StudioMsg>, high: f32, mut at: [f32; 192]) -> u64 {
+    let n = 0u64
+    let rows = ui.key("window").child("root").child("chassis").child("tracks")
+    let tempo = tempo_place()
+    for i in 0..w.slab.v.decl.id.len() {
+        if n >= 48u64 || w.slab.v.decl.id[i] == rows { break }
+        if !(w.slab.v.decl.kind[i] is ui.engine.Kind.Button) && w.slab.v.decl.id[i] != tempo { continue }
+        let .Some(r) = w.rect_of(w.slab.v.decl.id[i]) else { continue }
+        if r.y >= high || r.w <= 0.0 { continue }
+        at[4u64 * n] = r.x; at[4u64 * n + 1u64] = r.y; at[4u64 * n + 2u64] = r.w; at[4u64 * n + 3u64] = r.h
+        n = n + 1u64
+    }
+    n
+}
+
+// ---------------------------------------------------------------- for checks
+
+/// Each word on a button, how wide it is, and the room it has.
+pub fn button_words(mut w: ui.Scene<StudioMsg>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..w.slab.v.decl.id.len() {
+        if !(w.slab.v.decl.kind[i] is ui.engine.Kind.Button) { continue }
+        let st = w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()]
+        if st.color is .Some(c) && c.a == 0.0 { continue }
+        let id = w.slab.v.decl.id[i]
+        let .Some(r) = w.rect_of(id) else { continue }
+        // Without a margin of its own it gets the toolkit's, which nobody here has looked at: no room at all.
+        let room = if st.pad.specified { r.w - st.pad.left - st.pad.right } else { 0.0 }
+        let word = node_text(w.slab.v.decl, i)
+        let wide = w.slab.v.measure_text(word, st.font)
+        out.push("word\t${word}\t${fmt_f64_6(wide.to_f64())}\t${fmt_f64_6(room.to_f64())}")
+    }
+    out
+}
+
+/// Every button on screen: its word, what a screen reader says, its place, and the width of its outline.
+pub fn button_lines(w: ui.Scene<StudioMsg>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let d = w.slab.v.decl
+    for i in 0..d.id.len() {
+        if !(d.kind[i] is ui.engine.Kind.Button) { continue }
+        let .Some(r) = w.rect_of(d.id[i]) else { continue }
+        out.push("button\t${node_text(d, i)}\t${fmt_f64_6((r.x + r.w * 0.5).to_f64())}\t${fmt_f64_6((r.y + r.h * 0.5).to_f64())}\t${fmt_f64_6(r.w.to_f64())}\t${fmt_f64_6(r.h.to_f64())}\t${fmt_f64_6(d.styles[d.style[i].to_u64()].border_w.to_f64())}\t${w.a11y.speak(d.id[i])}\t${if w.hovered() == d.id[i] { "under the pointer" } else { "-" }}\t${if d.styles[d.style[i].to_u64()].color is .Some(c) && c.a == 0.0 { "sign" } else { "word" }}")
+    }
+    out
+}

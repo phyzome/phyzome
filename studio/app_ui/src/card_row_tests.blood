@@ -1,0 +1,183 @@
+namespace app_ui
+
+priv fn card_click(mut app: StudioState, mut w: ui.Scene<StudioMsg>, mut sh: ui.Window, title: str, vh: f32, option: bool) -> bool {
+    let cards = own_cards(app.song.parts[app.selected_part], 0u64)
+    for i in 0..cards.len() {
+        if cards[i].title != title { continue }
+        let .Some(r) = w.rect_of(names_at(app, vh).index(i)) else { return false }
+        app.keys_down = if option { KEY_OPTION } else { 0u32 }
+        let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+        w.input(mut app, ui.Input.Move { x, y })
+        w.input(mut app, ui.Input.Down { x, y })
+        w.input(mut app, ui.Input.Up { x, y })
+        app.keys_down = 0u32
+        rows_come(mut app, mut w, mut sh)
+        return true
+    }
+    false
+}
+
+test "a card opens its side, another swaps it, the same one closes it, and Option opens one more" {
+    provide { std.sys.Host } {
+        for (vw, vh, notes) in [(1440.0f32, 900.0f32, false), (1440.0, 900.0, true), (900.0, 600.0, false)] {
+            let app = new_window(.Light)?
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+            w.prefer(.Instant)
+            app.notes.open = notes
+            ui.App.on(mut app, StudioMsg.SelectPart { index: iv_find_part(app.song, "lead") }, mut ui.Cmds.new<StudioMsg>())
+            rows_come(mut app, mut w, mut sh)
+            assert !app.instrument_open
+            assert card_click(mut app, mut w, mut sh, "Filter", vh, false) && app.instrument_open && app.active_stage == "Filter"
+            assert row_is_free(app, w, song_foot(app, vh)) || notes
+            assert card_click(mut app, mut w, mut sh, "Envelope", vh, false) && app.instrument_open && app.active_stage == "Envelope" && app.second_stage == ""
+            assert card_click(mut app, mut w, mut sh, "Tone", vh, true) && app.active_stage == "Envelope" && app.second_stage == "Tone"
+            assert card_click(mut app, mut w, mut sh, "Envelope", vh, true) && app.active_stage == "Tone" && app.second_stage == ""
+            assert card_click(mut app, mut w, mut sh, "Tone", vh, false) && !app.instrument_open
+            assert app.pending_commits.is_empty() && app.notes.open == notes
+        }
+    }
+}
+
+test "every part has its cards, each whole and with its words, in every size" {
+    provide { std.sys.Host } {
+        let bad = ""
+        for (vw, vh, notes, high) in [(1440.0f32, 900.0f32, false, 64.0f32), (1440.0, 900.0, true, 32.0), (900.0, 700.0, false, 64.0), (900.0, 600.0, false, 32.0), (900.0, 600.0, true, 0.0), (2560.0, 1300.0, false, 64.0)] {
+            let app = new_window(.Dark)?
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+            w.prefer(.Instant)
+            app.notes.open = notes
+            assert cards_height(app, vh) == high
+            for part in 0..app.song.parts.len() {
+                app.selected_part = part
+                w.invalidate()
+                let _ = w.step(app, mut sh, ui.OutlineText { advance: 6.6 })
+                let foot = w.rect_of(cards_id())
+                if high == 0.0 { if foot is .Some(_) { bad = "$bad$vw: a row; " }; continue }
+                let .Some(all) = foot else { bad = "$bad$vw: no row; "; continue }
+                let list = w.rect_of(chassis().child("tracks")) ?? ui.Rect.zero()
+                if all.x != SONG_EDGE || (all.x + all.w - vw + SONG_EDGE).abs() > 0.5 || (all.y + all.h - vh + 8.0).abs() > 0.5 || list.y + list.h > all.y + 0.5 { bad = "$bad$vw: ${all.x} ${all.y} ${all.w} ${all.h}; " }
+                for line in button_words(mut w) {
+                    let f: Vec<str> = line.split("\t")
+                    if (std.num.parse_f64(f[2])?) > (std.num.parse_f64(f[3])?) + 0.5 { bad = "$bad$vw ${app.song.parts[part].id}: $line; " }
+                }
+            }
+        }
+        assert bad == ""
+    }
+}
+
+test "closing the notes gives back the bars, keeps a Follow switched on since, and so does a second sound" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let (growl, hat) = (iv_find_part(app.song, "growl"), iv_find_part(app.song, "hat"))
+        ui.App.on(mut app, StudioMsg.SelectPart { index: growl }, mut cmds)
+        app.view.follow = false
+        let whole = app.view.span_beats
+        app.click_in_song(growl, 0.5, true)
+        assert app.notes.open && app.view.span_beats < whole
+        ui.App.on(mut app, StudioMsg.ToggleFollow, mut cmds)
+        app.close_notes()
+        assert app.view.span_beats == whole && app.view.follow
+        app.view.follow = false
+        app.click_in_song(growl, 0.5, true)
+        app.open_sound(growl, "Filter")
+        assert app.view.span_beats < whole && app.open_beside_part(hat)
+        assert !app.notes.open && app.view.span_beats == whole && app.before_notes.is_none()
+        // Of two sounds the one in hand gives way to the next part, on the same side.
+        assert app.set_active_stage("Filter")
+        ui.App.on(mut app, StudioMsg.SelectNext, mut cmds)
+        assert app.selected_part != growl && app.other_part().is_some() && app.active_stage == "Filter"
+    }
+}
+
+test "with one effect more and more no name on a card breaks in two, as long as one more can be put in" {
+    provide { std.sys.Host } {
+        let (bad, least) = ("", 1000.0f32)
+        let app = new_open("lead", .Light)?
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let p = app.selected_part
+        for k in 0..app.song.parts[p].knobs.len() { if app.song.parts[p].knobs[k].group == "Tone" { app.song.parts[p].knobs[k].group = "Movement"; break } }
+        for _ in 0..12u64 {
+            w.invalidate()
+            let _ = w.step(app, mut sh, ui.OutlineText { advance: 6.6 })
+            let .Some(card) = w.rect_of(names_at(app, 700.0).index(0u64)) else { bad = "${bad}no card; "; break }
+            if card.w < CHAIN_LEAST { break }
+            least = card.w
+            for line in button_words(mut w) {
+                let f: Vec<str> = line.split("\t")
+                if (std.num.parse_f64(f[2])?) > (std.num.parse_f64(f[3])?) + 0.5 { bad = "$bad${card.w}: $line; " }
+            }
+            let one = app.song.parts[p].effects[0].same()
+            app.song.parts[p].effects.push(move one)
+        }
+        assert bad == "" && least < 58.0
+    }
+}
+
+test "the name on a card with a picture ends before the picture" {
+    provide { std.sys.Host } {
+        let (bad, seen) = ("", 0u64)
+        for vw in [900.0f32, 1000.0, 1440.0] {
+            let app = new_open("lead", .Light)?
+            let p = app.selected_part
+            for k in 0..app.song.parts[p].knobs.len() { if app.song.parts[p].knobs[k].group != "Main" { app.song.parts[p].knobs[k].group = "Movement" } }
+            while app.song.parts[p].effects.len() > 2u64 { let _ = app.song.parts[p].effects.pop()? }
+            for k in 0..app.song.parts[p].effects.len() { app.song.parts[p].effects[k].title = "Compressor"; app.song.parts[p].effects[k].short = "Compressor" }
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, vw, 700.0)
+            w.prefer(.Instant)
+            let _ = w.step(app, mut sh, ui.OutlineText { advance: 6.6 })
+            for i in 0..w.slab.v.decl.id.len() {
+                let word = node_text(w.slab.v.decl, i)
+                if word != "Movement" && word != "Motion" && word != "Compressor" && word != "Comp" { continue }
+                let .Some(r) = w.rect_of(w.slab.v.decl.id[i]) else { continue }
+                if r.y < 600.0 || r.w < 100.0 { continue }
+                seen = seen + 1u64
+                let font = w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()].font
+                let end = 10.0 + w.slab.v.measure_text(word, font)
+                let picture = r.w - 8.0 - picture_w(r.w)
+                if end > picture - 2.0 { bad = "$bad$vw: $word ends at $end, the picture begins at $picture; " }
+            }
+        }
+        assert bad == "" && seen >= 9u64
+    }
+}
+
+test "a card with a shortened name is read aloud with the whole one, a side as well as an effect" {
+    provide { std.sys.Host } {
+        let (bad, short) = ("", "")
+        let app = new_open("lead", .Light)?
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let p = app.selected_part
+        for k in 0..app.song.parts[p].knobs.len() { if app.song.parts[p].knobs[k].group == "Tone" { app.song.parts[p].knobs[k].group = "Movement"; break } }
+        app.song.parts[p].effects[0].title = "Compressor"
+        app.song.parts[p].effects[0].short = "Compressor"
+        // Down to cards so narrow that only a file has as many effects.
+        for _ in 0..16u64 {
+            w.invalidate()
+            let _ = w.step(app, mut sh, ui.OutlineText { advance: 6.6 })
+            let .Some(card) = w.rect_of(names_at(app, 700.0).index(0u64)) else { bad = "${bad}no card; "; break }
+            if card.w < 40.0 { break }
+            let said = ""
+            for i in 0..w.slab.v.decl.id.len() {
+                let .Some(r) = w.rect_of(w.slab.v.decl.id[i]) else { continue }
+                if r.y < 600.0 { continue }
+                let drawn = node_text(w.slab.v.decl, i)
+                if (drawn == "Motion" || drawn == "Shape" || drawn == "Comp") && !short.contains(drawn) { short = "$short $drawn" }
+                said = "$said|${w.a11y.speak(w.slab.v.decl.id[i])}"
+            }
+            for word in ["|Motion,", "|Shape,", "|Comp,"] { if said.contains(word) { bad = "$bad${card.w}: $word is read aloud; " } }
+            for word in ["|Movement,", "|Envelope,", "|Compressor,"] { if !said.contains(word) { bad = "$bad${card.w}: $word is not read aloud; " } }
+            let one = app.song.parts[p].effects[1].same()
+            app.song.parts[p].effects.push(move one)
+        }
+        std.test.assert_eq("shortened:$short; $bad", bad == "" && short.contains("Motion") && short.contains("Shape") && short.contains("Comp"), true)
+    }
+}

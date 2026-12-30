@@ -1,0 +1,312 @@
+namespace app
+
+// Bars of a part of a song: moved, copied or taken out, with their notes and with what is drawn there.
+// Notes are rows of a line, movements are rows of `drawn`, and there are no ticks. What several parts play moves for all of
+// them; what is drawn belongs to one part.
+
+/// Two places in a song that are nearer than this are one.
+const NEAR: f64 = 0.000001
+/// A note that begins less than this before a bar is meant to begin on it, as in an old song.
+const HAIR: f64 = 1.0 / 960.0
+/// A jump at the edge of a block: until here the value from before holds.
+priv const STEP: f64 = 1.0 / 480.0
+
+/// What the window asked for: `move|from|to|by`, `copy|from|to|by`, `delete|from|to|0` or `cut|from|to|at`, in beats.
+/// `copy|from|to|behind`: right behind them, or behind the notes that are there.
+@derive(Copy)
+struct BlockStep { from: f64, to: f64, by: f64, copy: bool, away: bool, cut: bool, behind: bool = false }
+
+fn block_step(word: str) -> BlockStep fails { live.LiveError } {
+    let words: Vec<str> = word.split("|")
+    if words.len() != 4 { fail live.LiveError { why: "a block that cannot be read" } }
+    let n: [f64; 3] = [0.0; 3]
+    let behind = words[0] == "copy" && words[3] == RIGHT_BEHIND
+    for i in 0..(if behind { 2u64 } else { 3u64 }) { n[i] = std.num.parse_f64(words[i + 1]) catch { _ => fail live.LiveError { why: "a block that cannot be read" } } }
+    BlockStep { from: n[0], to: n[1], by: if behind { n[1] - n[0] } else { n[2] }, copy: words[0] == "copy", away: words[0] == "delete", cut: words[0] == "cut", behind }
+}
+
+/// The step that takes `a` back by hand: the same bars, pulled home.
+fn goes_home(a: BlockStep, b: BlockStep) -> bool { !a.cut && !b.cut && !a.copy && !a.away && !b.copy && !b.away && b.from == a.from + a.by && b.to == a.to + a.by && b.by == -a.by }
+
+// A beat somewhere else, without the dust of a sum.
+fn later(beat: f64, by: f64) -> f64 {
+    let x = std.f64.max(0.0, beat + by)
+    let r = (x * 1000000000.0).round() / 1000000000.0
+    if (r - x).abs() < 0.000000000001 { r } else { x }
+}
+
+priv struct NoteRow { beat: f64, len: f64, key: f64, text: str, rest: str, landed: bool }
+
+fn note_row(beat: f64, len: str, rest: str) -> str { "[${plain_number(beat)},$len,$rest]" }
+
+fn block_changes(song: std.json.Value, info: live.SongInfo, edit: app_ui.PendingFileEdit, mut out: NewEdit) fails { live.LiveError } {
+    let id = edit.part_id.clone()
+    let p = info.parts[part_in(info, id)?]
+    if goes_over(edit.word_val) { notes_over(song, info, edit, mut out)?; return }
+    let line = name_at(song, ["parts", id.clone(), "line"])
+    if line == "" || line == "always" { fail live.LiveError { why: "$id has no notes of its own" } }
+    let b = block_step(edit.word_val)?
+    if !(b.from >= 0.0 && b.to > b.from && b.to <= info.beats + NEAR) { fail live.LiveError { why: "there are no such bars" } }
+    if b.cut {
+        if !(b.by > b.from && b.by < b.to) { fail live.LiveError { why: "the line is not inside those bars" } }
+        out.changes.push("{\"set\":\"=lines.$line\",\"to\":${notes_cut(song, line, b.by)?}}")
+        out.also = who_else(song, line, id)
+        return
+    }
+    let further = false
+    if b.behind {
+        let .Some(at) = free_bars(p, b.from, b.to, info.beats) else { fail live.LiveError { why: "the song has no room behind them" } }
+        further = at > b.to + NEAR
+        b.by = at - b.from
+    }
+    if !b.away {
+        if b.by == 0.0 { return }
+        if b.from + b.by < 0.0 || b.to + b.by > info.beats + NEAR { fail live.LiveError { why: "the song ends there" } }
+    }
+    let was = word_at(song, ["lines", line.clone()])
+    let now = notes_after(song, line, b)
+    if now != was { out.changes.push("{\"set\":\"=lines.$line\",\"to\":$now}") }
+    if song.get_view("parts") is .Some(parts) && parts.get_view(id) is .Some(body) && body.get_view("drawn") is .Some(drawn) && drawn is .Object { keys, values } {
+        for i in 0..keys.len() {
+            // The word "take" is no list of points: that line goes with the recording.
+            let .List { .. } = values[i] else { continue }
+            let .Some(slot) = p.knob_slot(keys[i]) else { continue }
+            let next = line_after(points_in(values[i]), pieces_of(b), p.knobs[slot])
+            if next != values[i].encode() { out.changes.push("{\"set\":\"=parts.$id.drawn.${keys[i]}\",\"to\":$next}") }
+        }
+    }
+    out.also = if further { "behind the notes that are there" } else { who_else(song, line, id) }
+}
+
+/// The notes and the movements of `id` as they are in `before`, put into this song.
+fn changes_home(before: str, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let song = std.json.Value.parse(before) catch { _ => return out }
+    let line = name_at(song, ["parts", id.clone(), "line"])
+    out.push("{\"set\":\"=lines.$line\",\"to\":${word_at(song, ["lines", line.clone()])}}")
+    if song.get_view("parts") is .Some(parts) && parts.get_view(id) is .Some(body) && body.get_view("drawn") is .Some(drawn) && drawn is .Object { keys, values } {
+        for i in 0..keys.len() { out.push("{\"set\":\"=parts.$id.drawn.${keys[i]}\",\"to\":${values[i].encode()}}") }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------- notes
+
+// Whether a part that plays this line has glide: it plays one note at a time.
+priv fn one_at_a_time(song: std.json.Value, line: str) -> bool {
+    for id in keys_at(song, "parts") {
+        if name_at(song, ["parts", id.clone(), "line"]) == line && word_at(song, ["sounds", name_at(song, ["parts", id.clone(), "sound"]), "glide"]) != "" { return true }
+    }
+    false
+}
+
+priv fn notes_after(song: std.json.Value, line: str, b: BlockStep) -> str {
+    let (start, stop) = (b.from + b.by, b.to + b.by)
+    let single = one_at_a_time(song, line)
+    let kept: Vec<NoteRow> = []
+    if song.get_view("lines") is .Some(lines) && lines.get_view(line) is .Some(list) && list is .List { items } {
+        for n in 0..items.len() {
+            let .List { items: row } = items[n] else { continue }
+            if row.len() < 4 { continue }
+            let (beat, len, key) = (row[0].as_f64() ?? 0.0, row[1].as_f64() ?? 0.0, row[2].as_f64() ?? 0.0)
+            let rest = "${row[2].encode()},${row[3].encode()}"
+            if row.len() > 4 { rest = "$rest,${row[4].encode()}" }
+            let taken = beat >= b.from - HAIR && beat < b.to - HAIR
+            if taken && !b.away {
+                let to = later(beat, b.by)
+                kept.push(NoteRow { beat: to, len, key, text: note_row(to, row[1].encode(), rest), rest: rest.clone(), landed: true })
+            }
+            if (taken && !b.copy) || (!b.away && beat >= start - HAIR && beat < stop - HAIR) { continue }
+            // Ringing in from before, it ends where the block begins; next to nothing of it is nothing.
+            if !b.away && beat < start && beat + len > start + NEAR {
+                let left = later(start, -beat)
+                if left >= HAIR { kept.push(NoteRow { beat, len: left, key, text: note_row(beat, plain_number(left), rest), rest, landed: false }) }
+                continue
+            }
+            kept.push(NoteRow { beat, len, key, text: items[n].encode(), rest, landed: false })
+        }
+    }
+    // In the order of their beats; those on one beat stay as they stood.
+    let order: Vec<u64> = []
+    for i in 0..kept.len() { order.push(i) }
+    for i in 1..order.len() {
+        let (x, j) = (order[i], i)
+        while j > 0 && kept[order[j - 1]].beat > kept[x].beat { order[j] = order[j - 1]; j = j - 1 }
+        order[j] = x
+    }
+    let text = "["
+    for i in 0..order.len() {
+        let q = kept[order[i]]
+        let said = q.text.clone()
+        // One that rings over the end of its block ends where the next one of its key begins that was there already.
+        if q.landed { for k in i + 1..order.len() {
+            let r = kept[order[k]]
+            if r.beat >= q.beat + q.len - NEAR { break }
+            if !r.landed && (single || r.key == q.key) && r.beat - q.beat >= HAIR { said = note_row(q.beat, plain_number(later(r.beat, -q.beat)), q.rest); break }
+        } }
+        if i > 0 { text.push(",") }
+        text.push(said)
+    }
+    text.push("]")
+    text
+}
+
+// The line of notes with every note that crosses this beat in two: the same key and strength, and its old end.
+priv fn notes_cut(song: std.json.Value, line: str, at: f64) -> str fails { live.LiveError } {
+    let single = one_at_a_time(song, line)
+    let rows: Vec<str> = []
+    let new: Vec<str> = []
+    // Where the second halves belong, as the notes stand in order.
+    let place = 0u64
+    let last: Option<u64> = .None
+    if song.get_view("lines") is .Some(lines) && lines.get_view(line) is .Some(list) && list is .List { items } {
+        // One at a time: only the last that began before the line sounds there.
+        if single { for n in 0..items.len() { if items[n] is .List { items: row } && row.len() >= 4 && (row[0].as_f64() ?? 0.0) < at { last = .Some(n) } } }
+        for n in 0..items.len() {
+            rows.push(items[n].encode())
+            let .List { items: row } = items[n] else { continue }
+            if row.len() < 4 { continue }
+            let (beat, len) = (row[0].as_f64() ?? 0.0, row[1].as_f64() ?? 0.0)
+            if beat <= at { place = n + 1 }
+            if at < beat + app_ui.HALF_LEAST || at > beat + len - app_ui.HALF_LEAST || (single && last != .Some(n)) { continue }
+            // A word goes over the whole length of its note: in half of it, it would be said another way.
+            if row.len() > 4 && (row[4].as_str() ?? "") != "" { fail live.LiveError { why: "a note with a word crosses the line, and a word cannot be cut" } }
+            let rest = "${row[2].encode()},${row[3].encode()}"
+            rows[n] = note_row(beat, plain_number(later(at, -beat)), rest)
+            new.push(note_row(at, plain_number(later(beat + len, -at)), rest))
+        }
+    }
+    if new.is_empty() { fail live.LiveError { why: "no note crosses the line" } }
+    let text = "["
+    for i in 0..rows.len() + 1 {
+        if i == place { for t in new { if text.len() > 1 { text.push(",") }; text.push(t) } }
+        if i < rows.len() { if text.len() > 1 { text.push(",") }; text.push(rows[i]) }
+    }
+    text.push("]")
+    text
+}
+
+// ---------------------------------------------------------------- what is drawn
+
+/// How a line goes on from a point.
+@derive(Copy, Eq)
+priv enum Way { Hold, Even, Smooth }
+priv struct Drawn { beat: f64, value: f64, way: Way, text: str, rest: str }
+/// A stretch of the song after the step, and how much later it has what the line had. None: it holds what was before.
+@derive(Copy)
+priv struct Piece { from: f64, to: f64, by: Option<f64> }
+
+priv fn points_in(v: std.json.Value) -> Vec<Drawn> {
+    let out: Vec<Drawn> = []
+    let .List { items } = v else { return out }
+    for n in 0..items.len() {
+        let .List { items: row } = items[n] else { continue }
+        if row.len() < 2 { continue }
+        let word = if row.len() > 2 { row[2].as_str() ?? "" } else { "" }
+        out.push(Drawn { beat: row[0].as_f64() ?? 0.0, value: row[1].as_f64() ?? 0.0, way: if word == "hold" { .Hold } else if word == "smooth" { .Smooth } else { .Even },
+            text: items[n].encode(), rest: if row.len() > 2 { "${row[1].encode()},${row[2].encode()}" } else { row[1].encode() } })
+    }
+    move out
+}
+
+priv fn pieces_of(b: BlockStep) -> Vec<Piece> {
+    // Points behind the end of the song stay where they are.
+    let edges: Vec<f64> = [0.0, 1000000.0, b.from, b.to]
+    if !b.away { edges.push(b.from + b.by); edges.push(b.to + b.by) }
+    for i in 1..edges.len() {
+        let (e, j) = (edges[i], i)
+        while j > 0 && edges[j - 1] > e { edges[j] = edges[j - 1]; j = j - 1 }
+        edges[j] = e
+    }
+    let out: Vec<Piece> = []
+    for i in 1..edges.len() {
+        let (x, y) = (edges[i - 1], edges[i])
+        if y - x < NEAR { continue }
+        let mid = (x + y) * 0.5
+        let by: Option<f64> = if !b.away && mid > b.from + b.by && mid < b.to + b.by { .Some(b.by) } else if !b.copy && mid > b.from && mid < b.to { .None } else { .Some(0.0) }
+        let z = out.len()
+        if z > 0 && out[z - 1].by == by { out[z - 1].to = y } else { out.push(Piece { from: x, to: y, by }) }
+    }
+    move out
+}
+
+priv fn alike(a: f64, b: f64) -> bool { (a - b).abs() <= 0.0000001 * std.f64.max(a.abs(), b.abs()) }
+
+// What the line has at a beat, as the engine works it out. `before`: on a point, what it had right before it.
+priv fn drawn_at(p: Vec<Drawn>, beat: f64, before: bool, k: live.KnobInfo) -> f64 {
+    let n = 0u64
+    while n < p.len() && (if before { p[n].beat < beat - NEAR } else { p[n].beat <= beat + NEAR }) { n = n + 1 }
+    if n == 0 { return p[0].value }
+    let a = p[n - 1]
+    if n == p.len() || a.way == .Hold || a.value == p[n].value { return a.value }
+    let u = ((beat - a.beat) / (p[n].beat - a.beat)).clamp(0.0, 1.0)
+    // At its end it is there.
+    if u > 1.0 - NEAR { return p[n].value }
+    if u < NEAR { return a.value }
+    if a.way == .Smooth { u = u * u * (3.0 - 2.0 * u) }
+    let (x, y) = (k.place(a.value), k.place(p[n].value))
+    k.value(x + (y - x) * u)
+}
+
+priv fn point_of(beat: f64, value: f64, hold: bool, k: live.KnobInfo) -> Drawn {
+    let v = short(value, k.low, k.high)
+    let rest = if hold { "$v,\"hold\"" } else { v }
+    Drawn { beat, value, way: if hold { .Hold } else { .Even }, text: "[${plain_number(beat)},$rest]", rest: rest.clone() }
+}
+
+// A curve that is cut, as straight pieces from `a` to `b`, the end left out. A straight one stays what it is.
+priv fn cut_curve(mut out: Vec<Drawn>, p: Vec<Drawn>, a: f64, b: f64, by: f64, way: Way, k: live.KnobInfo) {
+    let n = if way == .Even || b - a <= STEP * 12.0 { 1u64 } else if b - a <= 0.25 { 4u64 } else { 12u64 }
+    for i in 0..n {
+        let at = a + (b - a) * i.to_f64() / n.to_f64()
+        out.push(point_of(later(at, by), drawn_at(p, at, false, k), false, k))
+    }
+}
+
+priv fn line_after(p: Vec<Drawn>, pieces: Vec<Piece>, k: live.KnobInfo) -> str {
+    let out: Vec<Drawn> = []
+    if p.is_empty() { return "[]" }
+    // What the new line has where the next piece begins.
+    let held = drawn_at(p, 0.0, false, k)
+    for i in 0..pieces.len() {
+        let c = pieces[i]
+        let .Some(by) = c.by else {
+            let z = out.len()
+            // On its way there or standing, it ends here and holds.
+            if z == 0 || out[z - 1].way != .Hold { out.push(point_of(c.from, held, true, k)) }
+            continue
+        }
+        let (a, b) = (c.from - by, c.to - by)
+        let first = 0u64
+        while first < p.len() && p[first].beat < a - NEAR { first = first + 1 }
+        let on_it = first < p.len() && p[first].beat < a + NEAR
+        let stands = first == 0 || first == p.len() || p[first - 1].way == .Hold || p[first - 1].value == p[first].value
+        // Also on the first beat, when bars have landed there.
+        if i > 0 || by != 0.0 {
+            let w = drawn_at(p, a, false, k)
+            let z = out.len()
+            let flat = z > 0 && out[z - 1].way == .Hold
+            if i > 0 && !alike(w, held) && !flat {
+                // A jump: what was before holds up to the edge.
+                if z > 0 && out[z - 1].beat >= c.from - STEP * 1.5 { out[z - 1] = point_of(out[z - 1].beat, out[z - 1].value, true, k) }
+                else if c.from > STEP { out.push(point_of(c.from - STEP, held, true, k)) }
+            }
+            if !on_it {
+                if !stands { cut_curve(mut out, p, a, std.f64.min(p[first].beat, b), by, p[first - 1].way, k) }
+                else if !(flat && alike(w, held)) { out.push(point_of(c.from, w, true, k)) }
+            }
+        }
+        for n in first..p.len() {
+            let q = p[n]
+            if q.beat >= b - NEAR { break }
+            if n + 1 < p.len() && p[n + 1].beat > b + NEAR && q.way != .Hold && q.value != p[n + 1].value { cut_curve(mut out, p, q.beat, b, by, q.way, k); continue }
+            let to = later(q.beat, by)
+            out.push(Drawn { beat: if by == 0.0 { q.beat } else { to }, value: q.value, way: q.way, text: if by == 0.0 { q.text.clone() } else { "[${plain_number(to)},${q.rest}]" }, rest: q.rest.clone() })
+        }
+        held = drawn_at(p, b, true, k)
+    }
+    let text = "["
+    for i in 0..out.len() { if i > 0 { text.push(",") }; text.push(out[i].text) }
+    text.push("]")
+    text
+}

@@ -1,0 +1,558 @@
+namespace app
+
+// The song and its file. What `SongSession` does is done here through `versions`, which
+// holds the song and its versions together: a step is kept first, then the song is put in its place, so whatever stops
+// the program, the old song or the new one is there. Undo and Redo come from the versions and outlive the window.
+
+const HERE: str = "this window"
+priv const NOT_YET: str = "not possible in a new song yet"
+
+/// What the versions say about the song as it is now. Worked out once after each step: the window asks for each picture.
+struct LogSays { back: bool, forth: bool, undo: str, redo: str, at: u64,
+    /// The versions a window cannot play, of the old form or with older sounds or no song at all: Undo and Redo go over
+    /// them. And those it has seen to be good, so that none is read twice.
+    over: Vec<u64>, good: Vec<u64>,
+    /// The newest version when they were looked at. Is it gone, the folder is another one and its numbers mean others.
+    newest: u64, newest_is: str,
+    /// Where the search for a version to go to was given up, back and forth; 0: nowhere.
+    stop_back: u64, stop_forth: u64,
+    /// Whether it was given up on the way from the song as it is now. Undo and Redo can then be pressed, and say so.
+    gave_back: bool, gave_forth: bool,
+    /// For the tests: how often the log was read to look ahead, and how many versions were tried.
+    logs: u64, tried: u64,
+    /// The versions Undo and Redo lead to; 0: none. And that one of them has to be looked at on the disk first.
+    to_back: u64 = 0u64, to_forth: u64 = 0u64, asks: bool = false }
+
+/// The longest a line at the top left may be.
+const NOTICE_MOST: u64 = 71
+
+/// A sentence that fits, cut behind a word.
+fn fits(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let at = 0u64
+    let b: [u8] = text
+    for i in 0..most - 3 { if b[i] == ' ' { at = i } }
+    if at == 0 { text.clone() } else { "${text[0..at]}..." }
+}
+
+/// The note of a take for the bar, in `most` letters. What became of it in the song stands first: whether it is not
+/// heard, or the song cannot be played any more, and which one it covers, with the way back. When both are so, the reason of the first makes way. The rest is
+/// behind. That it plays louder is short beside others, and they are cut before it is.
+/// Last of all what the card left out in a take that went on: where, if there is room, else only how much.
+fn take_words(note: str, most: u64) -> str {
+    let (silent, place, rest, loud, hole) = ("", "", "", "", "")
+    let all: Vec<str> = note.split(". ")
+    for i in 0..all.len() {
+        let one = if i + 1u64 == all.len() { all[i].clone() } else { "${all[i]}." }
+        if silent == "" && one.contains(" not heard: ") { silent = one.replace("It is in the song but not heard: ", "It is not heard: ") }
+        else if silent == "" && one.contains("the song cannot be played") { silent = "The song cannot be played: too much memory." }
+        else if place == "" && one.starts_with("In the line it covers ") { place = "${one.replace("In the line it covers", "It covers")} Cmd Z undoes that." }
+        else if one.starts_with("It was soft, so it plays ") { loud = one.clone() }
+        else if one.starts_with("The card left out ") { hole = one.clone() }
+        else if one != "" { rest = if rest == "" { one.clone() } else { "$rest $one" } }
+    }
+    if silent != "" && place != "" { let head: Vec<str> = silent.split(": "); silent = "${head[0]}." }
+    let out = silent.clone()
+    for one in [place, rest] { if one != "" { out = if out == "" { one.clone() } else { "$out $one" } } }
+    if hole != "" {
+        let head: Vec<str> = hole.split(" ms")
+        let much = "${head[0]} ms."
+        let least = if loud == "" { 0u64 } else { loud.replace("It was soft, so it plays", "Plays").len() + 1 }
+        let room = if most > least { most - least } else { 0u64 }
+        out = if out == "" { hole.clone() } else if out.len() + hole.len() + 1 <= room { "$out $hole" } else if out.len() + much.len() + 1 <= room { "$out $much" } else if out.len() <= room && out.contains("It ended by itself") { out } else { "$out $hole" }
+    }
+    if loud == "" { return fits(out, most) }
+    if out == "" { return fits(loud, most) }
+    let short = loud.replace("It was soft, so it plays", "Plays")
+    // Why it is not heard counts more.
+    if silent != "" && out.len() + short.len() + 1 > most { return fits(out, most) }
+    if out.len() + short.len() + 1 > most { out = out.replace(" Cmd Z undoes that.", "") }
+    "${fits(out, most - short.len() - 1)} $short"
+}
+
+const WENT: str = "The input went away."
+/// The note of a take whose input went away while it ran. That stands first and is never cut, whatever else there is to say;
+/// the rest is in as many letters as are left. Alone it also says what to do.
+fn went_words(note: str, most: u64) -> str {
+    let rest = ""
+    for one in sentences(note) {
+        // That the card gave nothing any more is the same said twice.
+        if one.starts_with("It ended by itself") && one.contains(": the card ") { continue }
+        let short = if one.contains(" not heard: it is shorter than the count-in") { "It is too short to be heard." } else { one.clone() }
+        rest = if rest == "" { short } else { "$rest $short" }
+    }
+    if rest == "" { return "$WENT Choose it again when it is back." }
+    let full = take_words(rest, most - WENT.len() - 1)
+    // Half a reason or half a way back says less than none.
+    let parts: Vec<str> = full.split(" Cmd")
+    let says = if !full.ends_with("...") { full.clone() } else if full.starts_with("It is not heard: ") { "It is not heard." } else if full.starts_with("The song cannot be played: ") { "The song cannot be played." } else { parts[0].clone() }
+    "$WENT $says"
+}
+/// Its sentences, each with its full stop; "3.2 s" is none.
+priv fn sentences(note: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let all: Vec<str> = note.split(". ")
+    for i in 0..all.len() { if all[i] != "" { out.push(if i + 1u64 == all.len() { all[i].clone() } else { "${all[i]}." }) } }
+    out
+}
+
+/// What there is to say when a song opens, the most important first: that one is shown, and the others come with the next
+/// steps, one with each. Nothing is said twice.
+fn opening_lines(all: [str]) -> (str, str) {
+    let (first, rest) = ("", "")
+    for one in all {
+        if one == "" { continue }
+        if first == "" { first = one.clone() } else if rest == "" { rest = one.clone() } else { rest = "$rest\n$one" }
+    }
+    (first, rest)
+}
+fn SongSession.next_line(mut sess: SongSession) -> str {
+    let all: Vec<str> = sess.later.split("\n")
+    let (first, rest) = opening_lines(all[..])
+    sess.later = move rest
+    first
+}
+
+/// `said` and the next line that waits; alone where both have no room, since its end may be the name of a file.
+fn SongSession.with_next_line(mut sess: SongSession, said: str) -> str {
+    let line = sess.next_line()
+    if line == "" { return said.clone() }
+    let both = "$said, $line"
+    if both.len() <= NOTICE_MOST { both } else { fits(line, NOTICE_MOST) }
+}
+
+/// Keep shows the song of the file again and would end a pull, whose sound goes on. So it does nothing while the hand
+/// holds something: what is let go of is saved with the change, and the bar goes by itself.
+fn takes_keep(mut app: app_ui.StudioState) -> bool {
+    let asked = app.keep_changes_requested
+    app.keep_changes_requested = false
+    asked && !app.hand_holds()
+}
+
+fn listed_words(words: Vec<str>) -> str {
+    let out = ""
+    for i in 0..words.len() { out = if i == 0 { words[i].clone() } else if i + 1 == words.len() { "$out and ${words[i]}" } else { "$out, ${words[i]}" } }
+    out
+}
+
+fn no_log_says() -> LogSays { LogSays { back: false, forth: false, undo: "", redo: "", at: 0u64, over: [], good: [], newest: 0u64, newest_is: "", stop_back: 0u64, stop_forth: 0u64, gave_back: false, gave_forth: false, logs: 0u64, tried: 0u64 } }
+
+/// The versions of a song. Opened, it leaves no trace: the folder beside the song
+/// comes with the first change. Where there is one, a change made while the window was closed is taken in as a version.
+fn log_for(path: str) -> versions.Versions needs { std.sys.Fs, std.sys.Clock } {
+    let there = try { std.sys.Fs.exists(versions.versions_folder(path))? } catch { std.sys.IoError { .. } => false }
+    if !there { return versions.Versions.of(path) }
+    // A folder that cannot be written may still be read.
+    let read = try { Option<versions.Versions>.Some(versions.Versions.open(path)?) } catch { std.sys.IoError { .. } =>
+        try { Option<versions.Versions>.Some(versions.Versions.look(path)?) } catch { std.sys.IoError { .. } => .None } }
+    if move read is .Some(v) { v } else { versions.Versions.of(path) }
+}
+
+/// Why the versions of this song keep it from being saved, as something the person can do; or empty.
+fn cannot_save(path: str) -> str needs { std.sys.Fs } {
+    let way = versions.in_the_way(versions.versions_folder(path))
+    if way == "" { "" } else { fits("$CANNOT_SAVE until $way", NOTICE_MOST) }
+}
+const CANNOT_SAVE: str = "The song cannot be saved"
+/// The words for a song that was not saved.
+fn new_save_failed(path: str, kind: std.sys.IoKind) -> str needs { std.sys.Fs } {
+    let why = cannot_save(path)
+    if why == "" { save_failed(kind) } else { why }
+}
+
+fn says_of(log: Option<versions.Versions>) -> LogSays {
+    let .Some(v) = log else { return no_log_says() }
+    let ((back, forth), (undo, redo)) = (v.steps(), v.words())
+    LogSays { back: back > 0, forth: forth > 0, undo, redo, at: v.stands_at(), over: [], good: [], newest: 0u64, newest_is: "", stop_back: 0u64, stop_forth: 0u64, gave_back: false, gave_forth: false, logs: 0u64, tried: 0u64 }
+}
+
+// Whether the window can go to this song: one written for the sound rules of now.
+priv fn is_place(json: str) -> bool {
+    if !is_new_song(json) { return false }
+    try { let _ = read_song(json)?; true } catch { live.LiveError { .. } => false }
+}
+
+/// Undo and Redo are offered only where they lead to a song that can be played. The log is read once for that, and only if
+/// there is a version not looked at yet. After so many that are no good (see `versions.Ahead`) it stops, Undo says
+/// that those before cannot be played, and it does not begin again at that place.
+fn SongSession.look_ahead(mut sess: SongSession) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut sess.says, no_log_says())
+    sess.says = looks_ahead(sess.log, sess.path, move old, sess.brought_from == "", sess.desk.texts, !sess.desk.beside)
+}
+
+/// `stands`: the song is what its newest version says. `texts`: versions this window had itself. Without `disk` nothing is read: what
+/// somebody has to look at there first is hoped to be good, and `asks` says so.
+fn looks_ahead(log: Option<versions.Versions>, path: str, move old: LogSays, stands: bool, texts: Vec<(u64, str)>, disk: bool) -> LogSays needs { std.sys.Fs } {
+    let (over, good) = (move old.over, move old.good)
+    let (stop_back, stop_forth) = (old.stop_back, old.stop_forth)
+    let (newest, newest_is) = (old.newest, old.newest_is.clone())
+    let says = says_of(log)
+    if log is .Some(v) {
+        let same = false
+        for e in v.list() { if e.n == newest && is_of(e) == newest_is { same = true } }
+        if !v.list().is_empty() { let e = v.list()[v.list().len() - 1u64]; says.newest = e.n; says.newest_is = is_of(e) }
+        if !same { over = []; good = []; stop_back = 0u64; stop_forth = 0u64 }
+        if stands { good.push(says.at) }
+        let (bad, fine): (std.Set<u64>, std.Set<u64>) = (std.Set.new(), std.Set.new())
+        for n in over { let _ = bad.insert(n) }
+        for n in good { let _ = fine.insert(n) }
+        for (n, _) in texts { let _ = fine.insert(n) }
+        // In a list, as `let .Some(a) = ahead` would take a copy, and what it remembers would be lost.
+        let ahead: Vec<versions.Ahead> = []
+        for back in [true, false] {
+            let (to, gave) = (0u64, false)
+            for n in v.all_ahead(back) {
+                if fine.contains(n) { to = n; break }
+                if bad.contains(n) { continue }
+                if if back { n <= stop_back } else { n == stop_forth } { gave = true; break }
+                if !disk { says.asks = true; to = n; break }
+                if ahead.is_empty() {
+                    says.logs = says.logs + 1u64
+                    // Out of reach for the moment is not damaged: it is looked at again the next time.
+                    let there = try { ahead.push(versions.Ahead.of(versions.versions_folder(path))?); true } catch { std.sys.IoError { .. } => false }
+                    if !there { to = n; break }
+                }
+                match ahead[0].text(n) {
+                    .Text { text } => {
+                        if is_place(text) { good.push(n); let _ = fine.insert(n); to = n; break }
+                        ahead[0].no_good(n)
+                    },
+                    .Not => (),
+                    .Enough => { if back { stop_back = n } else { stop_forth = n }; gave = true; break },
+                }
+                over.push(n)
+                let _ = bad.insert(n)
+            }
+            if !ahead.is_empty() { says.tried = says.tried + ahead[0].tried; ahead[0].again() }
+            if back { says.back = to != 0; says.gave_back = gave; says.to_back = to } else {
+                says.forth = to != 0
+                says.gave_forth = gave
+                says.to_forth = to
+                for e in v.list() { if e.n == to { says.redo = e.what.clone() } }
+            }
+        }
+    }
+    says.over = move over
+    says.good = move good
+    says.stop_back = stop_back
+    says.stop_forth = stop_forth
+    says
+}
+// What a version is, to know it again. Not its time: the window tells a step before it is written.
+priv fn is_of(e: versions.Version) -> str { "${e.size} ${e.sum}" }
+
+/// Whether a step can be taken back, or done again; and its name.
+pub fn SongSession.can_undo(sess: SongSession) -> bool { sess.says.back || sess.says.gave_back }
+pub fn SongSession.can_redo(sess: SongSession) -> bool { sess.says.forth || sess.says.gave_forth }
+pub fn SongSession.undo_label(sess: SongSession) -> str { sess.says.undo.clone() }
+/// Whether the step that Undo takes back is from before the song was opened here.
+pub fn SongSession.undoes_older(sess: SongSession) -> bool {
+    sess.says.back && sess.says.at != 0u64 && sess.says.at <= sess.older
+}
+pub fn SongSession.redo_label(sess: SongSession) -> str { sess.says.redo.clone() }
+/// The step last gone over, forwards or back, by a number of its own.
+pub fn SongSession.crossed(sess: SongSession) -> u64 { sess.step_over }
+
+// The song in the file is this one now.
+fn stands_now(mut sess: SongSession, json: str, info: live.SongInfo) needs { std.sys.Fs } {
+    let (base, base_info) = (json.clone(), clone_song_info(info))
+    let asked = sess.has_external_changes
+    sess.has_external_changes = false
+    if asked {
+        // Refuse is to take back only what the other program did.
+        let good = false
+        if also_there(sess.baseline_json, sess.history.current_json(), json) is .Some(t) {
+            try { let i = read_song(t)?; base = t.clone(); base_info = move i; good = true } catch { live.LiveError { .. } => {} }
+        }
+        // Undo took it back, or the hand did the same: nothing is left to ask, also if the song from before was laid out in another way.
+        sess.has_external_changes = good && !one_song(base, json)
+        sess.took_it_in = !good
+        // Undo and Redo answer nothing: where they went over the same thing, Refuse still leads to the song from before.
+        if !good && sess.steps_over && sess.baseline_json != json { base = sess.baseline_json.clone(); base_info = clone_song_info(sess.baseline_info); sess.has_external_changes = true; sess.took_it_in = false }
+        else if !good && sess.steps_over { sess.took_it_in = false }
+    }
+    sess.history = live.EditHistory.new(json.clone())
+    sess.last_written_rev = sess.history.current_revision()
+    sess.baseline_json = base
+    sess.baseline_info = move base_info
+    sess.current_info = clone_song_info(info)
+    // Undo and Redo keep the question, and the change that comes again is asked about again. A step of the hand ends that.
+    if !sess.steps_over { sess.question = .None }
+    else if sess.question is .Some(q) && q.changed == json && !sess.has_external_changes {
+        let (b, i) = (q.base.clone(), clone_song_info(q.base_info))
+        sess.baseline_json = move b
+        sess.baseline_info = move i
+        sess.has_external_changes = true
+        sess.asks_again = true
+    }
+    sess.brought_from = ""
+    sess.look_ahead()
+}
+
+// The versions are changed in the hand and put back at once, whatever came of it.
+fn SongSession.take_log(mut sess: SongSession) -> Option<versions.Versions> {
+    let held = move sess.log
+    sess.log = .None
+    held
+}
+
+const NOT_SURE: str = "but the disk did not confirm it"
+
+priv fn new_edit_words(edit: app_ui.PendingFileEdit, info: live.SongInfo) -> (str, str) {
+    let key = edit.param_key.clone()
+    if key == "mute" { let word = if edit.num_val != 0.0 { "muted" } else { "not muted" }; return ("${edit.part_id} $word", "${edit.part_id}: $word") }
+    if key == "__lane_point__" || edit.part_idx >= info.parts.len() { return ("", "") }
+    let id = if key == "gain" || key == "pan" { "mix.$key" } else { app_ui.sound_param_name(key) }
+    let .Some(slot) = info.parts[edit.part_idx].knob_slot(id) else { return ("", "") }
+    let k = info.parts[edit.part_idx].knobs[slot]
+    let name = "${edit.part_id} ${k.name}"
+    (name, if edit.is_word { "$name as the sound has it" } else { "$name ${app_ui.own_words(k, edit.num_val)}" })
+}
+
+/// The song was heard with its older sounds brought over, but could not be written: now it is, as a version of its own,
+/// so that Undo leads back to what was heard. Nothing happens where there is nothing to catch up on.
+fn SongSession.writes_brought(mut sess: SongSession) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if sess.brought_from == "" { return }
+    let kept = versions.Edit { who: HERE, what: "older sounds written for the engine of now", changes: [], hand: 0u64 }
+    if sess.desk.beside {
+        let (was, now) = (sess.brought_from.clone(), sess.history.current_json())
+        sess.goes_ahead(.Whole { lost: "" }, was, now, "edit", kept, 0u64)
+        sess.brought_from = ""
+        sess.look_ahead()
+        return
+    }
+    let .Some(log) = sess.take_log() else { return }
+    let saved = try { log.save(.Some(sess.brought_from.clone()), sess.history.current_json(), kept)? } catch { err => { sess.log = .Some(move log); fail err } }
+    sess.log = .Some(move log)
+    // Stale: another program was faster, and the next look at the file finds that.
+    if saved is .Done { .. } { sess.brought_from = "" }
+    sess.look_ahead()
+}
+
+priv fn SongSession.stands_at_step(mut sess: SongSession, before: str, json: str, info: live.SongInfo, edit: app_ui.PendingFileEdit, adds: str) needs { std.sys.Fs } {
+    stands_now(mut sess, json, info)
+    sess.step_over = sess.says.at
+    sess.remember_block(before, json, edit)
+    sess.adds = adds.clone()
+}
+
+/// One step of the hand into the file. `label` and `what` are its words where `new_edit_words` has none.
+fn SongSession.commit_new(mut sess: SongSession, was: str, edit: app_ui.PendingFileEdit, label: str, what: str) -> CommitResult
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, live.LiveError }
+{
+    let (own_label, own_what) = new_edit_words(edit, sess.current_info)
+    // The song as it is heard. In the file it may be the one from before its sounds were brought over.
+    let here = sess.history.current_json()
+    let done = new_edit(here, sess.current_info, edit)?
+    if sess.together.differs(done.changes) { return .Stale { why: "file changed externally — keeping external version" } }
+    let home = sess.way_home(here, edit)?
+    if home is .Some(before) {
+        // Pulled straight back: the song from before, with all that gave way.
+        done.changes = changes_home(before, edit.part_id)
+        done.json = before.clone()
+    }
+    sess.part_now = done.part.clone()
+    if done.json == here { return .Unchanged }
+    let info = read_song(done.json)?
+    // One step of several, as files brought in together: about no single track.
+    if edit.hand != 0u64 { own_what = edit.called.clone() }
+    // A new track, or one that is called as its new sound, is named by its own name, not by the one that was picked before it.
+    if edit.param_key == app_ui.PART_EDIT_KEY && (edit.word_val.starts_with("new|") || edit.word_val.starts_with("sound|") || edit.word_val.starts_with("file|")) { own_what = "${done.part}: ${edit.called}" }
+    // In the versions a track stands by the name it had then.
+    let says = live.typed_read(live.typed_read(if own_what == "" { what.clone() } else { own_what }, sess.current_info.parts), info.parts)
+    let was = if sess.brought_from == "" { was.clone() } else { sess.writes_brought()?; here.clone() }
+    let kept = versions.Edit { who: HERE, what: move says, changes: done.changes.clone(), hand: sess.hand }
+    if sess.desk.beside {
+        sess.goes_ahead(.Hand { edit: edit.clone() }, here, done.json, "edit", kept, 0u64)
+        sess.stands_at_step(here, done.json, info, edit, done.also)
+        return .Saved { label: if own_label == "" { label.clone() } else { own_label } }
+    }
+    let .Some(log) = sess.take_log() else { fail live.LiveError { why: "the versions of this song cannot be reached" } }
+    let saved = try { log.save(.Some(was.clone()), done.json, kept)? } catch { err => { sess.log = .Some(move log); fail err } }
+    sess.log = .Some(move log)
+    match saved {
+        .Done { unsure, .. } => {
+            sess.stands_at_step(here, done.json, info, edit, if unsure { NOT_SURE } else { done.also.clone() })
+            .Saved { label: if own_label == "" { label.clone() } else { own_label } }
+        },
+        _ => .Stale { why: "file changed externally — keeping external version" },
+    }
+}
+
+// Why Undo, or Redo, leads nowhere.
+fn SongSession.nowhere(sess: SongSession, back: bool) -> str {
+    if back { if sess.says.gave_back { "The versions before this cannot be played" } else { "Nothing to undo" } }
+    else if sess.says.gave_forth { "The versions after this cannot be played" } else { "Nothing to redo" }
+}
+
+/// Undo and Redo, from the versions beside the song.
+fn SongSession.step_new(mut sess: SongSession, back: bool) -> Option<UndoRedoOutcome> needs { std.sys.Fs, std.sys.Clock } {
+    if sess.desk.beside { return sess.step_ahead(back) }
+    let was = sess.history.current_json()
+    // Another program was faster: the window shows that first.
+    let now = try { read_song_file(sess.path)? } catch { _ => { sess.not_written = "the song's file cannot be read"; return .None } }
+    if now != was && (sess.brought_from == "" || now != sess.brought_from) { return .None }
+    sess.look_ahead()
+    if !(if back { sess.says.back } else { sess.says.forth }) { sess.not_written = sess.nowhere(back); return .None }
+    try { sess.writes_brought()? } catch { std.sys.IoError { kind, .. } => { sess.not_written = new_save_failed(sess.path, kind); return .None } }
+    // Still open: another program was faster, and the window shows that first.
+    if sess.brought_from != "" { return .None }
+    let over: Vec<u64> = sess.says.over.clone()
+    let .Some(log) = sess.take_log() else { return .None }
+    let label = if back { sess.says.undo.clone() } else { sess.says.redo.clone() }
+    let at = sess.says.at
+    let saved = try { log.step_over(HERE, back, over[..])? } catch { std.sys.IoError { kind, .. } => { sess.log = .Some(move log); sess.not_written = new_save_failed(sess.path, kind); return .None } }
+    sess.log = .Some(move log)
+    match saved {
+        .Done { song, passed, unsure } => {
+            let info = try { read_song(song)? } catch { live.LiveError { why } => {
+                // A program once left something here that is no song. Not a place to stay.
+                if sess.take_log() is .Some(l) { let _ = try { if back { l.redo(HERE)? } else { l.undo(HERE)? }; true } catch { std.sys.IoError { .. } => false }; sess.log = .Some(move l) }
+                sess.look_ahead()
+                sess.not_written = "Not done: what was there cannot be played"
+                return .None
+            } }
+            let diff = new_song_diff(sess.current_info, info)
+            sess.steps_over = true
+            stands_now(mut sess, song, info)
+            sess.steps_over = false
+            sess.step_over = if back { at } else { sess.says.at }
+            sess.adds = if unsure { NOT_SURE } else if passed > 0 { "$passed ${if passed == 1 { "version" } else { "versions" }} passed over" } else { "" }
+            .Some(UndoRedoOutcome { json: song.clone(), info: move info, diff: move diff, label })
+        },
+        .Nothing { .. } => { sess.look_ahead(); sess.not_written = sess.nowhere(back); .None },
+        .Stale { .. } => .None,
+    }
+}
+
+/// The song goes back to how it was before another program changed it. That is a step like any other.
+fn SongSession.refuse_new(mut sess: SongSession) -> Option<UndoRedoOutcome> needs { std.sys.Fs, std.sys.Clock } {
+    let (was, back) = (sess.history.current_json(), sess.baseline_json.clone())
+    let info = clone_song_info(sess.baseline_info)
+    try { sess.writes_brought()? } catch { std.sys.IoError { kind, .. } => { sess.not_written = new_save_failed(sess.path, kind); return .None } }
+    let kept = versions.Edit { who: HERE, what: "the change from outside refused", changes: [], hand: 0u64 }
+    if sess.desk.beside {
+        sess.goes_ahead(.Whole { lost: "Not refused: another program changed the song again" }, was, back, "edit", kept, 0u64)
+        let diff = new_song_diff(sess.current_info, info)
+        stands_now(mut sess, back, info)
+        return .Some(UndoRedoOutcome { json: back, info: move info, diff: move diff, label: "refuse external" })
+    }
+    let .Some(log) = sess.take_log() else { return .None }
+    let saved = try { log.save(.Some(was), back, kept)? } catch {
+        std.sys.IoError { kind, .. } => { sess.log = .Some(move log); sess.not_written = new_save_failed(sess.path, kind); return .None }
+    }
+    sess.log = .Some(move log)
+    if !(saved is .Done { .. }) { return .None }
+    let diff = new_song_diff(sess.current_info, info)
+    stands_now(mut sess, back, info)
+    .Some(UndoRedoOutcome { json: back, info: move info, diff: move diff, label: "refuse external" })
+}
+
+/// What the window says when another program changed the song. `gave_way`: a step of the hand came too late for it.
+fn outside_words(gave_way: bool, back: bool) -> str {
+    if gave_way { return gave_way_words(1u64) }
+    if back { "Changed by another program. Undo takes it back" } else { "Changed by another program" }
+}
+
+/// The song as it is, kept under a name.
+fn SongSession.save_named(mut sess: SongSession, called: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try { sess.writes_brought()? } catch { std.sys.IoError { kind, .. } => return new_save_failed(sess.path, kind) }
+    if sess.desk.beside { return sess.mark_ahead(if called == "" { "saved" } else { "saved as $called" }, called) }
+    let .Some(log) = sess.take_log() else { return "Not saved: the versions of this song cannot be reached" }
+    let said = try {
+        let n = log.mark(sess.history.current_json(), HERE, if called == "" { "saved" } else { "saved as $called" })?
+        if n == 0 { "Not saved: another program has changed the file" } else if called == "" { "Saved as version $n" } else { "Saved as version $n: $called" }
+    } catch { std.sys.IoError { kind, .. } => new_save_failed(sess.path, kind) }
+    sess.log = .Some(move log)
+    sess.look_ahead()
+    said
+}
+
+/// How many versions there are.
+fn SongSession.log_len(sess: SongSession) -> u64 { if sess.log is .Some(v) { v.list().len } else { 0u64 } }
+
+/// The song as it sounds here: one with sounds from before a curve changed is written anew for the curves of now.
+fn in_rules_of_now(json: str) -> str fails { live.LiveError } {
+    if !is_new_song(json) { return json.clone() }
+    let v = std.json.Value.parse(json) catch { _ => fail live.LiveError { why: "the song cannot be read" } }
+    try {
+        let b = one.bringing(v)?
+        if b.changes.is_empty() { json.clone() } else { let (next, _) = one.changed_all(v, b.changes[..])?; one.song_text(next) }
+    } catch { one.Wrong { at, why } => fail wrong(at, why) }
+}
+
+/// The song of a file as it is heard here.
+struct Brought {
+    json: str
+    /// What the window should say about it, or nothing.
+    said: str
+    /// Not empty: the text that is still in the file, because the song brought over could not be written there.
+    from: str
+}
+
+/// The song in the file, its older sounds brought over there; the song from before stays among its versions. `had`: what a
+/// window had open until now, when another program has written this one; that stays among them too.
+fn read_brought(path: str, had: str) -> Brought needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let holds = Holds {}
+    defer holds.ends()
+    read_brought_by(path, had, mut holds)?
+}
+/// `holds`: the versions, if they are held. They are let go before anything is written here: this takes them for itself.
+fn read_brought_by(path: str, had: str, mut holds: Holds) -> Brought needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let json = read_song_file(path)?
+    if !is_new_song(json) { return Brought { json, said: "", from: "" } }
+    let v = std.json.Value.parse(json) catch { _ => return Brought { json, said: "", from: "" } }
+    let b = one.bringing(v) catch { one.Wrong { at, why } => fail wrong(at, why) }
+    let untold = b.untold.len()
+    let who = if untold == 1 && b.untold[0].len() < 18 { "${b.untold[0]} has" } else { "$untold ${if untold == 1 { "sound has" } else { "sounds have" }}" }
+    let said = if untold == 0 { "" } else { "$who no rule number and may sound different here" }
+    if b.changes.is_empty() { return Brought { json, said, from: "" } }
+    let next = in_rules_of_now(json)?
+    let _ = read_song(next)?
+    holds.lets_go()
+    let log = versions.Versions.of(path)
+    let many = b.brought.len()
+    let what = "${if many == 1 && b.brought[0].len() < 11 { b.brought[0].clone() } else { "$many ${if many == 1 { "sound" } else { "sounds" }}" }} written for the engine of now"
+    let kept = versions.Edit { who: HERE, what: what.clone(), changes: b.changes.clone(), hand: 0u64 }
+    // A song that may not be written is heard all the same.
+    let done = try { if had != "" { let _ = log.see_after(had, json)? }; log.save(.Some(json.clone()), next, kept)? } catch { std.sys.IoError { .. } =>
+        return Brought { json: next, said: "$what. The file cannot be written", from: json } }
+    match done {
+        .Done { .. } => Brought { json: next, said: "$what. The song from before is kept", from: "" },
+        // Changed at this very moment: what is there now is looked at the next time.
+        _ => fail live.LiveError { why: "the song is being changed by another program" },
+    }
+}
+
+/// The part `id` as it stands in the song now goes to the window's clip.
+fn keep_part(mut app: app_ui.StudioState, sess: SongSession, id: str) {
+    let json = sess.history.current_json()
+    let text = try { part_text(std.json.Value.parse(json)?, id) } catch { _ => "" }
+    app.clip = .Nothing
+    if text == "" { app.notice_text = "Not copied: the track ${live.cut_name(part_read(sess.current_info, id))} cannot be read"; return }
+    app.clip = app_ui.Clip.Part { id: id.clone(), text }
+    app.notice_text = "Copied ${live.cut_name(part_read(sess.current_info, id))}"
+}
+
+/// The block of a take as it stands in the song now goes to the window's clip. False: it does not, and the window says why.
+fn keep_take(mut app: app_ui.StudioState, sess: SongSession, edit: app_ui.PendingFileEdit) -> bool {
+    app.clip = .Nothing
+    let id = edit.word_val.replace("keep|", "")
+    let (line, text) = try { piece_text(std.json.Value.parse(sess.history.current_json())?, edit.part_id, id) } catch { _ => ("", "") }
+    let seconds = 0.0
+    for p in sess.current_info.parts { if p.id == edit.part_id { for x in p.pieces { if x.id == id { seconds = x.to - x.from } } } }
+    if text == "" || !(seconds > 0.0) { app.notice_text = "Not ${if edit.called == "Cut take" { "cut" } else { "copied" }}: this take is no longer there"; return false }
+    app.clip = app_ui.Clip.Take { track: edit.part_id.clone(), line, seconds, text }
+    app.notice_text = "Copied a take of ${(seconds * 10.0).round() / 10.0} s"
+    true
+}
+
+/// The block that `now` has in this track and `was` had not: one that was pasted or copied.
+fn new_piece(was: live.SongInfo, now: live.SongInfo, part: str) -> Option<str> {
+    for p in now.parts { if p.id == part { for x in p.pieces {
+        let there = false
+        for q in was.parts { if q.id == part { for y in q.pieces { if y.id == x.id { there = true } } } }
+        if !there { return .Some(x.id.clone()) }
+    } } }
+    .None
+}

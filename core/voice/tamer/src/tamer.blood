@@ -1,0 +1,127 @@
+namespace tamer
+
+// Softer s sounds: what lies between 6 and 10 kHz is listened to, and while it
+// is over `over` the whole sound goes down. It works for playing, frame
+// by frame, so rows of any length give the same samples.
+
+/// So many frames later than it came in does the sound come out, whatever the knobs say.
+pub const LATE: u64 = 0
+/// The most a try may look ahead: 20 ms.
+pub const MOST: u64 = 960
+
+priv const TAPS: u64 = 104
+priv const RING: u64 = 1024
+priv const MS: u64 = 48
+
+pub struct State {
+    // Weights of the band, last frame first; the last seven are nothing, so that they are read eight at a time.
+    priv taps: [f32; 104],
+    // The last 128 frames, twice in a row, so that 104 always lie side by side.
+    priv near_l: [f32; 256], priv near_r: [f32; 256], priv at: u64,
+    priv squares: [(f64, f64); 48], priv turn: u64, priv power_l: f64, priv power_r: f64,
+    priv less: f64, priv over: f32, priv silent: f64, priv quiet: u64,
+    // The sound itself, kept back while the gain already knows it.
+    priv back_l: [f32; 1024], priv back_r: [f32; 1024], priv place: u64, priv look: u64,
+}
+
+/// How many dB it takes away right now, for a window to show.
+pub fn takes(s: State) -> f32 { s.less.to_f32() }
+
+priv fn sinc(x: f64) -> f64 { if x == 0.0 { 1.0 } else { std.f64.sin(std.f64.PI * x) / (std.f64.PI * x) } }
+
+pub fn new() -> State { looking(LATE) }
+
+/// For tries: another number of frames to look ahead.
+pub fn looking(look: u64) -> State {
+    assert look <= MOST
+    let taps: [f32; 104] = [0.0; 104]
+    for i in 0..97u64 {
+        let x = i.to_f64() - 48.0
+        let band = (10.0 / 24.0) * sinc(x * 10.0 / 24.0) - (6.0 / 24.0) * sinc(x * 6.0 / 24.0)
+        taps[i + 7] = (band * (0.5 + 0.5 * std.f64.cos(std.f64.PI * x / 48.0))).to_f32()
+    }
+    State { taps, near_l: [0.0; 256], near_r: [0.0; 256], at: 0, squares: [(0.0, 0.0); 48], turn: 0, power_l: 0.0, power_r: 0.0,
+        less: 0.0, over: 1000.0, silent: 0.0, quiet: RING, back_l: [0.0; 1024], back_r: [0.0; 1024], place: 0, look }
+}
+
+/// Whether nothing is left in it.
+pub fn rests(s: State) -> bool { s.quiet >= RING && s.less == 0.0 }
+/// As if it had never been played, when nothing is left in it.
+pub fn fresh(mut s: State) {
+    s.at = 0; s.turn = 0; s.power_l = 0.0; s.power_r = 0.0; s.less = 0.0; s.place = 0; s.quiet = RING
+    for n in 0..256 { s.near_l[n] = 0.0; s.near_r[n] = 0.0 }
+    for n in 0..RING { s.back_l[n] = 0.0; s.back_r[n] = 0.0 }
+    for n in 0..MS { s.squares[n] = (0.0, 0.0) }
+}
+
+// A knob inside its ends; what is no number is `none`, so that it cannot stay in here.
+@inline(always)
+priv fn held(x: f32, low: f32, high: f32, none: f32) -> f32 { if x > high { high } else if x >= low { x } else if x < low { low } else { none } }
+
+@inline(always)
+priv fn usable(x: f32) -> f32 { if x.abs() < 1000000.0 { x } else { 0.0 } }
+
+@inline(always)
+priv fn band_of(near: [f32; 256], from: u64, taps: [f32; 104]) -> f64 {
+    let (a, b) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0))
+    let k = 0u64
+    while k + 16 <= TAPS {
+        a = a + std.simd.f32x8.load_slice(near[..], from + k) * std.simd.f32x8.load_slice(taps[..], k)
+        b = b + std.simd.f32x8.load_slice(near[..], from + k + 8) * std.simd.f32x8.load_slice(taps[..], k + 8)
+        k = k + 16
+    }
+    a = a + std.simd.f32x8.load_slice(near[..], from + k) * std.simd.f32x8.load_slice(taps[..], k)
+    let v = std.simd.f32x8.to_array(a + b);
+    (((v[0] + v[4]) + (v[1] + v[5])) + ((v[2] + v[6]) + (v[3] + v[7]))).to_f64()
+}
+
+/// Changes a stretch of stereo sound in place.
+///   over     -100 to 0 dB: how loud the band may be. A chain finds it for a voice.
+///   amount   0 to 1 (0.5): how much of what is over it goes away
+/// A knob that jumps is followed as an s is: down in 2 ms, back in 50.
+pub fn play(mut s: State, over: [f32], amount: [f32], mut left: [f32], mut right: [f32]) {
+    for n in 0..left.len {
+        let (l, r) = (usable(left[n]), usable(right[n]))
+        if l != 0.0 || r != 0.0 { s.quiet = 0 } else if rests(s) { left[n] = 0.0; right[n] = 0.0; continue } else { s.quiet = std.num.min(s.quiet + 1, RING) }
+        let bound = held(over[n], -100.0, 1000.0, 1000.0)
+        if s.over != bound {
+            s.over = bound
+            // Under this the band is not too loud for certain, and no logarithm is needed.
+            s.silent = std.f64.pow(10.0, (s.over.to_f64() - 0.01) / 10.0) * MS.to_f64()
+        }
+        s.near_l[s.at] = l; s.near_l[s.at + 128] = l
+        s.near_r[s.at] = r; s.near_r[s.at + 128] = r
+        // The oldest of the 104 frames that end here.
+        let from = (s.at + 25) % 128
+        s.at = (s.at + 1) % 128
+        let (x, y) = (band_of(s.near_l, from, s.taps), band_of(s.near_r, from, s.taps))
+        let old = s.squares[s.turn]
+        s.squares[s.turn] = (x * x, y * y)
+        s.power_l = s.power_l + x * x - old.0
+        s.power_r = s.power_r + y * y - old.1
+        s.turn = s.turn + 1
+        if s.turn == MS {
+            // Once a millisecond added up anew, so that no rounding gathers.
+            s.turn = 0
+            let (a, b) = (0.0f64, 0.0f64)
+            for i in 0..MS { a = a + s.squares[i].0; b = b + s.squares[i].1 }
+            s.power_l = a; s.power_r = b
+        }
+        let power = std.f64.max(s.power_l, s.power_r)
+        let goal = 0.0f64
+        if power > s.silent { goal = std.f64.max(10.0 * std.f64.log10(power / MS.to_f64()) - s.over.to_f64(), 0.0) * held(amount[n], 0.0, 1.0, 0.0).to_f64() }
+        // Down in 2 ms, back in 50.
+        s.less = s.less + (goal - s.less) * (if goal > s.less { DOWN } else { UP })
+        if s.less < 0.00001 { s.less = 0.0 }
+        s.back_l[s.place] = l
+        s.back_r[s.place] = r
+        let then = (s.place + RING - s.look) % RING
+        s.place = (s.place + 1) % RING
+        let gain = if s.less == 0.0 { 1.0f32 } else { std.f64.exp2(-0.16609640474436813 * s.less).to_f32() }
+        left[n] = s.back_l[then] * gain
+        right[n] = s.back_r[then] * gain
+    }
+}
+// 1 - exp(-1 / 96) and 1 - exp(-1 / 2400)
+priv const DOWN: f64 = 0.01036260108500342
+priv const UP: f64 = 0.000416579873166234

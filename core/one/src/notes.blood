@@ -1,0 +1,450 @@
+namespace one
+
+// The notes of a part: which places they sound in, how they begin and end, and the line of a sound that slides.
+
+// ---- one joined line, for a sound with `glide`
+
+// What begins and ends up to this frame, in its order; at the same frame an end
+// comes first.
+@inline(never)
+priv fn line_until(mut q: Part, part: PartPlan, s: Sound, frame: u64) {
+    while true {
+        let stops = q.next_stop < part.stops.len() && part.stops[q.next_stop].0 <= frame
+        let starts = q.next < part.hits.len() && part.hits[q.next].start <= frame
+        if !stops && !starts { return }
+        if stops && !(starts && part.hits[q.next].start < part.stops[q.next_stop].0) {
+            // The pedal is for keys, not for the song's own notes.
+            space.line_drop(mut q.line, part.stops[q.next_stop].1, part.stops[q.next_stop].1 + 1, [])
+            line_shuts(mut q)
+            q.next_stop = q.next_stop + 1
+        } else {
+            let hit = part.hits[q.next]
+            let _ = line_down(mut q, s, note_id(hit.beat), hit, part.seed, 0)
+            q.next = q.next + 1
+        }
+    }
+}
+@inline(never)
+priv fn line_cut(q: Part, part: PartPlan, frame: u64, most: u64) -> u64 {
+    let count = most
+    if q.next < part.hits.len() { count = std.num.min(count, part.hits[q.next].start - frame) }
+    if q.next_stop < part.stops.len() { count = std.num.min(count, part.stops[q.next_stop].0 - frame) }
+    count
+}
+// A key goes down or a note begins. The note that is held takes it over, or a
+// new one begins beside what still rings, at `age` if the song has jumped into it.
+@inline(never)
+priv fn line_down(mut q: Part, s: Sound, id: u64, hit: Hit, seed: u64, age: u64) -> bool {
+    if space.line_press(mut q.line, id, hit.key, hit.vel, joins(q)) {
+        // What rings keeps the key it has: a slide ends here.
+        if leads(q) {
+            tell(mut q.pairs[q.lead / 2], q.notes[q.lead], q.lead % 2)
+            q.pairs[q.lead / 2].goes = false
+        }
+        let one = hit
+        one.start = 0
+        one.stop = HELD_ON
+        return note_on(mut q, s, one, seed, 0, age, NOTES)
+    }
+    q.hits = q.hits + 1
+    q.notes[q.lead].gate = HELD_ON
+    let (v, w) = (q.lead / 2, q.lead % 2)
+    tell(mut q.pairs[v], q.notes[q.lead], w)
+    q.pairs[v].goes = false
+    true
+}
+fn leads(q: Part) -> bool { q.lead < PLACES && q.notes[q.lead].on && !q.notes[q.lead].leaves }
+// Whether a note that begins now is joined: the last one is held, or was let go
+// on this very frame.
+fn joins(q: Part) -> bool { leads(q) && (space.line_open(q.line) || q.notes[q.lead].age == 0 || q.notes[q.lead].gate == q.notes[q.lead].age) }
+// A tap that is over before anything was worked out is still heard: 4 ms.
+fn ends_now(n: Playing) -> u64 { if n.age == 0 { EASE } else { n.age } }
+// Closes the gates once no key is held.
+fn line_shuts(mut q: Part) {
+    if !q.joined || space.line_open(q.line) || !leads(q) || q.notes[q.lead].gate <= q.notes[q.lead].age { return }
+    q.notes[q.lead].gate = ends_now(q.notes[q.lead])
+    tell(mut q.pairs[q.lead / 2], q.notes[q.lead], q.lead % 2)
+}
+// Where the key and the strength are at both ends of the row.
+@inline(never)
+priv fn line_slides(mut q: Part, s: Sound, count: u64, d: Desk) {
+    if !leads(q) { return }
+    let .Some(glide) = s.glide else { return }
+    let ms = bounded(slow_at(glide.slows[0].ops, d.none, q.row.tempo, lanes.k4(0.0), [], q.row.k1[..], true).lane(0), 0.0, 2000.0)
+    let key: [f32; 16] = [0.0; 16]
+    space.line_row(mut q.line, [ms; 16], mut key[0..count])
+    let n = q.notes[q.lead]
+    let (v, w) = (q.lead / 2, q.lead % 2)
+    q.pairs[v].key = two_lanes(q.pairs[v].key, w, n.told.key)
+    q.pairs[v].hz = two_lanes(q.pairs[v].hz, w, n.told.hz)
+    if key[count - 1] != n.told.key {
+        n.told.key = key[count - 1]
+        n.told.hz = hz_of(n.told.key)
+    }
+    q.pairs[v].key1 = two_lanes(q.pairs[v].key1, w, n.told.key)
+    q.pairs[v].hz1 = two_lanes(q.pairs[v].hz1, w, n.told.hz)
+    q.pairs[v].vel = two_lanes(q.pairs[v].vel, w, n.told.vel)
+    n.told.vel = space.line_vel(mut q.line, count)
+    q.pairs[v].vel1 = two_lanes(q.pairs[v].vel1, w, n.told.vel)
+    q.notes[q.lead] = n
+}
+// The line of a changed part: keys that are down stay, and the song's notes if
+// the new song still has them there.
+priv fn line_over(mut q: Part, part: PartPlan, s: Sound, frame: u64, old: Part, was: Sound) {
+    if s.glide.is_none() { return }
+    // Ends a little back: rounding at another tempo must not lose one, and a
+    // note that has ended is not ended again.
+    q.next_stop = 0
+    while q.next_stop < part.stops.len() && part.stops[q.next_stop].0 + 8 < frame { q.next_stop = q.next_stop + 1 }
+    space.line_pedal(mut q.line, q.pedal)
+    if was.glide.is_none() { return }
+    q.line = old.line.clone()
+    q.lead = old.lead
+    let (there, many): ([u64; 32], u64) = ([0; 32], 0)
+    for n in q.next_stop..part.stops.len() {
+        if many < 32 && space.line_has(q.line, part.stops[n].1) {
+            there[many] = part.stops[n].1
+            many = many + 1
+        }
+    }
+    space.line_drop(mut q.line, SONGS, 0xffffffffffffffffu64, there[0..many])
+}
+// The row from `off` on, with every knob where it is by then.
+priv fn short_row(row: Row, mut short: Row, knobs: u64, off: u64) {
+    short.count = row.count - off
+    short.part = 1.0 / short.count.to_f32()
+    let u = lanes.k4(off.to_f32() * row.part)
+    for k in 0..knobs {
+        short.k0[k] = lanes.fma4(row.k1[k] - row.k0[k], u, row.k0[k])
+        short.k1[k] = row.k1[k]
+    }
+}
+priv fn short_pair(s: Sound, mut v: Pair, off: u64, mut d: Desk) -> simd<f32, 4> {
+    let row = row_new(0.0)
+    std.mem.swap(mut row, mut d.short)
+    let kept = d.mix
+    d.mix = [lanes.k4(0.0); 16]
+    let lasts = note_row(s, mut v, row, mut d)
+    for n in 0..row.count { kept[off + n] = kept[off + n] + d.mix[n] }
+    d.mix = kept
+    std.mem.swap(mut row, mut d.short)
+    lasts
+}
+
+priv fn is_soft(n: Playing) -> bool { n.on && (n.leaves || n.soft < EASE) }
+
+// Two notes of which one comes in or goes away: over 4 ms, each on its own.
+@inline(never)
+priv fn soft_row(mut q: Part, v: u64, count: u64, kept: [simd<f32, 4>; 16], mut d: Desk) {
+    let (a, b) = (q.notes[2 * v], q.notes[2 * v + 1])
+    for n in 0..count {
+        let (x, y) = (softly(a, n), softly(b, n))
+        d.mix[n] = kept[n] + d.mix[n] * std.simd.f32x4.from_array([x, x, y, y])
+    }
+    for n in count..ROW { d.mix[n] = kept[n] }
+    for w in 0..2u64 {
+        let n = q.notes[2 * v + w]
+        if !n.on { continue }
+        n.soft = if n.leaves { if n.soft > count { n.soft - count } else { 0 } } else { std.num.min(n.soft + count, EASE) }
+        if n.leaves && n.soft == 0 { n.on = false }
+        q.notes[2 * v + w] = n
+        if !n.on { tell(mut q.pairs[v], n, w) }
+    }
+}
+@inline(always)
+priv fn softly(p: Playing, n: u64) -> f32 {
+    if p.leaves { if p.soft > n { (p.soft - n).to_f32() / EASE.to_f32() } else { 0.0 } } else { std.num.min(p.soft + n, EASE).to_f32() / EASE.to_f32() }
+}
+
+priv fn over(mut q: Part, v: u64, count: u64, lasts: simd<f32, 4>, endless: bool) {
+    let left = lasts.to_array()
+    q.pairs[v].age = q.pairs[v].age + lanes.k4(count.to_f32())
+    q.pairs[v].goes = true
+    for w in 0..2u64 {
+        if !q.notes[2 * v + w].on { continue }
+        q.notes[2 * v + w].age = q.notes[2 * v + w].age + count
+        // Without `ends` it lasts as written, and goes away within 4 ms.
+        if endless && q.notes[2 * v + w].age >= q.notes[2 * v + w].gate { q.notes[2 * v + w].leaves = true }
+        if !(left[2 * w] > 0.0) {
+            q.notes[2 * v + w].on = false
+            tell(mut q.pairs[v], q.notes[2 * v + w], w)
+        }
+    }
+}
+
+priv fn hz_of(key: f32) -> f32 { 440.0 * std.f64.exp2(((key - 69.0) / 12.0).to_f64()).to_f32() }
+
+// A pair is told what its note `w` is and how old.
+priv fn tell(mut p: Pair, n: Playing, w: u64) {
+    p.key = two_lanes(p.key, w, n.told.key)
+    p.hz = two_lanes(p.hz, w, n.told.hz)
+    p.key1 = two_lanes(p.key1, w, n.told.key)
+    p.hz1 = two_lanes(p.hz1, w, n.told.hz)
+    p.vel = two_lanes(p.vel, w, n.told.vel)
+    p.vel1 = two_lanes(p.vel1, w, n.told.vel)
+    p.beat = two_lanes(p.beat, w, n.told.beat)
+    p.chance = two_lanes(p.chance, w, n.told.chance)
+    // An empty place is long over.
+    p.age = two_lanes(p.age, w, if n.on { n.age.to_f32() } else { 100000000.0 })
+    p.gate = two_lanes(p.gate, w, n.gate.to_f32())
+    p.on = two_lanes(p.on, w, if n.on { 1.0 } else { 0.0 })
+}
+@inline(always)
+priv fn two_lanes(x: simd<f32, 4>, w: u64, to: f32) -> simd<f32, 4> {
+    if w == 0 { std.simd.f32x4.from_array([to, to, x.lane(2), x.lane(3)]) } else { std.simd.f32x4.from_array([x.lane(0), x.lane(1), to, to]) }
+}
+
+fn goes_away(q: Part) -> bool {
+    for n in q.notes { if n.on && n.leaves { return true } }
+    false
+}
+@inline(never)
+priv fn late_in(mut q: Part, part: PartPlan, s: Sound, frame: u64, mut d: Desk) {
+    row_here(mut q, part, s, frame)
+    hits_in(mut q, part, s, q.late, frame, mut d)
+    q.late = 0
+}
+fn busy(q: Part) -> u64 {
+    let many = 0u64
+    for n in q.notes { if n.on && !n.leaves { many = many + 1 } }
+    many
+}
+
+// Where the knobs are at a frame, for notes that come in in their middle
+// before a row was worked out there.
+@inline(never)
+fn row_here(mut q: Part, part: PartPlan, s: Sound, frame: u64) {
+    q.settled = false
+    q.calm = false
+    q.row.count = ROW
+    q.row.part = 1.0 / 16.0
+    let own = s.knobs.len()
+    let x: [f32; 52] = [0.0; 52]
+    for k in 0..own { x[k] = q.now[k] }
+    for lane in part.lanes {
+        if lane.knob >= own { continue }
+        let spot = 0u64
+        let much = if lane.depth is .Some(at) { x[at] * 2.0 } else { 1.0f32 }
+        x[lane.knob] = x[lane.knob] + much * (line_at(lane.points.view_of(), mut spot, frame, false) - knob_place(part.knobs[lane.knob], part.knobs[lane.knob].start))
+    }
+    for k in 0..own {
+        q.row.k0[k] = lanes.k4(one_value(part.knobs[k], x[k]))
+        q.row.k1[k] = q.row.k0[k]
+    }
+}
+// What moves slowly in a note, at its age, and nothing else. The gates of a
+// joined line are set to where they stand. Above 0 where the note still lasts.
+priv fn slow_there(s: Sound, mut v: Pair, row: Row, mut d: Desk) -> simd<f32, 4> {
+    let lasts = lanes.k4(1.0)
+    for i in 0..s.steps.len() {
+        let step = s.steps[i]
+        if !is_slow(step.kind) { continue }
+        let e: [simd<f32, 4>; 5] = [lanes.k4(0.0); 5]
+        for k in 0..step.inputs.len() { e[k] = steer(step, k, v, row, d).0 }
+        let left = lanes.k4(1.0)
+        d.a[i] = match step.kind {
+            .Gate => if s.glide.is_some() {
+                gate_there(mut v.state[..], step.state, v.age, v.gate, e[0], e[1])
+                left = gate_left(v.state[..], step.state, v.age, v.gate, e[2])
+                gate_stands(v.state[..], step.state)
+            } else {
+                left = gate_lasts(v.age, v.gate, e[1], e[2])
+                gate_at(v.age, v.gate, e[0], e[1], e[2], e[3], e[4])
+            },
+            .Fall => {
+                left = fall_lasts(v.age, e[0])
+                fall_at(v.age, e[0])
+            },
+            .Swing => {
+                // Where it has come to since its start, so that one in time with the song stays so.
+                let x = e[1] + e[0] * v.age * lanes.k4(1.0 / RATE)
+                v.state[step.state] = x - lanes.floor4(x)
+                lanes.sin7_4(v.state[step.state])
+            },
+            _ => e[0],
+        }
+        d.b[i] = d.a[i]
+        if i == s.ends { lasts = left }
+    }
+    lasts
+}
+// The note in place `v` comes in at its age. Says whether it still lasts there;
+// if not, it is gone. `row_here` comes first.
+@inline(never)
+fn comes_in(mut q: Part, s: Sound, v: u64, mut d: Desk) -> bool {
+    let pair = q.pairs[v / 2]
+    let w = v % 2
+    let lasts = slow_there(s, mut pair, q.row, mut d).lane(2 * w)
+    waves_there(mut q, s, v, pair, d)
+    if s.glide.is_some() { for step in s.steps { if step.kind == .Gate { for k in step.state..step.state + 2 {
+        q.pairs[v / 2].state[k] = two_lanes(q.pairs[v / 2].state[k], w, pair.state[k].lane(2 * w))
+    } } } }
+    if lasts > 0.0 { return true }
+    q.notes[v].on = false
+    tell(mut q.pairs[v / 2], q.notes[v], w)
+    false
+}
+
+// The same for a note that still lasts there, whatever its gate says.
+@inline(never)
+fn comes_held(mut q: Part, s: Sound, v: u64, mut d: Desk) {
+    let pair = q.pairs[v / 2]
+    let _ = slow_there(s, mut pair, q.row, mut d)
+    waves_there(mut q, s, v, pair, d)
+}
+priv fn two_lanes_of(x: simd<f32, 4>, y: simd<f32, 4>, w: u64) -> simd<f32, 4> {
+    if w == 0 {
+        std.simd.f32x4.from_array([y.lane(0), y.lane(1), x.lane(2), x.lane(3)])
+    } else {
+        std.simd.f32x4.from_array([x.lane(0), x.lane(1), y.lane(2), y.lane(3)])
+    }
+}
+// Each wave of a note in its middle begins where it began with the note. All
+// from 0, the waves of a chord would pull as one and come in far too loud. A
+// swing is where it has come to by then: `slow_there` has worked it out.
+priv fn waves_there(mut q: Part, s: Sound, v: u64, pair: Pair, d: Desk) {
+    let w = 2 * (v % 2)
+    for step in s.steps {
+        if step.kind == .Swing {
+            q.pairs[v / 2].state[step.state] = two_lanes_of(q.pairs[v / 2].state[step.state], pair.state[step.state], w)
+            continue
+        }
+        if step.kind != .Sine && step.kind != .Saw && step.kind != .Pulse { continue }
+        let last = step.inputs.len() - 1
+        // Where a sound says where it begins, it begins at 0.
+        if !step.inputs[last].fast.is_empty() { continue }
+        let there = begun(q.pairs[v / 2].words[step.word], lanes.k4(0.0), steer(step, last, pair, q.row, d).0).to_array()
+        let x = q.pairs[v / 2].words[step.word].to_array()
+        x[w] = there[w]
+        x[w + 1] = there[w + 1]
+        q.pairs[v / 2].words[step.word] = std.simd.u32x4.from_array(x)
+    }
+}
+
+// `inside` is 1 when it begins inside a row: then it may not stand beside a
+// note that has begun before. `age`: how far into it the song has jumped.
+priv fn note_on(mut q: Part, s: Sound, hit: Hit, seed: u64, inside: u64, age: u64, most: u64) -> bool {
+    // More than the part can hold: the oldest goes for it. One that comes in in its middle takes nobody's place.
+    let full = busy(q) >= most
+    if full && (age > 0 || goer(q) == PLACES) {
+        q.missed = q.missed + 1
+        return false
+    }
+    let place = PLACES
+    for v in 0..PLACES {
+        if q.notes[v].on { continue }
+        let beside = if v % 2 == 0 { v + 1 } else { v - 1 }
+        if inside == 1 && q.notes[beside].on && q.notes[beside].age > 0 { continue }
+        place = v
+        break
+    }
+    if place == PLACES && inside == 1 && age == 0 { place = moves_up(mut q) }
+    if place == PLACES {
+        q.missed = q.missed + 1
+        return false
+    }
+    while full && busy(q) >= most {
+        let v = goer(q)
+        if v == PLACES { break }
+        q.cut = q.cut + 1
+        if q.notes[v].soft == 0 {
+            q.notes[v].on = false
+            tell(mut q.pairs[v / 2], q.notes[v], v % 2)
+        } else {
+            q.notes[v].leaves = true
+        }
+    }
+    let n = no_note()
+    n.on = true
+    n.age = age
+    n.gate = hit.stop - hit.start
+    n.told = Told { key: hit.key, hz: hz_of(hit.key), vel: hit.vel, beat: hit.beat.to_f32(), chance: hit.chance }
+    if age > 0 { n.soft = 0 } else { q.hits = q.hits + 1 }
+    note_at(mut q, s, place, n, seed)
+    q.lead = place
+    true
+}
+/// Which note goes when one more begins than a part can hold: the oldest that has been let go, or if there is none the
+/// oldest of all; of the same age the one in the lower place. One that has only just begun does not go: PLACES.
+fn goer(q: Part) -> u64 {
+    let (best, ended) = (PLACES, false)
+    for v in 0..PLACES {
+        let n = q.notes[v]
+        if !n.on || n.leaves || n.age == 0 || (q.always && !n.hand && n.age < n.gate) { continue }
+        // One that only the pedal still holds has been let go.
+        let ends = n.lifted || n.age >= n.gate
+        if best == PLACES || (ends && !ended) || (ends == ended && n.age > q.notes[best].age) {
+            best = v
+            ended = ends
+        }
+    }
+    best
+}
+
+// A note that begins inside a row needs two places side by side. With one old note in each pair there are none, though
+// half the places are empty: then one of them moves beside another. All have played this row to its end, and take what
+// they remember along. The free place, or PLACES.
+@inline(never)
+priv fn moves_up(mut q: Part) -> u64 {
+    if q.joined { return PLACES }
+    let one = PLACES
+    for v in 0..PLACES {
+        let beside = if v % 2 == 0 { v + 1 } else { v - 1 }
+        if !q.notes[v].on || q.notes[beside].on || q.notes[v].age == 0 { continue }
+        if one == PLACES {
+            one = beside
+            continue
+        }
+        let (a, w) = (v / 2, v % 2)
+        let (b, x) = (one / 2, one % 2)
+        for i in 0..STATES { q.pairs[b].state[i] = moved_lanes(q.pairs[b].state[i], x, q.pairs[a].state[i], w) }
+        for i in 0..q.pairs[b].kept.len { q.pairs[b].kept[i] = moved_lanes(q.pairs[b].kept[i], x, q.pairs[a].kept[i], w) }
+        for i in 0..WORDS {
+            let to = q.pairs[b].words[i].to_array()
+            let from = q.pairs[a].words[i].to_array()
+            to[2 * x] = from[2 * w]
+            to[2 * x + 1] = from[2 * w + 1]
+            q.pairs[b].words[i] = std.simd.u32x4.from_array(to)
+        }
+        q.pairs[b].goes = q.pairs[a].goes && q.pairs[b].goes
+        q.notes[one] = q.notes[v]
+        q.notes[v] = no_note()
+        tell(mut q.pairs[b], q.notes[one], x)
+        tell(mut q.pairs[a], q.notes[v], w)
+        q.top = std.num.max(q.top, one + 1)
+        return v / 2 * 2
+    }
+    PLACES
+}
+priv fn moved_lanes(to: simd<f32, 4>, x: u64, from: simd<f32, 4>, w: u64) -> simd<f32, 4> {
+    let (a, b) = (to.to_array(), from.to_array())
+    a[2 * x] = b[2 * w]
+    a[2 * x + 1] = b[2 * w + 1]
+    std.simd.f32x4.from_array(a)
+}
+
+// A note in place `v`, with nothing remembered.
+fn note_at(mut q: Part, s: Sound, v: u64, n: Playing, seed: u64) {
+    q.notes[v] = n
+    q.top = std.num.max(q.top, v + 1)
+    let (p, w) = (v / 2, 2 * (v % 2))
+    for i in 0..STATES { q.pairs[p].state[i] = two_lanes(q.pairs[p].state[i], w / 2, 0.0) }
+    // A wave sets itself at the start of a note; in its middle `waves_there` does.
+    if n.age > 0 {
+        for i in 0..WORDS {
+            let x = q.pairs[p].words[i].to_array()
+            x[w] = 0
+            x[w + 1] = 0
+            q.pairs[p].words[i] = std.simd.u32x4.from_array(x)
+        }
+    }
+    // Every noise of every note is another one, and the same every time.
+    for at in s.noises {
+        let x = q.pairs[p].words[at].to_array()
+        x[w] = noise_from(n.told.chance, at, seed)
+        x[w + 1] = x[w]
+        q.pairs[p].words[at] = std.simd.u32x4.from_array(x)
+    }
+    tell(mut q.pairs[p], n, w / 2)
+    q.pairs[p].goes = false
+}

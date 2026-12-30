@@ -1,0 +1,75 @@
+namespace app
+
+// The volume a new track begins with, and what becomes of it when the track gets another sound.
+
+priv fn nv_step(id: str, key: str, word: str) -> app_ui.PendingFileEdit {
+    app_ui.PendingFileEdit { part_idx: 0u64, part_id: id.clone(), param_key: key.clone(), is_word: true, num_val: 0.0, word_val: word.clone(), off_mask: 0u32 }
+}
+priv fn nv_ready(name: str) -> u64 { for i in 0..READY_VOICES.len() { if READY_VOICES[i].0 == name { return i } }; 1000u64 }
+priv fn nv_mix(path: str, part: str) -> str needs { std.sys.Fs } {
+    let text = read_song_file(path) catch { _ => return "no file" }
+    let song = std.json.Value.parse(text) catch { _ => return "no song" }
+    word_at(song, ["parts", part.clone(), "mix"])
+}
+
+test "every sound of the list begins with a volume the slider has, and each name of the table is one of them" {
+    for (name, decibels) in BEGINS_AT {
+        let there = nv_ready(name) < 1000u64
+        for (new, _) in NEW_VOICES { if new == name { there = true } }
+        std.test.assert_eq("$name is offered", there, true)
+        std.test.assert_eq("$name", decibels >= -12.0 && decibels <= 6.0 && decibels != 0.0, true)
+    }
+    assert begins_with("wood_kick") == .Some(1.0) && begins_with("something") is .None && begins_as("wood_kick") == ""
+    assert begins_as("bass") == ",\"mix\":{\"gain\":0.398107}"
+}
+
+test "a volume nobody touched goes with the sound, one that was set stays, and what else is in the mix stays" {
+    for (mix, was, now, gives) in [("", "bass", "keys", ""), ("{\"gain\":0.398107}", "bass", "keys", "{\"gain\":0.501187}"), ("{\"gain\":0.398107,\"pan\":0.5}", "bass", "wood_kick", "{\"pan\":0.5}"),
+        ("{\"gain\":0.398107}", "bass", "wood_kick", ""), ("{\"gain\":0.4}", "bass", "keys", "{\"gain\":0.4}"), ("{\"pan\":0.5}", "wood_kick", "bass", "{\"gain\":0.398107,\"pan\":0.5}"),
+        ("", "wood_kick", "bass", "{\"gain\":0.398107}"), ("", "warm_lamp", "bass", ""), ("{\"pan\":0.5}", "bass", "keys", "{\"pan\":0.5}")] {
+        let part = std.json.Value.parse(if mix == "" { "{\"sound\":\"s\"}" } else { "{\"sound\":\"s\",\"mix\":$mix}" })?
+        std.test.assert_eq("$mix from $was to $now", mix_goes_with(part, was, now), gives)
+    }
+}
+
+test "a new Hat begins louder by its own Level, and no other sound is touched" {
+    for (name, voice) in NEW_VOICES { assert (voice_to_begin(name, voice) != voice) == (name == "hat") }
+    for (name, voice) in READY_VOICES { assert voice_to_begin(name, voice) == voice }
+    let hat = std.json.Value.parse(voice_to_begin("hat", NEW_VOICES[6].1))?
+    std.test.assert_eq("its Level", word_at(hat, ["knobs", "level", "start"]), "1.4")
+}
+
+test "in the song: another sound brings its volume in the same step, and one Undo takes back both" {
+    provide { std.sys.Host } {
+        let dir = ss_resolve_path(["../tmp", "../../tmp", "../../../tmp"])?
+        let path = "$dir/test_new_volume.json"
+        defer ss_cleanup_temp(dir, "test_new_volume.json")
+        std.sys.Fs.write(path, std.bytes.of_str("{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":16,\"sections\":{\"a\":[1,4]},\"sounds\":{\"s\":${NEW_VOICES[0].1}},\"lines\":{\"l\":[[0,1,40,90]]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\"}}}"))?
+        let sess = SongSession.open(path, .None)?
+        let _ = sess.commit_edit(nv_step("p", app_ui.PART_EDIT_KEY, "new|0"))?
+        let bass = sess.part_now.clone()
+        std.test.assert_eq("a new bass", nv_mix(path, bass), "{\"gain\":0.398107}")
+        let before = read_song_file(path)?
+        sess.hand = sess.hand + 1u64
+        let _ = sess.commit_edit(nv_step(bass, app_ui.PART_EDIT_KEY, "sound|ready|${nv_ready("wood_snare")}"))?
+        std.test.assert_eq("its volume came along", nv_mix(path, sess.part_now), "{\"gain\":1.258925}")
+        let _ = sess.undo()
+        std.test.assert_eq("one Undo", read_song_file(path)?, before)
+        // The other track is an old one: nothing of it moved.
+        assert nv_mix(path, "p") == ""
+    }
+}
+
+test "a track from a file is read by the title of its sound and has the sign of what it is" {
+    let song = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":16,\"sections\":{\"a\":[1,4]},\"sounds\":{\"s\":SOUND},\"lines\":{\"l\":[]},\"parts\":{\"PART\":{\"sound\":\"s\",\"line\":\"l\"}}}"
+    for (ready, title, part, reads, kind) in [("soaked_reel", "Warm Lamp", "warm_lamp", "Warm Lamp", app_ui.TrackKind.Notes), ("deep_kit", "Night Rain", "night_rain2", "Night Rain 2", app_ui.TrackKind.Drums),
+        ("blushing_bells", "Glow", "glow", "Glow", app_ui.TrackKind.Notes), ("soaked_reel", "Warm Lamp", "my_own", "my_own", app_ui.TrackKind.Notes), ("soaked_reel", "W\u{e4}rm Lamp", "w_rm_lamp2", "W\u{e4}rm Lamp 2", app_ui.TrackKind.Notes), ("soaked_reel", "L\u{e4}ngster Titel der ganzen Welt", "l_ngster_titel_der_ganze", "L\u{e4}ngster Titel der ganze", app_ui.TrackKind.Notes),
+        ("soaked_reel", "Lamp \u{4e2d}", "lamp", "lamp", app_ui.TrackKind.Notes)] {
+        let text = READY_VOICES[nv_ready(ready)].1.clone()
+        let old = word_at(std.json.Value.parse(text)?, ["title"])
+        let info = read_song(song.replace("PART", part).replace("SOUND", text.replace("\"title\":$old", "\"title\":\"$title\"")))?
+        std.test.assert_eq("$part of $title", live.track_read(info.parts[0]), reads)
+        std.test.assert_eq("$part has its sign", app_ui.kind_of_track(info.parts[0]) == kind, true)
+        if reads != part && part.contains("_") { std.test.assert_eq("a line", live.line_read("$part is locked, my_$part not", info.parts), "$reads is locked, my_$part not") }
+    }
+}

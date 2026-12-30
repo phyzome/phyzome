@@ -1,0 +1,265 @@
+namespace app
+
+// A sound file comes into the song: WAV, AIFF, MP3, M4A, and whatever else the Mac itself can read. It is only read; what the song
+// plays is a WAV of 48 kHz in the song's own folder, beside its takes. Two steps: `sound_in` reads and copies, beside the
+// window, for that can take a second; `sound_step` puts it into the song as it is by then, one Undo.
+
+/// `name`: what the person knows it by. `early`: empty, or that the file holds less than it promises.
+struct SoundIn { rec: takes.Recording, name: str, early: str = "" }
+/// Of one that goes over full level, how much; its take is made that much softer. 0: none.
+fn SoundIn.over(s: SoundIn) -> f64 { std.f64.max(0.0, s.rec.peak) }
+// A little more than its height as the song knows it, which is rounded to a tenth.
+priv fn SoundIn.factor(s: SoundIn) -> f64 { if s.over() > 0.0 { std.f64.pow(10.0, (0.0 - s.over() - 0.05) / 20.0) } else { 1.0 } }
+fn SoundIn.seconds(s: SoundIn) -> f64 { s.rec.seconds() }
+
+/// Copies the sound of the file `path` into the folder of the song `song`; `text`: the song as it is now. One that this song has
+/// already is not copied again. Or why not, in words that can stand behind the file's name.
+fn sound_in(song: str, text: str, path: str) -> Result<SoundIn, str> needs { std.sys.Fs, Coder } {
+    let name = file_name(path)
+    if !is_new_song(text) { return .Err("cannot come into a song from an early PHYZOME") }
+    // What a link leads to; it keeps the name of the link.
+    let path = versions.real_song(path)
+    match why_no_sound(path) { "" => {}, why => return .Err(why.clone()) }
+    sound_as_it_was(song, text, path, move name, changed_when(path))
+}
+
+// `before`: how long the file was and when it was written last, asked before the first look into it.
+priv fn sound_as_it_was(song: str, text: str, path: str, move name: str, before: Option<(u64, i64)>) -> Result<SoundIn, str> needs { std.sys.Fs, Coder } {
+    let read = read_sound(path)?
+    // Taken away meanwhile it was read to its end all the same.
+    if changed_when(path) is .Some(now) && before is .Some(then) && (now.0 != then.0 || now.1 != then.1) { return .Err("was changed while it was read; try again") }
+    let early = read.2.clone()
+    let (l, r) = (read.0.view_of(), read.1.view_of())
+    let bytes = takes.wav_of(l, r)
+    let (whole, sum) = (real_song(song), folder.sum_of(bytes.view_of()))
+    let taken: Vec<str> = []
+    for q in player.recordings(text) {
+        if q.sum == sum && q.longer == 1.0 && folder.is_there("${folder.folder_of(whole)}/${q.file}") { return .Ok(SoundIn { rec: q.clone(), name, early }) }
+        taken.push(q.id.clone())
+    }
+    try { .Ok(SoundIn { rec: folder.bring_bytes(whole, name, bytes.view_of(), taken[..])?, name, early }) } catch {
+        takes.Bad { why } => .Err(why.clone()),
+        std.sys.IoError { kind, .. } => .Err("could not be copied into the song's folder: ${why_no_file(kind)}"),
+    }
+}
+
+priv fn why_no_sound(path: str) -> str needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => return if kind == .NotFound { "is not there any more" } else if kind == .Denied { "may not be read" } else { "cannot be read" } }
+    if s.kind == .Dir { "is a folder" } else if s.kind != .File { "is no file" } else if s.len == 0 { "is empty" } else { "" }
+}
+
+// How long a file is and when it was written last.
+priv fn changed_when(path: str) -> Option<(u64, i64)> needs { std.sys.Fs } { try { let s = std.sys.Fs.stat(path)?; .Some((s.len, s.modified.ns)) } catch { std.sys.IoError { .. } => .None } }
+
+// The frames a WAV says it has; 0 where it says none, or it is no WAV. The Mac tells only what is there.
+priv fn wav_promises(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let (size, at, each) = (std.sys.Fs.size(fd)?, 12u64, 0u64)
+        if size < 12 { return 0 }
+        let head = std.sys.Fs.read_exact_at(fd, 0u64, 12u64)?
+        let h = head.view_of()
+        if h[0] != 'R' || h[1] != 'I' || h[2] != 'F' || h[3] != 'F' || h[8] != 'W' { return 0 }
+        while at + 8 <= size {
+            let piece = std.sys.Fs.read_exact_at(fd, at, 8u64)?
+            let p = piece.view_of()
+            let much = p[4].to_u64() + (p[5].to_u64() << 8) + (p[6].to_u64() << 16) + (p[7].to_u64() << 24)
+            if p[0] == 'f' && p[1] == 'm' && p[2] == 't' && at + 24 <= size { let f = std.sys.Fs.read_exact_at(fd, at + 20, 2u64)?; each = f.view_of()[0].to_u64() + (f.view_of()[1].to_u64() << 8) }
+            // Written by a program that did not know the end yet, with the most it could hold in its place: it promises nothing.
+            if p[0] == 'd' && p[1] == 'a' && p[2] == 't' && p[3] == 'a' { return if each == 0 || much >= 0x7ffff000 { 0u64 } else { much / each } }
+            at = at + 8 + much + much % 2
+        }
+        0u64
+    } catch { std.sys.IoError { .. } => 0u64 }
+}
+priv fn in_tenths(x: f64) -> str { let n = (x * 10.0).round().to_u64(); "${n / 10}.${n % 10}" }
+
+// Left and right at 48 kHz, right empty where there is one channel; and what `early` says.
+priv fn read_sound(path: str) -> Result<(Vec<f32>, Vec<f32>, str), str> needs { std.sys.Fs, Coder } {
+    let h = Coder.open(std.bytes.of_str(path))
+    if h == 2 { return .Err("is protected by the shop it was bought from") }
+    if h == 3 { return .Err("has more than two channels") }
+    if h < 16 {
+        // The Mac does not say when it is only not allowed to.
+        let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { kind, .. } => return .Err(if kind == .Denied { "may not be read" } else { "cannot be read" }) }
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("is no sound file that this Mac can read")
+    }
+    let (two, rate) = (Coder.channels(h) == 2u32, Coder.rate(h).round())
+    let most = folder.MOST.to_f64() / (if two { 8.0 } else { 4.0 }) / 48000.0
+    let why = if rate < 1000.0 || rate > 768000.0 { "has a rate of $rate Hz, and that cannot be played" } else if Coder.frames(h).to_f64() / rate > most { sound_too_long(Coder.frames(h).to_f64() / rate, most) } else { "" }
+    let (l, r, x): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], Vec.filled(32768, 0.0f32))
+    let more = why == ""
+    while more {
+        let n = Coder.read(h, mut x[..])
+        if n == 0 { more = false; continue }
+        if n == std.u64.MAX { why = if l.is_empty() { "is damaged and cannot be read" } else { "is damaged: it can be read only up to ${(l.len().to_f64() / rate * 10.0).round() / 10.0} s" }; more = false; continue }
+        for i in 0..n {
+            let (a, b) = if two { (x[2 * i], x[2 * i + 1]) } else { (x[i], 0.0f32) }
+            if !(a - a == 0.0 && b - b == 0.0) { why = "holds a number that is no sound"; more = false }
+            else if a.abs() > SOUND_MOST || b.abs() > SOUND_MOST { why = "holds numbers far too large for a sound"; more = false }
+            l.push(a)
+            if two { r.push(b) }
+        }
+        if l.len().to_f64() / rate > most { why = sound_too_long(l.len().to_f64() / rate, most); more = false }
+    }
+    let says = std.num.max(Coder.frames(h), wav_promises(path))
+    let _ = Coder.end(h)
+    if why == "" && l.is_empty() { why = "holds no sound" }
+    if why == "" {
+        let sounds = false
+        for x in l { if x != 0.0 { sounds = true } }
+        for x in r { if x != 0.0 { sounds = true } }
+        if !sounds { why = "holds only silence" }
+    }
+    if why != "" { return .Err(why) }
+    let (rate, frames) = (rate.to_u64(), l.len())
+    let (is, all) = (frames.to_f64() / rate.to_f64(), says.to_f64() / rate.to_f64())
+    let early = ""
+    if all - is >= 0.1 { early = "This file ends early: ${in_tenths(is)} of ${in_tenths(all)} seconds" }
+    else if all - is > EARLY_LEAST { early = "A little of this file is damaged and missing" }
+    let tape = takes.Sound { rate, channels: if two { 2 } else { 1 }, frames, l: move l, r: move r }.tape("")
+    .Ok((tape.l.clone(), tape.r.clone(), early))
+}
+// 120 dB over full level. Files that hold whole numbers up to 32768 where 1 is meant stay under it.
+priv const SOUND_MOST: f32 = 1000000.0
+// In seconds. A sound file, of all the kinds tried, gives every frame it promises.
+priv const EARLY_LEAST: f64 = 0.001
+priv fn sound_too_long(is: f64, most: f64) -> str { "is ${(is / 60.0).ceil().to_u64()} minutes long, and ${(most / 60.0).floor().to_u64()} is the most for one file" }
+
+/// The step that puts it into the song as it is now. `part`: the picked track; where that is one for recordings the sound lies on
+/// it, else, with "", or if it is to be `fresh`, on a new one below it. At the beat `at`, or behind the takes that lie there. For `pending_commits`.
+fn sound_step(text: str, info: live.SongInfo, s: SoundIn, part: str, at: f64, fresh: bool = false) -> app_ui.PendingFileEdit fails { live.LiveError } {
+    let song = std.json.Value.parse(text) catch { _ => fail live.LiveError { why: "the song cannot be read" } }
+    if !(at >= 0.0 && at < info.beats) { fail live.LiveError { why: "the song ends there" } }
+    let all: Vec<str> = []
+    // Another step may have taken its name since; the same sound may be there already.
+    let of = s.rec.clone()
+    let (known, much) = ("", 0u64)
+    for q in player.recordings(text) {
+        if q.sum == of.sum && q.file == of.file && q.longer == 1.0 { known = q.id.clone() }
+        if q.used { much = much + 4 * q.channels * q.frames_48k() }
+    }
+    if known == "" && much + 4 * of.channels * of.frames_48k() > folder.MOST { fail live.LiveError { why: "this song has no room for so much more sound" } }
+    if known != "" { of.id = move known } else {
+        for n in 2..1000u64 { if word_at(song, ["recordings", of.id.clone()]) == "" { break }; of.id = "${s.rec.id}_$n" }
+        all.push(folder.as_change(of))
+    }
+    let (track, line, place, beats) = ("", "", at, of.seconds() * info.bpm / 60.0)
+    let row = 0u64
+    for k in 0..info.parts.len() {
+        let p = info.parts[k]
+        if p.id != part { continue }
+        row = k
+        if !p.records || fresh { continue }
+        if p.locked { fail live.LiveError { why: "${live.said_name(p)} is locked" } }
+        track = p.id.clone()
+        line = name_at(song, ["parts", track.clone(), "line"])
+        place = free_place(p.pieces, at, beats)
+        if place >= info.beats { fail live.LiveError { why: "${live.said_name(p)} has no room behind its takes" } }
+    }
+    let (texts, name) = ("", of.id.clone())
+    if line == "" {
+        if info.parts.len() >= live.PARTS_MOST { fail live.LiveError { why: "a song has room for ${live.PARTS_MOST} tracks" } }
+        let (new, own) = free_names(song, folder.name_from(s.name))?
+        let sound = free_sound(song, NEW_RECORDING.0)?
+        // It is called as the file is, without its ending.
+        let typed = next_typed(song, typed_kept(without_ending(s.name)), true)
+        // Where it stands in the file: the Master has a place there, and no row in the window.
+        let (rows, below) = (keys_at(song, "parts"), 0u64)
+        if !info.parts.is_empty() { for k in 0..rows.len() { if rows[k] == info.parts[row].id { below = k + 1 } } }
+        track = new.clone()
+        line = own.clone()
+        all.push("{\"set\":\"=sounds.$sound\",\"to\":${NEW_RECORDING.1}}")
+        let look = look_named(.Null, new, typed, "")
+        if look != "{}" { all.push("{\"set\":\"=sounds.$sound.look\",\"to\":$look}") }
+        all.push("{\"set\":\"=lines.$own\",\"to\":[]}")
+        all.push("{\"set\":\"=parts.$new\",\"to\":{\"sound\":\"$sound\",\"line\":\"$own\"},\"at\":$below}")
+        if empty_part(song) is .Some(e) { all.push("{\"drop\":\"=parts.$e\"}"); all.push("{\"drop\":\"=sounds.$e\"}") }
+    } else if song.get_view("lines") is .Some(lines) && lines.get_view(line) is .Some(list) && list is .List { items } {
+        for i in 0..items.len() { texts = "$texts${items[i].encode()},"; if word_in(items[i], "as") == of.id { name = "" } }
+        if name == "" { name = free_name(items, of.id) }
+    }
+    all.push("{\"set\":\"=lines.$line\",\"to\":[$texts{\"as\":\"$name\",\"at\":${plain_number(place)},\"of\":\"${of.id}\",\"from\":0,\"to\":${plain_number(of.seconds())}${if s.over() > 0.0 { ",\"gain\":${plain_number(s.factor())}" } else { "" }}}]}")
+    // Tried here, so that what is wrong is said now and not when it is written.
+    let _ = one.changed_all(song, all[..]) catch { one.Wrong { at: where, why } => fail live.LiveError { why: "$where $why" } }
+    let word = ""
+    for c in all { word = "$word${if word == "" { "" } else { "\n" }}$c" }
+    let more = ""
+    if s.early != "" { more = ". ${s.early}" }
+    if s.over() > 0.0 { more = "$more. ${s.over()} dB too loud, made softer" }
+    let tempo = other_tempo(s.name, of.seconds(), info.bpm)
+    if tempo > 0.0 { more = "$more. It seems to be for ${plain_number(tempo)} BPM, the song has ${plain_number(info.bpm)}" }
+    let long = ", ${in_tenths(beats).replace(".0", "")} ${if in_tenths(beats) == "1.0" { "beat" } else { "beats" }}"
+    let where = if place + beats > info.beats + 0.001 { ", the song ends before it does" } else if place > at + 0.001 { ", behind the take that lies there" } else { "" }
+    // The bar has room for so much; what the file is goes before where it lies.
+    if more == "" || 11 + s.name.len() + long.len() + where.len() + more.len() <= NOTICE_MOST { more = "$where$more" }
+    // Without room for all, the length gives way first: it can be seen.
+    if where == "" || !more.starts_with(where) { where = "" }
+    if more == where || 11 + s.name.len() + long.len() + more.len() <= NOTICE_MOST { more = "$long$more" }
+    let short = if more.len() + 11 + s.name.len() <= NOTICE_MOST { s.name.clone() } else { "a sound" }
+    app_ui.PendingFileEdit { part_idx: row, part_id: track, param_key: app_ui.TAKE_EDIT_KEY, is_word: true, num_val: 0.0, word_val: word, off_mask: 0u32, called: fits("$BRINGS_IN${s.name}", NOTICE_MOST), tells: fits("Brought in $short$more", NOTICE_MOST) }
+}
+
+// "Loop 32" of "Loop 32.wav".
+priv fn without_ending(name: str) -> str {
+    let at = std.text.rfind(name, ".") catch { std.NotFound { .. } => 0u64 }
+    if at == 0u64 { name.clone() } else { name[0..at].clone() }
+}
+
+// So many whole beats at this tempo, to a quarter of a millisecond.
+priv fn whole_beats(seconds: f64, bpm: f64) -> bool { let b = seconds * bpm / 60.0; b > 0.9 && (b - b.round()).abs() * 60.0 / bpm < 0.00025 }
+
+/// The tempo a loop seems to be made for, where that is not the song's; else 0. Its name may say it, "loop100" or "Rain 92 BPM"; or it is as
+/// long as so many whole bars at a whole tempo, to a quarter of a millisecond, which no take that was sung is by chance.
+fn other_tempo(name: str, seconds: f64, bpm: f64) -> f64 {
+    let fits = whole_beats(seconds, bpm)
+    let (n, much, small) = (0u64, 0u64, name.lower())
+    let bytes = std.bytes.of_str(small)
+    for i in 0..bytes.len() + 1u64 {
+        let c = if i < bytes.len() { bytes[i] } else { 0u8 }
+        if c >= '0' && c <= '9' { n = std.num.min(100000u64, n * 10u64 + (c - '0').to_u64()); much = much + 1u64; continue }
+        if much >= 2u64 && n >= 50u64 && n <= 220u64 && (n.to_f64() - bpm).abs() >= 0.5 {
+            // A number alone may count something else: with BPM behind it, or if the length agrees, it is a tempo.
+            let rest = small[i..small.len()].clone()
+            let said = rest.starts_with("bpm") || rest.starts_with(" bpm") || rest.starts_with("_bpm") || rest.starts_with("-bpm")
+            let b = seconds * n.to_f64() / 60.0
+            if said || !fits && b > 0.9 && (b - b.round()).abs() < 0.05 { return n.to_f64() }
+        }
+        n = 0u64
+        much = 0u64
+    }
+    if fits { return 0.0 }
+    for b in [4.0f64, 8.0, 16.0, 32.0, 64.0] {
+        let t = (b * 60.0 / seconds).round()
+        if t >= 80.0 && t < 160.0 && (t - bpm).abs() >= 0.5 && whole_beats(seconds, t) { return t }
+    }
+    0.0
+}
+
+/// How the step begins that puts one in.
+const BRINGS_IN: str = "Bring in "
+
+// ---------------------------------------------------------------- beside the window
+
+struct SoundJob { path: str, song: str, text: str }
+/// `why`: empty, or why this file did not come in.
+struct SoundNews { path: str, song: str, came: Option<SoundIn>, why: str }
+
+/// The helper: one file after the other, until the window is gone.
+fn sound_helper(jobs: std.sync.Channel<SoundJob>, news: std.sync.Channel<SoundNews>) needs { std.sys.Fs, Coder } {
+    let more = true
+    while more {
+        match try { Result<SoundJob, bool>.Ok(jobs.recv()?) } catch { _ => Result<SoundJob, bool>.Err(false) } {
+            .Ok(j) => {
+                let n = match sound_in(j.song, j.text, j.path) {
+                    .Ok(s) => SoundNews { path: j.path.clone(), song: j.song.clone(), came: .Some(SoundIn { rec: s.rec.clone(), name: s.name.clone(), early: s.early.clone() }), why: "" },
+                    .Err(why) => SoundNews { path: j.path.clone(), song: j.song.clone(), came: .None, why: "${file_name(j.path)} $why" },
+                }
+                let _ = news.try_send(move n)
+            },
+            .Err(_) => { more = false },
+        }
+    }
+}

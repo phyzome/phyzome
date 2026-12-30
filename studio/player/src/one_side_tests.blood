@@ -1,0 +1,536 @@
+namespace player
+
+// A song under the calls the window makes.
+
+// A bass with a room and an echo in a group, its cutoff drawn, that gives way to a drum outside it.
+const ONE: str = r#"{"one":1,"title":"t","bpm":120,"beats":40,"sounds":{"growl":{"title":"Growl","knobs":{"cutoff":{"name":"Cutoff","unit":"Hz","low":60,"high":9000,"start":700,"scale":"log"},"drive":{"name":"Drive","low":0,"high":1,"start":0.5},"level":{"name":"Level","low":0,"high":1,"start":0.35}},"main":["cutoff","drive"],"voice":[{"as":"amp","do":"gate","attack":3,"release":35},{"as":"wave","do":"saw"},{"as":"open","do":"low","in":"wave","cutoff":"cutoff","resonance":0.5},{"as":"torn","do":"drive","in":"open","amount":"drive"}],"out":"torn * amp * vel * level","ends":"amp","after":[{"as":"hall","do":"room","add":0.3,"time":0.4,"damp":0.3},{"as":"back","do":"echo","add":0.3,"beats":0.25,"again":0.2,"cross":1}]},"drum":{"title":"Kick","knobs":{"length":{"name":"Length","unit":"ms","low":30,"high":900,"start":170,"scale":"log"},"level":{"name":"Level","low":0,"high":1,"start":0.7}},"main":["length"],"voice":[{"as":"amp","do":"fall","time":"length"},{"as":"drop","do":"fall","time":22},{"as":"body","do":"sine","pitch":"key + 36 * drop"}],"out":"body * amp * vel * level","ends":"amp"},"bus":{"title":"Bus","knobs":{"to":{"name":"High cut","low":20,"high":20000,"start":20000,"scale":"log"}},"after":[{"as":"cut_","do":"cut","from":20,"to":"to"}]}},"lines":{"low":[[0,0.5,33,100],[1,0.5,38,100],[2,0.5,43,100],[3,0.5,36,100],[4,0.5,41,100],[5,0.5,34,100],[6,0.5,39,100],[7,0.5,44,100],[8,0.5,37,100],[9,0.5,42,100],[10,0.5,35,100],[11,0.5,40,100],[12,0.5,33,100],[13,0.5,38,100],[14,0.5,43,100],[15,0.5,36,100],[16,0.5,41,100],[17,0.5,34,100],[18,0.5,39,100],[19,0.5,44,100],[20,0.5,37,100],[21,0.5,42,100],[22,0.5,35,100],[23,0.5,40,100],[24,0.5,33,100],[25,0.5,38,100],[26,0.5,43,100],[27,0.5,36,100],[28,0.5,41,100],[29,0.5,34,100],[30,0.5,39,100],[31,0.5,44,100],[32,0.5,37,100],[33,0.5,42,100],[34,0.5,35,100],[35,0.5,40,100],[36,0.5,33,100],[37,0.5,38,100],[38,0.5,43,100],[39,0.5,36,100]],"beat":[[0,0.5,33,110],[1,0.5,33,110],[2,0.5,33,110],[3,0.5,33,110],[4,0.5,33,110],[5,0.5,33,110],[6,0.5,33,110],[7,0.5,33,110],[8,0.5,33,110],[9,0.5,33,110],[10,0.5,33,110],[11,0.5,33,110],[12,0.5,33,110],[13,0.5,33,110],[14,0.5,33,110],[15,0.5,33,110],[16,0.5,33,110],[17,0.5,33,110],[18,0.5,33,110],[19,0.5,33,110],[20,0.5,33,110],[21,0.5,33,110],[22,0.5,33,110],[23,0.5,33,110],[24,0.5,33,110],[25,0.5,33,110],[26,0.5,33,110],[27,0.5,33,110],[28,0.5,33,110],[29,0.5,33,110],[30,0.5,33,110],[31,0.5,33,110],[32,0.5,33,110],[33,0.5,33,110],[34,0.5,33,110],[35,0.5,33,110],[36,0.5,33,110],[37,0.5,33,110],[38,0.5,33,110],[39,0.5,33,110]]},"parts":{"all":{"sound":"bus"},"bass":{"sound":"growl","line":"low","into":"all","mix":{"pan":0.2},"duck":{"by":"kick","down":6,"attack":1,"release":90},"drawn":{"cutoff":[[0,300,"smooth"],[30,5000]]}},"kick":{"sound":"drum","line":"beat"}}}"#
+
+/// What the window knows of a song, for a player that is asked by numbers only: nothing.
+fn nobody() -> live.SongInfo fails { live.LiveError } { live.SongInfo { title: "", bpm: 120.0, beats: 40.0, score_frames: 0, sections: [], parts: [] } }
+
+fn loudest(p: Player) -> f32 {
+    let t = 0.0f32
+    for x in p.out { t = std.f32.max(t, x.abs()) }
+    t
+}
+
+fn strike(mut p: Player, part: u64, key: u64, vel: u64, beat: f64, length: f64) -> str needs { Desk } {
+    p.key(part, key, vel, beat, length)
+    let .Some(job) = p.key_job() else { return "no job" }
+    p.take_key(make_key(job))
+}
+
+// The largest step from one frame to the next, both sides.
+fn steepest(p: Player, mut last: [f32; 2]) -> f32 {
+    let t = 0.0f32
+    for i in 0..256u64 { for c in 0..2u64 {
+        t = std.f32.max(t, (p.out[2 * i + c] - last[c]).abs())
+        last[c] = p.out[2 * i + c]
+    } }
+    t
+}
+
+// Plays both and writes down where the first has a click the second has not: frames since the start, and whether it is the high one.
+fn clicks(mut p: Player, mut q: Player, blocks: u64, size: u64, mut quiet: u64, mut at: u64, mut found: Vec<(u64, bool)>) needs { Desk } {
+    for _ in 0..blocks {
+        p.pull(size); q.pull(size)
+        for i in 0..size {
+            let d = (p.out[2 * i] - q.out[2 * i]).abs()
+            assert (p.out[2 * i] - q.out[2 * i] - (p.out[2 * i + 1] - q.out[2 * i + 1])).abs() < 0.000001
+            if d > 0.000001 {
+                if quiet > 100 { found.push((at, false)) }
+                quiet = 0
+                if d > 0.15 { let n = found.len() - 1; found[n] = (found[n].0, true) }
+            } else { quiet = quiet + 1 }
+            at = at + 1
+        }
+    }
+}
+
+// What `one/` itself plays, as it leaves for the loudspeaker.
+priv struct Bare { plan: one.Plan, song: one.Player, l: Vec<f32>, r: Vec<f32> }
+priv fn bare(text: str) -> Bare fails { one.Wrong } {
+    let value = std.json.Value.parse(text) catch { _ => std.json.Value.Null }
+    let plan = one.plan_of(value)?
+    let song = one.player_new(plan, false)
+    Bare { plan: move plan, song: move song, l: Vec.filled<f32>(256, 0.0), r: Vec.filled<f32>(256, 0.0) }
+}
+priv fn same(mut b: Bare, p: Player, n: u64) -> bool {
+    one.fill(mut b.song, b.plan, mut b.l[0..n], mut b.r[0..n])
+    for i in 0..n { if p.out[2 * i] != b.l[i] * OUT || p.out[2 * i + 1] != b.r[i] * OUT { return false } }
+    true
+}
+
+test "a new song sounds as its file does, sample for sample, takes no memory and ends with it" {
+    provide { Desk } {
+        for block in [256u64, 100] {
+            let p = Player.open(ONE, nobody()?)?
+            let b = bare(ONE)?
+            p.play(true)
+            p.pull(0)
+            let taken = std.perf.heap_allocs()
+            let blocks = b.plan.frames / block
+            for n in 0..blocks { p.pull(block); assert same(mut b, p, block) }
+            assert std.perf.heap_allocs() == taken
+            let _ = p.look()
+            p.pull(512)
+            let _ = p.look()
+            assert !p.playing && p.frame == b.plan.frames
+            p.pull(256)
+            assert loudest(p) == 0.0
+            // Play at the end stays silent; from the beginning it is the song again.
+            p.play(true); p.pull(256)
+            assert loudest(p) == 0.0
+            p.stop(); p.play(true)
+            let c = bare(ONE)?
+            for n in 0..200u64 { p.pull(block); assert same(mut c, p, block) }
+            p.close()
+        }
+    }
+}
+
+test "a new song that is refused says where and why" {
+    provide { Desk } {
+        let why = try { let _ = Player.open(ONE.replace("\"line\":\"low\"", "\"line\":\"lost\""), nobody()?)?; "" } catch { live.LiveError { why } => why.clone() }
+        assert why.contains("parts.bass")
+    }
+}
+
+test "each knob of a new song turns by its number, is heard in the next block and goes back" {
+    provide { Desk } {
+        let p = Player.open(ONE, nobody()?)?
+        let q = Player.open(ONE, nobody()?)?
+        p.play(true); q.play(true)
+        for n in 0..40u64 { p.pull(256); q.pull(256) }
+        for (part, name, value) in [(1u64, "cutoff", 3000.0f32), (1u64, "drive", 1.0f32), (1u64, "mix.gain", 0.3f32), (0u64, "to", 200.0f32), (2u64, "length", 700.0f32), (2u64, "mix.pan", -1.0f32)] {
+            let slot = p.number(part, name)
+            assert slot >= 0 && p.can_turn(part, slot)
+            p.turn(part, slot.to_u64(), value)
+            // The drum sounds on every beat.
+            let apart = 0.0f32
+            let taken = std.perf.heap_allocs()
+            p.pull(256)
+            let took = std.perf.heap_allocs()
+            assert took == taken
+            q.pull(256)
+            for n in 0..100u64 { for i in 0..512u64 { apart = std.f32.max(apart, (p.out[i] - q.out[i]).abs()) }; p.pull(256); q.pull(256) }
+            assert apart > 0.001
+            let _ = p.look()
+            if name != "cutoff" { assert ((p.value(part, name) ?? 0.0) - value).abs() < 0.001 * (1.0 + value.abs()) }
+            p.let_go(part, name)
+            for n in 0..400u64 { p.pull(256); q.pull(256) }
+            let _ = p.look(); let _ = q.look()
+            assert ((p.value(part, name) ?? 0.0) - (q.value(part, name) ?? 1.0)).abs() < 0.001 * (1.0 + value.abs())
+        }
+        assert p.value(1, "nothing") is .None
+        assert p.job() is .None
+        p.close(); q.close()
+    }
+}
+
+test "in a pause a new song stands still, a knob shows its value there, and it goes on where it was" {
+    provide { Desk } {
+        let p = Player.open(ONE, nobody()?)?
+        p.play(true)
+        for n in 0..99u64 { p.pull(256) }
+        p.play(false)
+        let last: [f32; 2] = [p.out[510], p.out[511]]
+        let own = 0.0f32
+        for n in 0..8u64 { p.pull(256); own = std.f32.max(own, steepest(p, mut last)) }
+        assert own < 0.05
+        assert loudest(p) == 0.0
+        let _ = p.look()
+        let there = p.frame
+        assert !p.playing && there > 0
+        p.turn(1, 1, 0.9)
+        p.turn(1, 0, 4000.0)
+        for n in 0..50u64 { p.pull(256); assert loudest(p) == 0.0 }
+        let _ = p.look()
+        assert p.frame == there && (p.value(1, "drive") ?? 0.0) == 0.9
+        p.play(true)
+        for n in 0..20u64 { p.pull(256); own = std.f32.max(own, steepest(p, mut last)) }
+        assert own < 0.05 && loudest(p) > 0.001
+        // Muted before it starts: not even its first milliseconds are heard.
+        let q = Player.open(ONE, nobody()?)?
+        let (st, mx) = (live.SettingsBus.new(), live.MixerBus.new())
+        mx.set_mute(1, true); mx.set_mute(2, true)
+        q.follow(st, mx)
+        q.play(true)
+        for n in 0..50u64 { q.pull(256); assert loudest(q) == 0.0 }
+        p.close(); q.close()
+    }
+}
+
+test "a new song sent anywhere sounds as if opened there, in a pause and after a stop" {
+    provide { Desk } {
+        let p = Player.open(ONE, nobody()?)?
+        p.play(true)
+        for n in 0..77u64 { p.pull(256) }
+        for (k, to) in [(0u64, 48000u64), (1u64, 100003u64), (2u64, 0u64), (3u64, 700000u64)] {
+            if k % 2 == 0 { p.play(false) } else { p.stop() }
+            if k == 2 { p.pull(4096) }
+            p.seek(to)
+            p.pull(2048)
+            let _ = p.look()
+            assert p.at_its_place() && p.frame == to
+            p.play(true)
+            let b = bare(ONE)?
+            one.seek(mut b.song, b.plan, to)
+            for n in 0..200u64 { p.pull(256); assert same(mut b, p, 256) }
+        }
+        // While it plays: at the new place within the next block, without a click.
+        let last: [f32; 2] = [p.out[510], p.out[511]]
+        let most = 0.0f32
+        for n in 0..60u64 {
+            p.seek(2000 + (n * 48611) % 900000)
+            p.pull(256); most = std.f32.max(most, steepest(p, mut last))
+            let _ = p.look()
+            let want = 2000 + (n * 48611) % 900000 + 256
+            assert p.at_its_place() && p.frame <= want && p.frame + 16 > want
+        }
+        assert most < 0.06
+        p.close()
+    }
+}
+
+test "Play soon after Stop waits a few blocks for the rooms to empty, then the song is there from its first sample" {
+    provide { Desk } {
+        let p = Player.open(ONE, nobody()?)?
+        p.play(true)
+        for n in 0..300u64 { p.pull(256) }
+        // Faded out after two blocks; asked for in the same picture it would go on without a gap.
+        p.stop()
+        p.pull(256); p.pull(256)
+        p.play(true)
+        let b = bare(ONE)?
+        let waits = 0u64
+        while { p.pull(256); let _ = p.look(); p.frame == 0 } && waits < 40 { assert loudest(p) == 0.0; waits = waits + 1 }
+        assert waits < 12 && p.frame == 256
+        // A place chosen while a Play waits does not drop the Play.
+        let q = Player.open(ONE, nobody()?)?
+        q.play(true)
+        for n in 0..300u64 { q.pull(256) }
+        q.play(false); q.pull(1024)
+        q.seek(48000); q.play(true); q.seek(96000)
+        for n in 0..20u64 { q.pull(256) }
+        let _ = q.look()
+        assert q.playing && q.frame > 96000
+        q.play(false); q.pull(1024)
+        q.seek(48000); q.play(true); q.stop()
+        for n in 0..20u64 { q.pull(256) }
+        let _ = q.look()
+        assert !q.playing && q.frame == 0
+        q.close()
+        assert same(mut b, p, 256)
+        for n in 0..200u64 { p.pull(256); assert same(mut b, p, 256) }
+        p.close()
+    }
+}
+
+test "a new song goes round on the frame, and a loop changed while it plays takes it in" {
+    provide { Desk } {
+        let p = Player.open(ONE, nobody()?)?
+        let b = bare(ONE)?
+        p.loop_range(true, 48000, 100001)
+        p.seek(48000)
+        p.play(true)
+        one.seek(mut b.song, b.plan, 48000)
+        assert one.go_round(mut b.song, b.plan, true, 48000, 100001)
+        for n in 0..700u64 { p.pull(256); assert same(mut b, p, 256) }
+        let _ = p.look()
+        assert p.playing && p.frame >= 48000 && p.frame < 100001
+        assert (p.round() ?? (0u64, 0u64)).1 == 100001
+        // Shorter than 20 ms is made that long.
+        p.loop_range(true, 9000, 9010)
+        p.pull(2048)
+        let _ = p.look()
+        assert p.frame >= 9000 && p.frame <= 9960 && p.playing
+        p.loop_range(false, 0, 0)
+        p.pull(48000)
+        let _ = p.look()
+        assert p.frame > 40000
+        p.close()
+    }
+}
+
+test "a key of a new song sounds as that note does in the song, whatever is muted, and ends" {
+    provide { Desk } {
+        for (part, key, vel, length) in [(1u64, 33u64, 100u64, 0.5f64), (2u64, 33u64, 110u64, 0.5f64)] {
+            // The song with this one note alone, giving way to nobody.
+            let alone = ONE.replace(",\"duck\":{\"by\":\"kick\",\"down\":6,\"attack\":1,\"release\":90}", "")
+            assert alone != ONE
+            // Notes before it would still ring there.
+            let halves = [alone.split("\"lines\":")[0].clone(), alone.split(",\"parts\":")[1].clone()]
+            alone = "${halves[0]}\"lines\":{\"low\":[[12,0.5,33,100]],\"beat\":[[12,0.5,33,110]]},\"parts\":${halves[1]}"
+            let b = bare(alone)?
+            for i in 1..3u64 { if i != part { one.mute(mut b.song, i, true) } }
+            let p = Player.open(ONE, nobody()?)?
+            let (st, mx) = (live.SettingsBus.new(), live.MixerBus.new())
+            mx.set_mute(part, true)
+            p.follow(st, mx)
+            p.pull(256)
+            assert loudest(p) == 0.0
+            // Beat 12 has key 33 again.
+            one.seek(mut b.song, b.plan, 288000)
+            assert strike(mut p, part, key, vel, 12.0, length) == ""
+            let taken = std.perf.heap_allocs()
+            // Until the next note of the song.
+            for n in 0..90u64 { p.pull(256); assert same(mut b, p, 256); if n == 0 { assert loudest(p) > 0.0 && std.perf.heap_allocs() == taken } }
+            let _ = p.look()
+            assert !p.playing && p.frame == 0 && p.keys_there() == 1
+            let blocks = 0u64
+            while p.keys_there() > 0 && blocks < 4000 { p.pull(256); let _ = p.look(); blocks = blocks + 1 }
+            // The block in which it ended may still hold the last of its room.
+            assert p.keys_there() == 0 && loudest(p) < 0.000001
+            p.pull(256)
+            assert loudest(p) == 0.0
+            p.close()
+        }
+        let p = Player.open(ONE, nobody()?)?
+        assert strike(mut p, 0, 60, 100, 0.0, 1.0).contains("group")
+        // It hears what the hand turned.
+        let (q, r) = (Player.open(ONE, nobody()?)?, 0.0f32)
+        q.turn(1, 1, 1.0)
+        assert strike(mut p, 1, 40, 100, 0.0, 1.0) == "" && strike(mut q, 1, 40, 100, 0.0, 1.0) == ""
+        for n in 0..20u64 { p.pull(256); q.pull(256); for i in 0..512u64 { r = std.f32.max(r, (p.out[i] - q.out[i]).abs()) } }
+        assert r > 0.001
+        p.close(); q.close()
+    }
+}
+
+test "beside a playing new song two hundred quick keys change nothing afterwards, make no click and leave nothing behind" {
+    provide { Desk } {
+        let p = Player.open(ONE, nobody()?)?
+        let b = bare(ONE)?
+        p.play(true)
+        let last: [f32; 2] = [0.0; 2]
+        let most = 0.0f32
+        for n in 0..200u64 {
+            assert strike(mut p, 1 + n % 2, 40 + n % 12, 100, (n % 30).to_f64(), 0.25) == ""
+            for k in 0..1 + n % 3 { p.pull(256); let _ = same(mut b, p, 256); most = std.f32.max(most, steepest(p, mut last)) }
+            let _ = p.look()
+        }
+        assert most < 0.12
+        p.stop()
+        let n = 0u64
+        while p.keys_there() > 0 && n < 100 { p.pull(256); let _ = p.look(); n = n + 1 }
+        assert p.keys_there() == 0
+        // Its rooms are emptied one a block; a Play before that waits for them.
+        for k in 0..8u64 { p.pull(256) }
+        p.play(true)
+        let c = bare(ONE)?
+        for k in 0..100u64 { p.pull(256); assert same(mut c, p, 256) }
+        p.close()
+    }
+}
+
+test "the metronome of a new song clicks on each beat to the sample, through a loop" {
+    provide { Desk } {
+        let p = Player.open(ONE, nobody()?)?
+        let q = Player.open(ONE, nobody()?)?
+        p.metronome(true)
+        // Beat 6.5 to 9: 7, 8 and again, 24000 frames a beat.
+        p.seek(156000); q.seek(156000)
+        p.loop_range(true, 156000, 216000); q.loop_range(true, 156000, 216000)
+        p.play(true); q.play(true)
+        let found: Vec<(u64, bool)> = []
+        let (quiet, at) = (1000u64, 0u64)
+        clicks(mut p, mut q, 1100, 256, mut quiet, mut at, mut found)
+        assert found.len() == 10
+        for n in 0..found.len() {
+            assert found[n].0 == (n / 2) * 60000 + (if n % 2 == 0 { 12000u64 } else { 36000u64 }) && found[n].1 == (n % 2 == 1)
+        }
+        p.close(); q.close()
+    }
+}
+
+test "the window sees notes and levels of a new song, and mute and solo" {
+    provide { Desk } {
+        let p = Player.open(ONE, nobody()?)?
+        p.watch(0, .Some(1))
+        p.play(true)
+        for n in 0..10u64 { p.pull(256) }
+        let _ = p.look()
+        let found: [f32; 32] = [0.0; 32]
+        assert p.notes(0, mut found[0..32]) == 1 && found[0] == 2560.0 && found[1] == 12000.0 && found[2] == 1.0
+        assert p.level(1) > 0.01 && p.level(2) > 0.01 && p.level(0) > 0.01
+        let (st, mx) = (live.SettingsBus.new(), live.MixerBus.new())
+        mx.set_solo(2, true)
+        p.follow(st, mx)
+        let q = Player.open(ONE, nobody()?)?
+        q.pull(0)
+        for n in 0..400u64 { p.pull(256); let _ = p.look() }
+        assert p.level(1) < 0.001 && p.level(2) > 0.01
+        p.close(); q.close()
+    }
+}
+
+// ---- What may leave for the card ----
+
+priv const TOO_LOUD: str = "300 * body * amp * vel * level"
+
+test "a song made far too loud, with keys and the metronome on top, never goes above what may leave" {
+    provide { Desk } {
+        for clicks in [false, true] {
+            let text = ONE.replace("\"out\":\"body * amp * vel * level\"", "\"out\":\"$TOO_LOUD\"")
+            assert text != ONE
+            let p = Player.open(text, nobody()?)?
+            p.metronome(clicks)
+            p.play(true)
+            let most = 0.0f32
+            for n in 0..2000u64 {
+                if n % 300 == 100 {
+                    p.key(1, 40 + n / 300, 127, 0.0, 1.0)
+                    if p.key_job() is .Some(k) { assert p.take_key(make_key(k)) == "" }
+                }
+                p.pull(256)
+                let _ = p.look()
+                most = std.f32.max(most, loudest(p))
+            }
+            // It did reach the ceiling, and the loudest click came on top of it.
+            assert most > 0.98 * CEILING * OUT
+            assert most <= (if clicks { ALL_MOST } else { CEILING * OUT }) * 1.00001
+            assert ALL_MOST < 0.7079 && p.broke() == 0
+            p.close()
+        }
+    }
+}
+
+test "the ceiling lets go without a jump, and a frame that is no number is silent and leaves nothing behind" {
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(48000, 1.0f32), Vec.filled(48000, 1.0f32))
+    for i in 0..480u64 { l[i] = 40.0 }
+    let (g, broke) = held_under(mut l[0..48000], mut r[0..48000], 1.0)
+    assert broke == 0 && g > 0.99
+    for i in 0..480u64 { assert l[i] <= CEILING * 1.00001 && r[i] <= CEILING }
+    for i in 481..48000u64 { assert (r[i] - r[i - 1]).abs() < 0.001 }
+    let (none, endless) = (0.0f32 / 0.0f32, 1.0f32 / 0.0f32)
+    let (a, b): (Vec<f32>, Vec<f32>) = (Vec.filled(64, 1.0f32), Vec.filled(64, 1.0f32))
+    a[3] = none
+    b[5] = endless
+    a[7] = -endless
+    b[7] = none
+    let (h, bad) = held_under(mut a[0..64], mut b[0..64], 1.0)
+    assert bad == 3 && h == 1.0
+    for i in 0..64u64 { let want: f32 = if i == 3 || i == 5 || i == 7 { 0.0 } else { 1.0 }; assert a[i] == want && b[i] == want }
+}
+
+test "a song with a sound that is no number never sends one to the card, and plays again without that sound" {
+    provide { Desk } {
+        let big = "1000000000 * 1000000000 * 1000000000 * 1000000000 * 1000000000"
+        let text = ONE.replace("\"out\":\"body * amp * vel * level\"", "\"out\":\"$big * body * amp * vel * level\"")
+        assert text != ONE
+        let p = Player.open(text, nobody()?)?
+        p.play(true)
+        for _ in 0..200u64 {
+            p.pull(256)
+            for x in p.out { assert std.f32.is_finite(x) && x.abs() <= CEILING * OUT * 1.00001 }
+            let _ = p.look()
+        }
+        // The engine gave silence for that part already; `held_under` is there for what gets past it.
+        assert p.broke() == 0
+        p.song(ONE, nobody()?)
+        if p.job() is .Some(j) { assert p.take(make(j)) == "" }
+        for _ in 0..200u64 { p.pull(256); let _ = p.look() }
+        let _ = p.broke()
+        let most = 0.0f32
+        for _ in 0..200u64 { p.pull(256); let _ = p.look(); most = std.f32.max(most, loudest(p)) }
+        assert p.broke() == 0 && most > 0.01
+        p.close()
+    }
+}
+
+test "the Master stays with the hand when everything else is let go, and in a song that is only just open" {
+    provide { Desk } {
+        let big = ONE.replace("\"parts\":{", "\"parts\":{\"master\":{\"sum\":true,\"mix\":{\"gain\":4}},")
+        let p = Player.open(big, nobody()?)?
+        // The hand had it before the first picture.
+        p.sum_at(0.01)
+        p.play(true)
+        for _ in 0..60u64 { p.sum_at(0.01); p.pull(256) }
+        let _ = p.look()
+        p.sum_forget()
+        for n in 0..300u64 { if n == 40 { p.let_all_go() }; p.sum_at(0.01); p.pull(256) }
+        let _ = p.look()
+        let quiet = p.sum_heard() ?? SumHeard { left: 9.0, right: 9.0, high: 9.0, over: .None }
+        for _ in 0..300u64 { p.sum_at(4.0); p.pull(256) }
+        let _ = p.look()
+        let loud = p.sum_heard() ?? quiet
+        std.test.assert_eq("quiet ${quiet.high}, loud ${loud.high}", quiet.high > 0.0 && quiet.high < loud.high * 0.02, true)
+        p.close()
+    }
+}
+
+test "louder for comparing: the sound has it, what is measured of the song does not, and it stays far from full" {
+    provide { Desk } {
+        let (p, q) = (Player.open(ONE, nobody()?)?, Player.open(ONE, nobody()?)?)
+        p.play(true)
+        q.play(true)
+        q.louder(2.0)
+        for n in 0..300u64 {
+            p.pull(256)
+            q.pull(256)
+            if n > 40 { for i in 0..p.out.len() { assert (q.out[i] - 2.0 * p.out[i]).abs() < 0.0002 } }
+        }
+        let _ = p.look()
+        let _ = q.look()
+        assert (p.sum_heard() ?? SumHeard { left: 0.0, right: 0.0, high: 0.0, over: .None }).high == (q.sum_heard() ?? SumHeard { left: 0.0, right: 0.0, high: 1.0, over: .None }).high
+        // More than ten decibels it never does, whatever is asked.
+        q.louder(1000.0)
+        for _ in 0..40u64 { q.pull(256) }
+        assert loudest(q) <= 0.79001
+        p.close()
+        q.close()
+    }
+}
+
+test "the whole song: its volume follows the hand, its highest sample and the first one too loud are kept until they are forgotten" {
+    provide { Desk } {
+        // The same number as the song has it changes no sample.
+        let p = Player.open(ONE, nobody()?)?
+        let b = bare(ONE)?
+        p.sum_at(1.0)
+        p.play(true)
+        for _ in 0..40u64 { p.sum_at(1.0); p.pull(256); assert same(mut b, p, 256) }
+        let _ = p.look()
+        let m = p.sum_heard() ?? SumHeard { left: -1.0, right: -1.0, high: -1.0, over: .None }
+        assert m.left > 0.0 && m.right > 0.0 && m.high >= std.f32.max(m.left, m.right) * 0.99 && m.high <= 1.0 && m.over is .None
+        // Four times as loud: the sound has it, and the file does not say so.
+        p.sum_at(4.0)
+        for _ in 0..400u64 { p.pull(256) }
+        let _ = p.look()
+        let loud = p.sum_heard() ?? m
+        assert loud.high > m.high * 2.0
+        assert p.text == ONE
+        p.close()
+
+        // Written so loud that it goes over: the frame is the first one above full level.
+        let big = ONE.replace("\"parts\":{", "\"parts\":{\"master\":{\"sum\":true,\"mix\":{\"gain\":4}},")
+        assert big != ONE
+        let q = Player.open(big, nobody()?)?
+        let c = bare(big)?
+        q.sum_at(4.0)
+        q.play(true)
+        let (first, high) = (NOWHERE, 0.0f32)
+        for n in 0..300u64 {
+            q.pull(256)
+            one.fill(mut c.song, c.plan, mut c.l[0..256], mut c.r[0..256])
+            for i in 0..256u64 {
+                let top = std.f32.max(c.l[i].abs(), c.r[i].abs())
+                if top > high { high = top }
+                if top > 1.0 && first == NOWHERE { first = n * 256 + i }
+            }
+        }
+        let _ = q.look()
+        let over = q.sum_heard() ?? m
+        assert first != NOWHERE && (over.over ?? NOWHERE) == first && over.high == high
+        // Forgotten: it begins again with what comes.
+        q.play(false)
+        for _ in 0..8u64 { q.pull(256) }
+        q.sum_forget()
+        q.pull(256)
+        let _ = q.look()
+        let after = q.sum_heard() ?? over
+        assert after.high == 0.0 && after.over is .None
+        q.close()
+    }
+}

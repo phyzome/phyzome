@@ -1,0 +1,535 @@
+namespace one
+
+// Between the seconds of a take and the beats of the song, in both directions: for a piece that begins on beat `at` with second `from`.
+// The seconds are those of `from` and `to`, in which `longer` is taken out already, so it does not come in here again. How long a take is
+// says `takes.Recording.seconds`, and which second of its file one of these is, `takes.Recording.in_file`.
+fn take_second(at: f64, from: f64, bpm: f64, beat: f64) -> f64 { from + (beat - at) * 60.0 / bpm }
+fn take_beat(at: f64, from: f64, bpm: f64, second: f64) -> f64 { at + (second - from) * bpm / 60.0 }
+
+// Recorded parts. All recordings are made up here.
+
+// Its samples count upward, each exact in 32 bits.
+priv fn counted(i: u64) -> f32 { (i % 16777216 + 1).to_f32() / 16777216.0 }
+priv fn counts(frames: u64) -> takes.Tape { let l: Vec<f32> = Vec.with_capacity(frames); for i in 0..frames { l.push(counted(i)) }; takes.Tape { sum: "a", of: takes.Facts.none(), l: move l, r: [] } }
+// Neighbours far apart: for where a rounding would hide one frame of `counts`.
+priv fn jagged(i: u64) -> f32 { ((i * 7919) % 4096).to_f32() / 8192.0 }
+priv fn jags(frames: u64) -> takes.Tape { let l: Vec<f32> = Vec.with_capacity(frames); for i in 0..frames { l.push(jagged(i)) }; takes.Tape { sum: "j", of: takes.Facts.none(), l: move l, r: [] } }
+priv fn level(frames: u64, l: f32, r: f32) -> takes.Tape { takes.Tape { sum: "b", of: takes.Facts.none(), l: Vec.filled(frames, l), r: Vec.filled(frames, r) } }
+fn on_shelf(move tapes: Vec<takes.Tape>) -> takes.Shelf {
+    let s = takes.Shelf.new()
+    let all = move tapes
+    all.reverse()
+    while all.try_pop() is .Some(t) { s.put(std.sync.Shared.new(move t)) }
+    move s
+}
+fn off(move s: takes.Shelf) { s.unmake(takes.Watch.new()) }
+fn hear(mut player: Player, p: Plan, shelf: takes.Shelf, frames: u64, block: u64) -> Vec<f32> {
+    let (out, l, r): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], Vec.filled(block, 0.0f32), Vec.filled(block, 0.0f32))
+    let at = 0u64
+    while at < frames {
+        let n = std.num.min(block, frames - at)
+        fill_with(mut player, p, shelf, mut l[0..n], mut r[0..n])
+        for i in 0..n { out.push(l[i]); out.push(r[i]) }
+        at = at + n
+    }
+    out
+}
+priv const SUM: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+// 120 a minute: a beat is 24000 frames. `memo` is 4 s long, `long` 100 s at 44.1 kHz.
+fn taped(lead: str, words: str, more: str) -> str {
+    "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":16,\"sounds\":{\"near\":{\"title\":\"Near\",\"knobs\":{}$more}},\"recordings\":{\"memo\":{\"file\":\"memo.wav\",\"sha256\":\"$SUM\",\"rate\":48000,\"channels\":1,\"frames\":192000,\"peak\":0},\"long\":{\"file\":\"long.wav\",\"sha256\":\"$SUM\",\"rate\":44100,\"channels\":2,\"frames\":4410000,\"peak\":-6.5}},\"lines\":{\"words\":[$words]},\"parts\":{\"lead\":{\"sound\":\"near\",\"line\":\"words\"$lead}}}"
+}
+priv const ONE_: str = "{\"as\":\"one\",\"at\":1,\"of\":\"memo\",\"from\":0.5,\"to\":2.5,\"fades\":[0,0]}"
+priv const TWO: str = "{\"as\":\"two\",\"at\":6.000125,\"of\":\"memo\",\"from\":0,\"to\":0.9,\"fades\":[0,0]}"
+
+test "a recorded part gives exactly the numbers of its file, whatever the blocks, and after 200 jumps" {
+    let p = plan(change(taped("", "$TWO,$ONE_", "")))?
+    let shelf = on_shelf([counts(192000), takes.missing("")])
+    let want: Vec<f32> = []
+    for f in 0..200000u64 {
+        // The second begins on no row of 16.
+        let x = if f >= 24000 && f < 120000 { counted(f - 24000 + 24000) } else if f >= 144003 && f < 187203 { counted(f - 144003) } else { 0.0 }
+        want.push(x); want.push(x)
+    }
+    for block in [1u64, 64, 256, 4096] { let a = player_new(p, false); std.test.assert_eq("$block", hear(mut a, p, shelf, 200000, block) == want, true) }
+    let a = player_new(p, false)
+    let took = 0u64
+    let (l, r): ([f32; 256], [f32; 256]) = ([0.0; 256], [0.0; 256])
+    let to = 77u64
+    for k in 0..200u64 {
+        to = (to * 7919 + 13) % 198000
+        let before = std.perf.heap_allocs()
+        seek(mut a, p, to)
+        let at = to
+        for b in 0..5u64 {
+            fill_with(mut a, p, shelf, mut l[..], mut r[..])
+            // What was left before is gone after 4 ms, what is new is there. The row under way when it jumped is 15 frames at most.
+            if b > 0 { let here = place(a) - 256; for i in 0..256u64 { assert l[i] == want[2 * (here + i)] && r[i] == l[i] } }
+        }
+        took = took + std.perf.heap_allocs() - before
+    }
+    std.test.assert_eq("memory", took, 0u64)
+    off(move shelf)
+}
+
+test "fades, gain and pieces over each other add up; two sides stay two" {
+    let words = "{\"as\":\"a\",\"at\":0,\"of\":\"memo\",\"from\":0,\"to\":1,\"fades\":[0,10]},{\"as\":\"b\",\"at\":1.98,\"of\":\"memo\",\"from\":0,\"to\":1,\"fades\":[10,0]},{\"as\":\"c\",\"at\":6,\"of\":\"long\",\"from\":0,\"to\":100,\"gain\":2,\"fades\":[0,0]}"
+    let p = plan(change(taped("", words, "")))?
+    let shelf = on_shelf([level(192000, 0.5, 0.5), level(4800000, 0.25, -0.125)])
+    let a = player_new(p, false)
+    let x = hear(mut a, p, shelf, 200000, 256)
+    // b begins 10 ms before a ends: going out and coming in are together always one.
+    for f in 0..95520u64 { assert (x[2 * f] - 0.5).abs() < 0.0000001 }
+    assert x[2 * 95520] == 0.0 && x[2 * 143999] == 0.0
+    for f in 144000..200000u64 { assert x[2 * f] == 0.5 && x[2 * f + 1] == -0.25 }
+    off(move shelf)
+}
+
+test "a jump and a loop go over in 4 ms without a step, and a piece on the turn begins whole" {
+    let p = plan(change(taped("", "{\"as\":\"a\",\"at\":1,\"of\":\"long\",\"from\":0,\"to\":7,\"fades\":[0,0]}", "")))?
+    let shelf = on_shelf([takes.missing(""), level(4800000, 0.5, 0.5)])
+    let a = player_new(p, false)
+    let _ = hear(mut a, p, shelf, 40000, 256)
+    // The same level there: the way over is even.
+    for k in 0..20u64 { seek(mut a, p, 50000 + 1000 * k); for v in hear(mut a, p, shelf, 300, 64) { assert (v - 0.5).abs() < 0.000001 } }
+    // Many jumps within 4 ms of each other: still even, however close.
+    for gap in [1u64, 5, 16, 32, 48, 100, 191] {
+        for k in 0..60u64 { seek(mut a, p, 50000 + 1000 * k + k); for v in hear(mut a, p, shelf, gap, 16) { std.test.assert_eq("$gap: $v", (v - 0.5).abs() < 0.000001, true) } }
+    }
+    // To the first frame of a piece, close before it and close behind it, again and again. It has no fades.
+    for gap in [1u64, 5, 16, 32, 100, 191] { for to in [24000u64, 23999, 23990, 23900, 23809, 24001, 24010, 24150] { for other in [to, 50000] {
+        let near: Vec<f32> = []
+        seek(mut a, p, 60000)
+        let _ = hear(mut a, p, shelf, 400, 16)
+        for k in 0..60u64 { seek(mut a, p, if k % 2 == 0 { to } else { other }); for v in hear(mut a, p, shelf, gap, 16) { near.push(v) } }
+        std.test.assert_eq("$gap $to $other: ${loudest_of(near[..])} ${step(near[..])}", loudest_of(near[..]) <= 0.500001 && step(near[..]) < 2.0 * 0.5 / 192.0, true)
+    } } }
+    // From silence it begins as it is written.
+    seek(mut a, p, 1000)
+    let _ = hear(mut a, p, shelf, 400, 256)
+    seek(mut a, p, 24000)
+    for v in hear(mut a, p, shelf, 1000, 256) { assert v == 0.5 }
+    // Away again before those 4 ms are over: it was whole, and goes out as the whole.
+    for gap in [1u64, 16, 100] {
+        seek(mut a, p, 1000)
+        let _ = hear(mut a, p, shelf, 400, 256)
+        seek(mut a, p, 24000)
+        for v in hear(mut a, p, shelf, gap, 16) { assert v == 0.5 }
+        seek(mut a, p, 50000)
+        for v in hear(mut a, p, shelf, 400, 16) { std.test.assert_eq("$gap: $v", (v - 0.5).abs() < 0.000001, true) }
+    }
+    // From there to where nothing is, and back at once, again and again: never above it, never a step.
+    // What goes out at once can have been up to twice the whole, so it falls at most twice as fast as one jump.
+    let fast: Vec<f32> = []
+    for k in 0..60u64 { seek(mut a, p, if k % 2 == 0 { 1000 } else { 50000 }); for v in hear(mut a, p, shelf, 16 + k, 16) { fast.push(v) } }
+    std.test.assert_eq("${step(fast[..])} ${loudest_of(fast[..])}", step(fast[..]) < 2.0 * 0.5 / 192.0 && loudest_of(fast[..]) <= 0.500001, true)
+    seek(mut a, p, 50000)
+    let _ = hear(mut a, p, shelf, 300, 64)
+    // Where nothing sounds it goes out evenly.
+    seek(mut a, p, 1000)
+    let out = hear(mut a, p, shelf, 400, 256)
+    assert step(out[..]) < 0.003 && out[799] == 0.0
+    // Round from the end of nothing: the piece begins on the turn, at its full height.
+    seek(mut a, p, 100000)
+    assert go_round(mut a, p, true, 24000, 110000)
+    let x = hear(mut a, p, shelf, 20000, 256)
+    let turn_ = 10000u64
+    for f in 200..turn_ { assert x[2 * f] == 0.5 }
+    // There one goes out as the other comes in.
+    for f in turn_ - 100..turn_ + 1000 { assert (x[2 * f] - 0.5).abs() < 0.000001 }
+    // A turn in the middle of the piece is even.
+    assert go_round(mut a, p, true, 30000, 60000)
+    let _ = hear(mut a, p, shelf, 1000, 256)
+    for v in hear(mut a, p, shelf, 70000, 256) { assert (v - 0.5).abs() < 0.000001 }
+    // Standing and going on again.
+    stand(mut a)
+    let y = hear(mut a, p, shelf, 1000, 256)
+    assert step(y[..]) < 0.003 && y[1999] == 0.0
+    let before = place(a)
+    go(mut a, p)
+    std.test.assert_eq("place", place(a), before)
+    let z = hear(mut a, p, shelf, 1000, 256)
+    assert step(z[..]) < 0.003 && z[1999] == 0.5
+    off(move shelf)
+}
+
+test "a song changed while a piece sounds: the same part goes on as it was, another goes over in 4 ms with the old recording" {
+    let v = change(taped("", ONE_, ""))
+    let p = plan(v)?
+    let (_, _, q) = changed(v, change("{\"set\":\"lead.mix.pan\",\"to\":0}"))?
+    let (_, _, o) = changed(v, change("{\"set\":\"words@one.of\",\"to\":\"long\"}"))?
+    let shelf = on_shelf([counts(192000), takes.missing("")])
+    let a = player_new(p, false)
+    let whole = hear(mut a, p, shelf, 60000, 256)
+    let b = player_new(p, false)
+    let _ = hear(mut b, p, shelf, 40000, 256)
+    // Where it lies in the mix is none of the piece's business.
+    let more = shelf.share()
+    let c = player_bare(q, false)
+    take_over_with(mut c, q, more, mut b, p, shelf)
+    assert hear(mut c, q, more, 20000, 256)[..] == whole[80000..120000]
+    // Another recording behind the same piece: 4 ms of both, then only the new one.
+    let other = on_shelf([takes.missing(""), level(4800000, 0.25, 0.25)])
+    let d = player_bare(o, false)
+    take_over_with(mut d, o, other, mut c, q, more)
+    off(move more)
+    off(move shelf)
+    let x = hear(mut d, o, other, 1000, 256)
+    for f in 0..1000u64 {
+        let now = std.f32.min(1.0, (f + 1).to_f32() / 192.0)
+        // What the mix hears goes over, and the part does: together a curve without a step.
+        let old = counted(60000 + f) * (1.0 - now)
+        assert (x[2 * f] - ((old + 0.25 * now) * now + old)).abs() < 0.00001
+    }
+    // A file that was missing and is there now is another one too.
+    let there = on_shelf([takes.missing(""), level(4800000, 0.5, 0.5)])
+    let gone = on_shelf([takes.missing(""), takes.missing("")])
+    let e = player_bare(o, false)
+    take_over_with(mut e, o, gone, mut d, o, other)
+    let y = hear(mut e, o, gone, 1000, 256)
+    assert step(y[..]) < 0.003 && y[1999] == 0.0
+    let g = player_bare(o, false)
+    take_over_with(mut g, o, there, mut e, o, gone)
+    let z = hear(mut g, o, there, 1000, 256)
+    assert step(z[..]) < 0.006 && z[1999] == 0.5
+    off(move other); off(move there); off(move gone)
+}
+
+test "another tempo: the piece begins on its beat, keeps its length, and goes over in 4 ms" {
+    let v = change(taped("", ONE_, ""))
+    let (_, _, q) = changed(v, change("{\"set\":\"bpm\",\"to\":60}"))?
+    std.test.assert_eq("begins", q.parts[0].pieces[0].start, 48000u64)
+    std.test.assert_eq("long", q.parts[0].pieces[0].count, 96000u64)
+    let p = plan(v)?
+    let shelf = on_shelf([level(192000, 0.5, 0.5), takes.missing("")])
+    let a = player_new(p, false)
+    let _ = hear(mut a, p, shelf, 40000, 256)
+    let b = player_bare(q, false)
+    take_over_with(mut b, q, shelf, mut a, p, shelf)
+    std.test.assert_eq("place", place(b), 80000u64)
+    for x in hear(mut b, q, shelf, 1000, 256) { assert (x - 0.5).abs() < 0.000001 }
+    off(move shelf)
+}
+
+test "the chain, the mix, a group and giving way take a recorded part as any other" {
+    // Its own gain, then a group's.
+    let v = after(change(taped(",\"mix\":{\"gain\":0.5}", ONE_, "")), ["{\"set\":\"sounds.glue\",\"to\":{\"title\":\"G\",\"knobs\":{}}}", "{\"set\":\"parts.both\",\"to\":{\"sound\":\"glue\",\"mix\":{\"gain\":0.5}}}", "{\"set\":\"parts.lead.into\",\"to\":\"both\"}"])?
+    let p = plan(v)?
+    assert p.parts[0].recorded && !p.parts[0].group && p.parts[1].group && !p.parts[1].recorded
+    assert song_list(p).contains("\"recorded\":true")
+    // A room rings on after the piece, and then the part rests.
+    let w = after(change(taped("", ONE_, ",\"after\":[{\"as\":\"hall\",\"do\":\"room\",\"add\":0.5,\"time\":0.5}]")), [])?
+    let q = plan(w)?
+    // Another part gives way to it: not possible for a group.
+    let bed = "{\"as\":\"bed\",\"at\":0,\"of\":\"memo\",\"from\":0,\"to\":4,\"fades\":[0,0]}"
+    let e = plan(after(change(taped("", ONE_, "")), ["{\"set\":\"lines.under\",\"to\":[$bed]}", "{\"set\":\"parts.pad\",\"to\":{\"sound\":\"near\",\"line\":\"under\",\"duck\":{\"by\":\"lead\",\"down\":12,\"attack\":1,\"release\":90}}}", "{\"set\":\"lead.mix.pan\",\"to\":-1}"])?)?
+    let shelf = on_shelf([level(192000, 0.5, 0.5), takes.missing("")])
+    let a = player_new(p, false)
+    let x = hear(mut a, p, shelf, 60000, 256)
+    assert x[2 * 23999] == 0.0 && x[2 * 30000] == 0.125
+    let b = player_new(q, false)
+    let y = hear(mut b, q, shelf, 330000, 256)
+    assert loudest_of(y[0..48000]) == 0.0 && loudest_of(y[2 * 120100..2 * 122000]) > 0.001 && b.parts[0].rests
+    let c = player_new(q, false)
+    assert hear(mut c, q, shelf, 330000, 37) == y
+    let f = player_new(e, false)
+    let z = hear(mut f, e, shelf, 60000, 256)
+    assert z[2 * 20000 + 1] == 0.5 && (z[2 * 30000 + 1] - 0.5 * 0.2511886).abs() < 0.001
+    // Nobody can play keys on it.
+    assert !press(mut f, e, 0, 60.0, 100.0)
+    off(move shelf)
+}
+
+test "every change of a recorded part is taken back to the last byte" {
+    let first = change("{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":16,\"sounds\":{\"near\":{\"title\":\"Near\",\"knobs\":{}}},\"lines\":{\"words\":[]},\"parts\":{\"lead\":{\"sound\":\"near\",\"line\":\"words\"}}}")
+    let now = first.clone()
+    let backs: Vec<std.json.Value> = []
+    for text in [
+        "{\"set\":\"recordings.memo\",\"to\":{\"file\":\"memo.wav\",\"sha256\":\"$SUM\",\"rate\":48000,\"channels\":1,\"frames\":192000,\"peak\":0}}",
+        "{\"set\":\"recordings.more\",\"to\":{\"file\":\"more.wav\",\"sha256\":\"$SUM\",\"rate\":44100,\"channels\":1,\"frames\":192000,\"peak\":0}}",
+        "{\"add\":\"words\",\"item\":$TWO}", "{\"add\":\"words\",\"item\":$ONE_,\"at\":0}", "{\"set\":\"words@two.at\",\"to\":7.25}", "{\"set\":\"words@one.gain\",\"to\":1.1}", "{\"set\":\"words@one.fades.1\",\"to\":40}",
+        "{\"set\":\"words@one.who\",\"to\":\"person\"}", "{\"drop\":\"words@one.gain\"}", "{\"drop\":\"recordings.more\"}", "{\"drop\":\"words@one\"}", "{\"drop\":\"words@two\"}", "{\"drop\":\"recordings.memo\"}",
+    ] {
+        let (next, back, _) = changed(now, change(text))?
+        assert next.encode() != now.encode()
+        now = move next
+        backs.push(move back)
+    }
+    while backs.try_pop() is .Some(back) { let (next, _, _) = changed(now, back)?; now = move next }
+    std.test.assert_eq("as said", now.encode(), first.encode())
+}
+
+priv fn not(words: str, text: str) -> str { try { let _ = changed(change(taped("", words, "")), change(text))?; "taken" } catch { Wrong { at, why } => "$at: $why" } }
+test "a piece or a recording that cannot be is refused, with its place" {
+    for (text, says) in [
+        ("{\"drop\":\"recordings.memo\"}", "lines.words.two.of: memo is not a recording of this song; there are long"), ("{\"set\":\"words@three.at\",\"to\":1}", "words@three.at: no such piece; there are two, one"),
+        ("{\"set\":\"words@one.to\",\"to\":4.1}", "lines.words.one.to: is 4.1, and memo ends at 4.0 seconds"), ("{\"set\":\"words@one.to\",\"to\":0.5}", "lines.words.one.to: must lie behind from"), ("{\"set\":\"words@one.from\",\"to\":-1}", "lines.words.one.from: is -1.0"),
+        ("{\"set\":\"words@one.gain\",\"to\":5}", "lines.words.one.gain: is 5.0, outside 0.0 to 4.0"), ("{\"set\":\"words@one.at\",\"to\":16}", "lines.words.one.at: is 16.0, outside the song"), ("{\"set\":\"words@one.as\",\"to\":\"two\"}", "lines.words.two: is there twice"),
+        ("{\"set\":\"words@one.follows\",\"to\":\"two\"}", "lines.words.one.follows"), ("{\"set\":\"words@one.who\",\"to\":\"agent\"}", "lines.words.one.who: can only be person"), ("{\"add\":\"words\",\"note\":[0,1,40,100]}", "lines.words.0: is a note among pieces"),
+        ("{\"set\":\"recordings.memo.file\",\"to\":\"../memo.wav\"}", "recordings.memo.file: must be the bare name"), ("{\"set\":\"recordings.memo.file\",\"to\":\"a/b.wav\"}", "recordings.memo.file: must be the bare name"), ("{\"set\":\"recordings.memo.file\",\"to\":\".wav\"}", "recordings.memo.file: must be the bare name"),
+        ("{\"set\":\"recordings.memo.sha256\",\"to\":\"abc\"}", "recordings.memo.sha256: must be 64"), ("{\"set\":\"recordings.memo.rate\",\"to\":0.5}", "recordings.memo.rate: is 0.5"), ("{\"set\":\"recordings.memo.late\",\"to\":1}", "recordings.memo.late"),
+        ("{\"set\":\"parts.lead.line\",\"to\":\"always\"}", "parts.lead.line: near has no voice"), ("{\"set\":\"parts.recordings\",\"to\":{\"sound\":\"near\"}}", "parts.recordings: is a word of the song itself"),
+    ] { let said = not("$TWO,$ONE_", text); std.test.assert_eq("$text -> $said", said.starts_with(says), true) }
+    // Notes and a voice, pieces and a voice.
+    std.test.assert_eq("voice", try { let _ = changed(song(), change("{\"set\":\"sounds.near\",\"to\":{\"title\":\"N\",\"knobs\":{}}}"))?; let _ = plan(after(song(), ["{\"set\":\"sounds.near\",\"to\":{\"title\":\"N\",\"knobs\":{}}}", "{\"set\":\"parts.bass.sound\",\"to\":\"near\"}"])?)?; "taken" } catch { Wrong { at, .. } => at }, "parts.bass.line")
+    let many = ONE_.clone()
+    for k in 0..15u64 { many.push(",{\"as\":\"p$k\",\"at\":1.5,\"of\":\"memo\",\"from\":0,\"to\":1}") }
+    assert not(many, "{\"set\":\"title\",\"to\":\"u\"}") == "taken"
+    many.push(",{\"as\":\"q\",\"at\":1.75,\"of\":\"memo\",\"from\":0,\"to\":1}")
+    assert not(many, "{\"set\":\"title\",\"to\":\"u\"}").starts_with("lines.words: has more than 16 pieces at once at beat 1.75")
+}
+
+// Both recordings, `memo` as a take of the session `eve`.
+priv fn in_session(words: str, late: str, from: str) -> Vec<str> { ["{\"set\":\"sessions.eve\",\"to\":{\"title\":\"Eve\",\"late_ms\":$late,\"late_from\":\"$from\",\"level\":-8}}", "{\"set\":\"takes.memo\",\"to\":{\"session\":\"eve\",\"beat\":-4,\"bpm\":120,\"loop\":[4,8],\"note\":\"$words\"}}"] }
+
+test "a session's lateness moves all that was sung in it, and nothing else" {
+    let v = change(taped("", "$ONE_,{\"as\":\"two\",\"at\":6,\"of\":\"long\",\"from\":1,\"to\":2,\"fades\":[0,0]}", ""))
+    let first = v.encode()
+    let backs: Vec<std.json.Value> = []
+    let now = v.clone()
+    // 4.1 ms are 197 frames, 9.6 are 461.
+    let more = in_session("a", "4.1", "card")
+    more.push("{\"set\":\"sessions.eve.late_ms\",\"to\":9.6}")
+    more.push("{\"set\":\"sessions.eve.late_from\",\"to\":\"leak\"}")
+    for k in 0..more.len() {
+        let (next, back, p) = changed(now, change(more[k]))?
+        std.test.assert_eq("late $k", p.parts[0].pieces[0].from, 24000u64 + [0u64, 197, 461, 461][k])
+        std.test.assert_eq("other $k", p.parts[0].pieces[1].from, 48000u64)
+        assert p.parts[0].pieces[0].start == 24000 && p.parts[0].pieces[0].count == 96000
+        // No piece and no file is touched.
+        for word in ["lines", "recordings"] { if next.get_view(word) is .Some(a) { if v.get_view(word) is .Some(b) { assert a.encode() == b.encode() } } }
+        now = move next
+        backs.push(move back)
+    }
+    // Heard: the same numbers, so much further on in the file.
+    let (_, _, q) = changed(now, change("{\"set\":\"sessions.eve.late_ms\",\"to\":0}"))?
+    let p = plan(now)?
+    let shelf = on_shelf([counts(192000), level(4800000, 0.25, 0.25)])
+    let a = player_new(p, false)
+    let x = hear(mut a, p, shelf, 100000, 256)
+    for f in 24000..100000u64 { assert x[2 * f] == counted(f + 461) }
+    // Changed while it plays: 4 ms from the old place to the new one, without a step.
+    let b = player_bare(q, false)
+    take_over_with(mut b, q, shelf, mut a, p, shelf)
+    let y = hear(mut b, q, shelf, 1000, 256)
+    assert y[0] != counted(100000)
+    for f in 192..1000u64 { assert y[2 * f] == counted(100000 + f) }
+    off(move shelf)
+    while backs.try_pop() is .Some(back) { let (next, _, _) = changed(now, back)?; now = move next }
+    std.test.assert_eq("undo", now.encode(), first)
+}
+
+test "fades that are longer than their piece give way alike and leave its middle at full strength" {
+    let p = plan(change(taped("", "{\"as\":\"a\",\"at\":0,\"of\":\"memo\",\"from\":0,\"to\":1,\"fades\":[3000,1000]},{\"as\":\"b\",\"at\":6,\"of\":\"memo\",\"from\":0,\"to\":1,\"fades\":[3,5000]},{\"as\":\"c\",\"at\":12,\"of\":\"memo\",\"from\":0,\"to\":1,\"fades\":[500,500]}", "")))?
+    let seen: Vec<(u64, u64)> = []
+    for t in p.parts { for q in t.pieces { seen.push((q.comes, q.goes)) } }
+    std.test.assert_eq("${seen.len()}", seen.len(), 3u64)
+    assert seen[0] == (36000u64, 12000u64) && seen[1] == (144u64, 47856u64) && seen[2] == (24000u64, 24000u64)
+}
+
+test "where only the lateness leads past the end of the file, the piece fades there and the rest is silence" {
+    let v = change(taped("", "{\"as\":\"a\",\"at\":0,\"of\":\"memo\",\"from\":3,\"to\":4,\"fades\":[0,10]},{\"as\":\"b\",\"at\":8,\"of\":\"memo\",\"from\":3.9,\"to\":4,\"fades\":[0,0]}", ""))
+    let p = plan(after(v, in_session("a", "500", "hand"))?)?
+    // The second one has nothing left at all.
+    assert p.parts[0].pieces.len() == 1 && p.parts[0].pieces[0].count == 24000
+    let shelf = on_shelf([level(192000, 0.5, 0.5), takes.missing("")])
+    let a = player_new(p, false)
+    let x = hear(mut a, p, shelf, 210000, 256)
+    assert x[2 * 23000] == 0.5 && step(x[2 * 22000..]) < 0.0011 && loudest_of(x[2 * 24000..]) == 0.0
+    off(move shelf)
+    // What is written past the end is refused all the same.
+    assert not("{\"as\":\"a\",\"at\":0,\"of\":\"memo\",\"from\":3,\"to\":4.1}", "{\"set\":\"title\",\"to\":\"u\"}").contains("and memo ends at 4.0 seconds")
+}
+
+test "a session or a take that cannot be is refused, with its place" {
+    let v = after(change(taped("", ONE_, "")), in_session("a", "4.1", "card"))?
+    for (text, says) in [
+        ("{\"set\":\"sessions.eve.late_ms\",\"to\":-1}", "sessions.eve.late_ms: is -1.0, outside 0 to 2000 ms"), ("{\"set\":\"sessions.eve.late_ms\",\"to\":2001}", "sessions.eve.late_ms"), ("{\"drop\":\"sessions.eve.late_ms\"}", "sessions.eve.late_ms"),
+        ("{\"set\":\"sessions.eve.late_from\",\"to\":\"ear\"}", "sessions.eve.late_from: is ear; it can be"), ("{\"set\":\"sessions.eve.late_from\",\"to\":\"unknown\"}", "sessions.eve.late_ms: is 4.1, but late_from says"), ("{\"set\":\"sessions.eve.late\",\"to\":1}", "sessions.eve.late"),
+        ("{\"drop\":\"sessions.eve\"}", "takes.memo.session: eve is not a session of this song; there are none"), ("{\"set\":\"takes.other\",\"to\":{\"session\":\"eve\",\"beat\":0,\"bpm\":120}}", "takes.other: has the name of no recording"),
+        ("{\"drop\":\"takes.memo.beat\"}", "takes.memo.beat: is missing"), ("{\"set\":\"takes.memo.bpm\",\"to\":10}", "takes.memo.bpm: is 10.0, outside"), ("{\"set\":\"takes.memo.loop\",\"to\":[8,4]}", "takes.memo.loop: must end behind"), ("{\"set\":\"takes.memo.loop\",\"to\":[8,40]}", "takes.memo.loop.1: is 40.0"),
+        ("{\"set\":\"takes.memo.ask\",\"to\":\"hook\"}", "takes.memo.ask"),
+    ] { let said = try { let _ = changed(v, change(text))?; "taken" } catch { Wrong { at, why } => "$at: $why" }; std.test.assert_eq("$text -> $said", said.starts_with(says), true) }
+}
+
+// ---- what a change, a loop or a hush could lose without anybody hearing it at once
+
+priv const SHORT_: str = "{\"as\":\"a\",\"at\":1,\"of\":\"long\",\"from\":0,\"to\":0.1,\"fades\":[0,0]}"
+
+test "a loop turns on its frame, also when it ends in a long silence that a block skips" {
+    let p = plan(change(taped("", SHORT_, "")))?
+    let shelf = on_shelf([takes.missing(""), level(4800000, 0.5, 0.5)])
+    for (end, block) in [(40207u64, 4096u64), (40207, 256), (40207, 16), (40000, 1000), (40001, 60000)] {
+        let a = player_new(p, false)
+        assert go_round(mut a, p, true, 24000, end)
+        seek(mut a, p, 24000)
+        let x = hear(mut a, p, shelf, 60000, block)
+        for f in 0..60000u64 { let want = if f % (end - 24000) < 4800 { 0.5f32 } else { 0.0 }; if x[2 * f] != want { std.test.assert_eq("to $end, blocks of $block, frame $f", x[2 * f], want) } }
+    }
+    off(move shelf)
+}
+
+test "both ends of a loop keep their beats at another tempo" {
+    let v = change(taped("", SHORT_, ""))
+    let (p, q) = (plan(v)?, plan(after(v, ["{\"set\":\"bpm\",\"to\":60}"])?)?)
+    let shelf = on_shelf([takes.missing(""), level(4800000, 0.5, 0.5)])
+    let (a, fresh) = (player_ready(p, false), player_ready(q, false))
+    // Beats 1 to 2.
+    assert go_round(mut a, p, true, 24000, 48000)
+    let _ = hear(mut a, p, shelf, 30000, 256)
+    take_over_with(mut fresh, q, shelf, mut a, p, shelf)
+    let _ = hear(mut fresh, q, shelf, 1000, 256)
+    seek(mut fresh, q, 95840)
+    let x = hear(mut fresh, q, shelf, 48000 + 200, 100)
+    for f in 0..48200u64 { let want = if f >= 160 && f < 4960 || f >= 48160 { 0.5f32 } else { 0.0 }; if x[2 * f] != want { std.test.assert_eq("$f", x[2 * f], want) } }
+    off(move shelf)
+}
+
+test "a part that was taken out or changed fades to its end, although another change comes while it does" {
+    let v = after(change(taped("", ONE_, "")), ["{\"set\":\"parts.more\",\"to\":{\"sound\":\"near\",\"line\":\"words\"}}"])?
+    for what in ["{\"drop\":\"parts.more\"}", "{\"set\":\"lines.words.one.gain\",\"to\":0.5}"] {
+        let other = after(v, [what.clone()])?
+        let (p, q, u) = (plan(v)?, plan(other)?, plan(after(other, ["{\"set\":\"title\",\"to\":\"u\"}"])?)?)
+        let shelf = on_shelf([level(192000, 0.25, 0.25), takes.missing("")])
+        let all: Vec<Vec<f32>> = []
+        for again in [false, true] {
+            let (a, b, c) = (player_ready(p, false), player_ready(q, false), player_ready(u, false))
+            let _ = hear(mut a, p, shelf, 40000, 256)
+            take_over_with(mut b, q, shelf, mut a, p, shelf)
+            let x = hear(mut b, q, shelf, 64, 64)
+            if again { take_over_with(mut c, u, shelf, mut b, q, shelf); for y in hear(mut c, u, shelf, 1000, 64) { x.push(y) } }
+            else { for y in hear(mut b, q, shelf, 1000, 64) { x.push(y) } }
+            // From 0.5 to half of it, evenly.
+            std.test.assert_eq("$what: ${x[0]} ${x[300]} ${x[2000]} ${step(x[..])}", x[0] > 0.49 && x[300] > 0.25 && x[2 * 1000] == 0.25 && step(x[..]) < 0.003, true)
+            all.push(move x)
+        }
+        std.test.assert_eq("$what: ${most_apart(all[0], all[1])}", all[0] == all[1], true)
+        off(move shelf)
+    }
+}
+
+test "after a hush nothing is left of a place that was going out" {
+    let p = plan(change(taped("", "{\"as\":\"a\",\"at\":1,\"of\":\"long\",\"from\":0,\"to\":3,\"fades\":[0,0]}", "")))?
+    let shelf = on_shelf([takes.missing(""), level(4800000, 0.5, 0.5)])
+    let a = player_new(p, false)
+    seek(mut a, p, 60000)
+    let _ = hear(mut a, p, shelf, 1000, 64)
+    for k in 0..3u64 { seek(mut a, p, 1000); let _ = hear(mut a, p, shelf, 16, 16); seek(mut a, p, 60000 + k); let _ = hear(mut a, p, shelf, 32, 16) }
+    seek(mut a, p, 1000)
+    let before = hear(mut a, p, shelf, 16, 16)
+    assert loudest_of(before[..]) > 0.05
+    hush(mut a)
+    let x = hear(mut a, p, shelf, 1000, 16)
+    // What was worked out already is heard: up to 15 frames, here none.
+    std.test.assert_eq("left", loudest_of(x[..]), 0.0f32)
+    seek(mut a, p, 24000)
+    for v in hear(mut a, p, shelf, 1000, 64) { assert v == 0.5 }
+    off(move shelf)
+}
+
+test "a locked recorded part: neither its pieces nor its recording nor how late it was sung may change, by any way in" {
+    let v = after(after(change(taped("", "$ONE_,$TWO", "")), in_session("a", "4.1", "card"))?, ["{\"set\":\"lead.locked\",\"to\":true}"])?
+    let first = v.encode()
+    for c in ["{\"set\":\"words@one.at\",\"to\":2}", "{\"set\":\"words@one.from\",\"to\":0.6}", "{\"set\":\"words@one.to\",\"to\":2}", "{\"set\":\"words@one.gain\",\"to\":0.5}", "{\"set\":\"words@one.fades\",\"to\":[3,3]}", "{\"set\":\"words@one.of\",\"to\":\"long\"}", "{\"set\":\"words@one.as\",\"to\":\"three\"}",
+        "{\"drop\":\"words@one\"}", "{\"add\":\"words\",\"item\":{\"as\":\"new\",\"at\":12,\"of\":\"memo\",\"from\":0,\"to\":1}}", "{\"add\":\"words\",\"item\":{\"as\":\"new\",\"at\":12,\"of\":\"long\",\"from\":0,\"to\":1}}",
+        "{\"set\":\"lines.words.0.gain\",\"to\":0.5}", "{\"set\":\"=lines.words.0.gain\",\"to\":0.5}", "{\"drop\":\"lines.words.1\"}", "{\"set\":\"lines.words\",\"to\":[$TWO]}", "{\"set\":\"lines\",\"to\":{\"words\":[$TWO]}}", "{\"set\":\"lead.line\",\"to\":\"other\"}",
+        "{\"set\":\"recordings.memo.peak\",\"to\":-1}", "{\"set\":\"recordings.memo.file\",\"to\":\"other.wav\"}", "{\"drop\":\"recordings.memo\"}", "{\"set\":\"recordings\",\"to\":{}}",
+        "{\"set\":\"sessions.eve.late_ms\",\"to\":9}", "{\"drop\":\"sessions.eve\"}", "{\"set\":\"takes.memo.beat\",\"to\":3}", "{\"drop\":\"takes.memo\"}", "{\"drop\":\"takes\"}"] {
+        let said = try { let _ = changed(v, change(c))?; "taken" } catch { Wrong { at, why } => "$at $why" }
+        std.test.assert_eq("$c: $said", said.contains("is locked; unlock it first"), true)
+        // Behind another change, all of them are refused.
+        let many = try { let _ = changed_all(v, ["{\"set\":\"title\",\"to\":\"u\"}", c.clone()])?; "taken" } catch { Wrong { at, why } => "$at $why" }
+        std.test.assert_eq("two, $c: $many", many.contains("is locked; unlock it first"), true)
+    }
+    assert v.encode() == first
+    // One that it has no piece of may; and unlocked all may.
+    let _ = changed(v, change("{\"set\":\"recordings.long.peak\",\"to\":-1}"))?
+    let (free, _) = changed_all(v, ["{\"drop\":\"lead.locked\"}", "{\"set\":\"sessions.eve.late_ms\",\"to\":9}", "{\"set\":\"words@one.gain\",\"to\":0.5}", "{\"drop\":\"words@two\"}"])?
+    assert free.encode() != first
+}
+
+test "notes that take the oldest one's place cut no piece, and pieces cut no note" {
+    // Sixteen pieces at once, and forty notes that begin one after the other and none of which ends.
+    let (pieces, line) = ("", "")
+    for k in 0..16u64 { pieces.push("${if k == 0 { "" } else { "," }}{\"as\":\"p$k\",\"at\":${k.to_f64() / 8.0},\"of\":\"memo\",\"from\":0,\"to\":${3.9 - k.to_f64() / 16.0},\"gain\":0.05,\"fades\":[0,0]}") }
+    for k in 0..40u64 { line.push("${if k == 0 { "" } else { "," }}[${k.to_f64() / 8.0},8,${40 + k},100]") }
+    let tone = "{\"set\":\"sounds.tone\",\"to\":{\"title\":\"Tone\",\"rules\":2,\"knobs\":{},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\"},{\"as\":\"wave\",\"do\":\"saw\"}],\"out\":\"wave * amp * 0.05\",\"ends\":\"amp\"}}"
+    let v = after(change(taped("", pieces, "")), [tone, "{\"set\":\"lines.deep\",\"to\":[$line]}", "{\"set\":\"parts.low\",\"to\":{\"sound\":\"tone\",\"line\":\"deep\"}}"])?
+    let (p, sung_, played) = (plan(v)?, plan(after(v, ["{\"drop\":\"parts.low\"}"])?)?, plan(after(v, ["{\"drop\":\"parts.lead\"}"])?)?)
+    let shelf = on_shelf([jags(192000), takes.missing("")])
+    let (a, b, c) = (player_ready(p, false), player_ready(sung_, false), player_ready(played, false))
+    let (x, y, z) = (hear(mut a, p, shelf, 170000, 256), hear(mut b, sung_, shelf, 170000, 256), hear(mut c, played, shelf, 170000, 256))
+    let far = 0.0f32
+    for i in 0..x.len() { far = std.f32.max(far, (x[i] - y[i] - z[i]).abs()) }
+    std.test.assert_eq("$far", far < 0.000001, true)
+    // Each piece is there with every one of its numbers.
+    for f in 0..170000u64 { let want = 0.0f32; for k in 0..16u64 { let begins = 3000 * k; if f >= begins && f - begins < 187200 - 3000 * k { want = want + 0.05 * jagged(f - begins) } }; if (y[2 * f] - want).abs() > 0.000001 { std.test.assert_eq("frame $f", y[2 * f], want) } }
+    for q in a.parts { std.test.assert_eq("${q.missed} missed, ${q.cut} cut", q.missed == 0 && (q.cut == 0 || q.cut == 24), true) }
+    assert a.parts[0].cut + a.parts[1].cut == 24 && c.parts[0].cut == 24 && b.parts[0].cut == 0
+    off(move shelf)
+}
+
+test "effects switched off by a recorded part, and back: the piece goes on, exactly, after 4 ms" {
+    let more = ",\"after\":[{\"as\":\"hall\",\"do\":\"room\",\"add\":0.4,\"time\":2},{\"as\":\"low\",\"do\":\"lift\",\"db\":-6}]"
+    let v = change(taped("", "{\"as\":\"a\",\"at\":0,\"of\":\"memo\",\"from\":0,\"to\":4,\"fades\":[0,0]}", more))
+    let w = after(v, ["{\"set\":\"lead.off\",\"to\":[\"hall\",\"low\"]}"])?
+    let (p, q) = (plan(v)?, plan(w)?)
+    let shelf = on_shelf([counts(192000), takes.missing("")])
+    let (a, b) = (player_ready(p, false), player_ready(q, false))
+    let _ = hear(mut a, p, shelf, 40000, 256)
+    take_over_with(mut b, q, shelf, mut a, p, shelf)
+    let x = hear(mut b, q, shelf, 1000, 64)
+    // Without the effects it is the numbers of its file again.
+    for f in 192..1000u64 { if x[2 * f] != counted(40000 + f) { std.test.assert_eq("$f", x[2 * f], counted(40000 + f)) } }
+    // On again: the room begins empty.
+    let c = player_ready(p, false)
+    take_over_with(mut c, p, shelf, mut b, q, shelf)
+    let y = hear(mut c, p, shelf, 1000, 64)
+    std.test.assert_eq("${step(x[..])} ${step(y[..])}", step(x[..]) < 0.01 && step(y[..]) < 0.01, true)
+    off(move shelf)
+}
+
+test "a jump brings in the notes that sound there and a recorded piece at its frame, together" {
+    // The recorded part, and one with a long note from the beginning on.
+    let notes = "{\"set\":\"sounds.tone\",\"to\":{\"title\":\"Tone\",\"knobs\":{},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\"},{\"as\":\"wave\",\"do\":\"saw\"}],\"out\":\"wave * amp * 0.2\",\"ends\":\"amp\"}}"
+    let alone = change(taped("", "{\"as\":\"a\",\"at\":0,\"of\":\"memo\",\"from\":0,\"to\":4,\"fades\":[0,0]}", ""))
+    let v = after(alone, [notes, "{\"set\":\"lines.deep\",\"to\":[[0,12,45,100],[1,8,52,100]]}", "{\"set\":\"parts.low\",\"to\":{\"sound\":\"tone\",\"line\":\"deep\"}}"])?
+    let only_notes = after(v, ["{\"drop\":\"parts.lead\"}"])?
+    let (p, n) = (plan(v)?, plan(only_notes)?)
+    let shelf = on_shelf([jags(192000), takes.missing("")])
+    for to in [30000u64, 30007, 100001] {
+        let (a, b) = (player_ready(p, false), player_ready(n, false))
+        seek(mut a, p, to)
+        seek(mut b, n, to)
+        let (x, y) = (hear(mut a, p, shelf, 2000, 256), hear(mut b, n, shelf, 2000, 256))
+        assert loudest_of(y[1000..]) > 0.05
+        for f in 192..2000u64 { let far = (x[2 * f] - y[2 * f] - jagged(to + f)).abs(); if far > 0.000001 { std.test.assert_eq("to $to, frame $f", far, 0.0f32) } }
+    }
+    off(move shelf)
+}
+
+test "a take of two devices cut in two on a beat: the halves meet there and play what the whole one played, whatever its number is" {
+    let sum = "3".repeat(64)
+    for longer in [1.0f64, 1.0001, 0.99, 1.01] {
+        let (bpm, at, from, to, cut) = (97.0f64, 3.0f64, 1.25f64, 290.0f64, 400.0f64)
+        let there = take_second(at, from, bpm, cut)
+        std.test.assert_eq("back", (take_beat(at, from, bpm, there) - cut).abs() < 0.000000001, true)
+        let plan: Vec<Plan> = []
+        for line in ["{\"as\":\"a\",\"at\":$at,\"of\":\"r\",\"from\":$from,\"to\":$to}", "{\"as\":\"a\",\"at\":$at,\"of\":\"r\",\"from\":$from,\"to\":$there},{\"as\":\"b\",\"at\":$cut,\"of\":\"r\",\"from\":$there,\"to\":$to}"] {
+            let own = if longer == 1.0 { "" } else { ",\"longer\":$longer" }
+            plan.push(plan_of(std.json.Value.parse("{\"one\":1,\"title\":\"t\",\"bpm\":$bpm,\"beats\":1024,\"sounds\":{\"near\":{\"title\":\"Near\",\"knobs\":{}}},\"recordings\":{\"r\":{\"file\":\"r.wav\",\"sha256\":\"$sum\",\"rate\":44100,\"channels\":1,\"frames\":13230000,\"peak\":-3$own}},\"lines\":{\"words\":[$line]},\"parts\":{\"lead\":{\"sound\":\"near\",\"line\":\"words\"}}}")?)?)
+        }
+        let (w, h) = (plan[0].parts[0].pieces[0], plan[1].parts[0].pieces.clone())
+        // The click of this beat is on this frame of the song.
+        std.test.assert_eq("$longer: on its beat", h[1].start, (cut * 2880000.0 / bpm).round().to_u64())
+        for x in h {
+            // The same frame of the song plays the same frame of the take, within the one that is rounded.
+            let (a, b) = ((x.from - w.from).to_i64(), (x.start - w.start).to_i64())
+            std.test.assert_eq("$longer: $a $b", (a - b).abs() <= 1, true)
+        }
+        std.test.assert_eq("$longer: they meet", ((h[0].start + h[0].count).to_i64() - h[1].start.to_i64()).abs() <= 1, true)
+        std.test.assert_eq("$longer: the same end", ((h[1].start + h[1].count).to_i64() - (w.start + w.count).to_i64()).abs() <= 1, true)
+        let r = plan[0].recordings[0]
+        std.test.assert_eq("its file", (r.in_file(r.seconds()) - 300.0).abs() < 0.0000001 && (r.from_file(300.0) - r.seconds()).abs() < 0.0000001, true)
+    }
+}

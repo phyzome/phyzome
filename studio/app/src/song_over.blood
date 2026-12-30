@@ -1,0 +1,62 @@
+namespace app
+
+// How loud the song is along its way, for the strip at the top. It is played once from its start to its end by an engine that
+// nobody hears, beside the window, when it has changed and rested; not during a take, and it leaves half of the time to others.
+
+struct OverJob { number: u64, revision: str, json: str, song: str, eases: bool }
+struct OverBack { number: u64, over: app_ui.SongOver, why: str }
+
+priv const OVER_RESTS: u64 = 1200000000
+
+/// Whatever is asked, until nobody asks any more.
+fn over_works(jobs: std.sync.Channel<OverJob>, back: std.sync.Channel<OverBack>, way: AudioWay) needs { std.sys.Fs, std.sys.Clock } {
+    while true {
+        let .Ok(j) = try jobs.recv() else { break }
+        let _ = back.try_send(over_beside(j, way))
+    }
+}
+
+fn over_beside(job: OverJob, way: AudioWay) -> OverBack needs { std.sys.Fs, std.sys.Clock } {
+    try { OverBack { number: job.number, over: over_found(job, way)?, why: "" } } catch { live.LiveError { why } => OverBack { number: job.number, over: app_ui.SongOver {}, why: why.clone() } }
+}
+
+priv fn over_found(job: OverJob, way: AudioWay) -> app_ui.SongOver needs { std.sys.Fs, std.sys.Clock } fails { live.LiveError } {
+    let lacks = ""
+    let band = band_of(job.json, job.song, mut lacks)?
+    defer band.unmake()
+    let (all, at, meter) = (band.frames(), 0u64, one.loudness_new())
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(PIECE, 0.0f32), Vec.filled(PIECE, 0.0f32))
+    while at < all {
+        if way.stopped.load(.Acquire) >= job.number { fail live.LiveError { why: LOUD_LEFT.clone() } }
+        let began = std.perf.now_ns()
+        let n = std.num.min(PIECE, all - at)
+        band.fill(mut l[0..n], mut r[0..n])
+        one.loudness_weighs(mut meter, l[0..n], r[0..n])
+        at = at + n
+        if job.eases { std.time.sleep(std.time.millis(1i64 + ((std.perf.now_ns() - began) / 1000000u64).to_i64())) }
+    }
+    if one.loudness_broken(meter) > 0u64 { fail live.LiveError { why: "a sound in this song is broken" } }
+    app_ui.SongOver { steps: one.loudness_steps(meter), all: one.loudness_all(meter), of: job.revision.clone(), fresh: true }
+}
+
+/// The window's side: what is worked out, and for which song it was tried.
+struct OverDesk { number: u64, running: bool, tried: str, seen: str, since: u64 }
+fn over_desk() -> OverDesk { OverDesk { number: 0, running: false, tried: "", seen: "", since: 0 } }
+
+/// Once a round: takes what came back, and gives the next thing to work out. What stands there stays, paler, until then.
+fn OverDesk.round(mut d: OverDesk, mut app: app_ui.StudioState, json: str, revision: str, song: str, back: Option<OverBack>, way: AudioWay, now: u64, others: bool) -> Option<OverJob> {
+    if back is .Some(b) {
+        if b.number == d.number { d.running = false; if b.why != "" { app.held_before.deaf = d.tried.clone() } }
+        if b.why == "" { app.over = app_ui.SongOver { steps: b.over.steps.clone(), all: b.over.all, of: b.over.of.clone(), fresh: true } }
+    }
+    app.over.fresh = app.over.of == revision
+    if revision != d.seen { d.seen = revision.clone(); d.since = now }
+    let late = d.tried != revision || app.rec.busy()
+    if d.running && late { way.stopped.store(d.number, .Release); if app.rec.busy() { d.tried = "" } }
+    if d.running || app.rec.busy() || app.over.fresh || d.tried == revision || others { return .None }
+    if now - d.since < OVER_RESTS || !app.pending_commits.is_empty() || app.song.parts.is_empty() { return .None }
+    d.number = d.number + 1u64
+    d.running = true
+    d.tried = revision.clone()
+    .Some(OverJob { number: d.number, revision: revision.clone(), json: json.clone(), song: song.clone(), eases: true })
+}

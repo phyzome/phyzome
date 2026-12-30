@@ -1,0 +1,26 @@
+namespace live
+
+// What an effect is made of, block by block, with the sums that give each of its numbers. The large pictures of the
+// pedals, the amps and the other effects are worked out from these, so they follow what the song says, not a recipe.
+
+pub struct EffectBlock { pub does: str, pub name: str, pub hears: str, keys: Vec<str>, sums: Vec<Vec<SumOp>> }
+
+/// Reads one block. `inputs`: each number it takes, where that stands when the song does not say it, and the knob that
+/// steers it all alone ("": the song's own sum). None: a sum that needs more than knobs and the tempo.
+pub fn block_told(b: std.json.Value, does: str, name: str, inputs: Vec<(str, f32, str)>, knobs: Vec<KnobInfo>) -> Option<EffectBlock> {
+    let out = EffectBlock { does: does.clone(), name: name.clone(), hears: sum_said(b, "hears"), keys: [], sums: [] }
+    for (key, else_at, knob) in inputs {
+        let ops: Vec<SumOp> = []
+        for i in 0..knobs.len() { if knob != "" && knobs[i].id == knob && ops.is_empty() { ops.push(SumOp { code: KNOB, n: i, x: 0.0 }) } }
+        if ops.is_empty() { let .Some(read) = sum_read(b, key, else_at, knobs, []) else { return .None }; ops = read }
+        out.keys.push(key.clone())
+        out.sums.push(move ops)
+    }
+    .Some(out)
+}
+
+/// Where one of its numbers stands with the knobs at `now`; `tempo` in beats a second.
+pub fn EffectBlock.at(b: EffectBlock, key: str, now: Vec<f32>, tempo: f32) -> f32 {
+    for i in 0..b.keys.len() { if b.keys[i] == key { return summed(b.sums[i], now, [60.0, 261.6, 1.0, 0.0, 0.0, tempo, 0.0, 0.5], []).num } }
+    0.0
+}

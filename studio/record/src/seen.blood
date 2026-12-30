@@ -1,0 +1,146 @@
+namespace record
+
+// A file that was looked at and is held, so that only that very file is put away or deleted.
+
+// A file that was found, or a paper of this program. `ours`: surely, by what is in it. `sum`: "" for a paper that still grows.
+linear struct Seen {
+    dir: str,
+    name: str,
+    fd: std.os.Fd,
+    sum: str,
+    ours: bool
+}
+// Opened to be read, never through a link. None: `why` is "gone", "unread", or "held" by somebody who is at work.
+priv fn sees(dir: str, name: str, how: Option<std.os.FlockMode>, mut why: str) -> Option<Seen> needs { std.sys.Fs } {
+    why = if folder.is_there("$dir/$name") { "unread" } else { "gone" }
+    let opened: Option<std.os.Fd> = try {
+        let x = std.sys.Fs.open("$dir/$name", .ReadNonBlockNoFollow)?
+        .Some(move x)
+    } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = move opened else { return .None }
+    let good = try { std.sys.Fs.stat_fd(fd)?.kind == .File } catch { std.sys.IoError { .. } => false }
+    if good {
+        if how is .Some(h) {
+            good = try {
+                std.sys.Fs.lock(fd, h)?
+                true
+            } catch {
+                std.sys.IoError { .. } => {
+                    why = "held"
+                    false
+                }
+            }
+        }
+    }
+    if !good {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    why = ""
+    .Some(Seen { dir: dir.clone(), name: name.clone(), fd: move fd, sum: "", ours: false })
+}
+fn Seen.reads(s: Seen, mut bad: Vec<str>) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        let n = std.sys.Fs.size(s.fd)?
+        if n <= takes.FILE_MOST { return std.sys.Fs.read_exact_at(s.fd, 0, n)? }
+    } catch { std.sys.IoError { .. } => {} }
+    if !bad.contains(s.name) { bad.push(s.name.clone()) }
+    []
+}
+fn Seen.shut(move s: Seen) needs { std.sys.Fs } {
+    let Seen { fd, .. } = move s
+    std.sys.Fs.close_quiet(move fd)
+}
+priv fn shuts(move s: Option<Seen>) needs { std.sys.Fs } { match move s { .Some(x) => x.shut(), .None => {} } }
+// Deletes it if it is ours, still the same file and still the same to the byte. The song's folder may have a new name. Between
+// the last look and the deletion somebody could still put another file there: the system deletes by name only.
+fn Seen.goes(s: Seen, dir: str) -> bool needs { std.sys.Fs } {
+    let bad: Vec<str> = []
+    if !s.ours || (s.sum != "" && folder.sum_of(s.reads(mut bad)[..]) != s.sum) || !bad.is_empty() { return false }
+    let done = false
+    for d in [dir.clone(), s.dir.clone()] {
+        if is_own("$d/${s.name}", s.fd) {
+            gone("$d/${s.name}")
+            done = !folder.is_there("$d/${s.name}")
+        }
+    }
+    done
+}
+// What take_up found, and what else is known to be a copy of it (sums of paper and part). `beside`: the sum of what lies under
+// the name of the growing file and is something else.
+linear struct Old {
+    id: str,
+    paper: Option<Seen>,
+    part: Option<Seen>,
+    beside: str,
+    copies: Vec<(str, str)>
+}
+fn Old.shut(move o: Old) needs { std.sys.Fs } {
+    let Old { paper, part, .. } = move o
+    shuts(move paper)
+    shuts(move part)
+}
+
+// What stays and is not to be asked about any more is put away: a small file of our own says so, by name and sums. It is on
+// the disk before anything else goes.
+priv fn away_text(id: str, paper: str, part: str) -> str { "{\"one_put_away\":${quoted(base_of(id))},\"paper\":${quoted(paper)},\"part\":${quoted(part)}}\n" }
+priv fn puts_away(dir: str, id: str, paper: str, part: str) -> bool needs { std.sys.Fs } {
+    for k in 1..10000u64 {
+        let made: Result<bool, bool> = try {
+            let f = new_file(dir, "$id.put_away${if k == 1 { "" } else { "_$k" }}.json", std.bytes.of_str(away_text(id, paper, part)), true)?
+            let there = f.is_some()
+            shuts_fd(move f)
+            .Ok(there)
+        } catch { std.sys.IoError { .. } => .Err(false) }
+        match made { .Ok(true) => return true, .Ok(false) => {}, .Err(_) => return false }
+    }
+    false
+}
+priv fn shuts_fd(move f: Option<std.os.Fd>) needs { std.sys.Fs } { match move f { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} } }
+// The take is where it belongs, or the person does not want it. `sure`: the disk has confirmed the song, and the file of the
+// take is right; only then may an old file with sound go, for all of it is in the take.
+priv fn clears(dir: str, file: str, move own: Option<Seen>, move old: Option<Old>, sure: bool) needs { std.sys.Fs } {
+    let quiet = true
+    match move old {
+        .Some(o) => {
+            let Old { id, paper, part, beside, copies } = move o
+            let (paper_left, part_left, goes) = ("", "", false)
+            if part is .Some(s) {
+                // Only another name of the take's own file.
+                let twin = is_own("$dir/$file", s.fd) && s.name != file
+                if twin { gone_own("$dir/${s.name}", s.fd) }
+                goes = !twin && sure && s.ours
+                if !twin && !goes { part_left = s.sum.clone() }
+            }
+            if paper is .Some(s) { if !s.ours { paper_left = s.sum.clone() } }
+            if part_left != "" || paper_left != "" { quiet = puts_away(dir, id, paper_left, if beside != "" { beside } else { part_left }) }
+            for c in copies { if !puts_away(dir, id, c.0, c.1) { quiet = false } }
+            match move paper {
+                .Some(s) => {
+                    if quiet && s.ours && !s.goes(dir) { quiet = puts_away(dir, id, s.sum, if beside != "" { beside } else { part_left }) }
+                    s.shut()
+                }, .None => {}
+            }
+            // After its paper: alone it is the very file that the song has, but a paper alone says that a sound is gone.
+            match move part {
+                .Some(s) => {
+                    if goes && quiet && !s.goes(dir) { quiet = puts_away(dir, id, "", s.sum) }
+                    s.shut()
+                }, .None => {}
+            }
+        },
+        .None => {},
+    }
+    if own is .Some(s) { if quiet {
+        // The name it had while it grew, if that could not be taken away.
+        let (id, bad): (str, Vec<str>) = (s.name[0..s.name.len() - 10].clone(), [])
+        let sum = sum_there(dir, "$id.part.wav", mut bad)
+        if sum != "" && (sum == "unread" || same_file(dir, file, sum)) { quiet = sum != "unread" && puts_away(dir, id, "", sum) }
+    } }
+    match move own {
+        .Some(s) => {
+            if quiet { let _ = s.goes(dir) }
+            s.shut()
+        }, .None => {}
+    }
+}

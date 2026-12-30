@@ -1,0 +1,126 @@
+namespace app
+
+// A track is called in the song by a short name, sub_b2: other tracks, agents and the command line find it by that. What a person typed, "Sub B2",
+// stands in the look of its sound, {"names": {"sub_b2": "Sub B2"}}: the engine keeps a look and does nothing with it, so the form of a song is the
+// same, not one sample changes, and a program that does not know of it shows the short name.
+
+/// So many letters of a name are kept.
+const TYPED_MOST: u64 = 60
+priv const TYPED_NAMES: str = one.LOOK_NAMES
+
+/// What was typed, as it is kept: on one line, without signs that nobody sees.
+fn typed_kept(typed: str) -> str {
+    let t = one.on_a_line(typed).trim().clone()
+    let b: [u8] = t
+    let (i, n) = (0u64, 0u64)
+    while i < b.len && n < TYPED_MOST { i = i + 1u64; while i < b.len && b[i] >= 128u8 && b[i] < 192u8 { i = i + 1u64 }; n = n + 1u64 }
+    let kept = t[0..i].trim().clone()
+    // One of nothing but signs that take no room is no name.
+    let seen = kept.clone()
+    for none in ["\u{ad}", "\u{200b}", "\u{200c}", "\u{200d}", "\u{2060}", "\u{feff}", "\u{3164}", "\u{a0}"] { seen = seen.replace(none, "") }
+    if seen.trim() == "" { "" } else { kept }
+}
+
+/// The name in the song for what was typed: one letter of the alphabet at least it has to have, else it is "track", with the number that was typed.
+fn id_for(typed: str) -> str {
+    let id = live.part_name_of(typed)
+    if id == "" { id = live.part_name_of("track $typed") }
+    if id.len() > NAME_MOST { id = id[0..NAME_MOST].clone() }
+    while id.ends_with("_") { id = id[0..id.len() - 1u64].clone() }
+    id
+}
+
+/// That name, or it with the first number behind it that is free. `own`: the track has this one now, and may keep it.
+fn free_id(song: std.json.Value, base: str, own: str) -> str fails { live.LiveError } {
+    if base == own || name_free(song, base) { return base.clone() }
+    let stem = if base.len() > NAME_MOST - 4 { base[0..NAME_MOST - 4].clone() } else { base.clone() }
+    for n in 2..1000u64 { if "${stem}_$n" == own || name_free(song, "${stem}_$n") { return "${stem}_$n" } }
+    fail live.LiveError { why: "no name is free" }
+}
+
+/// The short name of a track that comes, and one for its line. `base`: that of the track it is made from; `typed`: its typed name, if it has one.
+fn names_for(song: std.json.Value, base: str, typed: str) -> (str, str) fails { live.LiveError } {
+    if typed == "" { return free_names(song, base)? }
+    let id = free_id(song, id_for(typed), "")?
+    (id, "${id}_line")
+}
+
+/// What was typed as the name of this track; empty where nothing was.
+fn typed_in(song: std.json.Value, id: str) -> str { typed_of(song, name_at(song, ["parts", id.clone(), "sound"]), id) }
+fn typed_of(song: std.json.Value, sound: str, id: str) -> str {
+    match song.get_view("sounds") { .Some(all) => match all.get_view(sound) { .Some(s) => typed_name_of(s, id), .None => "" }, .None => "" }
+}
+/// The same, of a sound by itself.
+fn typed_name_of(sound: std.json.Value, id: str) -> str {
+    if sound.get_view("look") is .Some(look) && look.get_view(TYPED_NAMES) is .Some(all) && all.get_view(id) is .Some(x) { typed_kept(x.as_str() ?? "") } else { "" }
+}
+
+/// How a sentence calls a track of a song of which only the text is at hand.
+fn called_in(song: std.json.Value, id: str) -> str { let t = typed_in(song, id); if t == "" { id.clone() } else { live.cut_name(t) } }
+
+/// The look of `sound` with the name `typed` for the track `id`, and none for `gone`. An empty one where nothing is left of it.
+fn look_named(sound: std.json.Value, id: str, typed: str, gone: str) -> str {
+    let (rest, names) = ("", "")
+    if sound.get_view("look") is .Some(look) && look is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != TYPED_NAMES { rest.push("${if rest == "" { "" } else { "," }}${std.json.encode(keys[i])}:${values[i].encode()}"); continue }
+            if values[i] is .Object { keys: of, values: said } { for k in 0..of.len() { if of[k] != id && of[k] != gone { names.push("${if names == "" { "" } else { "," }}${std.json.encode(of[k])}:${said[k].encode()}") } } }
+        }
+    }
+    // The short name says it as well.
+    if typed != "" && live.names_read(id) != typed { names.push("${if names == "" { "" } else { "," }}${std.json.encode(id)}:${std.json.encode(typed)}") }
+    if names == "" { "{$rest}" } else { "{$rest${if rest == "" { "" } else { "," }}\"$TYPED_NAMES\":{$names}}" }
+}
+/// The step that writes it, for a sound that reads `text` and is called `sound` in the song. Nothing where it is so already.
+fn names_step(text: std.json.Value, sound: str, id: str, typed: str, gone: str, mut out: NewEdit) fails { live.LiveError } {
+    let look = look_named(text, id, typed, gone)
+    if look.len() > one.LOOK_MOST { fail live.LiveError { why: "this sound has no room left for the name" } }
+    let now = word_at(text, ["look"])
+    if look == now || look == "{}" && now == "" { return }
+    out.changes.push(if look == "{}" { "{\"drop\":\"=sounds.$sound.look\"}" } else { "{\"set\":\"=sounds.$sound.look\",\"to\":$look}" })
+}
+
+/// The track `id` gets the name that was typed.
+fn name_changes(song: std.json.Value, id: str, typed: str, mut out: NewEdit) fails { live.LiveError } {
+    let name = typed_kept(typed)
+    if name == "" { fail live.LiveError { why: "a name needs a letter" } }
+    let to = free_id(song, id_for(name), id)?
+    if to != id { called_anew(song, id, to, word_at(song, ["parts", id.clone()]), mut out) }
+    let sound = name_at(song, ["parts", id.clone(), "sound"])
+    if song.get_view("sounds") is .Some(all) && all.get_view(sound) is .Some(text) { names_step(text, sound, to, name, id, mut out)? }
+}
+
+/// A name that no track of the song has yet: "Sub B2 2" beside "Sub B2", and "Voice 4" beside "Voice 3"; of a file, whose number is its own, "Loop 32 2".
+fn next_typed(song: std.json.Value, typed: str, file: bool = false) -> str {
+    let taken: Vec<str> = []
+    for id in keys_at(song, "parts") { let t = typed_in(song, id); taken.push(if t == "" { live.names_read(id) } else { t }) }
+    if !taken.contains(typed) { return typed.clone() }
+    let (word, from) = (typed.clone(), 1u64)
+    // A number behind it is counted on.
+    let last = std.text.rfind(typed, " ") catch { std.NotFound { .. } => 0u64 }
+    let n = if !file && last > 0u64 && last + 5u64 > typed.len() { std.num.parse_u64(typed[last + 1u64..typed.len()]) ?? 0u64 } else { 0u64 }
+    if n > 0u64 { word = typed[0..last].clone(); from = n }
+    for n in 1..1000u64 { if !taken.contains("$word ${from + n}") { return "$word ${from + n}" } }
+    typed.clone()
+}
+
+/// A sound from others, without what tracks are called: nobody else names a track here. On its way to others `one.preset_of` leaves them out.
+fn preset_unnamed(preset: std.json.Value) -> std.json.Value {
+    let .Some(sound) = preset.get_view("sound") else { return preset.clone() }
+    if sound.get_view("look") is .Some(look) && look.get_view(TYPED_NAMES).is_some() {
+        let rest = ""
+        if look is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != TYPED_NAMES { rest.push("${if rest == "" { "" } else { "," }}${std.json.encode(keys[i])}:${values[i].encode()}") } } }
+        let plain = field_anew(sound, "look", if rest == "" { "" } else { "{$rest}" })
+        return read_value(field_anew(preset, "sound", plain))
+    }
+    preset.clone()
+}
+// The object as a text, with this field another; empty: without it.
+priv fn field_anew(v: std.json.Value, key: str, text: str) -> str {
+    let out = ""
+    if v is .Object { keys, values } { for i in 0..keys.len() {
+        if keys[i] == key && text == "" { continue }
+        out.push("${if out == "" { "" } else { "," }}${std.json.encode(keys[i])}:${if keys[i] == key { text.clone() } else { values[i].encode() }}")
+    } }
+    "{$out}"
+}

@@ -1,0 +1,239 @@
+namespace stage
+
+// Two things to run again by hand:   stage jumps   and   stage parts
+
+/// Of a level of 0.5: how loud it became, and the largest step from one frame to the next.
+@derive(Copy)
+pub struct Jumped { pub loudest: f32, pub step: f32 }
+pub fn Jumped.good(j: Jumped) -> bool { j.loudest <= 0.500001 && j.step <= 0.5 / 96.0 }
+
+/// A piece from beat 1 (frame 24000) on, 20 s long, at a level of 0.5.
+pub fn half_song(fades: str) -> str {
+    "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":64,\"sounds\":{\"near\":{\"title\":\"Near\",\"knobs\":{}}},\"recordings\":{\"r\":{\"file\":\"r.wav\",\"sha256\":\"${sum(1)}\",\"rate\":48000,\"channels\":1,\"frames\":960000,\"peak\":-6}},\"lines\":{\"words\":[{\"as\":\"a\",\"at\":1,\"of\":\"r\",\"from\":0,\"to\":20$fades}]},\"parts\":{\"lead\":{\"sound\":\"near\",\"line\":\"words\"}}}"
+}
+/// 200 jumps to the same frame, `gap` frames apart, while the piece sounds; then on for 1000 frames.
+pub fn jumped(p: one.Plan, shelf: takes.Shelf, to: u64, gap: u64) -> Jumped {
+    let player = one.player_ready(p, false)
+    let (l, r): ([f32; 128], [f32; 128]) = ([0.0; 128], [0.0; 128])
+    one.seek(mut player, p, 200000)
+    let j = Jumped { loudest: 0.0, step: 0.0 }
+    let last = 0.5f32
+    for k in 0..220u64 {
+        let n = if k < 10 { 128 } else if k < 210 { gap } else { 100 }
+        if k >= 10 && k < 210 { one.seek(mut player, p, to) }
+        one.fill_with(mut player, p, shelf, mut l[0..n], mut r[0..n])
+        // The first 10 blocks bring it to its level.
+        if k == 9 { last = l[n - 1] }
+        if k > 9 { for x in l[0..n] { j.loudest = std.num.max(j.loudest, x.abs()); j.step = std.num.max(j.step, (x - last).abs()); last = x } }
+    }
+    j
+}
+pub fn all_jumps() -> bool needs { std.sys.Stdio } {
+    let good = true
+    let library = takes.Library.new()
+    let half: Vec<f32> = Vec.filled(960000, 0.5f32)
+    library.keep(takes.Tape { sum: sum(1), of: takes.Facts.none(), l: move half, r: [] })
+    std.sys.Stdio.eprintln("A sound of 0.5, 200 jumps to one frame. Allowed: loudest 0.500001, step 0.005209 (twice a fade of 4 ms).")
+    for (name, fades) in [("usual", ""), ("0", ",\"fades\":[0,0]")] {
+        if planned_text(half_song(fades)) is .Some(p) {
+            let shelf = takes.Shelf.new()
+            shelf.put(library.get(sum(1)))
+            for (where_, to) in [("first frame", 24000u64), ("middle", 300000)] { for gap in [1u64, 16, 32, 100] {
+                let j = jumped(p, shelf, to, gap)
+                if !j.good() { good = false }
+                std.sys.Stdio.eprintln("fades $name, to the $where_, $gap apart: loudest ${j.loudest}, largest step ${j.step}: ${if j.good() { "right" } else { "WRONG" }}")
+            } }
+            shelf.unmake(takes.Watch.new())
+        } else { good = false }
+    }
+    library.unmake(takes.Watch.new())
+    std.sys.Stdio.eprintln(if good { "all right" } else { "NOT RIGHT" })
+    good
+}
+
+// `n` parts, each with a sound and a recording of its own, all of them sounding all the time.
+priv fn many(n: u64, bpm: u64, frames: u64, room: bool) -> str {
+    let (sounds, tapes, lines, parts) = ("", "", "", "")
+    let after = if room { ",\"after\":[{\"as\":\"hall\",\"do\":\"room\",\"add\":0.1,\"time\":0.5}]" } else { "" }
+    for i in 0..n {
+        let c = if i == 0 { "" } else { "," }
+        sounds.push("$c\"s$i\":{\"title\":\"S\",\"knobs\":{}$after}")
+        tapes.push("$c\"r$i\":{\"file\":\"r$i.wav\",\"sha256\":\"${sum(i + 1)}\",\"rate\":48000,\"channels\":1,\"frames\":$frames,\"peak\":-8}")
+        lines.push("$c\"l$i\":[{\"as\":\"a\",\"at\":0,\"of\":\"r$i\",\"from\":0,\"to\":${frames / 48000},\"gain\":0.1}]")
+        parts.push("$c\"p$i\":{\"sound\":\"s$i\",\"line\":\"l$i\"}")
+    }
+    "{\"one\":1,\"title\":\"t\",\"bpm\":$bpm,\"beats\":128,\"sounds\":{$sounds},\"recordings\":{$tapes},\"lines\":{$lines},\"parts\":{$parts}}"
+}
+priv fn middle(v: Vec<u64>) -> u64 { let x = v.clone(); x.sort_by_key() { a => a }; x[x.len() / 2] }
+priv fn most(v: Vec<u64>) -> u64 { let m = 0u64; for x in v { m = std.num.max(m, x) }; m }
+/// 200 changes of the tempo, one in every 20 blocks of 256, in step with playing. False if a song was not taken.
+pub fn many_parts(n: u64, room: bool) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let frames = 60 * 48000u64
+    let (door, side, library) = (Door.new(), side_new(false), takes.Library.new())
+    for i in 0..n { library.keep(tape(i + 1, frames)) }
+    let (l, r): ([f32; 256], [f32; 256]) = ([0.0; 256], [0.0; 256])
+    let (calm, change): (Vec<u64>, Vec<u64>) = ([], [])
+    let (good, silent, memory) = (true, 0u64, 0u64)
+    go_round(door, true, 0, frames / 2)
+    let turn = std.perf.now_ns()
+    for k in 0..4020u64 {
+        let new = k % 20 == 0
+        if new { if planned_text(many(n, 120 + k / 20 % 2, frames, room)) is .Some(p) { if !send(door, ready(library, move p)) { good = false } } else { good = false } }
+        let now = std.perf.now_ns()
+        turn = std.num.max(turn + 5333333, now)
+        if turn > now { std.time.sleep(std.time.Duration { ns: (turn - now).to_i64() }) }
+        let (taken, t) = (std.perf.heap_allocs() + std.perf.buffer_copies(), std.perf.now_ns())
+        let _ = fill(side, door, mut l[..], mut r[..])
+        let took = std.perf.now_ns() - t
+        memory = memory + std.perf.heap_allocs() + std.perf.buffer_copies() - taken
+        // The first song has nothing to take over.
+        if k >= 20 { if new { change.push(took) } else { calm.push(took) }; if l[255] == 0.0 { silent = silent + 1 } }
+        while fetch(door) {}
+    }
+    let _ = close(side, door)
+    library.unmake(door.watch)
+    let late = 0u64
+    for t in change { if t > 5333333 { late = late + 1 } }
+    std.sys.Stdio.eprintln("$n parts, each with a recording${if room { " and a room" } else { "" }}: usual block ${middle(calm) / 1000} us, worst ${most(calm) / 1000}; block with another tempo ${middle(change) / 1000}, worst ${most(change) / 1000}; over 5333: $late of ${change.len()}; memory taken $memory, silent $silent")
+    good && memory == 0 && silent == 0
+}
+
+// ---- a take
+
+const SUNG: u64 = 2880000
+// A part with a recording that never comes to nothing, a tone, and the part that is sung to.
+fn sung_song(bpm: u64) -> str {
+    "{\"one\":1,\"title\":\"t\",\"bpm\":$bpm,\"beats\":120,\"sounds\":{\"near\":{\"title\":\"Near\",\"knobs\":{}},\"tone\":{\"title\":\"Tone\",\"rules\":2,\"knobs\":{},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\"},{\"as\":\"wave\",\"do\":\"saw\"}],\"out\":\"wave * amp * 0.1\",\"ends\":\"amp\"}},\"recordings\":{\"r\":{\"file\":\"r.wav\",\"sha256\":\"${sum(1)}\",\"rate\":48000,\"channels\":1,\"frames\":$SUNG,\"peak\":-8}},\"lines\":{\"words\":[],\"behind\":[{\"as\":\"a\",\"at\":0,\"of\":\"r\",\"from\":0,\"to\":60}],\"notes\":[[0,1,40,100],[2,1,45,90],[4.5,3,47,80]]},\"parts\":{\"lead\":{\"sound\":\"near\",\"line\":\"words\"},\"back\":{\"sound\":\"near\",\"line\":\"behind\"},\"low\":{\"sound\":\"tone\",\"line\":\"notes\"}}}"
+}
+fn loudest(x: [f32]) -> f32 { let m = 0.0f32; for y in x { m = std.f32.max(m, y.abs()) }; m }
+/// Only the sung part of a saved song, with its file: how far it lies at frame `at` from what went out, and how loud
+/// it is. Its first 3 ms come in.
+fn apart(file: str, text: str, at: u64, out: [f32]) -> (f32, f32) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, one.Wrong, folder.TooMuch } {
+    let (_, p) = one.changed_all(std.json.Value.parse(text)?, ["{\"drop\":\"parts.back\"}", "{\"drop\":\"parts.low\"}"])?
+    let (library, notes, watch) = (takes.Library.new(), Vec<folder.Note>.new(), takes.Watch.new())
+    let made: Result<takes.Shelf, folder.TooMuch> = try { let s = folder.shelf(mut library, p.recordings, file, mut notes, watch)?; .Ok(move s) } catch { err => .Err(err) }
+    library.unmake(watch)
+    let shelf = match move made { .Ok(s) => move s, .Err(err) => fail err.clone() }
+    let song = one.Song.new(move p, move shelf, false)
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(at + out.len, 0.0f32), Vec.filled(at + out.len, 0.0f32))
+    song.fill(mut l[..], mut r[..])
+    song.unmake(watch)
+    let far = 0.0f32
+    for f in 144..out.len { far = std.f32.max(far, (l[at + f] - out[f]).abs()) }
+    (far, loudest(l[at..l.len()]))
+}
+
+// The made-up card on a thread of its own, in step, until the player is closed: what went out, and the calls that took
+// memory or came too late.
+priv fn made_card(side: u64, door: Door, q: record.Queue, most: u64) -> (Vec<f32>, u64, u64) needs { std.sys.Clock } {
+    let (card, out, memory, late) = (record.MadeCard.new(777), Vec<f32>.with_capacity(most), 0u64, 0u64)
+    let (heard, l, r): (Vec<f32>, Vec<f32>, Vec<f32>) = (Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32))
+    let (start, k) = (std.perf.now_ns(), 0u64)
+    loop {
+        let (turn, now) = (start + k * 5333333, std.perf.now_ns())
+        if now < turn { std.time.sleep(std.time.Duration { ns: (turn - now).to_i64() }) }
+        let _ = card.gives(mut heard[..])
+        let runs = q.runs()
+        let (before, t) = (std.perf.heap_allocs() + std.perf.buffer_copies(), std.perf.now_ns())
+        let more = fill_and_hear(side, door, q, heard[..], heard[..], card.frame, mut l[..], mut r[..])
+        if std.perf.now_ns() - t > 5333333 { late = late + 1 }
+        memory = memory + std.perf.heap_allocs() + std.perf.buffer_copies() - before
+        if !more { return (move out, memory, late) }
+        // From the first block of the run on, as in the file.
+        if runs != 0 && q.has_begun(runs) && out.len() + 256 <= most { for x in l { out.push(x) } }
+        card.takes(l[..])
+        k = k + 1
+    }
+}
+/// Says what was left, and changes nothing.
+pub fn tells_left(file: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let all = record.left(file)
+    for x in all { std.sys.Stdio.eprintln("left: ${x.id}, ${x.seconds} s: '${x.note}'") }
+    std.sys.Stdio.eprintln("left behind: ${all.len()}")
+    all.len()
+}
+/// What a program does that starts again: it asks what was left, brings it in, and tidies.
+pub fn after_there(dir: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, record.Drive } {
+    let file = "$dir/song.json"
+    for x in record.left(file) {
+        match record.take_up(file, x.id) {
+            .Ok(d) => { let k = d.into_song(file); std.sys.Stdio.eprintln("taken up: saved ${k.saved}, heard ${k.heard}: '${k.note}'") },
+            .Err(why) => std.sys.Stdio.eprintln("not taken up: '$why'"),
+        }
+    }
+    let stays = record.tidy(file)
+    let sound = record.unclear(file)
+    for n in stays { let more = ""; for x in sound { if x.file == n { more = ", with ${x.seconds} s of sound" } }; std.sys.Stdio.eprintln("stays: $n$more") }
+    tells_left(file) == 0
+}
+/// A take of so many seconds in a real folder, which must be empty, while an agent changes the tempo. `again`: one that did
+/// not come to its end is tried again every second, for a minute.
+pub fn take_there(dir: str, seconds: u64, again: bool) -> bool needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, record.Drive } fails { std.sys.IoError, std.Malformed, std.json.Bad, one.Wrong, folder.TooMuch } {
+    let file = "$dir/song.json"
+    std.sys.Fs.write(file, std.bytes.of_str(sung_song(120)))?
+    let (count, beat) = record.count_in(2.0, 4, 120.0, 48000)
+    let w = record.Want { name: "sung", part: "lead", line: "words", start: 2.0, beat, bpm: 120.0, session: "s", title: "", late_ms: 777.0 / 48.0, late_from: "card" }
+    let (door, side, b, q) = (Door.new(), side_new(false), takes.Library.new(), record.Queue.new(48000, 1))
+    b.keep(tape(1, SUNG))
+    if planned_text(sung_song(120)) is .Some(p) { let _ = send(door, ready(b, move p)) }
+    let (note, longest, agent) = ("", 0u64, false)
+    let heard: (Vec<f32>, u64, u64) = ([], 0, 0)
+    scope {
+        let player = fork { made_card(side, door, q, seconds * 48000 + 96000) }
+        let begun: Option<record.Run> = try { let x = record.begin(file, w, 48000, 1, [])?; .Some(move x) } catch { record.Trouble { why, .. } => { note = why.clone(); .None }, _ => .None }
+        match move begun {
+            .None => { note = "No take began. $note" },
+            .Some(x) => {
+                let run = move x
+                run.n = start(door, q, 48000, count, 120.0)
+                let from = std.perf.now_ns()
+                loop {
+                    let t = std.perf.now_ns()
+                    if q.frames() >= seconds * 48000 { q.stop() }
+                    if !run.turn(q, t.to_i64()) { break }
+                    longest = std.num.max(longest, std.perf.now_ns() - t)
+                    if !agent && t - from > seconds * 500000000 {
+                        agent = true
+                        note = slower(file)
+                        if planned_text(sung_song(100)) is .Some(p) { let _ = send(door, ready(b, move p)) }
+                    }
+                    while fetch(door) {}
+                    std.time.sleep(std.time.Duration { ns: 100000000 })
+                }
+                let end = run.finish()
+                let (tries, words) = (0u64, "")
+                while again && tries < 60 && end is .Err(_) {
+                    tries = tries + 1
+                    end = match move end { .Ok(d) => .Ok(move d), .Err(u) => { if u.why != words { words = u.why.clone(); std.sys.Stdio.eprintln("not yet: '$words'") }; std.time.sleep(std.time.Duration { ns: 1000000000 }); u.again() } }
+                }
+                match move end { .Ok(d) => { note.push(d.into_song(file).note) }, .Err(u) => { note.push(u.lies()) } }
+            },
+        }
+        let _ = close(side, door)
+        heard = std.tasks.Task.join_ok(move player)
+    }
+    b.unmake(door.watch)
+    std.sys.Stdio.eprintln("note: '$note'")
+    std.sys.Stdio.eprintln("the call took memory ${heard.1} times and was too late ${heard.2} times; the writing thread needed ${longest / 1000} us at most")
+    let none = tells_left(file) == 0
+    let text = std.sys.Fs.read_text(file) catch { _ => "" }
+    let size = try { std.sys.Fs.stat("$dir/song audio/sung.wav")?.len } catch { std.sys.IoError { .. } => 0 }
+    if size < 44 || !text.contains("sung.wav") { std.sys.Stdio.eprintln("the song has no take"); return false }
+    let there = std.num.min((size - 44) / 3, heard.0.len())
+    std.sys.Stdio.eprintln("the take has ${(size - 44) / 144000} s")
+    if there < count + 48000 { std.sys.Stdio.eprintln("too short to compare"); return false }
+    // Where beat 2 lies: the take may have ended before the agent came. Its last 0.1 s go out.
+    let slow = text.contains("\"bpm\":100")
+    let (far, loud) = apart(file, text, if slow { 57600 } else { 48000 }, heard.0[count..there - 4800])?
+    let same = far <= 1.0 / 16777216.0 && loud > 0.05
+    std.sys.Stdio.eprintln("as heard: $same, $far apart, loudest $loud; the agent's tempo ${if slow { "is there" } else { "is not there" }}")
+    note == "" && same && slow && heard.1 == 0 && door.songs_inside.load(.Relaxed) == 0 && none
+}
+priv fn slower(file: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let was = std.sys.Fs.read_text(file)?
+        let (next, _, _) = one.changed(std.json.Value.parse(was)?, std.json.Value.parse("{\"set\":\"bpm\",\"to\":100}")?)?
+        let v = versions.Versions.open(file)?
+        if v.save(.Some(move was), next.encode(), versions.Edit { who: "agent", what: "slower", changes: [], hand: 0 })? is .Done { .. } { "" } else { "The agent's change was not saved. " }
+    } catch { _ => "The agent's change was not saved. " }
+}

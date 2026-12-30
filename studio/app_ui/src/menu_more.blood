@@ -1,0 +1,135 @@
+namespace app_ui
+
+// The rest of the menu table: Play, the tools and grids of the notes, the effects of a track, what is seen, and how loud the song is.
+// Each item is a button or a key of the window; see menu_table.blood.
+
+const MENU_WAYS: u64 = 80
+const MENU_TOOLS: u64 = 84
+const MENU_LOUD: u64 = 65
+const MENU_SNAP: u64 = 200
+const MENU_LENGTH: u64 = 210
+const MENU_SPAN: u64 = 220
+const MENU_PITCH: u64 = 230
+const TOOLS: [(str, str, NotesTool); 4] = [("Arrow", "a", .Arrow), ("Pencil", "d", .Pencil), ("Scissors", "x", .Scissors), ("Eraser", "w", .Eraser)]
+const LENGTHS: [(str, f64); 4] = [("1/4", 1.0), ("1/8", 0.5), ("1/16", 0.25), ("Like the Last", 0.0)]
+const SPANS: [(str, f64); 5] = [("16 Bars", 16.0), ("8 Bars", 8.0), ("4 Bars", 4.0), ("2 Bars", 2.0), ("1 Bar", 1.0)]
+const PITCHES: [(str, i32); 4] = [("All", 0), ("4 Octaves", 4), ("2 Octaves", 2), ("1 Octave", 1)]
+const KEY_UP: str = "\u{F700}"
+const KEY_DOWN: str = "\u{F701}"
+
+fn menu_line(menu: str, mut out: Vec<MenuRow>) { menu_add(mut out, menu, 0u64, "", "", "", false, false) }
+
+fn edit_rows(s: StudioState, notes: bool, mut out: Vec<MenuRow>) {
+    for i in 0..TOOLS.len() { let (name, key, tool) = TOOLS[i]; menu_add(mut out, "Edit", MENU_TOOLS + i, "Tool/$name", key, "", notes, tool_word(s.notes.tool) == tool_word(tool)) }
+    let steps: [str; 5] = ["1/4", "1/8", "1/8T", "1/16", "1/32"]
+    for i in 0..steps.len() { menu_add(mut out, "Edit", MENU_SNAP + i, "Snap/${steps[i]}", "", "", notes, (s.notes.step - note_step_value(i)).abs() < 0.01) }
+    for i in 0..LENGTHS.len() { let (name, beats) = LENGTHS[i]; menu_add(mut out, "Edit", MENU_LENGTH + i, "New Notes/$name", "", "", notes, s.notes.write_len == beats) }
+    menu_line("Edit", mut out)
+    // What another program did to the song.
+    let asks = !s.hand_holds() && s.naming.is_none() && !s.rec.stuck
+    menu_add(mut out, "Edit", 88u64, "Keep Change", "k", "", asks && s.has_external_changes, false)
+    menu_add(mut out, "Edit", 89u64, if s.file_broken { "Restore Song" } else { "Reject Change" }, "r", "", asks && (s.has_external_changes || s.file_broken), false)
+}
+
+fn track_rows(s: StudioState, free: bool, mut out: Vec<MenuRow>) {
+    let i = selected_index(s)
+    let chain = free && s.shows_chain()
+    let card = s.picked_card()
+    menu_line("Track", mut out)
+    effect_rows(s, free, mut out)
+    menu_add(mut out, "Track", 49u64, "Show Effect", "", "", chain && card.is_some(), false)
+    menu_add(mut out, "Track", 55u64, if card is .Some(k) { if effect_is_off(s, i, k) { "Turn Effect On" } else { "Turn Effect Off" } } else { "Turn Effect Off" }, "", "", chain && card.is_some(), false)
+    menu_line("Track", mut out)
+    menu_add(mut out, "Track", 90u64, "Show Beside\u{2026}", "", "", free && s.instrument_open, s.beside_picking)
+    // With picked notes these keys are the notes'.
+    let rows = free && !s.song.parts.is_empty() && !(s.notes.open && s.picked_notes() > 0u64)
+    menu_add(mut out, "Track", 56u64, "Track Above", KEY_UP, "", rows, false)
+    menu_add(mut out, "Track", 57u64, "Track Below", KEY_DOWN, "", rows, false)
+}
+
+fn view_rows(s: StudioState, free: bool, mut out: Vec<MenuRow>) {
+    menu_line("View", mut out)
+    for i in 0..SPANS.len() { let (name, bars) = SPANS[i]; menu_add(mut out, "View", MENU_SPAN + i, "Bars/$name", "", "", free, (s.view.span_beats - bars * BAR_BEATS).abs() < 0.5) }
+    let notes = free && s.notes.open
+    menu_add(mut out, "View", 58u64, "Fit Notes", "", "", notes, false)
+    for i in 0..PITCHES.len() { let (name, octs) = PITCHES[i]; menu_add(mut out, "View", MENU_PITCH + i, "Pitches/$name", "", "", notes, (s.notes.key_span - if octs == 0i32 { 128.0 } else { octs.to_f64() * 12.0 }).abs() < 0.5) }
+    menu_add(mut out, "View", 0u64, "Pitches/", "", "", false, false)
+    menu_add(mut out, "View", MENU_PITCH + 4, "Pitches/Octave Up", "", "", notes && s.notes.low_key + s.notes.key_span < 128.0, false)
+    menu_add(mut out, "View", MENU_PITCH + 5, "Pitches/Octave Down", "", "", notes && s.notes.low_key > 0.0, false)
+}
+
+fn play_rows(s: StudioState, free: bool, mut out: Vec<MenuRow>) {
+    let busy = s.rec.busy()
+    let i = selected_index(s)
+    let audio = s.rec.there && i < s.song.parts.len() && s.song.parts[i].records
+    menu_add(mut out, "Play", 70u64, if s.playing { "Pause" } else { "Play" }, " ", "", free, false)
+    menu_add(mut out, "Play", 71u64, if s.playing || busy { "Stop" } else { "Go to Start" }, "\r", "s", free && (s.playing || busy || s.head_beat > 0.0), false)
+    menu_add(mut out, "Play", 72u64, "Back 1 Bar", ",", "", free && s.head_beat > 0.0, false)
+    menu_add(mut out, "Play", 73u64, "Forward 1 Bar", ".", "", free && s.head_beat < StudioState.total_beats(s), false)
+    menu_line("Play", mut out)
+    menu_add(mut out, "Play", 74u64, "Loop", "l", "", free, s.loop_enabled)
+    menu_add(mut out, "Play", 75u64, "Metronome", "b", "", free, s.metronome)
+    menu_line("Play", mut out)
+    menu_add(mut out, "Play", 76u64, if s.rec.stuck { "Try Again" } else if busy { "Stop Recording" } else { "Record" }, "", "", free && (busy || audio || wants_a_take_track(s)), false)
+    let again = if s.rec.last is .Some((id, _)) { audio && s.can_record() && s.song.parts[i].id == id } else { false }
+    menu_add(mut out, "Play", 77u64, "Record Again", "", "", free && again && !busy, false)
+    menu_add(mut out, "Play", 78u64, "Input\u{2026}", "", "", free && audio && s.shows_chain(), s.input_open)
+    device_rows(s, free && audio, mut out)
+    for k in 0..WAYS.len() { let (way, word) = WAYS[k]; menu_add(mut out, "Play", MENU_WAYS + k, "Monitor/$word", "", "", free && audio && (way is .Off || !s.rec.speaker), way_word(s.rec.way) == way_word(way)) }
+    menu_add(mut out, "Play", 83u64, "Test Input", "", "", free && audio && !busy && s.can_record() && !s.rec.hushed && !s.rec.speaker, false)
+    menu_line("Play", mut out)
+    // Takes that lie beside the song.
+    let kept = !s.rec.kept.is_empty() && !s.has_external_changes && !s.file_broken
+    menu_add(mut out, "Play", 240u64, "Restore Take", "", "", free && !busy && kept && s.rec.kept[0].id != "", false)
+    menu_add(mut out, "Play", 241u64, "Not Now", "", "", free && kept, false)
+    menu_add(mut out, "Play", 242u64, "Don't Ask Again", "", "", free && kept && s.rec.kept[0].id != "", false)
+}
+
+fn loud_rows(s: StudioState, free: bool, mut out: Vec<MenuRow>) {
+    let runs = s.loudness.finds.is_some() || s.loudness.asks.is_some()
+    let there = free && s.song.master_gain.is_some() && !s.song.parts.is_empty()
+    let made = s.song.master_loud.is_some() && !runs
+    menu_line("Song", mut out)
+    menu_add(mut out, "Song", 64u64, if runs { "Stop Mastering" } else { "Master Song" }, "", "", there && !made, false)
+    for i in 0..LOUD_WORDS.len() { let (name, _) = LOUD_WORDS[i]; menu_add(mut out, "Song", MENU_LOUD + i, "Loudness/$name", "", "", there && made, made && loud_word(s) == .Some(i)) }
+    menu_add(mut out, "Song", 68u64, "Hear It Before Mastering", "", "", there && made, s.loudness.before)
+}
+
+fn more_step(s: StudioState, id: u64) -> Option<StudioMsg> {
+    if id >= MENU_WAYS && id < MENU_WAYS + WAYS.len() { let (way, _) = WAYS[id - MENU_WAYS]; return .Some(StudioMsg.Record { step: RecStep.Hear { way } }) }
+    if id >= MENU_TOOLS && id < MENU_TOOLS + TOOLS.len() { let (_, _, tool) = TOOLS[id - MENU_TOOLS]; return .Some(StudioMsg.NotesTake { tool }) }
+    if id >= MENU_LOUD && id < MENU_LOUD + LOUD_WORDS.len() { return .Some(StudioMsg.Loudness { step: LoudStep.Word { which: id - MENU_LOUD } }) }
+    if id >= MENU_SNAP && id < MENU_SNAP + 5u64 { return .Some(StudioMsg.NotesSetStep { step_idx: id - MENU_SNAP }) }
+    if id >= MENU_LENGTH && id < MENU_LENGTH + LENGTHS.len() { let (_, beats) = LENGTHS[id - MENU_LENGTH]; return .Some(StudioMsg.NotesWriteLen { beats }) }
+    if id >= MENU_SPAN && id < MENU_SPAN + SPANS.len() { let (_, bars) = SPANS[id - MENU_SPAN]; return .Some(StudioMsg.NotesSetSpan { bars }) }
+    if id >= MENU_PITCH && id < MENU_PITCH + PITCHES.len() { let (_, octs) = PITCHES[id - MENU_PITCH]; return .Some(StudioMsg.NotesSetOctaves { octs }) }
+    match id {
+        234 => .Some(StudioMsg.NotesShiftOctave { dir: 1i32 }),
+        235 => .Some(StudioMsg.NotesShiftOctave { dir: -1i32 }),
+        90 => .Some(StudioMsg.InstToggleBeside),
+        49 => .Some(StudioMsg.Chain { step: ChainStep.Show }),
+        55 => .Some(StudioMsg.Chain { step: ChainStep.Switch }),
+        56 => .Some(StudioMsg.SelectPrev),
+        57 => .Some(StudioMsg.SelectNext),
+        58 => .Some(StudioMsg.NotesFitKeys),
+        59 => .Some(StudioMsg.ToggleKeysSheet),
+        64 => .Some(StudioMsg.Loudness { step: LoudStep.Finish }),
+        68 => .Some(StudioMsg.Loudness { step: LoudStep.Before { on: !s.loudness.before } }),
+        70 => .Some(StudioMsg.TogglePlay),
+        71 => .Some(StudioMsg.Stop),
+        72 => .Some(StudioMsg.StepBack),
+        73 => .Some(StudioMsg.StepForward),
+        74 => .Some(StudioMsg.ToggleLoop),
+        75 => .Some(StudioMsg.ToggleMetronome),
+        76 => .Some(StudioMsg.Record { step: RecStep.Press }),
+        77 => .Some(StudioMsg.Record { step: RecStep.Again }),
+        78 => .Some(StudioMsg.Chain { step: ChainStep.Input }),
+        83 => .Some(StudioMsg.Record { step: RecStep.Test }),
+        88 => .Some(StudioMsg.KeepChanges),
+        89 => .Some(StudioMsg.RefuseChanges),
+        240 => .Some(StudioMsg.Record { step: RecStep.PutBack }),
+        241 => .Some(StudioMsg.Record { step: RecStep.NotNow }),
+        242 => .Some(StudioMsg.Record { step: RecStep.LetLie }),
+        _ => { if settings_step(id) is .Some(m) { return .Some(m) }; let i = selected_index(s); choice_step(s, id, if i < s.song.parts.len() { s.song.parts[i].effects.len() } else { 0u64 }) },
+    }
+}

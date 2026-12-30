@@ -1,0 +1,237 @@
+namespace one
+
+// What a changed part carries over from the old one: voices, gates, effects, hearings and knobs.
+
+// What each block of the same name and kind remembers of a note: its waves,
+// filters and drives go on where they were.
+priv fn voice_over(mut q: Part, s: Sound, v: u64, old: Part, was: Sound) {
+    let w = 2 * (v % 2)
+    for step in s.steps { for b in was.steps {
+        if b.kind != step.kind || b.id != step.id || step.kind == .Gate { continue }
+        for k in 0..step.words {
+            let (x, y) = (q.pairs[v / 2].words[step.word + k].to_array(), old.pairs[v / 2].words[b.word + k].to_array())
+            x[w] = y[w]
+            x[w + 1] = y[w + 1]
+            q.pairs[v / 2].words[step.word + k] = std.simd.u32x4.from_array(x)
+        }
+        for k in 0..step.states {
+            q.pairs[v / 2].state[step.state + k] = two_lanes_of(q.pairs[v / 2].state[step.state + k], old.pairs[v / 2].state[b.state + k], w)
+        }
+    } }
+}
+// How far the gates of the same name have opened and closed.
+priv fn gates_over(mut q: Part, s: Sound, v: u64, old: Part, was: Sound) {
+    for step in s.steps {
+        if step.kind != .Gate { continue }
+        for b in was.steps { if b.kind == .Gate && b.id == step.id {
+            for k in 0..2u64 {
+                q.pairs[v / 2].state[step.state + k] = two_lanes(q.pairs[v / 2].state[step.state + k], v % 2, old.pairs[v / 2].state[b.state + k].lane(2 * (v % 2)))
+            }
+        } }
+    }
+}
+
+// When a note ends at another tempo. A key ends when it is let go.
+priv fn gate_over(n: Playing, was: f64, bpm: f64) -> u64 {
+    if n.hand || n.gate == HELD_ON || n.gate <= n.age || was == bpm { n.gate } else { n.age + ((n.gate - n.age).to_f64() * was / bpm).round().to_u64() }
+}
+
+// Which one of its kind an effect is. The shapes are one kind here.
+priv fn nth_of(after: [Step], i: u64) -> u64 {
+    let n = 0u64
+    for j in 0..i { if same_list(after[j].kind, after[i].kind) { n = n + 1 } }
+    n
+}
+// How many times as loud as before what this effect remembers would be heard, because a gain card was pulled from one
+// side of it to the other. With `goal` also where the gain goes, if it is turned in the same change; without, only
+// where it stands now.
+priv fn pulled(after: [Step], i: u64, old: Part, was: [Step], j: u64, goal: bool) -> f32 {
+    let much = 1.0f32
+    for a in 0..after.len { if after[a].kind == .Lift { for b in 0..was.len {
+        if was[b].id != after[a].id || was[b].kind != .Lift || (a > i) == (b > j) { continue }
+        let gain = amps.pedal_lifts(old.pedals[nth_of(was, b)])
+        let to = if goal && after[a].turns.is_empty() { std.f64.exp2(after[a].rows[0][0].to_f64() * 0.16609640474436813).to_f32() } else { gain }
+        much = if a > i { much * std.f32.max(gain, to) } else { much / std.f32.max(gain, 0.000001) }
+    } } }
+    much
+}
+// Whether that is more than twice as loud: with +24 dB an echo would give its last sound out 16 times too loud. Then it
+// begins with nothing in it. A gain that is only turned, or one that is new, is meant for what rings as well. A worn
+// tape is not emptied: all it gives out comes from what it remembers, so that is made as loud as it was, see `tape_over`.
+priv fn too_loud_now(after: [Step], i: u64, old: Part, was: [Step], j: u64) -> bool { rings_long(after[i].kind) && pulled(after, i, old, was, j, true) > 2.0 }
+priv fn tape_over(mut q: Part, to: u64, after: [Step], i: u64, old: Part, from: u64, was: [Step], j: u64) {
+    let much = pulled(after, i, old, was, j, false)
+    q.softer[i] = much
+    if much == 1.0 { worn_tape.over(mut q.tapes[to], old.tapes[from]) } else { worn_tape.over_by(mut q.tapes[to], old.tapes[from], 1.0 / much) }
+}
+// What each effect remembers goes on in the effect of the same name, and so does
+// what the mix remembers. The old one still needs its own for the 4 ms it has
+// left. `q` has its effects already, as new. With `lent` long memories are only
+// lent: `effects_back` fetches them when the old part has played those 4 ms. A group plays them later.
+priv fn effects_over(mut q: Part, after: [Step], old: Part, was: [Step], lent: bool) {
+    q.empties = 0
+    for i in 0..after.len + 1 {
+        q.opens[i] = EASE
+        q.begins[i] = i < after.len
+        for n in 0..2 * EASE { q.before[i][n] = 0.0 }
+    }
+    for i in 0..after.len { for j in 0..was.len {
+        if was[j].id != after[i].id || was[j].kind != after[i].kind { continue }
+        if too_loud_now(after, i, old, was, j) {
+            q.empties = q.empties | (1u64 << i)
+            continue
+        }
+        // Each kind counts for itself.
+        let (kind, to, from) = (after[i].kind, nth_of(after, i), nth_of(was, j))
+        if lent && kind == .Room {
+            space.room_stood(mut q.rooms[to], old.rooms[from])
+        } else if lent && kind == .Space {
+            space.air_stood(mut q.airs[to], old.airs[from])
+        } else if lent && kind == .Echo {
+            space.echo_stood(mut q.echoes[to], old.echoes[from])
+        }
+        else if lent && pedal_of(kind).is_some() { amps.pedal_stood(mut q.pedals[to], old.pedals[from]) }
+        else if kind == .Room {
+            space.room_over(mut q.rooms[to], old.rooms[from])
+        } else if kind == .Space {
+            space.air_over(mut q.airs[to], old.airs[from])
+        } else if kind == .Echo {
+            space.echo_over(mut q.echoes[to], old.echoes[from])
+        }
+        else if kind == .Chorus {
+            chorus_into(old.choruses[from], mut q.choruses[to])
+        } else if kind == .Push {
+            q.pushes[to] = old.pushes[from].clone()
+        } else if pedal_of(kind).is_some() {
+            amps.pedal_over(mut q.pedals[to], old.pedals[from])
+        }
+        else if kind == .Tamer { q.tamers[to] = old.tamers[from].clone() } else if kind == .Opening { q.openings[to] = old.openings[from].clone() }
+        else if kind == .Doubles {
+            doubles.over(mut q.doubles[to], old.doubles[from])
+        } else if kind == .Retune {
+            retune.over(mut q.retunes[to], old.retunes[from])
+        }
+        else if is_shape(kind) { q.shapes[to] = old.shapes[from] } else { tape_over(mut q, to, after, i, old, from, was, j) }
+        q.begins[i] = old.begins[j] && old.opens[j] == EASE
+        q.ends_on[i] = old.ends_on[j]
+    } }
+    q.halves = 0
+    for i in 0..after.len {
+        if after[i].kind != .Clip && after[i].kind != .Fold && after[i].kind != .Color && after[i].kind != .Ceiling { continue }
+        let stood = was.len
+        for j in 0..was.len { if was[j].id == after[i].id && was[j].kind == after[i].kind { stood = j } }
+        for j in stood + 1..was.len { for k in 0..i { if after[k].id == was[j].id { q.halves = i + 1 } } }
+    }
+    if !old.wide.is_empty() { space.width_over(mut q.wide[0], old.wide[0]) }
+    if !old.big.is_empty() && !q.big.is_empty() {
+        if lent { space.bigger_stood(mut q.big[0], old.big[0]) } else { space.bigger_over(mut q.big[0], old.big[0]) }
+    }
+}
+
+// Only what rings long, for a strip that takes the place of another one. Takes no memory.
+fn rings_over(mut q: Part, after: [Step], old: Part, was: [Step]) {
+    for i in 0..after.len { for j in 0..was.len {
+        if was[j].id != after[i].id || was[j].kind != after[i].kind { continue }
+        if too_loud_now(after, i, old, was, j) { continue }
+        let (kind, to, from) = (after[i].kind, nth_of(after, i), nth_of(was, j))
+        if kind == .Room {
+            space.room_over(mut q.rooms[to], old.rooms[from])
+        } else if kind == .Space {
+            space.air_over(mut q.airs[to], old.airs[from])
+        } else if kind == .Echo {
+            space.echo_over(mut q.echoes[to], old.echoes[from])
+        }
+        else if pedal_of(kind).is_some() { amps.pedal_over(mut q.pedals[to], old.pedals[from]) }
+    } }
+}
+
+// All of one part that is lent, in one order.
+priv fn effects_lend(mut old: Part, mut s: space.Store) {
+    space.store_begins(mut s)
+    lends(mut old, mut s)
+}
+priv fn lends(mut old: Part, mut s: space.Store) {
+    for k in 0..old.drums.len() { lends(mut old.drums[k], mut s) }
+    for k in 0..old.rooms.len() { space.room_lends(mut old.rooms[k], mut s) }
+    for k in 0..old.airs.len() { space.air_lends(mut old.airs[k], mut s) }
+    for k in 0..old.echoes.len() { space.echo_lends(mut old.echoes[k], mut s) }
+    for k in 0..old.pedals.len() { amps.pedal_lends(mut old.pedals[k]) }
+    if !old.big.is_empty() { space.bigger_lends(mut old.big[0], mut s) }
+}
+priv fn effects_fetch(mut old: Part, mut s: space.Store) {
+    space.store_begins(mut s)
+    fetches(mut old, mut s)
+}
+priv fn fetches(mut old: Part, mut s: space.Store) {
+    for k in 0..old.drums.len() { fetches(mut old.drums[k], mut s) }
+    for k in 0..old.rooms.len() { space.room_fetches(mut old.rooms[k], mut s) }
+    for k in 0..old.airs.len() { space.air_fetches(mut old.airs[k], mut s) }
+    for k in 0..old.echoes.len() { space.echo_fetches(mut old.echoes[k], mut s) }
+    for k in 0..old.pedals.len() { amps.pedal_fetches(mut old.pedals[k]) }
+    if !old.big.is_empty() { space.bigger_fetches(mut old.big[0], mut s) }
+}
+/// How much of a store the parts need, one after the other. Bigger may be there without being asked for.
+priv fn stores(p: Plan) -> u64 {
+    let most = 0u64
+    for part in p.parts {
+        let n = space.ROOM_STORES + stores_of(p.sounds[part.sound].after)
+        for d in p.sounds[part.sound].kit { n = n + stores_of(d.sound.after) }
+        most = std.num.max(most, n)
+    }
+    most
+}
+priv fn stores_of(after: [Step]) -> u64 {
+    let n = 0u64
+    for step in after { n = n + (if step.kind == .Room { space.ROOM_STORES } else if step.kind == .Space { space.AIR_STORES } else if step.kind == .Echo { space.ECHO_STORES } else { 0 }) }
+    n
+}
+priv fn effects_back(mut q: Part, after: [Step], mut old: Part, was: [Step]) {
+    for i in 0..after.len { for j in 0..was.len {
+        if was[j].id != after[i].id || was[j].kind != after[i].kind { continue }
+        if (q.empties >> i) & 1 == 1 { continue }
+        let (kind, to, from) = (after[i].kind, nth_of(after, i), nth_of(was, j))
+        if kind == .Room { space.room_back(mut q.rooms[to], mut old.rooms[from]) } else if kind == .Space { space.air_back(mut q.airs[to], mut old.airs[from]) }
+        else if kind == .Echo {
+            space.echo_back(mut q.echoes[to], mut old.echoes[from])
+        } else if pedal_of(kind).is_some() {
+            amps.pedal_back(mut q.pedals[to], mut old.pedals[from])
+        }
+    } }
+    if !old.big.is_empty() && !q.big.is_empty() { space.bigger_back(mut q.big[0], mut old.big[0]) }
+}
+
+// What the old part heard in its last 4 ms, for those that go on.
+priv fn hearings_over(mut q: Part, after: [Step], mut old: Part, was: [Step]) {
+    for i in 0..after.len { for j in 0..was.len {
+        if was[j].id == after[i].id && was[j].kind == after[i].kind && (q.empties >> i) & 1 == 0 {
+            std.mem.swap(mut q.before[i], mut old.before[j])
+            let much = if after[i].kind == .WornTape { q.softer[i] } else { 1.0 }
+            if much != 1.0 { for n in 0..2 * EASE { q.before[i][n] = q.before[i][n] / much } }
+        }
+    } }
+    std.mem.swap(mut q.before[after.len], mut old.before[was.len])
+}
+
+// One knob of a changed part: where it is, and where it goes.
+priv fn knob_over(mut q: Part, part: PartPlan, k: Knob, at: u64, old: Part, was: PartPlan, before: Knob, m: u64) {
+    let same = k.low == before.low && k.high == before.high && k.log == before.log
+    let untouched = if same { part.places[at] == was.places[m] } else {
+        let a = one_value(k, part.places[at])
+        let b = one_value(before, was.places[m])
+        (a - b).abs() <= 0.00001 * std.f32.max(a.abs(), b.abs())
+    }
+    if same && untouched {
+        q.now[at] = old.now[m]
+        q.goal[at] = old.goal[m]
+        q.from[at] = old.from[m]
+        q.left[at] = old.left[m]
+        q.still[at] = old.still[m]
+        q.shown[at] = old.shown[m]
+        return
+    }
+    if untouched { q.goal[at] = knob_place(k, one_value(before, old.goal[m])) }
+    q.now[at] = if same { old.now[m] } else { knob_place(k, one_value(before, old.now[m])) }
+    q.from[at] = q.now[at]
+    q.left[at] = if q.now[at] == q.goal[at] { 0 } else { EASE }
+    q.still[at] = one_value(k, q.goal[at])
+}

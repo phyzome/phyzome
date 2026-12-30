@@ -1,0 +1,212 @@
+namespace app_ui
+
+// What stands below the song while the Master is picked: how loud the whole song is, the button that finishes it, then the
+// three words with Undo, and Before and After. The app does the listening and the writing; here is only what is asked and shown.
+
+/// The name of the button:
+pub const FINISH_NAME: str = "Finish It"
+/// The three words, and how loud each makes the whole song, in LUFS.
+pub const LOUD_WORDS: [(str, f64); 3] = [("Calm", -14.0), ("Normal", -11.0), ("Loud", -8.6)]
+/// The button takes this one.
+const FINISH_FIRST: u64 = 2
+/// Up to here a song is called quiet, and from there loud.
+const QUIET_BELOW: f64 = -17.0
+const LOUD_ABOVE: f64 = -13.0
+/// So near it is as loud as a word says.
+const LOUD_SAME: f64 = 0.3
+
+@derive(Eq)
+pub enum LoudStep {
+    Pick
+    Finish
+    Word { which: u64 }
+    /// The song is heard as it was, or as it is.
+    Before { on: bool }
+    /// Whether the two are heard equally loud.
+    Even
+}
+
+pub struct LoudShow {
+    /// How loud the song is, and how loud without what one of the words put in; as far as it is known.
+    pub lufs: Option<f64> = .None,
+    pub was: Option<f64> = .None,
+    /// One of the words is asked for; the app takes it.
+    pub asks: Option<u64> = .None,
+    /// It is being worked out: which word, and how far it is.
+    pub finds: Option<u64> = .None,
+    pub done: f32 = 0.0,
+    /// The button was pressed once more: it is given up.
+    pub gives_up: bool = false,
+    pub before: bool = false,
+    pub even: bool = true,
+}
+
+pub fn StudioState.master_picked(s: StudioState) -> bool { s.last_pick is .Master && master_height(s) > 0.0 && s.song.master_gain.is_some() }
+
+fn loud_step(mut s: StudioState, step: LoudStep) {
+    match step {
+        .Pick => {
+            if s.song.master_gain.is_none() { s.notice_text = "A track is called master: give it another name first"; return }
+            s.last_pick = .Master
+            s.block_pick = .None
+            s.piece_pick = .None
+        },
+        .Finish => { if s.loudness.finds.is_some() || s.loudness.asks.is_some() { s.loudness.gives_up = true; s.loudness.asks = .None } else { s.loudness.before = false; s.loudness.asks = .Some(FINISH_FIRST) } },
+        .Word { which } => { if s.loudness.finds.is_some() || s.loudness.asks.is_some() { s.loudness.gives_up = true; s.loudness.asks = .None } else { s.loudness.before = false; s.loudness.asks = .Some(which) } },
+        .Before { on } => {
+            if on && s.loudness.even && (s.loudness.lufs.is_none() || s.loudness.was.is_none()) { s.notice_text = "One moment: ${brand.NAME} is still listening how loud the two are"; return }
+            s.loudness.before = on && s.song.master_loud.is_some()
+        },
+        .Even => { s.loudness.even = !s.loudness.even },
+    }
+}
+
+/// By how much more the song sounds while it is heard as it was: then both are equally loud.
+pub fn StudioState.before_gain(s: StudioState) -> f32 {
+    if s.held_before.on { return s.held_before.gain }
+    if s.held_before.used { return s.held_before.after }
+    if !s.loudness.before || !s.loudness.even { return 1.0 }
+    match (s.loudness.lufs, s.loudness.was) { (.Some(now), .Some(was)) => std.f64.pow(10.0, (now - was).clamp(-24.0, 10.0) / 20.0).to_f32(), _ => 1.0 }
+}
+
+/// While the Master is picked, a key that is about the picked part does nothing to one that nobody sees picked.
+fn not_the_master(mut s: StudioState, msg: StudioMsg) -> bool {
+    if !s.master_picked() { return false }
+    let about = match msg {
+        .CutTake | .ToggleMuteSelected | .ToggleSoloSelected | .OpenSelectedInstrument | .ClipCut | .ClipCopy | .PartCopy | .PartDelete | .PartName | .NotesDeleteSelected | .ToggleLock { .. } => true,
+        .ToggleNotes => !s.notes.open,
+        _ => false,
+    }
+    if about { s.notice_text = "The Master is picked. Click a track first" }
+    about
+}
+
+/// −8.6
+pub fn lufs_words(x: f64) -> str { let n = (x * 10.0).round(); "${if n < 0.0 { "−" } else { "" }}${fmt_tenths(n.abs())}" }
+
+fn loud_said(lufs: f64) -> str { if lufs < QUIET_BELOW { "Quiet" } else if lufs > LOUD_ABOVE { "Loud" } else { "Right for streaming" } }
+
+/// Which of the words the song is as loud as.
+fn loud_word(s: StudioState) -> Option<u64> {
+    if s.song.master_loud.is_none() { return .None }
+    let .Some(now) = s.loudness.lufs else { return .None }
+    for i in 0..LOUD_WORDS.len() { let (_, goal) = LOUD_WORDS[i]; if (now - goal).abs() < LOUD_SAME { return .Some(i) } }
+    .None
+}
+
+pub fn master_foot_id() -> ui.Id { cards_id().child("row") }
+
+fn draw_master_foot(s: StudioState, mut v: ui.View<StudioMsg>, chassis_w: f32, high: f32, th: ui.tokens.Theme) {
+    let thin = high == CARDS_THIN
+    let tight = chassis_w < 1000.0
+    let tall = high - if thin { 8.0 } else { 12.0 }
+    let top = high - tall - 1.0
+    let key_h: f32 = if thin { 24.0 } else { 28.0 }
+    let made = s.song.master_loud.is_some() && s.loudness.finds.is_none() && s.loudness.asks.is_none()
+    let name_w: f32 = if tight { 72.0 } else { 121.0 }
+    let read_w: f32 = if tight { 118.0 } else { 150.0 }
+    let keys_w: f32 = if made { if thin { 62.0 * 3.0 + 50.0 + 124.0 + 118.0 } else { 62.0 * 3.0 + 60.0 + 130.0 } } else { 120.0 }
+    let gaps: f32 = 12.0
+    let out_w: f32 = if tight { 96.0 } else { 116.0 }
+    let edge = v.style(ui.Style { pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } })
+    v.stack("cards", ui.Box { w: .Fixed(chassis_w), h: .Fixed(high) }) { mut v =>
+        v.canvas("line", ui.Size { w: chassis_w, h: 1.0 }) { mut c, _t => c.line(ui.canvas.Pt.new(0.0, 0.5), ui.canvas.Pt.new(c.bounds.w, 0.5), ui.canvas.StrokeStyle { width: 1.0, ink: b3_ink(th) }) }
+        v.decorative()
+        v.row("row", ui.Box { style: edge, w: .Fixed(chassis_w), h: .Fixed(high), gap: 0.0, align: .Start }) { mut v =>
+            let size: f32 = if thin { 13.0 } else { 16.0 }
+            let whose = v.style(ui.Style { font: ui.Font.aligned(size, ui.FACE_BOLD, .Left), color: .Some(b3_ink(th)), pad: ui.Insets { left: 10.0, top: (tall - size * 1.5) * 0.5, right: 0.0, bottom: 0.0 } })
+            v.text_box("whose", "Master", .Fixed(name_w), .Fixed(tall), whose)
+            draw_master_effects(s, mut v, if tight { 1.0 } else { std.f32.max(1.0, chassis_w - name_w - keys_w - read_w - gaps - out_w - 10.0) }, tall, th)
+            if !made {
+                let runs = s.loudness.finds.is_some() || s.loudness.asks.is_some()
+                v.stack("finish", ui.Box { w: .Fixed(120.0), h: .Fixed(tall) }) { mut v =>
+                    let (rest, hover, press, ink) = grounds(if runs { .Pale } else { .On }, th)
+                    let key = v.style(ui.Style { bg: .Some(rest), hover_bg: .Some(hover), pressed_bg: .Some(press), radius: 7.0, corners: .Rounded, font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Center), color: .Some(if runs { ui.Color.clear() } else { ink }) })
+                    v.button_box("key", FINISH_NAME, .Fixed(120.0), .Fixed(std.f32.min(tall, 36.0)), key, StudioMsg.Loudness { step: .Finish })
+                    v.describe(0u8, if runs { "listening to the song; a press gives it up" } else { "makes the whole song as loud as a finished one" })
+                    if runs {
+                        let h = std.f32.min(tall, 36.0)
+                        v.canvas("done", ui.Size { w: 120.0, h }) { mut c, _t =>
+                            let y = c.bounds.h - 4.0
+                            c.line(ui.canvas.Pt.new(12.0, y), ui.canvas.Pt.new(108.0, y), ui.canvas.StrokeStyle { width: 2.0, ink: col_of(PRINT_FAINT, th) })
+                            if s.loudness.done > 0.0 { c.line(ui.canvas.Pt.new(12.0, y), ui.canvas.Pt.new(12.0 + 96.0 * s.loudness.done.clamp(0.0, 1.0), y), ui.canvas.StrokeStyle { width: 2.0, ink: b3_ink(th) }) }
+                        }
+                        v.decorative()
+                        let over = v.style(ui.Style { blocks_input: false, font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Center), color: .Some(ink), pad: ui.Insets { left: 0.0, top: h * 0.5 - 12.0, right: 0.0, bottom: 0.0 } })
+                        v.text_box("says", "Listening…", .Fixed(120.0), .Fixed(h), over)
+                        v.decorative()
+                    }
+                }
+            } else {
+                let chosen = loud_word(s)
+                v.col("words", ui.Box { w: .Fixed(186.0), h: .Fixed(tall), gap: 2.0 }) { mut v =>
+                    v.row("three", ui.Box { w: .Fill, h: .Fixed(key_h) }) { mut v =>
+                        for i in 0..LOUD_WORDS.len() { let (name, _) = LOUD_WORDS[i]; loud_key(mut v, "w$i", name, 62.0, key_h, chosen == Option<u64>.Some(i), StudioMsg.Loudness { step: .Word { which: i } }, th) }
+                    }
+                    let louder = match s.loudness.lufs { .Some(x) => { let (_, calm) = LOUD_WORDS[0]; x > calm + LOUD_SAME }, .None => false }
+                    if !thin { txt_fixed(mut v, "spotify", if louder { "Spotify: as loud as Calm" } else { "" }, 186.0, 11.0, ui.FACE_REGULAR, .Center, PRINT_SOFT, th) }
+                }
+                loud_key(mut v, "undo", "Undo", if thin { 50.0 } else { 60.0 }, key_h, false, StudioMsg.Undo, th)
+                let pair: f32 = if thin { 124.0 } else { 130.0 }
+                v.col("two", ui.Box { w: .Fixed(pair), h: .Fixed(tall), gap: 2.0 }) { mut v =>
+                    v.row("both", ui.Box { w: .Fill, h: .Fixed(key_h) }) { mut v =>
+                        loud_key(mut v, "before", "Before", pair * 0.5, key_h, s.loudness.before, StudioMsg.Loudness { step: .Before { on: true } }, th)
+                        loud_key(mut v, "after", "After", pair * 0.5, key_h, !s.loudness.before, StudioMsg.Loudness { step: .Before { on: false } }, th)
+                    }
+                    if !thin { even_key(s, mut v, pair, 18.0, th) }
+                }
+                if thin { even_key(s, mut v, 118.0, key_h, th) }
+            }
+            v.rect("gap", ui.Box { w: .Fixed(gaps), h: .Fixed(1.0) })
+            let (first, second) = match s.loudness.lufs {
+                .None => ("Listening…", "how loud it is"),
+                .Some(x) => if made { ("${lufs_words(x)} LUFS", match s.loudness.was { .Some(w) => "was ${lufs_words(w)}", .None => "" }) } else { (loud_said(x), "${lufs_words(x)} LUFS") },
+            }
+            v.col("read", ui.Box { w: .Fixed(read_w), h: .Fixed(tall), gap: 0.0 }) { mut v =>
+                txt_fixed(mut v, "first", first, read_w, if thin { 11.0 } else { 14.0 }, ui.FACE_BOLD, .Left, PRINT, th)
+                txt_fixed(mut v, "second", second, read_w, if thin { 9.0 } else { 11.0 }, ui.FACE_REGULAR, .Left, PRINT_SOFT, th)
+            }
+            // What comes after Finish It.
+            word_key(mut v, "export", "Export Song\u{2026}", .None, if made { .On } else { .Pale }, out_w, std.f32.min(tall, 32.0), if tight { 12.0 } else { 13.0 }, th, StudioMsg.Panel { step: .Export })
+        }
+    }
+}
+
+priv fn loud_key(mut v: ui.View<StudioMsg>, id: str, label: str, w: f32, h: f32, on: bool, move msg: StudioMsg, th: ui.tokens.Theme) {
+    let (rest, hover, press, ink) = grounds(if on { .On } else if id == "undo" { .Clear } else { .Pale }, th)
+    let key = v.style(ui.Style { bg: .Some(rest), hover_bg: .Some(hover), pressed_bg: .Some(press), radius: 5.0, corners: .Rounded, font: ui.Font.aligned(12.5, ui.FACE_BOLD, .Center), color: .Some(ink) })
+    v.button_box(id, label, .Fixed(w), .Fixed(h), key, move msg)
+    v.describe(if on { ui.SELECTED } else { 0u8 }, "")
+}
+
+priv fn even_key(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h: f32, th: ui.tokens.Theme) {
+    let on = s.loudness.even
+    let (_, hover, press, _) = grounds(.Clear, th)
+    v.stack("even", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        let key = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(hover), pressed_bg: .Some(press), radius: 5.0, corners: .Rounded, font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Left), color: .Some(col_of(PRINT_SOFT, th)), pad: ui.Insets { left: 14.0, top: 1.0, right: 0.0, bottom: 0.0 } })
+        v.button_box("key", "Equally loud", .Fixed(w), .Fixed(h), key, StudioMsg.Loudness { step: .Even })
+        v.describe(if on { ui.SELECTED } else { 0u8 }, if on { "on: Before and After sound equally loud" } else { "off: both sound as loud as they are" })
+        v.canvas("switch", ui.Size { w, h }) { mut c, _t =>
+            let (x, y) = (92.0f32, c.bounds.h * 0.5)
+            let (from, to) = (ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + 9.0, y))
+            c.line(from, to, ui.canvas.StrokeStyle { width: 9.0, ink: if on { full(key_on(th)) } else { col_of(PRINT_FAINT, th) }, caps: ui.CAP_ROUND })
+            let at = if on { to } else { from }
+            c.line(at, at, ui.canvas.StrokeStyle { width: 5.5, ink: full(key_pale(th)), caps: ui.CAP_ROUND })
+        }
+        v.decorative()
+    }
+}
+
+priv fn format_db_words(gain: f32) -> str { let n = (gain.to_f64() * 10.0).round(); "${if n < 0.0 { "−" } else { "" }}${fmt_tenths(n.abs())} dB" }
+
+/// For checks: how loud, how loud before, what is heard, which word, by how much louder; then the middle of each key that is there.
+pub fn loud_line(s: StudioState, w: ui.Scene<StudioMsg>) -> str {
+    let foot = master_foot_id()
+    let word = match loud_word(s) { .Some(i) => { let (n, _) = LOUD_WORDS[i]; n.clone() }, .None => "-" }
+    let out = "loud\t${loud_number(s.loudness.lufs)}\t${loud_number(s.loudness.was)}\t${if s.loudness.before { "before" } else { "after" }}\t$word\t${fmt_f64_6(s.before_gain().to_f64())}"
+    let keys: [(str, ui.Id); 7] = [("finish", foot.child("finish")), ("w0", foot.child("words").child("three").child("w0")), ("w1", foot.child("words").child("three").child("w1")), ("w2", foot.child("words").child("three").child("w2")),
+        ("undo", foot.child("undo")), ("before", foot.child("two").child("both").child("before")), ("after", foot.child("two").child("both").child("after"))]
+    for (name, id) in keys { if w.rect_of(id) is .Some(r) { out.push("\t$name ${fmt_f64_6((r.x + r.w * 0.5).to_f64())} ${fmt_f64_6((r.y + std.f32.min(r.h, 28.0) * 0.5).to_f64())}") } }
+    out
+}
+priv fn loud_number(x: Option<f64>) -> str { match x { .Some(n) => fmt_f64_6(n), .None => "-" } }

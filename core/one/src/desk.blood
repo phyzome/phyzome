@@ -1,0 +1,405 @@
+namespace one
+
+// What parts do to each other: muted and alone, giving way, groups, the Master, and how loud it all is.
+
+/// Silences a part, by hand; its notes and effects go on unheard. Nobody gives
+/// way to a part that is muted.
+pub fn mute(mut player: Player, part: u64, on: bool) {
+    if part < player.parts.len() && part != player.sum {
+        player.parts[part].muted = on
+        player.parts[part].plain = false
+    }
+}
+/// Lets only this part be heard, and others that are chosen so too. With a
+/// group its parts are heard, with a part its group. What is not heard still
+/// makes others give way.
+pub fn solo(mut player: Player, p: Plan, part: u64, on: bool) {
+    if part < player.parts.len() {
+        player.parts[part].solo = on
+        who_is_heard(mut player, p)
+    }
+}
+/// The same before the first beat, for a song that begins with Solo on: nobody is heard fading out first.
+pub fn solo_at_once(mut player: Player, p: Plan, part: u64) {
+    solo(mut player, p, part, true)
+    for i in 0..player.parts.len() { player.parts[i].alone = if player.parts[i].heard { 1.0 } else { 0.0 } }
+}
+priv fn who_is_heard(mut player: Player, p: Plan) {
+    let any = false
+    for i in 0..player.parts.len() { if player.parts[i].solo && i != p.sum { any = true } }
+    for i in 0..player.parts.len() {
+        let heard = !any || player.parts[i].solo || i == p.sum
+        if p.parts[i].into is .Some(g) { if player.parts[g].solo { heard = true } }
+        if p.parts[i].group { for m in 0..player.parts.len() { if p.parts[m].into is .Some(g) { if g == i && player.parts[m].solo { heard = true } } } }
+        player.parts[i].heard = heard
+        player.parts[i].plain = false
+    }
+}
+
+// Goes evenly to 1 or 0 within 4 ms, and takes the row along.
+priv fn opens_to(mut level: f32, up: bool, mut l: [f32], mut r: [f32]) {
+    if level == (if up { 1.0 } else { 0.0 }) {
+        if !up {
+            for n in 0..l.len {
+                l[n] = 0.0
+                r[n] = 0.0
+            }
+        }
+        return
+    }
+    let by = (if up { 1.0 } else { -1.0 }) / EASE.to_f32()
+    for n in 0..l.len {
+        let x = bounded(level + by * (n + 1).to_f32(), 0.0, 1.0)
+        l[n] = l[n] * x
+        r[n] = r[n] * x
+    }
+    level = bounded(level + by * l.len.to_f32(), 0.0, 1.0)
+}
+
+const LISTENS: f32 = 0.031622775
+priv const HOLDS: u64 = 480
+// One row of giving way. `over`: the other is loud somewhere in it.
+fn gives_way(mut d: Down, keys: [f32], over: bool, mut l: [f32], mut r: [f32]) {
+    let count = l.len
+    if !over && d.hold == 0 {
+        if d.far <= 0.000001 {
+            d.gain = 1.0
+            d.far = 0.0
+            return
+        }
+        let far = -d.far
+        nears(mut far, 1.0, d.release, mut l, mut r)
+        d.far = -far
+        d.gain = 1.0 + far
+        return
+    }
+    if !over && d.hold >= count {
+        let far = d.gain - d.floor
+        nears(mut far, d.floor, d.attack, mut l, mut r)
+        d.gain = d.floor + far
+        d.far = 1.0 - d.gain
+        d.hold = d.hold - count
+        return
+    }
+    for n in 0..count {
+        if keys[n] >= LISTENS { d.hold = HOLDS }
+        if d.hold > 0 {
+            d.gain = d.gain + d.attack * (d.floor - d.gain)
+            d.hold = d.hold - 1
+        } else {
+            d.gain = d.gain + d.release * (1.0 - d.gain)
+        }
+        l[n] = l[n] * d.gain
+        r[n] = r[n] * d.gain
+    }
+    d.far = 1.0 - d.gain
+}
+// The gain, `far` from `goal`, nears it by the share `rate` in each frame.
+priv fn nears(mut far: f32, goal: f32, rate: f32, mut l: [f32], mut r: [f32]) {
+    let c = 1.0 - rate
+    let n = 0u64
+    let c4 = c * c * c * c
+    let powers = std.simd.f32x4.from_array([c, c * c, c * c * c, c4])
+    while n + 4 <= l.len {
+        let g = lanes.fma4(lanes.k4(far), powers, lanes.k4(goal))
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(l, n) * g, mut l, n)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(r, n) * g, mut r, n)
+        far = far * c4
+        n = n + 4
+    }
+    for n in n..l.len {
+        far = far * c
+        l[n] = l[n] * (goal + far)
+        r[n] = r[n] * (goal + far)
+    }
+}
+
+// A row of a part or group that is not plain, on its way out: what its form
+// before still says, and mute. Then others can listen to it.
+@inline(never)
+priv fn gathers(mut player: Player, p: Plan, shelf: takes.Shelf, i: u64, count: u64) {
+    let was = player.parts[i].loud
+    player.outs_l[i] = [0.0; 16]
+    player.outs_r[i] = [0.0; 16]
+    if p.parts[i].group {
+        for k in 0..player.past.len() { if player.past[k].hears == i && player.past[k].left > 0 { past_row(mut player, p, shelf, i, k, count, 1.0) } }
+    }
+    if p.parts[i].early > 0 { late_row(mut player, p, shelf, i, count) } else {
+        part_fill(mut player.parts[i], p.parts[i], p.sounds[p.parts[i].sound], shelf, player.frame, !player.stands, mut player.desk, mut player.outs_l[i][0..count], mut player.outs_r[i][0..count])
+        tail_row(mut player.parts[i].tail, mut player.outs_l[i][0..count], mut player.outs_r[i][0..count])
+    }
+    player.parts[i].loud = was
+    opens_to(mut player.parts[i].open, !player.parts[i].muted, mut player.outs_l[i][0..count], mut player.outs_r[i][0..count])
+    if !p.parts[i].is_key { return }
+    if p.parts[i].early > 0 {
+        player.over[i] = key_back(player.parts[i].ahead[0], p.parts[i].reach, player.parts[i].open, count, mut player.keys[i][..])
+        return
+    }
+    let most = 0.0f32
+    for n in 0..count {
+        player.keys[i][n] = std.f32.max(player.outs_l[i][n].abs(), player.outs_r[i][n].abs())
+        most = std.f32.max(most, player.keys[i][n])
+    }
+    player.over[i] = most >= LISTENS
+}
+
+// A row of a group as it was before, added to what the part `i` gives.
+priv fn past_row(mut player: Player, p: Plan, shelf: takes.Shelf, i: u64, k: u64, count: u64, much: f32) {
+    let (l, r): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+    let told = player.past_parts[k].told
+    player.past_parts[k].hears = true
+    if player.past_parts[k].ahead.is_empty() {
+        part_fill(mut player.past_parts[k], player.past[k].plan, player.past[k].sound, shelf, player.past[k].frame, !player.stands, mut player.desk, mut l[0..count], mut r[0..count])
+    } else {
+        // At its own clock. Where the group goes on, as late as before, that one holds both back and comes in with both.
+        steps_on(mut player.past_parts[k], player.past[k].plan, player.past[k].sound, shelf, Round { on: false, from: 0, to: 0 }, !player.stands, count, mut player.desk, mut l[0..count], mut r[0..count])
+        if player.past[k].hears >= p.parts.len() {
+            held_back(mut player.past_parts[k].ahead[0], player.past[k].plan.holds, count, mut l[0..count], mut r[0..count])
+        }
+    }
+    if player.past[k].hears == i {
+        past_heard(mut player.parts[i], p.sounds[p.parts[i].sound].after, player.past_parts[k], player.past[k].sound.after, told, count)
+    }
+    // A younger form that still goes over from this one needs it too.
+    for m in k + 1..player.past.len() {
+        if player.past[m].hears == player.past[k].hears && player.past[m].left > 0 { past_hands(mut player, k, m, told, count) }
+    }
+    let left = player.past[k].left
+    for n in 0..count {
+        let x = if left > n + 1 { much * (left - n - 1).to_f32() / EASE.to_f32() } else { 0.0 }
+        player.outs_l[i][n] = player.outs_l[i][n] + x * l[n]
+        player.outs_r[i][n] = player.outs_r[i][n] + x * r[n]
+    }
+    player.past[k].left = if left > count { left - count } else { 0 }
+    if !player.stands { player.past[k].frame = player.past[k].frame + count }
+}
+// What the effects of a group heard in its form before, for those that go on.
+priv fn past_heard(mut q: Part, after: [Step], old: Part, was: [Step], told: u64, count: u64) {
+    for i in 0..after.len + 1 {
+        if q.opens[i] == 0 || q.begins[i] || EASE - q.opens[i] != told { continue }
+        for j in 0..was.len + 1 {
+            if (i == after.len) != (j == was.len) { continue }
+            if i < after.len { if was[j].id != after[i].id || was[j].kind != after[i].kind { continue } }
+            let much = if i < after.len && after[i].kind == .WornTape { q.softer[i] } else { 1.0 }
+            for n in 2 * told..std.num.min(2 * (told + count), 2 * EASE) {
+                q.before[i][n] = if much == 1.0 { old.before[j][n] } else { old.before[j][n] / much }
+            }
+        }
+    }
+}
+
+// By what all changes from form `k` of a group to its form `m` divided what the tape `i` of `m` remembers.
+priv fn softer_since(player: Player, k: u64, m: u64, i: u64) -> f32 {
+    let much = 1.0f32
+    for x in k + 1..m + 1 {
+        if player.past[x].hears != player.past[m].hears { continue }
+        for e in 0..player.past[x].sound.after.len() {
+            if player.past[x].sound.after[e].id == player.past[m].sound.after[i].id && player.past[x].sound.after[e].kind == .WornTape {
+                much = much * player.past_parts[x].softer[e]
+            }
+        }
+    }
+    much
+}
+priv fn past_hands(mut player: Player, k: u64, m: u64, told: u64, count: u64) {
+    let (many, had) = (player.past[m].sound.after.len(), player.past[k].sound.after.len())
+    for i in 0..many + 1 {
+        if player.past_parts[m].opens[i] == 0 || player.past_parts[m].begins[i] || EASE - player.past_parts[m].opens[i] != told { continue }
+        for j in 0..had + 1 {
+            if (i == many) != (j == had) { continue }
+            if i < many {
+                if player.past[k].sound.after[j].id != player.past[m].sound.after[i].id || player.past[k].sound.after[j].kind != player.past[m].sound.after[i].kind { continue }
+            }
+            let much = if i < many && player.past[m].sound.after[i].kind == .WornTape { softer_since(player, k, m, i) } else { 1.0 }
+            for n in 2 * told..std.num.min(2 * (told + count), 2 * EASE) {
+                let x = player.past_parts[k].before[j][n]
+                player.past_parts[m].before[i][n] = if much == 1.0 { x } else { x / much }
+            }
+        }
+    }
+}
+
+// And out: it gives way, others are heard alone, and it goes where it goes.
+@inline(never)
+priv fn goes_out(mut player: Player, p: Plan, i: u64, count: u64, at: u64) {
+    let part = p.parts[i]
+    let (l, r) = (player.outs_l[i], player.outs_r[i])
+    let (none, by) = ([0.0f32; 16], part.duck)
+    if part.lead > 0 { late_gives_way(mut player, p, i, count, mut l, mut r) }
+    else if by is .Some(k) { gives_way(mut player.parts[i].down, player.keys[k.by][..], player.over[k.by], mut l[0..count], mut r[0..count]) }
+    else { gives_way(mut player.parts[i].down, none[..], false, mut l[0..count], mut r[0..count]) }
+    opens_to(mut player.parts[i].alone, player.parts[i].heard, mut l[0..count], mut r[0..count])
+    let q = player.parts[i].sends
+    let says = (part.early > 0 && !ahead_empty(player.parts[i])) || !player.parts[i].rests || player.parts[i].tail.at < EASE || part.group
+    let loud = player.parts[i].loud
+    for n in 0..count { loud = std.f32.max(loud, std.f32.max(l[n].abs(), r[n].abs())) }
+    player.parts[i].loud = loud
+    let settled = true
+    // One comes up, and the others share what it leaves.
+    let up0 = 1.0f32
+    for s in q { if s.up { up0 = s.level } }
+    let less = if up0 < 1.0 { 1.0 / (1.0 - up0) } else { 0.0f32 }
+    for s in 0..PLACES_OUT {
+        let (to, level, up) = (q[s].to, q[s].level, q[s].up)
+        if level == 0.0 && !up { continue }
+        // Until a group that is gone has said its last, it hears all of it.
+        let stays = to >= p.parts.len() && to != MAIN
+        if level != 1.0 || !up { settled = false }
+        let x = level
+        for n in 0..count {
+            let there = bounded(up0 + (n + 1).to_f32() / EASE.to_f32(), 0.0, 1.0)
+            x = if up { there } else if stays { level } else { level * (1.0 - there) * less }
+            if to == MAIN {
+                player.ahead_l[at + n] = player.ahead_l[at + n] + l[n] * x
+                player.ahead_r[at + n] = player.ahead_r[at + n] + r[n] * x
+            }
+            else {
+                player.bus_l[to][n] = player.bus_l[to][n] + l[n] * x
+                player.bus_r[to][n] = player.bus_r[to][n] + r[n] * x
+            }
+        }
+        if to < p.parts.len() && says { player.parts[to].hears = true }
+        player.parts[i].sends[s].level = x
+    }
+    // Whom others give way to and gives way itself has to wait for the others' keys.
+    player.parts[i].plain = settled && part.early == 0 && !(part.is_key && part.duck.is_some()) && player.parts[i].open == 1.0 && !player.parts[i].muted && player.parts[i].alone == 1.0 && player.parts[i].heard && player.parts[i].tail.at >= EASE
+    if part.group { for past in player.past { if past.hears == i && past.left > 0 { player.parts[i].plain = false } } }
+}
+
+// All groups, once what goes into them is there; then those that are gone.
+@inline(never)
+priv fn groups_row(mut player: Player, p: Plan, shelf: takes.Shelf, count: u64, at: u64) {
+    for g in 0..p.parts.len() {
+        if !p.parts[g].group || g == p.sum { continue }
+        if player.parts[g].rest.at < EASE {
+            player.parts[g].hears = true
+            tail_row(mut player.parts[g].rest, mut player.bus_l[g][0..count], mut player.bus_r[g][0..count])
+        }
+        player.desk.in_l = player.bus_l[g]
+        player.desk.in_r = player.bus_r[g]
+        if player.parts[g].plain {
+            aims(mut player, p.parts[g], g)
+            part_fill(mut player.parts[g], p.parts[g], p.sounds[p.parts[g].sound], shelf, player.frame, !player.stands, mut player.desk, mut player.ahead_l[at..ROW], mut player.ahead_r[at..ROW])
+            player.desk.gives = false
+        }
+        else {
+            gathers(mut player, p, shelf, g, count)
+            goes_out(mut player, p, g, count, at)
+        }
+        player.parts[g].hears = false
+    }
+    for k in 0..player.past.len() {
+        let bus = player.past[k].hears
+        if bus < p.parts.len() || player.past[k].left == 0 { continue }
+        tail_row(mut player.past_parts[k].rest, mut player.bus_l[bus][0..count], mut player.bus_r[bus][0..count])
+        player.desk.in_l = player.bus_l[bus]
+        player.desk.in_r = player.bus_r[bus]
+        // No part is on its way out any more, so the first row is free.
+        player.outs_l[0] = [0.0; 16]
+        player.outs_r[0] = [0.0; 16]
+        let much = player.past_parts[k].down.gain * player.past_parts[k].open * player.past_parts[k].alone
+        past_row(mut player, p, shelf, 0, k, count, much)
+        for n in 0..count {
+            player.ahead_l[at + n] = player.ahead_l[at + n] + player.outs_l[0][n]
+            player.ahead_r[at + n] = player.ahead_r[at + n] + player.outs_r[0][n]
+        }
+    }
+    for b in p.parts.len()..player.bus_l.len() {
+        let done = true
+        for past in player.past { if past.hears == b && past.left > 0 { done = false } }
+        if done {
+            for i in 0..p.parts.len() {
+                for s in 0..PLACES_OUT { if player.parts[i].sends[s].to == b { player.parts[i].sends[s] = Send { to: MAIN, level: 0.0, up: false } } }
+            }
+        }
+    }
+}
+
+// The Master, once everything is there, also what is left of parts that are gone. Its old form plays on beside it as
+// that of any group does.
+@inline(never)
+priv fn master_row(mut player: Player, p: Plan, shelf: takes.Shelf, count: u64, at: u64) {
+    let m = p.sum
+    let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+    for n in 0..count {
+        l[n] = player.ahead_l[at + n]
+        r[n] = player.ahead_r[at + n]
+        player.ahead_l[at + n] = 0.0
+        player.ahead_r[at + n] = 0.0
+    }
+    tail_row(mut player.parts[m].rest, mut l[0..count], mut r[0..count])
+    let hears = false
+    for n in 0..count { if l[n] != 0.0 || r[n] != 0.0 { hears = true } }
+    player.parts[m].hears = hears
+    player.desk.in_l = l
+    player.desk.in_r = r
+    let loud = player.parts[m].loud
+    if player.parts[m].plain {
+        part_fill(mut player.parts[m], p.parts[m], p.sounds[p.parts[m].sound], shelf, player.frame, !player.stands, mut player.desk, mut player.ahead_l[at..ROW], mut player.ahead_r[at..ROW])
+    }
+    else {
+        gathers(mut player, p, shelf, m, count)
+        goes_out(mut player, p, m, count, at)
+    }
+    player.parts[m].hears = false
+    // Its level is told behind the ceiling.
+    if player.front.on { player.parts[m].loud = loud }
+}
+// It has nothing to do and nothing still to say: then it is not even asked, and a song without one costs what it did.
+@inline(never)
+fn master_rests(player: Player, p: Plan) -> bool {
+    let q = player.parts[p.sum]
+    if !p.sounds[p.parts[p.sum].sound].after.is_empty() || !p.parts[p.sum].lanes.is_empty() { return false }
+    if q.fade > 0 || q.even_left > 0 || q.tail.at < EASE || q.rest.at < EASE || q.tells || q.muted || q.open != 1.0 || q.alone != 1.0 || !space.width_free(q.wide[0]) {
+        return false
+    }
+    let own = q.left.len() - MIXES
+    for k in 0..MIXES { if q.left[own + k] > 0 || q.now[own + k] != player.sum_knobs[k] || q.place[own + k] != player.sum_knobs[k] { return false } }
+    for left in q.opens { if left > 0 { return false } }
+    if !q.big.is_empty() { if !space.bigger_rests(q.big[0]) { return false } }
+    for past in player.past { if past.hears == p.sum && past.left > 0 { return false } }
+    true
+}
+
+/// Whether a file cuts this sample off. The speakers do too, and the lamp goes by it. Exactly full is not too loud;
+/// what is no number is.
+pub fn cut_off(x: f32) -> bool { !(x.abs() <= 1.0) }
+/// What a meter shows: the loudest sample since the last question, how many were cut off, and the frame of the song
+/// where the first of them was.
+@derive(Copy)
+pub struct Loud {
+    pub most: f32,
+    pub overs: u64,
+    pub at: u64
+}
+/// Asks and begins anew. Everything counts that `fill` gave out, whatever the size of its blocks. Takes no memory.
+pub fn how_loud(mut player: Player) -> Loud {
+    let l = Loud { most: player.most, overs: player.overs, at: player.over_at }
+    player.most = 0.0
+    player.overs = 0
+    l
+}
+// `frame`: where in the song the first of these lies.
+@inline(never)
+fn heeds(mut player: Player, l: [f32], r: [f32], frame: u64, moves: bool) {
+    let most = lanes.k4(player.most)
+    let n = 0u64
+    while n + 4 <= l.len {
+        most = std.simd.f32x4.max(most, std.simd.f32x4.max(std.simd.f32x4.abs(std.simd.f32x4.load_slice(l, n)), std.simd.f32x4.abs(std.simd.f32x4.load_slice(r, n))))
+        n = n + 4
+    }
+    let all = std.simd.f32x4.reduce_max(most)
+    for n in n..l.len { all = std.f32.max(all, std.f32.max(l[n].abs(), r[n].abs())) }
+    // Its level is that of all that is heard, also while it rests.
+    player.parts[player.sum].loud = std.f32.max(player.parts[player.sum].loud, all)
+    // Whether something that is no number is in it, the sum of all says as well.
+    let sum = 0.0f32
+    for n in 0..l.len { sum = sum + (l[n] + r[n]) * 0.0 }
+    player.most = if all == all { all } else { player.most }
+    if all <= 1.0 && sum == 0.0 { return }
+    for n in 0..l.len { for x in [l[n], r[n]] {
+        if !cut_off(x) { continue }
+        if player.overs == 0 { player.over_at = if moves { frame + n } else { frame } }
+        player.overs = player.overs + 1
+    } }
+}

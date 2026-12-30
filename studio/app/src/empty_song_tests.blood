@@ -1,0 +1,263 @@
+namespace app
+
+// New, and a song without a part.
+
+priv fn es_part(id: str, word: str) -> app_ui.PendingFileEdit { step(0u64, id, app_ui.PART_EDIT_KEY, 0.0, word) }
+
+// A song from New in a folder of its own, opened.
+priv fn es_new(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, live.LiveError } {
+    let path = saved_as(folder, "x")?
+    away(path)
+    let at = path[0..path.len() - 10].clone()
+    match new_song_at(at) { .Ok(p) => p, .Err(why) => fail live.LiveError { why } }
+}
+
+// The window as its own loop drives it: what the hand asked for is written, and the player goes over to it.
+priv fn es_goes(mut sess: SongSession, mut d: NewDesk, mut eng: player.Player) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, player.Desk } {
+    let good = drain_pending_commits(mut sess, mut d.app).failed_parts.is_empty()
+    if d.app.undo_requested || d.app.redo_requested {
+        let went = if d.app.undo_requested { sess.undo() } else { sess.redo() }
+        d.app.undo_requested = false
+        d.app.redo_requested = false
+        let .Some(o) = went else { return false }
+        apply_session_reload_to_app(mut d.app, sess, move o.info, [false; 32], Vec.new(), Vec.new(), "", "")
+    }
+    eng.stop()
+    let heard = song_to_play(sess.history.current_json(), sess.current_info)
+    eng.song(sess.history.current_json(), heard)
+    let .Some(job) = eng.job() else { return false }
+    good && eng.take(player.make(job)) == "" && eng.has_parts(heard)
+}
+
+// Furthest the player is from the file, and the loudest it gets.
+priv fn es_beside(mut eng: player.Player, now: Vec<f32>) -> (f32, f32) needs { player.Desk } {
+    eng.seek(0)
+    for _ in 0..64u64 { eng.pull(256) }
+    let _ = eng.look()
+    eng.play(true)
+    let (far, loud, at) = (0.0f32, 0.0f32, 0u64)
+    for _ in 0..now.len() / 512 {
+        eng.pull(256)
+        for x in 0..512u64 { far = std.f32.max(far, (eng.out[x] - now[at + x] * player.OUT).abs()); loud = std.f32.max(loud, eng.out[x].abs()) }
+        at = at + 512
+        // Also without a part: the time goes on.
+        if at == 5120 { let _ = eng.look(); assert eng.playing }
+    }
+    (far, loud)
+}
+
+test "New: an empty song, three parts and notes on it sound as the file says, and Undo leads back to the empty one" {
+    provide { std.sys.Host, player.Desk } {
+        let path = es_new("new-empty")?
+        defer away(path)
+        let first = read_song_file(path)?
+        assert no_song(path) == "" && first.contains("\"one\": 1,\n") && first.contains("\"title\": \"new-empty\",\n")
+        let sess = SongSession.open(path, .None)?
+        assert sess.current_info.parts.is_empty() && sess.current_info.bpm == 120.0 && sess.current_info.beats == 256.0 && !sess.can_undo()
+        let d = new_desk(sess.current_info)
+        let eng = player.Player.open(first, sess.current_info)?
+        assert eng.not_played() == ""
+        let still = rendered(first) catch { _ => { assert false; return } }
+        assert es_beside(mut eng, still).1 == 0.0
+        for n in [0u64, 2, 4] { d.does(app_ui.StudioMsg.PartNew { sound: n }); assert es_goes(mut sess, mut d, mut eng) }
+        assert !read_song_file(path)?.contains("\"empty") && d.app.song.parts.len() == 3u64 && d.app.song.parts[d.app.selected_part].id == "kick"
+        for (id, key) in [("bass", 33i32), ("pad", 57i32), ("kick", 36i32)] {
+            let i = ss_find_part(sess.current_info, id)
+            let word = ""
+            for b in 0..4u64 {
+                let n = live.NoteInfo { beat: b.to_f32() * 4.0 + 1.0, len: 1.5, key, vel: 100u8 }
+                word = "$word${if b == 0 { "" } else { ";" }}${app_ui.format_note_edit_word("put", n, n)}"
+            }
+            d.app.pending_commits.push(step(i, id, app_ui.NOTES_EDIT_KEY, 0.0, word))
+            assert es_goes(mut sess, mut d, mut eng) && sess.current_info.parts[i].notes.len() == 4u64
+        }
+        let full = read_song_file(path)?
+        let now = rendered(full) catch { _ => { assert false; return } }
+        let (far, loud) = es_beside(mut eng, now)
+        std.sys.Stdio.eprintln("window beside file $far, loudest $loud")
+        assert far == 0.0 && loud > 0.05
+        // Every part is heard, not only the loudest.
+        for id in ["bass", "pad", "kick"] {
+            let less = std.json.Value.parse(full) catch { _ => { assert false; return } }
+            let (quiet, _) = one.changed_all(less, ["{\"set\":\"=parts.$id.mute\",\"to\":true}"]) catch { _ => { assert false; return } }
+            let without = rendered(quiet.encode()) catch { _ => { assert false; return } }
+            assert furthest(now, without, 0.0, 20.0, 120.0) > 0.005
+        }
+        for _ in 0..6u64 { d.does(app_ui.StudioMsg.Undo); assert es_goes(mut sess, mut d, mut eng) }
+        assert read_song_file(path)? == first && d.app.song.parts.is_empty() && !d.app.can_undo
+        assert es_beside(mut eng, still).1 == 0.0
+        for _ in 0..6u64 { d.does(app_ui.StudioMsg.Redo); assert es_goes(mut sess, mut d, mut eng) }
+        assert read_song_file(path)? == full
+        // Closed and opened again Undo still leads there.
+        let later = SongSession.open(path, .None)?
+        for _ in 0..6u64 { assert later.undo().is_some() }
+        assert read_song_file(path)? == first && later.current_info.parts.is_empty()
+        eng.close()
+    }
+}
+
+test "an empty song: a name, a copy, and the last part taken out" {
+    provide { std.sys.Host } {
+        let path = es_new("new-empty-files")?
+        defer away(path)
+        let first = read_song_file(path)?
+        let sess = SongSession.open(path, .None)?
+        assert sess.save_version("nothing yet").contains("nothing yet") && read_song_file(path)? == first
+        let to = "${path[0..path.len() - 10]}/second"
+        assert song_into(to, sess.history.current_json(), "") is .Ok(_)
+        assert SongSession.open("$to/song.json", .None)?.current_info.parts.is_empty() && no_song("$to/song.json") == ""
+        // Every sound can be the first, and taken out as the last it leaves the song of before.
+        for n in 0..live.NEW_SOUNDS.len() {
+            assert put(mut sess, es_part("", "new|$n")) == "" && sess.current_info.parts.len() == 1u64
+            let id = sess.part_now.clone()
+            let one_part = read_song_file(path)?
+            assert put(mut sess, es_part(id, "delete")) == ""
+            assert read_song_file(path)? == first && sess.current_info.parts.is_empty() && sess.part_now == ""
+            assert sess.undo().is_some() && read_song_file(path)? == one_part && sess.current_info.parts[0].id == id
+            assert sess.redo().is_some() && read_song_file(path)? == first
+        }
+        for word in ["copy", "delete", "name|bass"] { assert put(mut sess, es_part("", word)) == "there is no track yet" }
+        assert read_song_file(path)? == first
+        // A part with that very name in the way.
+        assert put(mut sess, es_part("", "new|0")) == "" && put(mut sess, es_part("bass", "name|empty")) == ""
+        assert put(mut sess, es_part("empty", "delete")) == "" && sess.current_info.parts.is_empty()
+        assert read_song_file(path)?.contains("\"empty2\"")
+        assert put(mut sess, es_part("", "new|1")) == "" && !read_song_file(path)?.contains("\"empty")
+    }
+}
+
+test "a group that somebody made or changed is seen, and a new part goes beside it" {
+    provide { std.sys.Host } {
+        let first = new_song("a \"b\"")
+        assert read_song(first)?.parts.is_empty() && read_song(first)?.title == "a \"b\""
+        let song = std.json.Value.parse(first)?
+        let ways = [
+            "{\"set\":\"=parts.empty.locked\",\"to\":true}", "{\"set\":\"=parts.empty.mute\",\"to\":true}", "{\"set\":\"=parts.empty.mute\",\"to\":false}",
+            "{\"set\":\"=parts.empty.mix\",\"to\":{\"gain\":0.5}}", "{\"set\":\"=parts.empty.set\",\"to\":{}}", "{\"set\":\"=parts.empty.drawn\",\"to\":{\"mix.gain\":[[0,1],[8,0.5]]}}",
+            "{\"set\":\"=sounds.empty.title\",\"to\":\"Room\"}", "{\"set\":\"=sounds.empty.after\",\"to\":[{\"as\":\"warm\",\"do\":\"color\",\"amount\":0.25}]}",
+            "{\"set\":\"=sounds.empty.knobs\",\"to\":{\"a\":{\"name\":\"A\",\"low\":0,\"high\":1,\"start\":0}}}",
+        ]
+        for w in ways {
+            let (next, _) = one.changed_all(song, [w.clone()]) catch { one.Wrong { at, why } => { std.sys.Stdio.eprintln("$w: $at $why"); assert false; return } }
+            let info = read_song(next.encode())?
+            if info.parts.len() != 1 { std.sys.Stdio.eprintln("not seen: $w") }
+            assert info.parts.len() == 1 && info.parts[0].is_group
+        }
+        // With another name.
+        assert read_song(first.replace("\"empty\"", "\"room\""))?.parts.len() == 1 && read_song(first.replace("\"empty\"", "\"empty_room\""))?.parts.len() == 1
+        for id in ["empty0", "empty1", "empty007", "empty2x"] { assert read_song(first.replace("\"empty\"", "\"$id\""))?.parts.len() == 1 }
+        assert read_song(first.replace("\"empty\"", "\"empty2\""))?.parts.is_empty()
+        // Seen it stays, with the new part under it; and taken out as the last it leaves the empty song too.
+        let (next, _) = one.changed_all(song, [ways[3].clone()]) catch { _ => { assert false; return } }
+        let path = saved_as("new-empty-group", next.encode())?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        assert put(mut sess, es_part("empty", "new|0")) == ""
+        assert sess.current_info.parts.len() == 2u64 && sess.current_info.parts[0].id == "empty" && sess.current_info.parts[1].id == "bass" && read_song_file(path)?.contains("\"gain\": 0.5")
+        assert put(mut sess, step(1u64, "bass", app_ui.PART_EDIT_KEY, 0.0, "delete")) == "" && sess.current_info.parts.len() == 1u64
+        assert read_song_file(path)?.contains("\"gain\": 0.5")
+        assert put(mut sess, es_part("empty", "delete")) == "" && sess.current_info.parts.is_empty()
+        assert sess.undo().is_some() && sess.current_info.parts.len() == 1u64
+    }
+}
+
+test "the last thing that made a group of its own is taken back: the window over it closes, the notes too" {
+    provide { std.sys.Host } {
+        for (key, word) in [("locked", "Lock"), ("mute", "Mute")] { for notes in [false, true] {
+            let song = std.json.Value.parse(new_song("x"))?
+            let (next, _) = one.changed_all(song, ["{\"set\":\"=parts.empty.$key\",\"to\":true}"]) catch { _ => { assert false; return } }
+            let path = saved_as("new-empty-open", next.encode())?
+            defer away(path)
+            let sess = SongSession.open(path, .None)?
+            let d = new_desk(sess.current_info)
+            assert d.app.song.parts.len() == 1u64
+            if notes { d.does(app_ui.StudioMsg.ToggleNotes) } else { d.does(app_ui.StudioMsg.OpenSelectedInstrument) }
+            assert d.app.notes.open == notes && d.app.instrument_open != notes
+            let .Some(row) = app_ui.menu_find(app_ui.menu_rows(d.app, "", ""), "Track/$word") else { assert false; return }
+            let .Some(m) = app_ui.menu_step(d.app, row.id) else { assert false; return }
+            d.does(m)
+            assert drain_pending_commits(mut sess, mut d.app).failed_parts.is_empty()
+            assert d.app.song.parts.is_empty() && !d.app.notes.open && !d.app.instrument_open
+        } }
+    }
+}
+
+test "a song with a Master: no row for it, and nothing the window writes loses or changes it" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let master = "\"master\": {\"sum\": true, \"mix\": {\"gain\": 0.8}}"
+        // Behind the others, and as the third.
+        let last = json.replace("\"parts\": {", "\"parts\": {$master, ")
+        assert last != json
+        let v = std.json.Value.parse(last)?
+        let ids = keys_at(v, "parts")
+        for place in [0u64, 3, ids.len() - 1] {
+            let (moved, _) = one.changed_all(v, ["{\"drop\":\"=parts.master\"}", "{\"set\":\"=parts.master\",\"to\":{\"sum\":true,\"mix\":{\"gain\":0.8}},\"at\":$place}"][..])?
+            let text = moved.encode()
+            let path = saved_as("new-master", text)?
+            defer away(path)
+            let sess = SongSession.open(path, .None)?
+            let kept = word_at(std.json.Value.parse(text)?, ["parts", "master"])
+            assert kept.contains("0.8") && sess.current_info.parts.len() == ids.len() - 1
+            for p in sess.current_info.parts { assert p.id != "master" }
+            assert read_song_file(path)? == text
+            // A knob, a copy, a name, a new part, one away; the row it went to is the row that was meant.
+            let steps = [step(2u64, sess.current_info.parts[2].id, "gain", 0.31, ""), step(2u64, "snare", app_ui.PART_EDIT_KEY, 0.0, "copy"), step(2u64, "snare", app_ui.PART_EDIT_KEY, 0.0, "name|smack"),
+                step(2u64, "smack", app_ui.PART_EDIT_KEY, 0.0, "new|1"), step(2u64, "smack", app_ui.PART_EDIT_KEY, 0.0, "delete")]
+            for e in steps {
+                std.test.assert_eq("$place ${e.word_val}", put(mut sess, e), "")
+                assert word_at(std.json.Value.parse(read_song_file(path)?)?, ["parts", "master"]) == kept
+            }
+            // A track may read "master"; in the song it is called something else, and the Master stays what it is.
+            std.test.assert_eq("$place master", put(mut sess, step(0u64, sess.current_info.parts[0].id, app_ui.PART_EDIT_KEY, 0.0, "name|master")), "")
+            assert sess.part_now == "master_2" && word_at(std.json.Value.parse(read_song_file(path)?)?, ["parts", "master"]) == kept
+            while sess.undo().is_some() {}
+            assert read_song_file(path)? == text
+        }
+    }
+}
+
+test "the last part of a song with a Master goes: an empty song, and the Master is still in it" {
+    provide { std.sys.Host } {
+        let v = std.json.Value.parse(new_song("t"))?
+        let (with, _) = one.changed_all(v, ["{\"set\":\"=parts.master\",\"to\":{\"sum\":true,\"mix\":{\"gain\":0.8}}}"][..])?
+        let text = with.encode()
+        let path = saved_as("new-master-empty", text)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        assert sess.current_info.parts.is_empty()
+        assert put(mut sess, step(0u64, "", app_ui.PART_EDIT_KEY, 0.0, "new|1")) == "" && sess.current_info.parts.len() == 1
+        assert put(mut sess, step(0u64, sess.current_info.parts[0].id, app_ui.PART_EDIT_KEY, 0.0, "delete")) == "" && sess.current_info.parts.is_empty()
+        assert word_at(std.json.Value.parse(read_song_file(path)?)?, ["parts", "master", "sum"]) == "true"
+        while sess.undo().is_some() {}
+        assert read_song_file(path)? == text
+    }
+}
+
+test "the only track goes with its takes by Delete: the empty song opens and plays, and one Undo brings it back whole" {
+    provide { std.sys.Host, player.Desk } {
+        let path = es_new("new-only-track")?
+        defer away(path)
+        let empty = read_song_file(path)?
+        let sess = SongSession.open(path, .None)?
+        assert put(mut sess, es_part("", "new|${live.NEW_SOUNDS.len()}")) == ""
+        let id = sess.part_now.clone()
+        let json = one_line(read_song_file(path)?).replace("\"lines\":{\"${id}_line\":[]}", "\"lines\":{\"${id}_line\":[{\"as\":\"p1\",\"at\":4,\"of\":\"low\",\"from\":0.5,\"to\":1.5}]}")
+        json = "${json[0..json.trim().len() - 1u64]},\"recordings\":{\"low\":{\"file\":\"low.wav\",\"sha256\":\"${"2".repeat(64)}\",\"rate\":48000,\"channels\":1,\"frames\":192000,\"peak\":-9.0}}}"
+        atomic_write_text(path, json)?
+        sess = SongSession.open(path, .None)?
+        assert sess.current_info.parts[0].pieces.len() == 1u64
+        let d = new_desk(sess.current_info)
+        d.does(app_ui.StudioMsg.SelectPart { index: 0u64 })
+        d.does(app_ui.StudioMsg.NotesDeleteSelected)
+        assert drain_pending_commits(mut sess, mut d.app).failed_parts.is_empty() && sess.current_info.parts.is_empty()
+        assert !read_song_file(path)?.contains("\"p1\"") && no_song(path) == ""
+        let again = SongSession.open(path, .None)?
+        assert again.current_info.parts.is_empty() && empty != ""
+        let heard = song_to_play(again.history.current_json(), again.current_info)
+        let eng = player.Player.open(again.history.current_json(), heard)?
+        assert es_beside(mut eng, Vec.filled(4096, 0.0f32)) == (0.0f32, 0.0f32)
+        eng.close()
+        assert sess.undo().is_some() && read_song_file(path)? == json
+    }
+}

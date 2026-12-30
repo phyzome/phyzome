@@ -1,0 +1,501 @@
+namespace app_ui
+
+// Everything the window knows.
+
+priv const BAR_BEATS: f64 = 4.0
+priv const DEFAULT_LOOP_BARS: f64 = 4.0
+priv const DENSITY_BINS: u64 = 128u64
+const TRACK_DEFAULT_GAIN: f32 = 0.8
+
+pub struct StudioState {
+    /// Which colour each track has, by its name; see track_colors.blood.
+    pub inks: Vec<TrackInk> = [], pub ink_rows: Vec<str> = [], pub ink_kinds: Vec<TrackKind> = [],
+    pub song: live.SongInfo
+    pub selected_part: u64
+    pub playing: bool
+    pub head_beat: f64
+    pub head_frame: u64
+    pub current_bpm: f64
+    pub loop_enabled: bool
+    pub loop_start_beat: f64
+    pub loop_end_beat: f64
+    pub view: TimeView
+    pub theme: ui.tokens.Theme
+    /// What was chosen under View, Appearance: 0 as the Mac, 1 light, 2 dark; and whether the Mac is dark.
+    pub look: u8
+    mac_dark: bool
+    pub listening: bool
+    pub part_gain: [f32; 32]
+    pub part_pan: [f32; 32]
+    pub part_mute: [bool; 32]
+    /// Solo of the parts that are gone, with the step that took each away: going over it again brings it back too.
+    pub gone_marks: Vec<GoneMark>
+    /// How long nothing is heard any more after the last note, in seconds.
+    pub quiet: f64
+    /// Nobody has set the song's end, as of this revision: playing and its file end after the last sound.
+    pub end_open: bool
+    /// How long an echo in it may be silent between two repeats, in seconds.
+    pub echo_apart: f64
+    pub end_of: str
+    /// The notes open with the pencil when the track that was asked for is there.
+    notes_next: bool
+    /// For the checks by hand: the bars on screen go nowhere by themselves.
+    view_stays: bool
+    pub part_solo: [bool; 32]
+    pub mixer_dirty: bool
+    pub seek_requested: Option<f64>
+    /// A place was chosen while nothing plays: Play begins there, once.
+    pub place_chosen: bool
+    /// Where Play began, or where one went since while it played: Stop goes back there. A pause does not change it.
+    pub played_from: f64
+    /// Stop has gone back and nothing was chosen or played since: one more goes to the first bar.
+    pub gone_back: bool
+    pub loop_dirty: bool
+    pub stop_requested: bool
+    pub target_dirty: bool
+    pub quit: bool
+    pub spectrum: [f32; 64]
+    /// The Mac's Reduce Motion: nothing moves that need not.
+    pub calm: bool
+    pub last_pick: LastPick
+    /// The track that was picked by its name or with the arrows, as long as the hand did nothing else: see `picked_track`.
+    pub row_pick: str
+    /// Where the rows of the tracks were in the last picture, and how high the hand is that pulls something in them.
+    pub rows: Option<RowsAt>
+    pub hand_y: f32
+    pub clip: Clip
+    /// A click on each beat, kept with the window; never in the song.
+    pub metronome: bool
+    pub ruler: RulerHand
+    pub rested: Rested
+    pub step_hold: StepHold
+    /// The Mac's own buttons on the window: left, top and size of each, and the height of the title bar they are in;
+    /// zeros without them, as in full screen.
+    pub window_buttons: [f32; 10]
+    /// No real window draws them: marked on the picture.
+    pub marks_buttons: bool
+    /// Gone to a place behind the loop: it goes on from there, until the loop is touched or the place is before its end.
+    pub loop_passed: bool
+    pub overview_x: Option<f32>
+    pub overview_goes: bool
+    pub lane_notes: Vec<Vec<SimpleNote>>
+    pub lane_blocks: Vec<Vec<BarBlock>>
+    pub density: [f32; 128]
+    pub part_off: [u32; 32]
+    pub part_edit: [f32; 2592]
+    pub part_edit_mask: [u64; 32]
+    pub part_edit_mask_hi: [u64; 32]
+    pub pending_mask: [u64; 32]
+    pub pending_mask_hi: [u64; 32]
+    /// Of every part, for the fill of its level.
+    loud: [f32; 32]
+    card_back: CardBack
+    last_note: LastNote
+    pub sight: Sight
+    /// The notes behind the pictures of the open pages that have none of their own.
+    pub notes_seen: Vec<NoteSeen>
+    /// A key of the hand, for the engine beside the window.
+    pub sight_key: Option<KeyAsk>
+    swings: Vec<Swing>
+    pub pending_commits: Vec<PendingFileEdit>
+    pub undo_requested: bool
+    pub redo_requested: bool
+    pub can_undo: bool
+    pub turns: Turns
+    pub can_redo: bool
+    pub keep_changes_requested: bool
+    pub refuse_changes_requested: bool
+    pub notice_text: str
+    /// The same words where they say what closing would lose: they stand over the whole strip.
+    pub warning: str
+    /// It came just now, and Keep and Refuse moved for it: they take no click yet.
+    pub warning_new: bool
+    /// The song's name where a person gave it one, else empty: then its title counts. And whether it can get another.
+    pub file_name: str
+    pub nameable: bool
+    /// The rows of File, Versions; the one that is open, 0 for none, and its name.
+    pub versions: Vec<VersionRow>
+    pub version_open: u64
+    pub version_called: str
+    pub said: Said
+    hand_at: Option<(f32, f32)>
+    /// What Undo or Redo brought, for a moment.
+    pub lit: Lit
+    pub changed_parts: [bool; 32]
+    pub fresh_notes: Vec<FreshNoteMark>
+    pub removed_notes: Vec<FreshNoteMark>
+    pub change_summary: str
+    pub has_external_changes: bool
+    /// Another program left a file that is no song. The song in the window is whole.
+    pub file_broken: bool
+    /// What stands there is a whole song, of a form Studio no longer reads.
+    pub file_early: bool
+    /// The sound file that is being made, or was made last.
+    pub saving: SavingLine
+    pub show_keys_sheet: bool
+    pub notes: NotesState
+    pub notes_hand: NotesHand
+    /// For the sound: one key to be heard now.
+    pub key_asked: Option<KeyAsk>
+    pub naming: Option<Naming>
+    pub mix_drag_on: bool
+    /// The hand has the handle of a level itself.
+    pub mix_drag_grip: bool
+    pub mix_hand: HandTurns
+    pub held_before: HeldBefore = HeldBefore {}
+    pub mix_drag_is_pan: bool
+    pub mix_drag_part: u64
+    pub mix_drag_last_x: f32
+    pub mix_drag_raw: f32
+    /// What was there when the hand came: Escape puts it back.
+    mix_drag_was: f32
+    pub mix_drag_moved: bool
+    pub instrument_open: bool
+    pub win: SoundWindow
+    /// The notes were opened after the sound: Esc closes them first.
+    pub notes_last: bool
+    // Shift, Option and the others as they were when the button went down, as the host counts them.
+    pub held_mods: u32
+    lane: LanePress
+    block: BlockHold
+    block_pick: Option<BlockPick>
+    // A press with Control is down: its letting go is nobody's either.
+    side_press: bool
+    /// A right click, or one with Control, that is still to be answered; see side_click.blood.
+    pub side_asked: bool
+    spot: SideSpot = SideSpot {}
+    pub panel: PanelState = PanelState {}
+    pub over: SongOver = SongOver {}
+    pub ends: EndsHand = EndsHand {}
+    /// What the program is called at the top of its window.
+    pub called: str = brand.IN_THE_BAR
+    over_hand: OverHand = OverHand {}
+    /// The keys that are down now, also with no press.
+    pub keys_down: u32
+    // The strip was opened from a sound: 1 below the song, 2 large. Back leads there.
+    /// How high the space below was pulled; 0: as high as fits well.
+    pub below_h: f32
+    below_grab: f32
+    below_was: f32
+    /// The line is in the hand.
+    pub below_held: bool
+    pub chain: ChainPull
+    /// The menu that a button asked for, and for the effects the place it is about.
+    pop: SideThing
+    pop_place: u64
+    /// Pedals, amps and voice chains that stand ready, from the engine.
+    ready_chains: Vec<live.ReadyChain>
+    /// The card that was pressed last; Delete is about it.
+    chain_pick: ChainPick
+    pub rec: Recorder
+    /// The window of the input stands over the cards.
+    input_open: bool
+    piece: PieceHold
+    piece_pick: Option<PiecePick>
+    /// The heights of the recordings, put in by whoever reads the files.
+    pub waves: Vec<live.WaveInfo>
+    pub tempo: TempoPull
+    pub master: MasterRow
+    pub loudness: LoudShow
+    /// For the sound: the tempo the hand has reached.
+    pub tempo_asked: Option<f64>
+    /// Just after a click on a name what stands under the pointer is new: for a moment a click on it does nothing, or the
+    /// second of a double click would press what it never meant.
+    pub settling: bool
+    settled_at: u64
+    settle_x: f32
+    settle_y: f32
+    /// For so many pictures more the chosen row is brought into sight.
+    pub bring_row: u8
+    /// The row that was the high one of a take when it was last looked, and for how many pictures the list still goes to it.
+    pub tall_was: Option<u64>
+    pub tall_comes: u8
+    /// What the song showed before a click on a block came nearer, and the bars it went to.
+    pub before_notes: Option<(TimeView, f64, f64)>
+    /// A press in a row brings it only when no second press can come any more: 1 asked for, then the time.
+    pub bring_late: u64
+    pub picked_knob: u64
+    /// Where the sound has the knobs of `own_part`.
+    pub own_now: Vec<Option<f32>>
+    pub own_part: u64
+    /// What every touched knob had before the first touch; a double click goes back there.
+    pub homes: Vec<KnobHome>
+    pub inst_drag_on: bool
+    pub inst_drag_moved: bool
+    pub inst_drag_slot: u64
+    pub inst_drag_last_x: f32
+    pub inst_drag_last_y: f32
+    pub inst_drag_acc_turn: f64
+    pub inst_drag_orig_val: f64
+    pub peak_drag_on: bool
+    pub peak_drag_moved: bool
+    pub peak_drag_lane_idx: u64
+    pub peak_drag_point_idx: u64
+    pub peak_drag_orig_val: f64
+    pub peak_drag_y_lo: f64
+    pub peak_drag_y_hi: f64
+    pub active_stage: str
+    pub second_stage: str
+    pub beside_picking: bool
+    pub second_part: Option<u64>
+    pub second_part_stage: str
+    pub focus_right: bool
+    /// The sounding notes of the open sound and of the one beside it, from the engine.
+    pub live_notes: LiveNotes
+    /// The scale of the moving picture. It only grows while a sound is open, so that a change is seen in the line.
+    pub axis_part: u64
+    pub axis_param: str
+    pub axis_lo: f64
+    pub axis_hi: f64
+    pub small_drag_on: bool
+    pub small_drag_moved: bool
+    pub small_drag_idx: u64
+    pub small_drag_last_x: f32
+    pub small_drag_acc_turn: f64
+    pub small_drag_orig_val: f64
+}
+
+priv fn beats_of(song: live.SongInfo) -> f64 {
+    if song.beats > 0.0 { song.beats } else { 4.0 }
+}
+
+pub fn StudioState.new(move song: live.SongInfo, theme: ui.tokens.Theme, listening: bool) -> StudioState {
+    let total = beats_of(song)
+    let n = song.parts.len()
+    let part_gain: [f32; 32] = [1.0; 32]
+    let part_pan: [f32; 32] = [0.0; 32]
+    // In a new song M belongs to the song: what is lit is what the file says.
+    let part_mute: [bool; 32] = [false; 32]
+    for i in 0..std.num.min(32u64, n) { part_mute[i] = song.parts[i].mute_in_song }
+    let lane_notes: Vec<Vec<SimpleNote>> = Vec.with_capacity(n)
+    let lane_blocks: Vec<Vec<BarBlock>> = Vec.with_capacity(n)
+    let density: [f32; 128] = [0.0; 128]
+    let seen: [u64; 128] = [0u64; 128]
+    let max_d: f32 = 0.0
+    for i in 0..n {
+        let p = song.parts[i]
+        if i < 32u64 {
+            part_gain[i] = p.gain
+            part_pan[i] = p.pan
+        }
+        let simple: Vec<SimpleNote> = Vec.with_capacity(p.notes.len())
+        for nn in p.notes {
+            simple.push(SimpleNote { beat: nn.beat, len: nn.len, key: nn.key, vel: nn.vel, fresh: false })
+        }
+        let blocks = blocks_of(p, simple[0..simple.len()], total.to_f32())
+        if !p.is_group {
+            takes_in_strip(p, total, i, mut seen, mut density, mut max_d)
+            for nn in p.notes {
+                let b0 = ((nn.beat.to_f64() / total) * DENSITY_BINS.to_f64()).floor()
+                let b1 = (((nn.beat + nn.len).to_f64() / total) * DENSITY_BINS.to_f64()).floor()
+                let lo = if b0 < 0.0 { 0u64 } else { b0.to_u64() }
+                let hi = if b1 < 0.0 { 0u64 } else { b1.to_u64() }
+                let hi_c = if hi >= DENSITY_BINS { DENSITY_BINS - 1u64 } else { hi }
+                let k = lo
+                while k <= hi_c {
+                    if seen[k] != i + 1u64 {
+                        seen[k] = i + 1u64
+                        density[k] = density[k] + 1.0
+                        if density[k] > max_d { max_d = density[k] }
+                    }
+                    k = k + 1u64
+                }
+            }
+        }
+        lane_notes.push(move simple)
+        lane_blocks.push(move blocks)
+    }
+    if max_d > 0.0 {
+        for k in 0..DENSITY_BINS {
+            density[k] = density[k] / max_d
+        }
+    }
+    let first_bpm = song.bpm
+    let part_off: [u32; 32] = [0u32; 32]
+    for i in 0..n {
+        if i < 32u64 { part_off[i] = song.parts[i].off_mask }
+    }
+    let st = StudioState {
+        selected_part: 0u64,
+        playing: false,
+        head_beat: 0.0,
+        head_frame: 0u64,
+        current_bpm: first_bpm,
+        loop_enabled: false,
+        loop_start_beat: 0.0,
+        loop_end_beat: 0.0,
+        view: TimeView.new(total),
+        theme,
+        look: 0u8,
+        mac_dark: false,
+        listening,
+        part_gain,
+        part_pan,
+        part_mute,
+        gone_marks: Vec.new(),
+        quiet: 0.0,
+        end_open: false,
+        echo_apart: 0.0,
+        end_of: "",
+        notes_next: false,
+        view_stays: false,
+        part_solo: [false; 32],
+        mixer_dirty: false,
+        seek_requested: .None,
+        place_chosen: false,
+        played_from: 0.0,
+        gone_back: false,
+        loop_dirty: false,
+        stop_requested: false,
+        target_dirty: false,
+        quit: false,
+        spectrum: [0.0; 64],
+        calm: false,
+        last_pick: .Part,
+        row_pick: "",
+        rows: .None,
+        hand_y: 0.0,
+        clip: .Nothing,
+        metronome: false,
+        ruler: no_hand(),
+        rested: no_rest(),
+        step_hold: StepHold {},
+        window_buttons: [0.0; 10],
+        marks_buttons: false,
+        loop_passed: false,
+        overview_x: .None,
+        overview_goes: false,
+        lane_notes: move lane_notes,
+        lane_blocks: move lane_blocks,
+        density,
+        part_off,
+        part_edit: [0.0; 2592],
+        part_edit_mask: [0u64; 32],
+        part_edit_mask_hi: [0u64; 32],
+        pending_mask: [0u64; 32],
+        pending_mask_hi: [0u64; 32],
+        loud: [0.0; 32],
+        card_back: no_back(),
+        last_note: no_last_note(),
+        sight: no_sight(),
+        notes_seen: [],
+        sight_key: .None,
+        swings: [],
+        pending_commits: Vec.new(),
+        undo_requested: false,
+        redo_requested: false,
+        can_undo: false,
+        turns: no_turns(),
+        can_redo: false,
+        keep_changes_requested: false,
+        refuse_changes_requested: false,
+        notice_text: "",
+        warning: "",
+        warning_new: false,
+        file_name: "",
+        nameable: false,
+        versions: [],
+        version_open: 0u64,
+        version_called: "",
+        said: Said {},
+        hand_at: .None,
+        lit: Lit {},
+        changed_parts: [false; 32],
+        fresh_notes: Vec.new(),
+        removed_notes: Vec.new(),
+        change_summary: "",
+        has_external_changes: false,
+        file_broken: false,
+        file_early: false,
+        saving: no_saving(),
+        show_keys_sheet: false,
+        notes: NotesState.new(),
+        notes_hand: no_notes_hand(),
+        key_asked: .None,
+        naming: .None,
+        mix_drag_on: false,
+        mix_drag_grip: false,
+        mix_hand: HandTurns {},
+        mix_drag_is_pan: false,
+        mix_drag_part: 0u64,
+        mix_drag_last_x: 0.0,
+        mix_drag_raw: 0.0,
+        mix_drag_was: 0.0,
+        mix_drag_moved: false,
+        instrument_open: false,
+        win: no_window(),
+        notes_last: false,
+        held_mods: 0u32,
+        lane: LanePress { on: false, part: 0u64, x: 0.0, y: 0.0, ratio: 0.0, twice: false, name: false, id: "" },
+        block: no_block(),
+        block_pick: .None,
+        side_press: false,
+        side_asked: false,
+        keys_down: 0u32,
+        below_h: 0.0,
+        below_grab: 0.0,
+        below_was: 0.0,
+        below_held: false,
+        chain: ChainPull {},
+        pop: .Nothing,
+        pop_place: 0u64,
+        ready_chains: Vec.new(),
+        chain_pick: ChainPick {},
+        rec: Recorder {},
+        input_open: false,
+        piece: PieceHold {},
+        piece_pick: .None,
+        waves: [],
+        master: MasterRow {},
+        loudness: LoudShow {},
+        tempo: TempoPull { held: false, was: 0.0, at: 0.0, y: 0.0 },
+        tempo_asked: .None,
+        settling: false,
+        settled_at: 0u64,
+        settle_x: 0.0,
+        settle_y: 0.0,
+        bring_row: 0u8,
+        tall_was: .None,
+        tall_comes: 0u8,
+        before_notes: .None,
+        bring_late: 0u64,
+        picked_knob: 0u64,
+        own_now: Vec.new(),
+        own_part: 0u64,
+        homes: Vec.new(),
+        inst_drag_on: false,
+        inst_drag_moved: false,
+        inst_drag_slot: 0u64,
+        inst_drag_last_x: 0.0,
+        inst_drag_last_y: 0.0,
+        inst_drag_acc_turn: 0.0,
+        inst_drag_orig_val: 0.0,
+        peak_drag_on: false,
+        peak_drag_moved: false,
+        peak_drag_lane_idx: 0u64,
+        peak_drag_point_idx: 0u64,
+        peak_drag_orig_val: 0.0,
+        peak_drag_y_lo: 0.0,
+        peak_drag_y_hi: 1.0,
+        active_stage: "Main",
+        second_stage: "",
+        beside_picking: false,
+        second_part: .None,
+        second_part_stage: "Main",
+        focus_right: false,
+        live_notes: no_notes(),
+        axis_part: 0u64,
+        axis_param: "",
+        axis_lo: 0.0,
+        axis_hi: 0.0,
+        small_drag_on: false,
+        small_drag_moved: false,
+        small_drag_idx: 0u64,
+        small_drag_last_x: 0.0,
+        small_drag_acc_turn: 0.0,
+        small_drag_orig_val: 0.0,
+        song: move song,
+    }
+    st.give_inks()
+    st
+}

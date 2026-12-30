@@ -1,0 +1,149 @@
+namespace app
+
+// The recordings of the open song: read once, and all of them out of the memory when it is closed.
+
+priv fn sw_four(mut b: Vec<u8>, n: u64) { for k in 0..4u64 { b.push(((n >> (8u64 * k)) & 255u64).to_u8()) } }
+// A calculated tone of `seconds`, one channel, 24 bits, half as loud as can be, in the song's folder. What the song says of it.
+priv fn sw_wav(song: str, name: str, hz: f64, seconds: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = seconds * 144000u64
+    let b: Vec<u8> = []
+    for c in std.bytes.of_str("RIFF") { b.push(c) }
+    sw_four(mut b, 36u64 + bytes)
+    for c in std.bytes.of_str("WAVEfmt ") { b.push(c) }
+    sw_four(mut b, 16u64); sw_four(mut b, 65537u64); sw_four(mut b, 48000u64); sw_four(mut b, 144000u64); sw_four(mut b, 1572867u64)
+    for c in std.bytes.of_str("data") { b.push(c) }
+    sw_four(mut b, bytes)
+    // Whole waves in a second, so one second is calculated and repeated.
+    let one: Vec<u8> = []
+    for i in 0..48000u64 {
+        let v = (4194304.0 * std.f64.sin(2.0 * std.f64.PI * hz * i.to_f64() / 48000.0)).round().to_i64()
+        let u = (v + 16777216).to_u64()
+        one.push((u & 255u64).to_u8()); one.push(((u >> 8u64) & 255u64).to_u8()); one.push(((u >> 16u64) & 255u64).to_u8())
+    }
+    for _ in 0..seconds { for c in one { b.push(c) } }
+    std.sys.Fs.make_dir_all(folder.folder_of(song))?
+    let sum = folder.sum_of(b[..])
+    std.sys.Fs.write("${folder.folder_of(song)}/$name.wav", b)?
+    folder.as_change(takes.Recording { id: name.clone(), file: "$name.wav", sum, rate: 48000u64, channels: 1u64, frames: seconds * 48000u64, peak: -6.0, used: true })
+}
+priv fn sw_after(json: str, changes: Vec<str>) -> str fails { std.json.Bad, one.Wrong } {
+    let (now, _) = one.changed_all(std.json.Value.parse(json)?, changes)?
+    now.encode()
+}
+priv fn sw_plays(name: str) -> str { "{\"set\":\"lines.sung\",\"to\":[{\"as\":\"p1\",\"at\":0,\"of\":\"$name\",\"from\":0,\"to\":3}]}" }
+// The song of the tests with two recordings, of which the part "sings" plays the first.
+priv fn sw_song(path: str, seconds: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, one.Wrong, std.Malformed, live.LiveError } {
+    let (a, b) = (sw_wav(path, "low", 220.0, seconds)?, sw_wav(path, "high", 440.0, seconds)?)
+    sw_after(read_song_file(path)?, [a, b, "{\"set\":\"sounds.voice_\",\"to\":{\"title\":\"Recording\",\"knobs\":{}}}", sw_plays("low"), "{\"set\":\"parts.sings\",\"to\":{\"sound\":\"voice_\",\"line\":\"sung\"}}"])?
+}
+// The player goes over to this song as the window does it. How loud "sings" is then, from the song's start; below 0: something broke.
+priv fn sw_heard(mut app: app_ui.StudioState, mut p: player.Player, tapes: std.sync.Shared<std.sync.Mutex<Tapes>>, json: str, path: str) -> f32 needs { player.Desk, std.sys.Fs } fails { live.LiveError } {
+    let info = read_song(json)?
+    let part = 0u64
+    for i in 0..info.parts.len() { if info.parts[i].id == "sings" { part = i } }
+    p.song(json, info)
+    app.notice_text = ""
+    let whole = true
+    for k in 0..30u64 {
+        make_here(mut app, mut p, tapes, path)
+        p.pull(256u64)
+        for i in 0..512u64 { if !(p.out[i].abs() < 8.0) { whole = false } }
+        let _ = p.look()
+        if k == 10u64 { p.seek(0u64) }
+    }
+    if whole { p.level(part) } else { -1.0 }
+}
+
+// What a test saw: how loud, what was said, and how many recordings left the memory when the song was closed.
+priv struct SwSeen { loud: Vec<f32>, said: Vec<str>, missing: str, gone: u64 }
+priv struct SwStep { json: str, lost: bool = false }
+// Opens `json` with the sound running, goes over to each step's song (`lost`: its recordings are deleted from the disk before), and closes it.
+priv fn sw_run(json: str, path: str, steps: Vec<SwStep>) -> SwSeen needs { player.Desk, std.sys.Fs } fails { std.sys.IoError, live.LiveError } {
+    let seen = SwSeen { loud: [], said: [], missing: "", gone: 0u64 }
+    {
+        let app = app_ui.StudioState.new(read_song(json)?, .Light, false)
+        let tapes = tapes_new()
+        defer { seen.gone = tapes_close(move tapes) }
+        let p = open_whole(json, read_song(json)?, tapes, path, mut seen.missing)?
+        defer p.close()
+        p.play(true)
+        for s in steps {
+            if s.lost { std.sys.Fs.remove_tree(folder.folder_of(path))? }
+            seen.loud.push(sw_heard(mut app, mut p, tapes, s.json, path)?)
+            seen.said.push(app.notice_text.clone())
+        }
+    }
+    seen
+}
+// The meter falls slowly: what is still falling is no sound.
+priv fn sw_loud(seen: SwSeen) -> str { let out = ""; for l in seen.loud { out.push(if l < 0.0 { "broken " } else if l > 0.2 { "loud " } else { "still " }) }; out }
+
+test "a recording is read once while its song is open: changed twice with the file gone, it still sounds" {
+    provide { std.sys.Host, player.Desk } {
+        let path = saved_as("tapes-once", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let json = sw_song(path, 4u64)?
+        let (once, twice) = (sw_after(json, ["{\"set\":\"bpm\",\"to\":101}"])?, sw_after(json, ["{\"set\":\"bpm\",\"to\":102}"])?)
+        let seen = sw_run(json, path, [SwStep { json: json.clone() }, SwStep { json: once, lost: true }, SwStep { json: twice }])?
+        std.test.assert_eq("heard", sw_loud(seen), "loud loud loud ")
+        assert seen.missing == "" && seen.said == ["", "", ""]
+        std.test.assert_eq("out of the memory", seen.gone, 1u64)
+    }
+}
+
+test "a take is taken out and exchanged while it sounds, and Undo brings it back without its file; the next song reads its own" {
+    provide { std.sys.Host, player.Desk } {
+        let path = saved_as("tapes-other", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let json = sw_song(path, 4u64)?
+        let none = sw_after(json, ["{\"drop\":\"parts.sings\"}", "{\"drop\":\"lines.sung\"}", "{\"drop\":\"recordings.low\"}"])?
+        let high = sw_after(json, [sw_plays("high"), "{\"drop\":\"recordings.low\"}"])?
+        let seen = sw_run(json, path, [SwStep { json: json.clone() }, SwStep { json: none }, SwStep { json: high.clone() }, SwStep { json: json.clone(), lost: true }])?
+        std.test.assert_eq("heard", sw_loud(seen), "loud still loud loud ")
+        assert seen.missing == "" && seen.said == ["", "", "", ""]
+        std.test.assert_eq("out of the memory", seen.gone, 2u64)
+        // Closed and opened again: nothing is left of it, so the lost files are told now.
+        let next = sw_run(json, path, [SwStep { json: json.clone() }])?
+        std.test.assert_eq("afterwards", sw_loud(next), "still ")
+        assert next.missing != "" && next.gone == 0u64
+    }
+}
+
+test "recordings that need too much memory are named once after a change, and the song sounds again when they are gone" {
+    provide { std.sys.Host, player.Desk } {
+        let path = saved_as("tapes-much", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let json = sw_song(path, 4u64)?
+        // Fifty minutes, as the song says; nothing of it is read.
+        let long = folder.as_change(takes.Recording { id: "long", file: "long.wav", sum: folder.sum_of(std.bytes.of_str("long")[..]), rate: 48000u64, channels: 1u64, frames: 144000000u64, peak: -6.0, used: true })
+        let huge = sw_after(json, [long, sw_plays("long")])?
+        let other = sw_after(huge, ["{\"set\":\"bpm\",\"to\":101}"])?
+        let seen = sw_run(json, path, [SwStep { json: huge.clone() }, SwStep { json: other.clone() }, SwStep { json: json.clone() }])?
+        std.test.assert_eq("heard", sw_loud(seen), "still still loud ")
+        assert seen.said[0].starts_with("Not heard yet: the recordings of this song need 550 MB of memory") && seen.said[1] == "" && seen.said[2] == ""
+        // Opened like that: told by whoever opens it, and not again by the first change.
+        let fresh = sw_run(huge, path, [SwStep { json: other }])?
+        assert fresh.missing.contains("512 is the most") && fresh.said == [""] && fresh.gone == 0u64
+    }
+}
+
+test "a recording that the maker read beside the window lies there for the window too" {
+    provide { std.sys.Host, player.Desk, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path = saved_as("tapes-beside", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let json = sw_song(path, 4u64)?
+        let frames = 0u64
+        let tapes = tapes_new()
+        scope {
+            let maker = fork { let why = ""; let s = shelf_of(tapes, json, path, mut why); s.unmake(takes.Watch.new()) }
+            std.tasks.Task.join_ok(move maker)
+        }
+        let _ = try { std.sys.Fs.remove_tree(folder.folder_of(path))?; true } catch { std.sys.IoError { .. } => false }
+        let why = ""
+        let s = shelf_of(tapes, json, path, mut why)
+        for i in 0..s.len() { frames = std.num.max(frames, s.frames(i)) }
+        s.unmake(takes.Watch.new())
+        std.test.assert_eq("out of the memory", tapes_close(move tapes), 1u64)
+        std.test.assert_eq("frames, $why", frames, 192000u64)
+    }
+}

@@ -1,0 +1,23 @@
+namespace app
+
+test "only the hidden half files of an export to this very file are cleared, and only when nobody writes them" {
+    let to = "/x/My Song.wav"
+    let small = small_beside(to)
+    for (name, pid) in [(".My Song.wav.blood-tmp-12-3", 12u64), ("${small}7-9.wav", 7u64), ("${small}7-9.m4a", 7u64), (".${small}7-9.wav.blood-tmp-8-1", 8u64)] {
+        std.test.assert_eq(name, left_by_export(name, to), Option<u64>.Some(pid))
+    }
+    for name in ["My Song.wav", ".My Song.wav", ".My Song.wav.blood-tmp-", ".My Song.wav.blood-tmp-1", ".My Song.wav.blood-tmp-1-x", ".My Song.wav.blood-tmp-1-2-3", ".Other.wav.blood-tmp-1-2", ".My Song.m4a.blood-tmp-1-2", "${small}7-9.txt", "${small}.wav"] {
+        std.test.assert_eq(name, left_by_export(name, to), Option<u64>.None)
+    }
+    provide { std.sys.Host, Coder } {
+        let dir = "${ss_resolve_path(["../tmp", "../../tmp"])?}/left over"
+        let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () } }
+        // Just written: it stays, whoever made it.
+        atomic_write_text("$dir/.a.wav.blood-tmp-999999-1", "half")?
+        clears_left("$dir/a.wav")
+        assert std.sys.Fs.exists("$dir/.a.wav.blood-tmp-999999-1")?
+        assert Coder.runs(std.os.current_pid().to_u64()) == 1 && Coder.runs(999999u64) == 0
+    }
+}

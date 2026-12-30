@@ -1,0 +1,152 @@
+namespace app_ui
+
+// What stands over the song: the whole song in small, the ruler, and the bar with a question.
+
+priv const MAX_GRID_STROKES: u64 = 60u64
+
+/// Whether the bar with a question stands over the song.
+pub fn StudioState.asks(s: StudioState) -> bool { s.has_external_changes || s.file_broken || !s.rec.kept.is_empty() || s.rec.stuck }
+
+/// Its height: why a take is not safe takes more than one line.
+fn banner_h(s: StudioState) -> f32 { if !s.asks() || change_has_room(s) { 0.0 } else if s.rec.stuck { if s.rec.why.len() > 300 { 72.0 } else { 52.0 } } else { 28.0 } }
+
+priv fn draw_banner(s: StudioState, mut v: ui.View<StudioMsg>) {
+    // What is only said stands in the strip, so that nothing moves; this one wants an answer.
+    if !s.asks() || change_has_room(s) { return }
+    let th = s.theme
+    let bg_day = if s.asks() { STUDIO_AGENT_PAPER } else { ENAMEL_LOW }
+    let border_day = if s.asks() { STUDIO_AGENT } else { SEAM_SOFT }
+    let st = v.style(ui.Style {
+        bg: .Some(col_of(bg_day, th)),
+        border_w: 1.0,
+        border: .Some(col_of(border_day, th)),
+        pad: ui.Insets.xy(12.0, 4.0),
+    })
+    v.row("banner", ui.Box { style: st, w: .Fill, h: .Fixed(banner_h(s)), gap: 8.0, align: .Center }) { mut v =>
+        if s.asks() {
+            let dot = v.style(ui.Style {
+                bg: .Some(col_of(STUDIO_AGENT, th)),
+                radius: 0.0,
+                corners: .Rounded,
+            })
+            v.rect("dot", ui.Box { style: dot, w: .Fixed(7.0), h: .Fixed(7.0) })
+            if s.rec.stuck {
+                let said = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(col_of(PRINT, th)) })
+                v.text_box("why", s.rec.why.clone(), .Fill, .Hug, said)
+                word_key(mut v, "retry", "Retry", .None, .On, 0.0, 20.0, 11.0, th, StudioMsg.Record { step: RecStep.Press })
+                return
+            }
+            // Another program is asked about first.
+            let kept = !s.has_external_changes && !s.file_broken
+            let msg = if kept { live.line_read(kept_words(s.rec.kept), s.song.parts) } else if s.file_broken && s.file_early { "Another program put a song from an early PHYZOME into this file. The song here is whole." } else if s.file_broken { "Another program left the file of this song broken. The song here is whole." } else if s.change_summary != "" { s.change_summary.clone() } else { s.notice_text.clone() }
+            let leads = s.has_external_changes && !s.file_broken
+            v.row("says", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                txt(mut v, "msg", msg, 11.5, ui.FACE_SEMIBOLD, PRINT, th)
+                if leads { v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> { match ev.kind { .Down { button: .Left, .. } => ui.Reply.Send(StudioMsg.ShowChange), _ => ui.Reply.Pass } }) }
+            }
+            v.space()
+            if s.file_broken { word_key(mut v, "refuse", "Put My Song Back (R)", .None, .On, 0.0, 20.0, 11.0, th, StudioMsg.RefuseChanges); return }
+            if kept {
+                if s.rec.kept[0].id == "" { word_key(mut v, "leave", "Leave It", .None, .On, 0.0, 20.0, 11.0, th, StudioMsg.Record { step: RecStep.NotNow }); return }
+                word_key(mut v, "back", "Put It Back", .None, if s.rec.busy() { .Pale } else { .On }, 0.0, 20.0, 11.0, th, StudioMsg.Record { step: RecStep.PutBack })
+                word_key(mut v, "not_now", "Not Now", .None, .Pale, 0.0, 20.0, 11.0, th, StudioMsg.Record { step: RecStep.NotNow })
+                word_key(mut v, "let_lie", "Don't Ask Again", .None, .Pale, 0.0, 20.0, 11.0, th, StudioMsg.Record { step: RecStep.LetLie })
+                v.describe(0u8, "the take stays in the song's folder")
+                return
+            }
+            before_key(s, mut v, 56.0, 20.0, th)
+            word_key(mut v, "keep", "Keep (K)", .None, .On, 0.0, 20.0, 11.0, th, StudioMsg.KeepChanges)
+            word_key(mut v, "refuse", "Refuse (R)", .None, .Pale, 0.0, 20.0, 11.0, th, StudioMsg.RefuseChanges)
+        } else {
+            txt(mut v, "msg", s.notice_text, 11.5, ui.FACE_MEDIUM, PRINT_SOFT, th)
+        }
+    }
+}
+
+priv fn draw_strip(s: StudioState, mut v: ui.View<StudioMsg>, lane_w: f32) {
+    let th = s.theme
+    let bg = v.style(ui.Style { bg: .Some(col_of(METAL, th)) })
+    v.row("strip", ui.Box { style: bg, w: .Fill, h: .Fixed(STRIP_H), align: .Center }) { mut v =>
+        let info_st = v.style(ui.Style { pad: ui.Insets { left: SIDE, top: 0.0, right: 8.0, bottom: 0.0 } })
+        if s.warns() { draw_warning(s, mut v, s.panel_w() + MIX_W + lane_w, th); return }
+        if change_has_room(s) && !change_beside(s) { draw_change_card(s, mut v, s.panel_w() + MIX_W + lane_w, th); return }
+        if change_has_room(s) { draw_change_card(s, mut v, s.panel_w() + MIX_W, th) }
+        else { v.row("info", ui.Box { style: info_st, w: .Fixed(s.panel_w() + MIX_W), h: .Fill, align: .Center }) { mut v =>
+            // What does not fit in one line has smaller letters and takes up to three.
+            let size: f32 = if s.notice_text.len().to_f32() * 6.6 > s.panel_w() + MIX_W - SIDE - 8.0 { 11.0 } else { 12.0 }
+            let said = v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_MEDIUM), color: .Some(track_soft(th)) })
+            draw_said(s, mut v, if s.notice_text != "" { s.notice_text.clone() } else { "" }, said, th)
+        } }
+        draw_song_strip(s, mut v, lane_w)
+    }
+}
+
+priv fn draw_ruler_canvas(s: StudioState, mut c: ui.canvas.Ctx) {
+    let th = s.theme
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if !(w > 8.0 && h > 8.0) { return }
+    let view = s.view
+    draw_old_loop(s, mut c, w)
+    let tick = ui.canvas.StrokeStyle { width: 1.0, ink: studio_sheer(STUDIO_LINE, 0.35, th) }
+    let marks = ruler_numbers(view.from_beat.to_f32(), view.span_beats.to_f32(), w)
+    let n = std.num.min(marks.len(), 80u64)
+    for i in 0..n {
+        let x = marks[i].x
+        c.line(ui.canvas.Pt.new(x, h - 9.0), ui.canvas.Pt.new(x, h), tick)
+    }
+    let hx = view.beat_to_x(s.head_beat, w)
+    if hx >= 0.0 && hx <= w {
+        let head_rgb = if th is .Light { INK } else { GLASS_CREAM }
+        let head_ink = ui.Color.from_rgb(head_rgb, 1.0)
+        c.tri_solid(ui.canvas.Pt.new(hx - 5.5, LOOP_H + 1.0), ui.canvas.Pt.new(hx + 5.5, LOOP_H + 1.0), ui.canvas.Pt.new(hx, LOOP_H + 9.0), ui.Color.from_rgb(ACCENT, 1.0), 0u32)
+        c.line(ui.canvas.Pt.new(hx, LOOP_H + 7.0), ui.canvas.Pt.new(hx, h), ui.canvas.StrokeStyle { width: 2.0, ink: head_ink })
+    }
+}
+
+priv fn draw_ruler(s: StudioState, mut v: ui.View<StudioMsg>, lane_w: f32) {
+    let th = s.theme
+    let bg = v.style(ui.Style { bg: .Some(head_ground(th, false)) })
+    v.row("ruler", ui.Box { style: bg, w: .Fill, h: .Fixed(RULER_H), align: .Center }) { mut v =>
+        if s.panel_open() { v.rect("beside", ui.Box { w: .Fixed(PANEL_W), h: .Fixed(1.0) }) }
+        let head_st = v.style(ui.Style { bg: .Some(head_ground(th, false)), pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 0.0 } })
+        v.row("head", ui.Box { style: head_st, w: .Fixed(MIX_W), h: .Fill, gap: 0.0, align: .Center }) { mut v =>
+            draw_new_track(s, mut v, th)
+            draw_zoom_keys(s, mut v, th)
+        }
+        v.stack("bars", ui.Box { w: .Fixed(lane_w), h: .Fill }) { mut v =>
+            v.canvas("loop_ground", ui.Size { w: lane_w, h: RULER_H }) { mut c, _t => draw_loop_ground(s, mut c, lane_w, RULER_H) }
+            // Bar numbers underneath the interactive canvas.
+            let marks = ruler_numbers(s.view.from_beat.to_f32(), s.view.span_beats.to_f32(), lane_w)
+            let lower = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: LOOP_H - 3.0, right: 0.0, bottom: 0.0 } })
+            v.row("nums", ui.Box { style: lower, w: .Fixed(lane_w), h: .Fill, align: .Center }) { mut v =>
+                let at: f32 = 0.0
+                let n = std.num.min(marks.len(), 80u64)
+                for i in 0..n {
+                    let x = marks[i].x + 3.0
+                    if x > at && x + 36.0 < lane_w {
+                        v.rect("g${i}", ui.Box { w: .Fixed(x - at), h: .Fixed(1.0) })
+                        txt_fixed(mut v, "n${i}", "${marks[i].bar_num}", 36.0, 11.0, ui.FACE_TABULAR_MONO, .Left, PRINT_SOFT, th)
+                        at = x + 36.0
+                    }
+                }
+            }
+            let clear = v.style(ui.Style { clip_children: true })
+            v.canvas_styled("ticks", ui.Size { w: lane_w, h: RULER_H }, clear) { mut c, _t =>
+                draw_ruler_canvas(s, mut c)
+            }
+            v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+                let (x, y, w) = (ev.x, ev.y, ev.rect.w)
+                match ev.kind {
+                    .Down { button: .Left, .. } => ui.Reply.Send(StudioMsg.Ruler { phase: 0u8, x, y, w }),
+                    .Move => ui.Reply.Send(StudioMsg.Ruler { phase: 1u8, x, y, w }),
+                    .Up { .. } => ui.Reply.Send(StudioMsg.Ruler { phase: 2u8, x, y, w }),
+                    .Cancel => ui.Reply.Send(StudioMsg.Ruler { phase: 3u8, x, y, w }),
+                    _ => ui.Reply.Pass,
+                }
+            })
+            draw_loop_line(s, mut v, lane_w)
+            draw_loop_held(s, mut v, lane_w)
+        }
+    }
+}

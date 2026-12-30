@@ -1,0 +1,55 @@
+namespace app
+
+// The whole way of a turned knob: keys in the window, the save the program does, the file opened anew.
+test "growl Cutoff one key step, saved and opened again: 430 points, each moved, none replaced" {
+    provide { std.sys.Host } {
+        let tmp_path = bed("window-save")?
+        defer away(tmp_path)
+        let orig_json = read_song_file("studio/tests/studio/new-song.json")?
+        atomic_write_text(tmp_path, orig_json)?
+
+        let before = read_song(orig_json)?
+        let gi = ss_find_part(before, "growl")
+        let sess = SongSession.open(tmp_path, .None)?
+        let app = app_ui.StudioState.new(clone_song_info(sess.current_info), .Light, false)
+        let text = ui.OutlineText { advance: 7.5 }
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<app_ui.StudioMsg>(4096u64, app_ui.STUDIO_W, app_ui.STUDIO_H)
+        w.prefer(.Instant)
+        app.set_selected_part_by_name("growl")
+        let _ = w.step(app, mut sh, text)
+        w.input(mut app, ui.Input.Key { key: .Enter, mods: ui.Mods {} })
+        assert app.instrument_open
+        let _ = w.step(app, mut sh, text)
+        // Cutoff is the first knob and picked when the view opens.
+        assert app.picked_knob == 0u64
+        w.input(mut app, ui.Input.Key { key: .Right, mods: ui.Mods {} })
+        assert !app.pending_commits.is_empty()
+        let dc = drain_pending_commits(mut sess, mut app)
+        assert dc.failed_parts.is_empty()
+
+        let after = read_song(read_song_file(tmp_path)?)?
+        assert after.parts[gi].lanes.len() == before.parts[gi].lanes.len()
+        let seen = false
+        for li in 0..before.parts[gi].lanes.len() {
+            let a = before.parts[gi].lanes[li]
+            let b = after.parts[gi].lanes[li]
+            assert a.param == b.param && a.points.len() == b.points.len()
+            if a.param == "cutoff" {
+                seen = true
+                assert b.points.len() == 430u64
+                let factor = b.points[0u64].value / a.points[0u64].value
+                assert factor > 1.0
+                for i in 0..430u64 {
+                    assert (a.points[i].beat - b.points[i].beat).abs() < 1.0e-9
+                    assert a.points[i].curve == b.points[i].curve
+                    assert (b.points[i].value / a.points[i].value - factor).abs() < 0.001
+                }
+                std.sys.Stdio.eprintln("cutoff: 430 points, each times ${factor}")
+            } else {
+                for i in 0..a.points.len() { assert a.points[i].value == b.points[i].value }
+            }
+        }
+        assert seen
+    }
+}

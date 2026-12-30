@@ -1,0 +1,111 @@
+namespace app_ui
+
+// Menus whose items are another number each time: the effects, the inputs and outputs of the devices, the tracks. They stand in the
+// menu bar, each as a menu of its own, and open at a button of the window as well: the plus between two effects, the two lines of the
+// input, the name of the sound. See `StudioMsg.OpenMenu`.
+
+const MENU_EFFECTS: u64 = 300
+const MENU_READY_EFFECTS: u64 = 350
+const MENU_MICS: u64 = 1000
+const MENU_EARS: u64 = 2000
+const MENU_TRACKS: u64 = 3000
+/// So many outputs or inputs a device has numbers for.
+const OF_A_DEVICE: u64 = 32
+/// So many inputs, and pairs of outputs, can be chosen of one device: the sound side takes no more.
+const INPUTS_SHOWN: u64 = 16
+const PAIRS_SHOWN: u64 = 8
+
+/// The name of a group between the items.
+priv fn group_name(menu: str, head: str, name: str, mut out: Vec<MenuRow>) { menu_add(mut out, menu, 0u64, "$head/=$name", "", "", false, false) }
+
+// A name from a device or a file, on one line of the table.
+priv fn plain(name: str) -> str { name.replace("\t", " ").replace("\n", " ") }
+
+fn effect_rows(s: StudioState, free: bool, mut out: Vec<MenuRow>) {
+    let i = selected_index(s)
+    let there = i < s.song.parts.len()
+    let records = there && s.song.parts[i].records
+    let on = free && s.shows_chain() && !s.song.parts[i].locked && s.song.parts[i].effects.len() < 24u64
+    // What is made of several stands above. A voice chain is for a track of takes only.
+    for (kind, name) in live.READY_KINDS {
+        group_name("Track", "Add Effect", name, mut out)
+        for k in 0..s.ready_chains.len() { if s.ready_chains[k].kind == kind && k < 50u64 { menu_add(mut out, "Track", MENU_READY_EFFECTS + k, "Add Effect/${plain(s.ready_chains[k].title)}", "", "", on && (kind != "voice" || records), false) } }
+    }
+    let single = live.chain_offers()
+    for (kind, name) in live.CHAIN_KINDS {
+        group_name("Track", "Add Effect", name, mut out)
+        for k in 0..single.len() { if single[k].kind == kind { menu_add(mut out, "Track", MENU_EFFECTS + k, "Add Effect/${single[k].title}", "", "", on, false) } }
+    }
+}
+
+fn track_names(s: StudioState, free: bool, mut out: Vec<MenuRow>) {
+    if s.song.parts.is_empty() { menu_add(mut out, "Track", MENU_TRACKS, "Go to Track/No Track Yet", "", "", false, false) }
+    for i in 0..s.song.parts.len() {
+        let p = s.song.parts[i]
+        let of = match p.group { .Some(g) => " (in ${plain(live.read_by(s.song.parts, g))})", .None => if p.is_group { " (group)" } else { "" } }
+        menu_add(mut out, "Track", MENU_TRACKS + i, "Go to Track/${plain(live.track_read(p))}$of", "", "", free, i == selected_index(s))
+    }
+}
+
+/// `Input 2 of X`, or X alone where there is only one.
+fn mic_title(q: RecDevice, i: u64) -> str { if q.inputs < 2u64 { plain(q.name) } else { "${plain(q.name)}, Input ${i + 1u64}" } }
+fn ear_title(q: RecDevice, i: u64) -> str { if q.outputs < 4u64 { plain(q.name) } else { "${plain(q.name)}, Outputs ${2 * i + 1} + ${2 * i + 2}" } }
+
+fn device_rows(s: StudioState, free: bool, mut out: Vec<MenuRow>) {
+    for d in 0..s.rec.devices.len() {
+        let q = s.rec.devices[d]
+        if d > 0u64 { menu_add(mut out, "Play", 0u64, "Microphone/", "", "", false, false) }
+        if q.why != "" { menu_add(mut out, "Play", MENU_MICS + d * OF_A_DEVICE, "Microphone/${plain(q.name)}: ${q.why}", "", "", false, false); continue }
+        for i in 0..std.num.min(INPUTS_SHOWN, q.inputs) { menu_add(mut out, "Play", MENU_MICS + d * OF_A_DEVICE + i, "Microphone/${mic_title(q, i)}", "", "", free, s.rec.chosen == .Some((d, i))) }
+    }
+    if s.rec.devices.is_empty() { menu_add(mut out, "Play", MENU_MICS, "Microphone/No Input", "", "", false, false) }
+    for d in 0..s.rec.outs.len() {
+        let q = s.rec.outs[d]
+        if d > 0u64 { menu_add(mut out, "Play", 0u64, "Headphones/", "", "", false, false) }
+        if q.why != "" { menu_add(mut out, "Play", MENU_EARS + d * OF_A_DEVICE, "Headphones/${plain(q.name)}: ${q.why}", "", "", false, false); continue }
+        for i in 0..std.num.min(PAIRS_SHOWN, q.outputs / 2u64) { menu_add(mut out, "Play", MENU_EARS + d * OF_A_DEVICE + i, "Headphones/${ear_title(q, i)}", "", "", free, s.rec.phones == .Some((d, i))) }
+    }
+    if s.rec.outs.is_empty() { menu_add(mut out, "Play", MENU_EARS, "Headphones/None", "", "", false, false) }
+}
+
+/// The step of one of these; `place`: where in the row an effect is put in.
+fn choice_step(s: StudioState, id: u64, place: u64) -> Option<StudioMsg> {
+    if id >= MENU_TRACKS && id < MENU_TRACKS + s.song.parts.len() { let index = id - MENU_TRACKS; return .Some(if s.instrument_open { StudioMsg.OpenInstrument { index } } else { StudioMsg.SelectPart { index } }) }
+    if id >= MENU_EARS && id < MENU_TRACKS { let n = id - MENU_EARS; return .Some(StudioMsg.Record { step: RecStep.Ears { device: n / OF_A_DEVICE, pair: n % OF_A_DEVICE } }) }
+    if id >= MENU_MICS && id < MENU_EARS { let n = id - MENU_MICS; return .Some(StudioMsg.Record { step: RecStep.Choose { device: n / OF_A_DEVICE, input: n % OF_A_DEVICE } }) }
+    if id >= MENU_READY_EFFECTS && id < MENU_READY_EFFECTS + s.ready_chains.len() { return .Some(StudioMsg.Chain { step: ChainStep.Put { what: s.ready_chains[id - MENU_READY_EFFECTS].id.clone(), place } }) }
+    let single = live.chain_offers()
+    if id >= MENU_EFFECTS && id < MENU_EFFECTS + single.len() { return .Some(StudioMsg.Chain { step: ChainStep.Add { what: single[id - MENU_EFFECTS].id.clone(), place } }) }
+    .None
+}
+
+/// These names change while the program runs: one that is chosen is done only if it still stands for the same.
+pub fn menu_changes(id: u64) -> bool { id >= MENU_EFFECTS && id != 900u64 }
+
+/// The menu that such a button opens; its own items stand in it without the name of their menu.
+priv fn head_of_menu(t: SideThing) -> str { match t { .Effects => "Add Effect/", .Microphone => "Microphone/", .Headphones => "Headphones/", .Tracks => "Go to Track/", .Sound => "Sound/", _ => "" } }
+
+/// Whether this menu opens at a button, and not under a right click.
+pub fn at_a_button(t: SideThing) -> bool { head_of_menu(t) != "" }
+
+fn choice_rows(s: StudioState, t: SideThing, all: Vec<MenuRow>) -> Vec<MenuRow> {
+    let (head, out) = (head_of_menu(t), Vec<MenuRow>.new())
+    // A group of which nothing can be chosen is not shown; a device that cannot be used says why.
+    let (greys, group): (bool, Option<MenuRow>) = (t is .Microphone | .Headphones, .None)
+    for r in all {
+        if !r.title.starts_with(head) { continue }
+        let q = r.clone()
+        q.title = r.title[head.len()..r.title.len()].clone()
+        q.flat = true
+        if r.id == 0u64 && !greys { if q.title != "" { group = .Some(move q) }; continue }
+        if r.id != 0u64 && !r.on && !greys { continue }
+        if group is .Some(g) { out.push(g.clone()); group = .None }
+        out.push(move q)
+    }
+    if t is .Tracks {
+        // What else is about this sound.
+        menu_line("", mut out)
+        for r in all { if r.on && (r.id == 47u64 || r.id == 90u64) { out.push(r.clone()) } }
+    }
+    move out
+}

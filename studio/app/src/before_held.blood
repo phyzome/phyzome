@@ -1,0 +1,62 @@
+namespace app
+
+// The song as it was before a change from outside, while the hand holds Before: the player goes over to it as it goes over to any
+// changed song, and back. No file is written, and the window stays with the changed song.
+
+/// How loud the last songs of this window are, by their revisions: worked out beside the window for the strip over the song. None: silent,
+/// or it cannot be told.
+struct HeldDesk { known: Vec<(str, Option<f64>)> = [], on: bool = false }
+
+priv fn HeldDesk.knows(d: HeldDesk, of: str) -> Option<Option<f64>> { for (r, v) in d.known { if r == of { return .Some(v) } }; .None }
+priv fn HeldDesk.learns(mut d: HeldDesk, of: str, v: Option<f64>) {
+    if of == "" || d.knows(of) is .Some(_) { return }
+    if d.known.len() >= 8u64 { let _ = d.known.remove(0u64) ?? ("", Option<f64>.None) }
+    d.known.push((of.clone(), v))
+}
+
+fn held_waits() -> str { "One moment: ${brand.NAME} is still listening how loud the two are" }
+const HELD_AS_LOUD: str = "Before is not evened: how loud the two are is not known"
+
+/// Once a round, before the player is told anything.
+fn HeldDesk.round(mut d: HeldDesk, mut app: app_ui.StudioState, sess: SongSession) {
+    d.learns(app.over.of, app.over.all)
+    d.learns(app.held_before.deaf, .None)
+    let was = app.held_before.on
+    app.held_before.on = false
+    app.held_before.first = false
+    if !app.has_external_changes || app.rec.busy() || app.file_broken { app.held_before.wants = false; app.held_before.used = false }
+    // Stopped, the changed song has its own loudness again.
+    if !app.playing || app.loudness.before { app.held_before.used = false }
+    if !app.held_before.wants {
+        if (app.notice_text == HELD_AS_LOUD || app.notice_text == app_ui.HELD_EVEN) && !app.held_before.used { app.notice_text = "" }
+        return
+    }
+    let .Some(q) = sess.question else { app.held_before.wants = false; return }
+    if !was {
+        let .Some(now) = d.knows(sess.history.current_revision()) else { app.held_before.wants = false; app.notice_text = held_waits(); return }
+        let then = d.knows(live.json_revision_hash(q.base)) ?? .None
+        let (gain, after): (f32, f32) = (1.0, 1.0)
+        // Only down: whatever comes early or late, neither song is louder than it is written.
+        if now is .Some(a) && then is .Some(b) {
+            gain = std.f64.pow(10.0, (a - b).clamp(-24.0, 0.0) / 20.0).to_f32()
+            after = std.f64.pow(10.0, (b - a).clamp(-24.0, 0.0) / 20.0).to_f32()
+        }
+        app.held_before.gain = gain
+        app.held_before.after = after
+        app.loudness.before = false
+        if app.notice_text == held_waits() { app.notice_text = "" }
+        if app.playing && !app.held_before.used {
+            app.held_before.first = true
+            app.notice_text = if now.is_some() && then.is_some() { app_ui.HELD_EVEN } else { HELD_AS_LOUD }
+        }
+    }
+    app.held_before.on = true
+    app.held_before.used = app.playing
+}
+
+/// The song the player is to have now, and what is in it.
+fn HeldDesk.heard(mut d: HeldDesk, mut loud: LoudDesk, mut app: app_ui.StudioState, sess: SongSession, revision: str) -> (str, live.SongInfo) {
+    d.on = app.held_before.on
+    if d.on && sess.question is .Some(q) { return (q.base.clone(), song_to_play(q.base, q.base_info)) }
+    (loud.heard(mut app, sess.history.current_json(), revision), song_to_play(sess.history.current_json(), sess.current_info))
+}

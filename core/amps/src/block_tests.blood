@@ -1,0 +1,397 @@
+namespace amps
+
+// What holds for every block, and what each of them is for.
+priv const NAMES: [str; 11] = ["cut", "tone", "speaker", "highs", "lows", "hush", "squeeze", "lift", "touch", "tremble", "worn_echo"]
+priv struct All { at: u64, bank: Bank, lows: Lows, hush: Hush, squeeze: Squeeze, lift: Lift, touch: Touch, tremble: Tremble, echo: WornEcho }
+priv fn all_new() -> All { All { at: 0, bank: bank_new(), lows: lows_new(), hush: hush_new(), squeeze: squeeze_new(), lift: lift_new(), touch: touch_new(), tremble: tremble_new(), echo: worn_echo_new() } }
+// Two settings of each, to go from one to the other.
+priv fn setting(which: u64, other: bool) -> [f32; 7] {
+    let a = [[60.0f32, 9000.0, 0.0, 0.0, 0.0, 0.0, 0.0], [6.0, -9.0, 4.0, 500.0, 0.0, 0.0, 0.0], [70.0, 5000.0, 3.0, 4.0, -3.0, 0.0, 0.0], [250.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [250.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [-50.0, 90.0, 60.0, 0.0, 0.0, 0.0, 0.0], [-30.0, 6.0, 5.0, 80.0, 6.0, 9.0, 1.0], [6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [300.0, 2500.0, 0.6, 0.8, 1.0, 0.0, 0.0], [6.0, 0.8, 0.3, 0.0, 0.0, 0.0, 0.0], [0.6, 0.05, 0.7, 3000.0, 0.5, 0.8, 0.0]]
+    let b = [[400.0f32, 1500.0, 0.0, 0.0, 0.0, 0.0, 0.0], [-9.0, 9.0, -9.0, 2000.0, 0.0, 0.0, 0.0], [200.0, 2000.0, -6.0, -6.0, 6.0, 0.0, 0.0], [900.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [90.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [-12.0, 30.0, 300.0, 0.0, 0.0, 0.0, 0.0], [-30.0, 6.0, 50.0, 500.0, 0.0, 9.0, 1.0], [-20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [2500.0, 200.0, 0.2, 0.1, 1.0, 0.0, 0.0], [2.0, 0.8, 0.3, 0.0, 0.0, 0.0, 0.0], [0.6, 0.09, 0.7, 900.0, 0.1, 0.1, 0.0]]
+    if other { b[which] } else { a[which] }
+}
+priv fn row(mut q: All, which: u64, k: [[f32; 16]], count: u64, mut l: [f32; 16], mut r: [f32; 16]) {
+    let (x, y) = (l, r)
+    if which == 0 { cut_row(mut q.bank, k, count, mut l, mut r) } else if which == 1 { tone_row(mut q.bank, k, count, mut l, mut r) }
+    else if which == 2 { speaker_row(mut q.bank, k, count, mut l, mut r) } else if which == 3 { highs_row(mut q.bank, k, count, mut l, mut r) }
+    else if which == 4 { lows_row(mut q.lows, k, 31, x, y, count, mut l, mut r) } else if which == 5 { hush_row(mut q.hush, k, x, y, count, mut l, mut r) }
+    else if which == 6 { squeeze_row(mut q.squeeze, k, count, mut l, mut r) } else if which == 7 { lift_row(mut q.lift, k, count, mut l, mut r) }
+    else if which == 8 { touch_row(mut q.touch, k, count, mut l, mut r) } else if which == 9 { tremble_row(mut q.tremble, k, q.at, count, mut l, mut r) }
+    else { worn_echo_row(mut q.echo, k, count, mut l, mut r) }
+    q.at = q.at + count
+}
+priv fn rests(q: All, which: u64) -> bool {
+    if which < 4 { bank_rests(q.bank) } else if which == 4 { lows_rests(q.lows) } else if which == 5 { hush_rests(q.hush) } else if which == 6 { squeeze_rests(q.squeeze) }
+    else if which == 7 { lift_rests(q.lift) } else if which == 8 { touch_rests(q.touch) } else if which == 10 { worn_echo_rests(q.echo) } else { tremble_rests(q.tremble) }
+}
+priv fn sent(mut q: All, which: u64, x: [f32], sizes: [u64], turns: u64, back: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(x.len)
+    let (at, i) = (0u64, 0u64)
+    let (a, b) = (setting(which, false), setting(which, true))
+    while at < x.len {
+        let count = std.num.min(sizes[i % sizes.len], x.len - at)
+        i = i + 1
+        let k = [[0.0f32; 16]; 7]
+        let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+        for n in 0..count { l[n] = x[at + n]; r[n] = -0.5 * x[at + n]; for j in 0..7u64 { k[j][n] = if at + n >= turns && at + n < back { b[j] } else { a[j] } } }
+        row(mut q, which, k[..], count, mut l, mut r)
+        for n in 0..count { out.push(l[n]) }
+        at = at + count
+    }
+    out
+}
+priv const NEVER: u64 = 1000000000
+priv fn strings(frames: u64) -> Vec<f32> {
+    let x: Vec<f32> = []
+    for n in 0..frames {
+        let (age, t) = ((n % 9000).to_f64() / 48000.0, n.to_f64() / 48000.0)
+        x.push(((0.3 * std.f64.sin(690.0 * t) + 0.2 * std.f64.sin(6073.0 * t)) * std.f64.exp(-8.0 * age)).to_f32())
+    }
+    x
+}
+
+test "every block gives the same samples in rows of any length, also while its knobs jump" {
+    let x = strings(20000)
+    for n in 0..4000u64 { x.push(0.0) }
+    for which in 0..11u64 {
+        let a = sent(mut all_new(), which, x, [16], 7003, 15001)
+        for sizes in [[1u64, 1, 1], [7, 7, 7], [3, 16, 5]] { std.test.assert_eq("${NAMES[which]}", a == sent(mut all_new(), which, x, sizes[..], 7003, 15001), true) }
+    }
+}
+
+test "broken numbers do not stay, and every block comes to rest" {
+    let x = strings(9000)
+    x[4000] = std.f32.from_bits(0x7fc00000u32)
+    x[4001] = std.f32.from_bits(0x7f800000u32)
+    x[4002] = -1.0e30
+    for n in 0..500000u64 { x.push(0.0) }
+    for which in 0..11u64 {
+        let q = all_new()
+        let y = sent(mut q, which, x, [16], NEVER, NEVER)
+        for n in 5000..x.len() { assert(std.f32.is_finite(y[n])) }
+        std.test.assert_eq("${NAMES[which]} rests", rests(q, which), true)
+        // Then it is quiet, and wakes again.
+        let z = sent(mut q, which, strings(3000), [16], NEVER, NEVER)
+        let loud = 0.0f32
+        for v in z { loud = std.f32.max(loud, v.abs()) }
+        std.test.assert_eq("${NAMES[which]} $loud", loud > 0.02 && loud < 4.0, true)
+    }
+}
+
+test "a knob that jumps makes no click" {
+    // A slow, soft tone: any edge stands out.
+    let x: Vec<f32> = []
+    for n in 0..40000u64 { x.push((0.2 * std.f64.sin(0.01 * n.to_f64())).to_f32()) }
+    for which in 0..11u64 {
+        let y = sent(mut all_new(), which, x, [16], 15005, 25003)
+        let bend = 0.0f32
+        for n in 9000..39990u64 { bend = std.f32.max(bend, (y[n + 1] - 2.0 * y[n] + y[n - 1]).abs()) }
+        std.test.assert_eq("${NAMES[which]} $bend", bend < 0.012, true)
+    }
+}
+
+priv fn power(x: Vec<f32>, from: u64) -> f64 { let s = 0.0f64; for n in from..x.len() { s = s + x[n].to_f64() * x[n].to_f64() }; s / (x.len() - from).to_f64() }
+priv fn wave(hz: f64, peak: f64, frames: u64) -> Vec<f32> { let x: Vec<f32> = []; for n in 0..frames { x.push((peak * std.f64.sin(6.283185307179586 * hz * n.to_f64() / 48000.0)).to_f32()) }; x }
+
+test "lows and highs of the same split make up the whole sound again" {
+    for hz in [60.0f64, 180.0, 250.0, 330.0, 1500.0] {
+        let x = wave(hz, 0.2, 30000)
+        let (high, low) = (bank_new(), lows_new())
+        let y: Vec<f32> = []
+        let at = 0u64
+        // The highs, 31 frames late as after a drive.
+        let later: Vec<f32> = Vec.filled(31, 0.0f32)
+        for v in x { later.push(v) }
+        while at + 16 <= x.len() {
+            let (l, r, a, b) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
+            for n in 0..16u64 { a[n] = later[at + n]; l[n] = x[at + n] }
+            highs_row(mut high, [[250.0f32; 16]], 16, mut a, mut b)
+            lows_row(mut low, [[250.0f32; 16], [1.0; 16]], 31, l, r, 16, mut a, mut b)
+            for n in 0..16u64 { y.push(a[n]) }
+            at = at + 16
+        }
+        let db = 10.0 * std.f64.log10(power(y, 20000) / power(x, 20000))
+        std.test.assert_eq("$hz Hz: $db dB", db.abs() < 0.1, true)
+    }
+}
+
+test "the gate opens for a note, shuts on hiss, and does not chatter" {
+    let x: Vec<f32> = []
+    for n in 0..48000u64 { x.push(if n < 12000 { 0.001 * (if n % 7 < 3 { 1.0 } else { -1.0 }) } else { (0.2 * std.f64.sin(0.03 * n.to_f64()) * std.f64.exp(-(n - 12000).to_f64() / 4000.0)).to_f32() }) }
+    let y = sent(mut all_new(), 5, x, [16], NEVER, NEVER)
+    for n in 0..12000u64 { assert(y[n].abs() < 0.00001) }
+    // A millisecond later the note is there, and once it is gone it stays shut.
+    assert((y[12300] - x[12300]).abs() < 0.02 * 0.2)
+    let (shut, opens) = (false, 0u64)
+    for n in 13000..47000u64 { let now = x[n].abs() > 0.00001 && y[n].abs() < 0.01 * x[n].abs(); if shut && !now && x[n].abs() > 0.0001 { opens = opens + 1 }; if now { shut = true } }
+    std.test.assert_eq("shut $shut, opened again $opens", shut && opens == 0, true)
+}
+
+test "the squeeze lets loud sound rise by its ratio" {
+    let level = [0.0f64; 2]
+    for i in 0..2u64 {
+        let x = wave(400.0, if i == 0 { 0.1 } else { 0.4 }, 48000)
+        level[i] = 10.0 * std.f64.log10(power(sent(mut all_new(), 6, x, [16], NEVER, NEVER), 30000))
+    }
+    // 12 dB more go in, 6 to 1: 2 dB more come out.
+    std.test.assert_eq("${level[1] - level[0]}", (level[1] - level[0] - 2.0).abs() < 0.5, true)
+}
+
+test "the echo comes when it should, each one softer and duller" {
+    let x: Vec<f32> = Vec.filled(30000, 0.0f32)
+    x[100] = 0.3
+    let q = worn_echo_new()
+    let y: Vec<f32> = []
+    let at = 0u64
+    while at + 16 <= x.len() {
+        let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+        for n in 0..16u64 { l[n] = x[at + n] }
+        worn_echo_row(mut q, [[1.0f32; 16], [0.1; 16], [0.5; 16], [3000.0; 16], [0.2; 16], [0.0; 16]], 16, mut l, mut r)
+        for n in 0..16u64 { y.push(l[n]) }
+        at = at + 16
+    }
+    let peaks = [0.0f32; 4]
+    for e in 1..5u64 { for n in 0..200u64 { peaks[e - 1] = std.f32.max(peaks[e - 1], y[100 + 4800 * e + n].abs()) } }
+    for n in 200..4800u64 { assert(y[n].abs() < 0.000001) }
+    std.test.assert_eq("${peaks[0]} ${peaks[1]} ${peaks[2]} ${peaks[3]}", peaks[0] > 0.02 && peaks[1] < 0.6 * peaks[0] && peaks[2] < 0.6 * peaks[1] && peaks[3] > 0.0, true)
+}
+
+test "clean lows and a driven rest, at no drive, add up to what went in" {
+    // The two halves turn the phase around the split alike, so the level is what
+    // tells: a wrong lateness digs a hole there.
+    for (hz, late, whole) in [(60.0f64, 31u64, true), (180.0, 31, true), (900.0, 31, true), (1000.0, 31, true), (1100.0, 31, true), (3000.0, 31, true), (1000.0, 0, false)] {
+        let x = wave(hz, 0.05, 30000)
+        let (high, drive, low) = (bank_new(), push_drive.push_new(), lows_new())
+        let y: Vec<f32> = []
+        let at = 0u64
+        while at + 16 <= x.len() {
+            let (l, r, a, b) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
+            for n in 0..16u64 { l[n] = x[at + n]; a[n] = l[n] }
+            highs_row(mut high, [[1000.0f32; 16]], 16, mut a, mut b)
+            push_drive.push_row(mut drive, [[0.0f32; 16], [0.0; 16], [0.0; 16], [0.0; 16], [1.0; 16]], 16, mut a, mut b)
+            lows_row(mut low, [[1000.0f32; 16], [1.0; 16]], late, l, r, 16, mut a, mut b)
+            for n in 0..16u64 { y.push(a[n]) }
+            at = at + 16
+        }
+        let db = 10.0 * std.f64.log10(power(y, 20000) / power(x, 20000))
+        std.test.assert_eq("$hz Hz, $late late: $db dB", (db.abs() < 0.1) == whole, true)
+    }
+}
+
+test "each knob alone may jump from one end to the other without a click" {
+    let x = wave(220.0, 0.25, 40000)
+    for (which, knob, from, to) in [(6u64, 5u64, 0.0f32, 30.0f32), (6, 0, 0.0, -60.0), (6, 1, 1.0, 20.0), (6, 4, 0.0, 24.0), (6, 6, 0.0, 1.0), (10, 5, 0.0, 1.0), (10, 0, 0.0, 1.0), (10, 2, 0.0, 0.95), (10, 3, 12000.0, 500.0), (10, 4, 0.0, 1.0), (9, 1, 0.0, 1.0), (9, 2, 0.0, 1.0), (4, 1, 0.0, 2.0), (8, 4, 0.0, 1.0)] {
+        let (q, y, at) = (all_new(), Vec.with_capacity<f32>(40000), 0u64)
+        let k = [[0.0f32; 16]; 7]
+        let a = setting(which, false)
+        while at < 40000 {
+            let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+            for n in 0..16u64 { l[n] = x[at + n]; for j in 0..7u64 { k[j][n] = a[j] }; k[knob][n] = if at + n >= 24048 { to } else { from } }
+            row(mut q, which, k[..], 16, mut l, mut r)
+            for n in 0..16u64 { y.push(l[n]) }
+            at = at + 16
+        }
+        // The wave itself may be steeper afterwards; the way there may not be steeper than that.
+        let step = [0.0f32; 3]
+        for (i, a, b) in [(0u64, 16000u64, 24000u64), (1, 24030, 30000), (2, 32000, 39990)] { for n in a..b { step[i] = std.f32.max(step[i], (y[n + 1] - y[n]).abs()) } }
+        std.test.assert_eq("${NAMES[which]} knob $knob: ${step[0]} ${step[1]} ${step[2]}", step[1] < 1.3 * std.f32.max(step[0], step[2]) + 0.004, true)
+    }
+}
+
+test "a slow squeeze hears soft sound too" {
+    let k = [[-60.0f32; 16], [20.0; 16], [200.0; 16], [500.0; 16], [0.0; 16], [0.0; 16], [1.0; 16]]
+    let x = wave(400.0, 0.005, 96000)
+    let (q, y, at) = (squeeze_new(), Vec.with_capacity<f32>(96000), 0u64)
+    while at < 96000 {
+        let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+        for n in 0..16u64 { l[n] = x[at + n] }
+        squeeze_row(mut q, k[..], 16, mut l, mut r)
+        for n in 0..16u64 { y.push(l[n]) }
+        at = at + 16
+    }
+    let db = 10.0 * std.f64.log10(power(y, 80000) / power(x, 80000))
+    std.test.assert_eq("$db dB", db < -8.0, true)
+}
+
+test "a pedal by its name is the block itself, rests as it does, and is as good as new after" {
+    let x = strings(12000)
+    for (kind, which) in [(Pedal.Tone, 1u64), (Pedal.Lift, 7), (Pedal.Touch, 8), (Pedal.Tremble, 9), (Pedal.Hush, 5), (Pedal.WornEcho, 10), (Pedal.Highs, 3), (Pedal.Lows, 4), (Pedal.Squeeze, 6)] {
+        let q = pedal_new(kind)
+        let want = sent(mut all_new(), which, x, [16], 3001, 9000)
+        for turn in 0..2u64 {
+            let got = Vec.with_capacity<f32>(x.len())
+            let at = 0u64
+            while at < x.len() {
+                let k = [[0.0f32; 16]; 7]
+                let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+                for n in 0..16u64 { l[n] = x[at + n]; r[n] = -0.5 * x[at + n]; for j in 0..7u64 { k[j][n] = setting(which, at + n >= 3001 && at + n < 9000)[j] } }
+                let (heard_l, heard_r) = (l, r)
+                pedal_row(mut q, k[..], at, 31, heard_l, heard_r, 16, mut l, mut r)
+                for n in 0..16u64 { got.push(l[n]) }
+                at = at + 16
+            }
+            std.test.assert_eq("${NAMES[which]} $turn", got == want, true)
+            let took = std.perf.heap_allocs()
+            pedal_fresh(mut q)
+            std.test.assert_eq("memory", std.perf.heap_allocs(), took)
+            assert(pedal_empty(q) && pedal_rests(q))
+        }
+    }
+}
+
+// A tone through `tremble` at 4 Hz, on and off, from the frames given on.
+priv fn swung(mut q: Tremble, at: u64, stands: bool, frames: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(frames)
+    let k = [[4.0f32; 16], [1.0; 16], [1.0; 16]]
+    let n = 0u64
+    while n < frames {
+        let (l, r) = ([0.5f32; 16], [0.5f32; 16])
+        tremble_row(mut q, k[..], if stands { NOWHERE } else { at + n }, 16, mut l, mut r)
+        for x in l { out.push(x) }
+        n = n + 16
+    }
+    out
+}
+test "the swing is in step with the song after a jump, a stop and a silence, and gets there without a click" {
+    let whole = swung(mut tremble_new(), 0, false, 96000)
+    for way in 0..3u64 {
+        let q = tremble_new()
+        let x = swung(mut q, 0, false, 20000)
+        if way == 1 { for y in swung(mut q, 0, true, 7008) { x.push(y) } }
+        if way == 2 { let (k, l, r) = ([[4.0f32; 16], [1.0; 16], [1.0; 16]], [0.0f32; 16], [0.0f32; 16]); for i in 0..5u64 { tremble_row(mut q, k[..], 20000 + 16 * i, 16, mut l, mut r) } }
+        let from = if way == 1 { 20000u64 } else { 50000 }
+        let before = x.len()
+        for y in swung(mut q, from, false, 40000) { x.push(y) }
+        for n in 2000..40000u64 { std.test.assert_eq("$way ${from + n}", (x[before + n] - whole[from + n]).abs() < 0.00001, true) }
+        if way < 2 { for n in 1..x.len() { std.test.assert_eq("$way step at $n: ${x[n] - x[n - 1]}", (x[n] - x[n - 1]).abs() < 0.006, true) } }
+    }
+}
+
+test "a lift is where its knob stands when sound comes after silence" {
+    let q = lift_new()
+    let (l, r) = ([0.5f32; 16], [0.5f32; 16])
+    lift_row(mut q, [[-60.0f32; 16]][..], 16, mut l, mut r)
+    for _ in 0..4u64 { l = [0.0; 16]; r = [0.0; 16]; lift_row(mut q, [[-60.0f32; 16]][..], 16, mut l, mut r) }
+    assert(lift_rests(q))
+    l = [0.5; 16]
+    lift_row(mut q, [[0.0f32; 16]][..], 16, mut l, mut r)
+    assert(l == [0.5f32; 16])
+}
+
+test "a touch lets no broken number through" {
+    let q = touch_new()
+    for _ in 0..200u64 {
+        let (l, r) = ([0.2f32; 16], [0.2f32; 16])
+        l[3] = std.f32.NAN
+        r[5] = std.f32.INFINITY
+        touch_row(mut q, [[350.0f32; 16], [2200.0; 16], [0.5; 16], [0.5; 16], [0.5; 16]][..], 16, mut l, mut r)
+        for n in 0..16u64 { assert(l[n].abs() < 10.0 && r[n].abs() < 10.0) }
+    }
+}
+
+test "a jump takes the swing nowhere below silence or above full, at the quickest swing too" {
+    for to in 0..40u64 {
+        let q = tremble_new()
+        let k = [[20.0f32; 16], [1.0; 16], [1.0; 16]]
+        for i in 0..200u64 {
+            let (l, r) = ([0.5f32; 16], [0.5f32; 16])
+            tremble_row(mut q, k[..], if i < 100 { 16 * i } else { 90000 + 61 * to + 16 * i }, 16, mut l, mut r)
+            for x in l { std.test.assert_eq("$to, row $i: $x", x >= 0.0 && x <= 0.500001, true) }
+        }
+    }
+}
+
+test "a pedal left out while it rests gives the same samples as one that is worked out all along" {
+    let half = [0.5f32; 16]
+    let sets: Vec<(Pedal, u64, [[f32; 16]; 6])> = [(Pedal.Tone, 40000u64, [[6.0f32; 16], [-6.0; 16], [3.0; 16], [650.0; 16], half, half]), (Pedal.Lift, 40000, [[-3.0; 16], half, half, half, half, half]),
+        (Pedal.Touch, 60000, [[350.0; 16], [2200.0; 16], half, half, [1.0; 16], half]), (Pedal.Tremble, 40000, [[5.0; 16], half, half, half, half, half]),
+        (Pedal.Hush, 40000, [[-12.0; 16], [90.0; 16], [2000.0; 16], half, half, half]), (Pedal.WornEcho, 220000, [[1.0; 16], [0.05; 16], [0.2; 16], [3500.0; 16], half, half]),
+        (Pedal.Highs, 40000, [[250.0; 16], half, half, half, half, half]), (Pedal.Lows, 40000, [[250.0; 16], [1.0; 16], half, half, half, half])]
+    for (kind, silence, k) in sets {
+        let (all, some) = (pedal_new(kind), pedal_new(kind))
+        let (left_out, over) = (0u64, false)
+        let at = 0u64
+        while at < silence + 12000 {
+            let much = if at < 6000 { 0.5f32 } else if at < silence { 0.0 } else { 0.05 }
+            let x = [0.0f32; 16]
+            for n in 0..16u64 { x[n] = much * std.f64.sin((at + n).to_f64() * 0.03 + 0.5).to_f32() }
+            if much == 0.0 && pedal_empty(all) { over = true }
+            let (l, r) = (x, x)
+            pedal_row(mut all, k[..], at, 0, x, x, 16, mut l, mut r)
+            if much > 0.0 { over = false }
+            for n in 0..16u64 { if over && (l[n] != 0.0 || r[n] != 0.0) { std.test.assert_eq("still to come at $at, silence $silence", l[n], 0.0f32) } }
+            let (a, b) = (x, x)
+            if much == 0.0 && pedal_rests(some) { left_out = left_out + 1 } else { pedal_row(mut some, k[..], at, 0, x, x, 16, mut a, mut b) }
+            if l != a || r != b { std.test.assert_eq("at $at, silence $silence, ${l[7]} ${a[7]}", false, true) }
+            at = at + 16
+        }
+        std.test.assert_eq("left out $left_out of $silence", left_out > 0, true)
+    }
+}
+
+test "an echo made fresh has nothing of before on its tape" {
+    let (used, new) = (worn_echo_new(), worn_echo_new())
+    let k = [[1.0f32; 16], [2.5; 16], [0.5; 16], [3500.0; 16], [0.3; 16], [0.0; 16]]
+    for _ in 0..1400u64 { let (l, r) = ([0.4f32; 16], [-0.4f32; 16]); worn_echo_row(mut used, k[..], 16, mut l, mut r) }
+    worn_echo_fresh(mut used)
+    for i in 0..700u64 {
+        let much = if i < 10 { 0.3f32 } else { 0.0 }
+        let (l, r, a, b) = ([much; 16], [much; 16], [much; 16], [much; 16])
+        worn_echo_row(mut used, k[..], 16, mut l, mut r)
+        worn_echo_row(mut new, k[..], 16, mut a, mut b)
+        std.test.assert_eq("row $i", l == a && r == b, true)
+    }
+}
+
+test "a gate lets no broken number through" {
+    let q = hush_new()
+    for i in 0..200u64 {
+        let l = [0.5f32; 16]
+        if i % 50 == 20 { l[3] = 0.0 / 0.0; l[9] = 1.0 / 0.0 }
+        let (r, x, y) = (l, l, l)
+        hush_row(mut q, [[-40.0f32; 16], [90.0; 16], [100.0; 16]], x, y, 16, mut l, mut r)
+        for v in l { std.test.assert_eq("row $i: $v", v.abs() <= 0.5, true) }
+    }
+}
+
+test "each knob of a speaker lifts its own place" {
+    // Tones at 120, 400 and 2600 Hz; body, middle and bite 6 dB up, one after the other.
+    let most: Vec<f64> = []
+    for (at, hz) in [(2u64, 120.0f64), (4, 400.0), (3, 2600.0)] { for up in [2u64, 4, 3] {
+        let power = [0.0f64; 2]
+        for w in 0..2u64 {
+            let q = bank_new()
+            let knobs = [80.0f32, 6000.0, 0.0, 0.0, 0.0]
+            if w == 1 { knobs[up] = 6.0 }
+            let k = [[0.0f32; 16]; 5]
+            for i in 0..5u64 { k[i] = [knobs[i]; 16] }
+            for b in 0..1500u64 {
+                let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+                for n in 0..16u64 { l[n] = (0.1 * std.f64.sin(6.283185307179586 * hz * (b * 16 + n).to_f64() / 48000.0)).to_f32(); r[n] = l[n] }
+                speaker_row(mut q, k[..], 16, mut l, mut r)
+                if b >= 750 { for x in l { power[w] = power[w] + x.to_f64() * x.to_f64() } }
+            }
+        }
+        let db = 10.0 * std.f64.log10(power[1] / power[0])
+        std.test.assert_eq("knob $up at $hz Hz: $db", if at == up { db > 5.5 && db < 6.1 } else { db < 2.0 && db > -0.1 }, true)
+    } }
+}
+
+test "a speaker ends steeply at both sides, and what lies between stays" {
+    for (hz, low, high) in [(40.0f64, -40.0f64, -22.0f64), (1000.0, -3.0, 3.0), (10000.0, -70.0, -38.0)] {
+        let q = bank_new()
+        let k = [[200.0f32; 16], [2500.0; 16], [0.0; 16], [0.0; 16], [0.0; 16]]
+        let (before, after) = (0.0f64, 0.0f64)
+        for b in 0..1500u64 {
+            let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+            for n in 0..16u64 { l[n] = (0.1 * std.f64.sin(6.283185307179586 * hz * (b * 16 + n).to_f64() / 48000.0)).to_f32(); r[n] = l[n] }
+            if b >= 750 { for x in l { before = before + x.to_f64() * x.to_f64() } }
+            speaker_row(mut q, k[..], 16, mut l, mut r)
+            if b >= 750 { for x in l { after = after + x.to_f64() * x.to_f64() } }
+        }
+        let db = 10.0 * std.f64.log10(after / before)
+        std.test.assert_eq("$hz Hz: $db", db > low && db < high, true)
+    }
+}

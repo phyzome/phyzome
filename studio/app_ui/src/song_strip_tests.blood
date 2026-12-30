@@ -1,0 +1,47 @@
+namespace app_ui
+
+// The strip above the song.
+
+test "the ground of the strip lies behind the bars, and a press goes to the song" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        app.head_beat = 90.0
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        w.invalidate()
+        let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+        let strip = chassis().child("strip")
+        let .Some(box) = w.rect_of(strip.child("ovbox")) else { assert false; return }
+        let .Some(ground) = w.rect_of(strip.child("ovbox").child("ground")) else { assert false; return }
+        let .Some(bars) = w.rect_of(strip.child("ovbox").child("overview")) else { assert false; return }
+        assert ground.x == box.x && ground.w == box.w && bars.x == box.x && bars.w == box.w
+        // Left of the song nothing is to be pressed.
+        for x in [box.x - 60.0, box.x - 30.0, box.x - 4.0] { click(mut w, mut app, mut sh, x, box.y + 20.0) }
+        assert app.head_beat == 90.0
+        click(mut w, mut app, mut sh, box.x + box.w * 0.5, box.y + 24.0)
+        assert app.head_beat != 90.0 || app.view.from_beat != 0.0
+    }
+}
+
+test "a long message has room beside the strip, the name of the section stands at the clock, and nothing of the strip stands on the song" {
+    provide { std.sys.Host } {
+        for (vw, vh) in [(900.0f32, 600.0f32), (1440.0, 900.0)] {
+            let app = new_window(.Light)?
+            app.notice_text = "The file on the disk is not a song any more: line 12 ends too early here."
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+            w.prefer(.Instant)
+            w.invalidate()
+            let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+            let strip = chassis().child("strip")
+            let .Some(said) = w.rect_of(strip.child("info").child("t")) else { assert false; return }
+            let clock = chassis().child("header").child("lcd")
+            let (.Some(glass), .Some(name)) = (w.rect_of(clock), w.rect_of(clock.child("section"))) else { assert false; return }
+            let .Some(song) = w.rect_of(strip.child("ovbox")) else { assert false; return }
+            let .Some(all) = w.rect_of(strip) else { assert false; return }
+            assert said.y >= all.y && said.y + said.h <= all.y + all.h && said.h > 20.0
+            assert said.x + said.w <= song.x && song.x == all.x + MIX_W && name.w > 20.0 && name.x + name.w <= glass.x + glass.w
+        }
+    }
+}

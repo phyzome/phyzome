@@ -1,0 +1,87 @@
+namespace app
+
+// No page of a ready sound may be without something to see: the one note behind it is played, sounds, and is there for
+// every tab, with its bars, its waves and its pitches. It is the same one twice, and a turned knob asks for another.
+test "every page of every ready sound has its note" {
+    provide { std.sys.Host, player.Desk } {
+        for set in 0..2u64 { for n in 0..if set == 0u64 { NEW_VOICES.len() } else { READY_VOICES.len() } {
+            let (name, voice) = if set == 0u64 { NEW_VOICES[n] } else { READY_VOICES[n] }
+            let json = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":32,\"sections\":{\"a\":[1,8]},\"sounds\":{\"s\":$voice},\"lines\":{\"l\":[[0,3,45,100]]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\"}}}"
+            let song = std.json.Value.parse(json)?
+            let info = read_song(json)?
+            let app = app_ui.StudioState.new(info, .Light, false)
+            app.instrument_open = true
+            let shelf = takes.Shelf.new()
+            let tabs: Vec<str> = ["Main"]
+            for k in app.song.parts[0].knobs { if k.group != "" && !tabs.contains(k.group) { tabs.push(k.group.clone()) } }
+            for tab in tabs {
+                if !app.set_active_stage(tab) { continue }
+                if app.note_pages().is_empty() { continue }
+                let note = match note_asks(app, song) { .Some(j) => note_make(j, shelf), .None => app_ui.no_note("", "") }
+                // A kit shows each of its drums, struck once.
+                if app_ui.shows_drums(app.song.parts[0], tab) {
+                    std.test.assert_eq("$name $tab: its drums", note.drums.len(), app.song.parts[0].drums.len())
+                    for d in note.drums { let top = 0.0f32; for x in d.loud { top = std.f32.max(top, x) }; std.test.assert_eq("$name $tab: drum ${d.key} has ${d.loud.len()} bars, $top", d.loud.len() == app_ui.DRUM_BARS && top > 0.005, true) }
+                    continue
+                }
+                let most = 0.0f32
+                for x in note.loud { most = std.f32.max(most, x) }
+                std.test.assert_eq("$name $tab: bars, loud, wave", (note.bars == app_ui.NOTE_BARS, most > 0.005, note.wave.len()), (true, true, app_ui.SIGHT_WAVE))
+                app.note_comes(note)
+                assert !app.note_wanted()
+                // Another place of a knob is another note.
+                let was = app.song.parts[0].knobs[0].now
+                app.song.parts[0].knobs[0].now = was + 0.25
+                assert app.note_wanted()
+                app.song.parts[0].knobs[0].now = was
+                assert !app.note_wanted()
+            }
+            shelf.unmake(takes.Watch.new())
+        } }
+    }
+}
+
+// What the picture of a note shows is what the engine plays of it: the bars are the loudest of each stretch.
+test "the note behind a page is the one the song would play" {
+    provide { std.sys.Host, player.Desk } {
+        let json = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":8,\"sections\":{\"a\":[1,2]},\"sounds\":{\"s\":${NEW_VOICES[3].1}},\"lines\":{\"l\":[[0,2,45,100]]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\"}}}"
+        let song = std.json.Value.parse(json)?
+        let app = app_ui.StudioState.new(read_song(json)?, .Light, false)
+        app.instrument_open = true
+        let plan = one.plan_of(song)?
+        let shelf = takes.Shelf.new()
+        let note = match note_asks(app, song) { .Some(j) => note_make(j, shelf), .None => app_ui.no_note("", "") }
+        assert note.bars == app_ui.NOTE_BARS
+        let whole = one.player_with(plan, shelf, false)
+        let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32))
+        for bar in 0..note.bars {
+            let top: f32 = 0.0
+            for _ in 0..3u64 { one.fill_with(mut whole, plan, shelf, mut l[..], mut r[..]); for k in 0..256u64 { top = std.f32.max(top, std.f32.max(l[k].abs(), r[k].abs())) } }
+            assert (note.loud[bar] - top).abs() < 0.0005
+        }
+        shelf.unmake(takes.Watch.new())
+    }
+}
+
+// A drum is over at once: its bars are ten times as fine, and still those of the hit.
+test "a drum is seen ten times nearer" {
+    provide { std.sys.Host, player.Desk } {
+        let kick = ""
+        for (name, voice) in READY_VOICES { if name.contains("kick") || name.contains("Kick") { kick = voice.clone() } }
+        for (name, voice) in NEW_VOICES { if name.contains("kick") || name.contains("Kick") { kick = voice.clone() } }
+        assert kick != ""
+        let json = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":8,\"sections\":{\"a\":[1,2]},\"sounds\":{\"s\":$kick},\"lines\":{\"l\":[[0,2,45,100]]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\"}}}"
+        let song = std.json.Value.parse(json)?
+        let app = app_ui.StudioState.new(read_song(json)?, .Light, false)
+        app.instrument_open = true
+        let plan = one.plan_of(song)?
+        let shelf = takes.Shelf.new()
+        let note = match note_asks(app, song) { .Some(j) => note_make(j, shelf), .None => app_ui.no_note("", "") }
+        assert note.short && note.bars == app_ui.NOTE_BARS
+        let whole = one.player_with(plan, shelf, false)
+        let (l, r, wave): (Vec<f32>, Vec<f32>, Vec<f32>) = (Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32), [])
+        for _ in 0..47u64 { one.fill_with(mut whole, plan, shelf, mut l[..], mut r[..]); for k in 0..256u64 { wave.push(0.5 * (l[k] + r[k])) } }
+        for i in 0..note.bars { let top: f32 = 0.0; for k in i * 75u64..(i + 1u64) * 75u64 { top = std.f32.max(top, wave[k].abs()) }; assert (note.loud[i] - top).abs() < 0.002 }
+        shelf.unmake(takes.Watch.new())
+    }
+}

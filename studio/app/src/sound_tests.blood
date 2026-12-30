@@ -1,0 +1,185 @@
+namespace app
+
+// Two windows on the same song: one is looked around in, one is left alone.
+test "opening and closing sounds changes nothing in what is heard" {
+    provide { std.sys.Host, player.Desk } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let look = app_ui.StudioState.new(read_song(json)?, .Light, false)
+        let rest = app_ui.StudioState.new(read_song(json)?, .Light, false)
+        let a = player.Player.open(json, look.song)?
+        let b = player.Player.open(json, rest.song)?
+        let (sa, sb) = (live.SettingsBus.new(), live.SettingsBus.new())
+        let (ma, mb) = (live.MixerBus.new(), live.MixerBus.new())
+        let (xa, xb) = (visuals.SpectrumAnalyzer.new(), visuals.SpectrumAnalyzer.new())
+        let (ia, ib) = (UiSide { playing: false, clicks: false }, UiSide { playing: false, clicks: false })
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<app_ui.StudioMsg>(4096u64, app_ui.STUDIO_W, app_ui.STUDIO_H)
+        let text = ui.OutlineText { advance: 7.5 }
+        let cmds = ui.Cmds.new<app_ui.StudioMsg>()
+        for s in [0u64, 1u64] { if s == 0u64 { look.seek_to(240.0); look.playing = true } else { rest.seek_to(240.0); rest.playing = true } }
+        let n = look.song.parts.len()
+        let loud = 0.0f32
+        for i in 0..600u64 {
+            if i % 6u64 == 0u64 { ui.App.on(mut look, app_ui.StudioMsg.OpenInstrument { index: (i / 6u64) % n }, mut cmds) }
+            if i % 6u64 == 2u64 { ui.App.on(mut look, app_ui.StudioMsg.InstOpenBesidePart { index: (i / 6u64 + 3u64) % n }, mut cmds) }
+            if i % 6u64 == 4u64 { ui.App.on(mut look, app_ui.StudioMsg.CloseInstrument, mut cmds) }
+            if i % 3u64 == 0u64 { let _ = w.step(look, mut sh, text) }
+            apply_commands(mut look, mut a, sa, ma, mut xa, mut ia)
+            apply_commands(mut rest, mut b, sb, mb, mut xb, mut ib)
+            assert a.job() is .None
+            a.pull(256u64); b.pull(256u64)
+            for k in 0..512u64 {
+                assert a.out[k] == b.out[k]
+                loud = std.f32.max(loud, a.out[k].abs())
+            }
+            hear(mut look, mut a, mut xa, mut ia)
+            hear(mut rest, mut b, mut xb, mut ib)
+            sync_sound(mut look, mut a, xa)
+        }
+        assert loud > 0.01
+        a.close(); b.close()
+    }
+}
+
+// One part alone: plays from `at` for a second and a half, pauses, and plays again; beside it a first start at the loop.
+// The largest difference of the two, and how loud the second start was at most.
+priv fn play_again(json: str, alone: str, at: f64, from: f64, blocks: u64) -> (f32, f32) needs { player.Desk } fails { live.LiveError } {
+    let info = read_song(json)?
+    let settings = live.SettingsBus.new()
+    let mixer = live.MixerBus.new()
+    let app = app_ui.StudioState.new(read_song(json)?, .Light, false)
+    let first = app_ui.StudioState.new(read_song(json)?, .Light, false)
+    let p = player.Player.open(json, info)?
+    let q = player.Player.open(json, info)?
+    let spec = visuals.SpectrumAnalyzer.new()
+    let side = UiSide { playing: false, clicks: false }
+    let side_q = UiSide { playing: false, clicks: false }
+    let cm = ui.Cmds.new<app_ui.StudioMsg>()
+    for i in 0..info.parts.len() { if info.parts[i].id == alone {
+        ui.App.on(mut app, app_ui.StudioMsg.ToggleSolo { index: i }, mut cm)
+        ui.App.on(mut first, app_ui.StudioMsg.ToggleSolo { index: i }, mut cm)
+    } }
+    app.loop_start_beat = from
+    app.loop_end_beat = from + 16.0
+    app.loop_enabled = true
+    app.loop_changed()
+    app.seek_to(at)
+    ui.App.on(mut app, app_ui.StudioMsg.TogglePlay, mut cm)
+    apply_commands(mut app, mut p, settings, mixer, mut spec, mut side)
+    let before: f32 = 0.0
+    for _ in 0..280u64 { p.pull(256); for x in p.out { before = std.f32.max(before, x.abs()) } }
+    assert before > 0.01
+    ui.App.on(mut app, app_ui.StudioMsg.TogglePlay, mut cm)
+    apply_commands(mut app, mut p, settings, mixer, mut spec, mut side)
+    for _ in 0..8u64 { p.pull(256) }
+    let _ = p.look()
+    app.sync_audio(p.frame, spec)
+    assert app.head_beat > at + 1.0
+    ui.App.on(mut app, app_ui.StudioMsg.TogglePlay, mut cm)
+    assert app.head_beat == from
+    apply_commands(mut app, mut p, settings, mixer, mut spec, mut side)
+
+    first.loop_start_beat = from
+    first.loop_end_beat = from + 16.0
+    first.loop_enabled = true
+    first.loop_changed()
+    ui.App.on(mut first, app_ui.StudioMsg.TogglePlay, mut cm)
+    apply_commands(mut first, mut q, settings, mixer, mut spec, mut side_q)
+    let (apart, loud): (f32, f32) = (0.0, 0.0)
+    // After a pause Play waits a few silent blocks until the rooms are empty; from its first frame on it is compared.
+    q.pull(256)
+    let _ = q.look()
+    let waits = 0u64
+    while { p.pull(256); let _ = p.look(); p.frame != q.frame } && waits < 40u64 { waits = waits + 1u64; for x in p.out { assert x == 0.0 } }
+    assert waits < 12u64
+    for _ in 0..blocks {
+        p.pull(256)
+        q.pull(256)
+        for i in 0..512u64 { apart = std.f32.max(apart, (p.out[i] - q.out[i]).abs()); loud = std.f32.max(loud, p.out[i].abs()) }
+    }
+    p.close()
+    q.close()
+    (apart, loud)
+}
+
+test "with a loop, Play after a pause sounds like a first start at the loop's beginning, and nothing rings on from before" {
+    provide { std.sys.Host, player.Desk } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        // On a hit, and a little after one. The drums only: the slow waves of a synth go on over a jump, by the engine's rule.
+        for from in [80.0f64, 80.3, 226.0] {
+            let (apart, loud) = play_again(json, "drums", from + 6.0, from, 400u64)?
+            assert loud > 0.05
+            assert apart < 1.0e-6
+        }
+        // The bells ring long, and are silent at the loop's start.
+        let (apart, loud) = play_again(json, "bell", 64.0, 88.0, 100u64)?
+        assert apart == 0.0 && loud == 0.0
+    }
+}
+
+test "a loop moved behind the old one and started in the same picture: the sound begins in the new one and turns in it" {
+    provide { std.sys.Host, player.Desk } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let info = read_song(json)?
+        let settings = live.SettingsBus.new()
+        let mixer = live.MixerBus.new()
+        let app = app_ui.StudioState.new(read_song(json)?, .Light, false)
+        let p = player.Player.open(json, info)?
+        let spec = visuals.SpectrumAnalyzer.new()
+        let side = UiSide { playing: false, clicks: false }
+        let cm = ui.Cmds.new<app_ui.StudioMsg>()
+        app.loop_start_beat = 80.0
+        app.loop_end_beat = 112.0
+        app.loop_enabled = true
+        app.loop_changed()
+        app.seek_to(90.0)
+        apply_commands(mut app, mut p, settings, mixer, mut spec, mut side)
+        for _ in 0..20u64 { p.pull(256) }
+        let _ = p.look()
+        apply_commands(mut app, mut p, settings, mixer, mut spec, mut side)
+        app.loop_start_beat = 136.0
+        app.loop_end_beat = 140.0
+        app.loop_changed()
+        ui.App.on(mut app, app_ui.StudioMsg.TogglePlay, mut cm)
+        let (low, high, turned) = (1.0e9f64, 0.0f64, false)
+        let last: f64 = 0.0
+        for n in 0..700u64 {
+            apply_commands(mut app, mut p, settings, mixer, mut spec, mut side)
+            p.pull(256)
+            let _ = p.look()
+            let beat = live.song_beat_at_frame(app.song, p.frame)
+            low = std.f64.min(low, beat)
+            high = std.f64.max(high, beat)
+            if beat < last { turned = true }
+            last = beat
+        }
+        p.close()
+        assert low >= 136.0 && high <= 140.01
+        assert turned
+    }
+}
+
+test "the metronome is the window's: heard at once, off at first, and nothing of it reaches the song" {
+    provide { std.sys.Host, player.Desk } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let a = app_ui.StudioState.new(read_song(json)?, .Light, false)
+        let b = app_ui.StudioState.new(read_song(json)?, .Light, false)
+        let (p, q) = (player.Player.open(json, a.song)?, player.Player.open(json, b.song)?)
+        let (st, mx) = (live.SettingsBus.new(), live.MixerBus.new())
+        let spec = visuals.SpectrumAnalyzer.new()
+        let (ia, ib) = (UiSide { playing: false, clicks: false }, UiSide { playing: false, clicks: false })
+        let cmds = ui.Cmds.new<app_ui.StudioMsg>()
+        assert !a.metronome
+        ui.App.on(mut a, app_ui.StudioMsg.ToggleMetronome, mut cmds)
+        a.playing = true; b.playing = true
+        apply_commands(mut a, mut p, st, mx, mut spec, mut ia)
+        apply_commands(mut b, mut q, st, mx, mut spec, mut ib)
+        p.pull(256u64); q.pull(256u64)
+        let apart = 0.0f32
+        for i in 0..512u64 { apart = std.f32.max(apart, (p.out[i] - q.out[i]).abs()) }
+        assert apart > 0.1
+        // No edit, no undo, and no other song asked for: an export is made from the song alone.
+        assert a.pending_commits.is_empty() && !a.can_undo && p.job() is .None
+        p.close(); q.close()
+    }
+}

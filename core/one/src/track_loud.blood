@@ -1,0 +1,28 @@
+namespace one
+
+// How loud each track is beside all of them together, on its way to the Master: what a balance is made by. The Master is left out, so finishing a
+// song does not change these numbers.
+
+pub struct TrackLoud { pub id: str, pub lufs: Option<f64>, pub top: f32 }
+pub struct TracksLoud { pub all: Option<f64>, pub tracks: Vec<TrackLoud> }
+
+/// From the beat `from` to the beat `to`. `only`: these tracks, all that have a line and are not muted if there are none.
+pub fn tracks_loud(song: std.json.Value, shelf: takes.Shelf, only: Vec<str>, from: f64, to: f64) -> TracksLoud fails { Wrong } {
+    let out = TracksLoud { all: .None, tracks: [] }
+    let (all_l, all_r): (Vec<f32>, Vec<f32>) = ([], [])
+    for id in cover_parts(song) {
+        if !only.is_empty() && !only.contains(id) { continue }
+        let needs: Vec<str> = []
+        if song.get_view("parts") is .Some(parts) { cover_needs(parts, id, mut needs) }
+        let (l, r) = cover_samples(song, shelf, needs, id, "", from, to)?
+        let top = 0.0f32
+        for i in 0..l.len() {
+            top = std.f32.max(top, std.f32.max(l[i].abs(), r[i].abs()))
+            if i < all_l.len() { all_l[i] = all_l[i] + l[i]; all_r[i] = all_r[i] + r[i] } else { all_l.push(l[i]); all_r.push(r[i]) }
+        }
+        out.tracks.push(TrackLoud { id: id.clone(), lufs: weighed_loud(l, r), top })
+    }
+    out.all = weighed_loud(all_l, all_r)
+    out
+}
+priv fn weighed_loud(l: Vec<f32>, r: Vec<f32>) -> Option<f64> { let m = loudness_new(); loudness_weighs(mut m, l[..], r[..]); loudness_all(m) }

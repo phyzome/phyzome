@@ -1,0 +1,129 @@
+namespace app
+
+// The few numbers of a description that the small pictures on the cards are drawn from. The first block of a kind counts.
+// What is not known for sure is left out, and then the card has no picture.
+
+fn look_of(text: std.json.Value, knobs: Vec<live.KnobInfo>) -> live.SoundLook {
+    let out = live.no_look()
+    let ends = word_in(text, "ends")
+    let (cut, hill) = (false, false)
+    if text.get_view("kit").is_some() { out.made = .Kit }
+    for field in ["voice", "after"] {
+        let .Some(list) = text.get_view(field) else { continue }
+        let .List { items } = list else { continue }
+        for n in 0..items.len() {
+            let kind = word_in(items[n], "do")
+            match kind {
+                "sine" | "saw" | "pulse" => {
+                    // A voice that only shakes another is not heard itself.
+                    if shakes(list, word_in(items[n], "as")) { continue }
+                    if out.voices == 0u64 { out.turn = if kind == "sine" { .Sine } else if kind == "saw" { .Saw } else { .Pulse } }
+                    out.voices = out.voices + 1u64
+                },
+                "gate" => if word_in(items[n], "as") != ends && ends != "" {
+                    // Beside the envelope one more that ends by itself: the sound falls with that one, however long it is held.
+                    if out.has_envelope && items[n].get_view("hold") is .Some(_) && out.sustain.knob.is_none() && out.sustain.at == 1.0 {
+                        out.decay = time_of(items[n], "release", knobs, 10.0)
+                        out.sustain = live.still(0.0)
+                    }
+                } else if !out.has_envelope && (ends == "" || word_in(items[n], "as") == ends) {
+                    out.has_envelope = true
+                    out.attack = time_of(items[n], "attack", knobs, 1.0)
+                    out.release = time_of(items[n], "release", knobs, 10.0)
+                    out.decay = time_of(items[n], "decay", knobs, 250.0)
+                    out.sustain = place_of(items[n], "sustain", knobs, 1.0) ?? live.still(1.0)
+                    // A hit that ends by itself: it is not held, it falls for as long as it lasts.
+                    if items[n].get_view("hold") is .Some(_) { out.decay = time_of(items[n], "hold", knobs, 100.0); out.sustain = live.still(0.0) }
+                },
+                "low" | "band" | "high" => if out.filter == 0u8 {
+                    // Worked out from other things than one knob: how it stands is not known here.
+                    let .Some(cutoff) = place_of(items[n], "cutoff", knobs, 16000.0) else { continue }
+                    out.filter = if kind == "low" { 1u8 } else if kind == "band" { 2u8 } else { 3u8 }
+                    out.cutoff = cutoff
+                    out.resonance = place_of(items[n], "resonance", knobs, 0.0) ?? live.still(first_number(word_in(items[n], "resonance")))
+                },
+                "drive" | "warm" | "worn_tape" | "color" | "clip" | "fold" => if !out.has_drive {
+                    let .Some(much) = place_of(items[n], if kind == "worn_tape" { "drive" } else { "amount" }, knobs, 0.0) else { continue }
+                    out.has_drive = true
+                    if kind == "fold" { out.fold = much } else if kind == "clip" { out.clip = much } else if kind == "color" { out.color = much } else { out.drive = much }
+                },
+                "cut" => if !cut {
+                    cut = true
+                    let (from, to) = (place_of(items[n], "from", knobs, 20.0), place_of(items[n], "to", knobs, 20000.0))
+                    if from is .Some(a) && to is .Some(b) { out.has_eq = true; out.low_cut = a; out.high_cut = b }
+                },
+                "bell_eq" => if !hill {
+                    hill = true
+                    let (hz, db) = (place_of(items[n], "hz", knobs, 1000.0), place_of(items[n], "db", knobs, 0.0))
+                    if hz is .Some(a) && db is .Some(b) { out.has_eq = true; out.hill_hz = a; out.hill_db = b; out.hill_q = place_of(items[n], "q", knobs, 0.7) ?? live.still(0.7) }
+                },
+                "press" => if !out.has_press {
+                    let (over, ratio) = (place_of(items[n], "over", knobs, -18.0), place_of(items[n], "ratio", knobs, 4.0))
+                    if over is .Some(a) && ratio is .Some(b) { out.has_press = true; out.over = a; out.ratio = b }
+                },
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+/// The drums of a kit, from the lowest key up.
+fn drums_in(text: std.json.Value) -> Vec<live.DrumInfo> {
+    let out: Vec<live.DrumInfo> = []
+    if text.get_view("kit") is .Some(kit) && kit is .Object { keys, values } {
+        for key in 0..128i32 { for i in 0..keys.len() { if keys[i] == "$key" {
+            let title = word_in(values[i], "title")
+            out.push(live.DrumInfo { key, name: if title == "" { "Drum $key" } else { title } })
+        } } }
+    }
+    out
+}
+
+// Whether some other voice is shifted by this one.
+priv fn shakes(list: std.json.Value, name: str) -> bool {
+    let .List { items } = list else { return false }
+    for i in 0..items.len() { if name != "" && names_in(word_in(items[i], "shift")).contains(name) { return true } }
+    false
+}
+
+/// The words of a sum, without its signs.
+priv fn names_in(sum: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(sum)
+    let i = 0u64
+    while i < b.len() {
+        let from = i
+        while i < b.len() && ((b[i] >= 97u8 && b[i] <= 122u8) || (b[i] >= 48u8 && b[i] <= 57u8) || b[i] == 95u8) { i = i + 1u64 }
+        if i == from { i = i + 1u64 } else { out.push(sum[from..i].clone()) }
+    }
+    out
+}
+
+// A number, a knob, or a knob times something, where the picture shows the knob. None: another sum.
+priv fn place_of(b: std.json.Value, key: str, knobs: Vec<live.KnobInfo>, else_at: f32) -> Option<live.Place> {
+    let .Some(v) = b.get_view(key) else { return .Some(live.still(else_at)) }
+    if v.as_f64() is .Some(x) { return .Some(live.still(x.to_f32())) }
+    let sum = word_in(b, key)
+    for n in 0..knobs.len() { if sum == knobs[n].id || sum.starts_with("${knobs[n].id} * ") && !sum.contains("+") { return .Some(live.Place { knob: .Some(n), at: else_at }) } }
+    .None
+}
+
+// What a sum begins with, when that is a number: the resonance that is always there, without what little is added to it.
+priv fn first_number(sum: str) -> f32 {
+    let to = 0u64
+    let b = std.bytes.of_str(sum)
+    while to < b.len() && (b[to] >= 48u8 && b[to] <= 57u8 || b[to] == 46u8) { to = to + 1u64 }
+    // A number that only multiplies is no part of its own.
+    let sign = to
+    while sign < b.len() && b[sign] == 32u8 { sign = sign + 1u64 }
+    if to == 0u64 || sign >= b.len() || b[sign] != 43u8 && b[sign] != 45u8 { return 0.0 }
+    match try { Option<f64>.Some(std.num.parse_f64(sum[0..to])?) } catch { _ => Option<f64>.None } { .Some(x) => x.to_f32(), .None => 0.0 }
+}
+
+// A time: a number, or the first knob in milliseconds that the sum names.
+priv fn time_of(b: std.json.Value, key: str, knobs: Vec<live.KnobInfo>, else_at: f32) -> live.Place {
+    if place_of(b, key, knobs, else_at) is .Some(at) { return at }
+    for name in names_in(word_in(b, key)) { for n in 0..knobs.len() { if knobs[n].id == name && knobs[n].unit == "ms" { return live.Place { knob: .Some(n), at: else_at } } } }
+    live.still(else_at)
+}

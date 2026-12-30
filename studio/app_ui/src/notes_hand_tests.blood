@@ -1,0 +1,1671 @@
+namespace app_ui
+
+// The notes under a real pointer: every press, move and key goes through the scene. A scene alone knows no
+// held keys, so a press with Shift or Option is given as the message the roll sends for it; that the held
+// keys come that far from macOS is tested where the window is, in the app.
+
+priv struct NotesBench { w: ui.Scene<StudioMsg>, app: StudioState, sh: ui.Window, t: u64, by_word: bool }
+
+const SHIFT: u32 = 2
+const OPTION: u32 = 4
+const CMD: u32 = 1
+
+// a: C4 at 1, E4 and G4 at 2 (a chord), C4 at 4, half a beat long. b: locked. c: a group.
+priv fn bench_song() -> str {
+    let notes = "[[1,0.5,60,100],[2,0.5,64,80],[2,0.5,67,60],[4,0.5,60,40]]"
+    "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":32,\"lines\":{\"a\":$notes,\"b\":$notes},\"parts\":{\"a\":{\"line\":\"a\",\"into\":\"c\"},\"b\":{\"line\":\"b\",\"into\":\"c\",\"locked\":true},\"c\":{}}}"
+}
+
+// What the window has of such a song. The song's own reader and writer live in `app`; how notes get into a real file is tested there.
+priv fn bench_info(text: str) -> live.SongInfo fails { live.LiveError, std.Malformed } {
+    let v = std.json.Value.parse(text) catch { _ => fail live.LiveError { why: "the song of the bench cannot be read" } }
+    let parts: Vec<live.PartInfo> = []
+    if v.get_view("parts") is .Some(all) && all is .Object { keys, values } { for i in 0..keys.len() {
+        let p = ns_part(v, "", i, keys[i], values[i])?
+        p.locked = values[i].get_view("locked").is_some()
+        parts.push(move p)
+    } }
+    parts[2].is_group = true
+    live.SongInfo { title: "t", bpm: 120.0, beats: 32.0, score_frames: 768000, sections: [], parts: move parts, master_gain: .Some(1.0) }
+}
+
+// One note as an edit names it: key, beat, length, strength.
+priv fn bench_row(word: str) -> [f64; 4] fails { std.Malformed } {
+    let f: Vec<str> = word.split(",")
+    assert f.len() == 4u64
+    [std.num.parse_f64(f[1])?, std.num.parse_f64(f[2])?, std.num.parse_f64(f[0])?, std.num.parse_f64(f[3])?]
+}
+
+// The song after an edit of the notes of `part`. Every step finds its note in the song as it was, and none finds one that is not there.
+priv fn bench_put(text: str, part: str, word: str) -> str fails { live.LiveError, std.Malformed } {
+    let info = bench_info(text)?
+    let p = info.parts[iv_find_part(info, part)]
+    assert !p.locked && !p.is_group
+    let rows: Vec<[f64; 4]> = []
+    for n in p.notes { rows.push([n.beat.to_f64(), n.len.to_f64(), n.key.to_f64(), n.vel.to_f64()]) }
+    let (gone, fresh): (Vec<bool>, Vec<[f64; 4]>) = (Vec.filled(rows.len(), false), [])
+    for one in word.split(";") {
+        let f: Vec<str> = one.split("|")
+        assert f.len() == 3u64
+        if f[0] != "put" && f[0] != "add" {
+            let was = bench_row(f[1])?
+            let at = rows.len()
+            for i in 0..rows.len() { if at == rows.len() && !gone[i] && rows[i][2] == was[2] && rows[i][3] == was[3] && (rows[i][0] - was[0]).abs() < 0.001 && (rows[i][1] - was[1]).abs() < 0.001 { at = i } }
+            assert at < rows.len()
+            gone[at] = true
+        }
+        if f[0] != "del" { let now = bench_row(f[2])?; assert now[1] > 0.0; fresh.push(now) }
+    }
+    for i in 0..rows.len() { if !gone[i] { fresh.push(rows[i]) } }
+    fresh.sort_by { x, y => if x[0] * 1000.0 + x[2] < y[0] * 1000.0 + y[2] { std.Ordering.Less } else { std.Ordering.Greater } }
+    let line = ""
+    for r in fresh { line = "$line${if line == "" { "" } else { "," }}[${r[0]},${r[1]},${r[2]},${r[3]}]" }
+    let from = std.text.find(text, "\"$part\":[[") catch { std.NotFound { .. } => fail live.LiveError { why: "no notes of $part" } }
+    let end = std.text.find_from(text, "]]", from) catch { std.NotFound { .. } => fail live.LiveError { why: "no end of $part" } }
+    "${text[0..from]}\"$part\":[$line]${text[end + 2..text.len()]}"
+}
+
+priv fn bench_at(name: str, vw: f32, vh: f32) -> NotesBench fails { live.LiveError, std.Malformed } { bench_of(bench_song(), name, vw, vh)? }
+priv fn bench_with(song: str, name: str) -> NotesBench fails { live.LiveError, std.Malformed } { bench_of(song, name, 1440.0, 900.0)? }
+
+priv fn bench_of(song: str, name: str, vw: f32, vh: f32) -> NotesBench fails { live.LiveError, std.Malformed } {
+    let app = StudioState.new(bench_info(song)?, .Light, false)
+    assert app.set_selected_part_by_name(name)
+    ui.App.on(mut app, StudioMsg.ToggleNotes, mut ui.Cmds.new<StudioMsg>())
+    app.settling = false
+    app.view.follow = false
+    app.view.from_beat = 0.0
+    app.view.span_beats = 8.0
+    app.notes.step = 0.25
+    let w = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+    w.prefer(.Instant)
+    let b = NotesBench { w: move w, app: move app, sh: ui.Window.headless(.Light), t: 1000000000, by_word: false }
+    see(mut b)
+    b.app.notes.low_key = 54.0
+    b.app.notes.key_span = 18.0
+    see(mut b)
+    b
+}
+
+priv fn bench(name: str) -> NotesBench fails { live.LiveError, std.Malformed } { bench_at(name, 1440.0, 900.0)? }
+
+priv fn see(mut b: NotesBench) {
+    b.w.invalidate()
+    let _ = b.w.step(b.app, mut b.sh, ui.OutlineText { advance: 7.5 })
+}
+
+priv fn notes_id() -> ui.Id { ui.key("window").child("root").child("chassis").child("notes_drawer").child("body") }
+priv fn roll_box(b: NotesBench) -> ui.Rect { b.w.rect_of(notes_id().child("roll_area").child("roll")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+priv fn dots_box(b: NotesBench) -> ui.Rect { b.w.rect_of(notes_id().child("strengths").child("dots")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+
+// The middle of a pitch at a beat, in the window.
+priv fn spot(b: NotesBench, beat: f64, key: i32) -> (f32, f32) {
+    let r = roll_box(b)
+    let g = notes_grid_for(b.app, r.w, r.h)
+    (r.x + NoteGrid.x_of(g, beat), r.y + NoteGrid.y_of(g, key) + NoteGrid.key_h(g) * 0.5)
+}
+
+const PRESS: u32 = 0
+const MOVE: u32 = 1
+const UP: u32 = 2
+
+priv fn point(mut b: NotesBench, kind: u32, x: f32, y: f32, mods: u32) {
+    b.t = b.t + 16000000
+    b.w.input(mut b.app, ui.Input.Tick { now_ns: b.t })
+    if kind == PRESS { b.by_word = mods != 0 }
+    if b.by_word {
+        let r = roll_box(b)
+        ui.App.on(mut b.app, StudioMsg.NotesPointer { phase: kind.to_u8(), x: x - r.x, y: y - r.y, w: r.w, h: r.h, clicks: 1, mods }, mut ui.Cmds.new<StudioMsg>())
+        return
+    }
+    b.w.input(mut b.app, if kind == PRESS { ui.Input.Down { x, y } } else if kind == MOVE { ui.Input.Move { x, y } } else { ui.Input.Up { x, y } })
+}
+
+priv fn press(mut b: NotesBench, x: f32, y: f32, mods: u32) { if mods == 0 { b.by_word = false; point(mut b, MOVE, x, y, 0) }; point(mut b, PRESS, x, y, mods) }
+priv fn move_to(mut b: NotesBench, x: f32, y: f32) { point(mut b, MOVE, x, y, 0) }
+priv fn let_go(mut b: NotesBench, x: f32, y: f32) { point(mut b, UP, x, y, 0); see(mut b) }
+priv fn rest(mut b: NotesBench) { b.t = b.t + 900000000 }
+
+priv fn tap(mut b: NotesBench, beat: f64, key: i32, mods: u32) {
+    rest(mut b)
+    let (x, y) = spot(b, beat, key)
+    press(mut b, x, y, mods)
+    let_go(mut b, x, y)
+}
+
+// Pressed at one place, moved in ten steps, and not let go.
+priv fn hold(mut b: NotesBench, beat: f64, key: i32, to_beat: f64, to_key: i32, mods: u32) -> (f32, f32) {
+    rest(mut b)
+    let (x, y) = spot(b, beat, key)
+    let (x1, y1) = spot(b, to_beat, to_key)
+    press(mut b, x, y, mods)
+    for i in 1..11 { let u = i.to_f32() / 10.0; move_to(mut b, x + (x1 - x) * u, y + (y1 - y) * u) }
+    (x1, y1)
+}
+
+priv fn pull(mut b: NotesBench, beat: f64, key: i32, to_beat: f64, to_key: i32, mods: u32) {
+    let (x, y) = hold(mut b, beat, key, to_beat, to_key, mods)
+    let_go(mut b, x, y)
+}
+
+priv fn escape(mut b: NotesBench) { b.w.input(mut b.app, ui.Input.Key { key: .Escape }); see(mut b) }
+
+priv fn place_of(n: live.NoteInfo) -> f64 { n.beat.to_f64() * 1000.0 + n.key.to_f64() }
+
+// The notes as they are written, the picked ones with a star, in order.
+priv fn said_notes(b: NotesBench) -> str {
+    let part = b.app.selected_part
+    let order: Vec<u64> = []
+    for i in 0..b.app.song.parts[part].notes.len() { order.push(i) }
+    order.sort_by { p, q => if place_of(b.app.song.parts[part].notes[p]) < place_of(b.app.song.parts[part].notes[q]) { std.Ordering.Less } else { std.Ordering.Greater } }
+    let out = ""
+    for i in order { let n = b.app.song.parts[part].notes[i]; out = "$out${if out == "" { "" } else { " " }}${n.key}@${(n.beat * 100.0).round().to_i32()}+${(n.len * 100.0).round().to_i32()}v${n.vel}${if has(b.app.notes_hand.picked, i) { "*" } else { "" }}" }
+    out
+}
+
+const AS_IT_WAS: str = "60@100+50v100 64@200+50v80 67@200+50v60 60@400+50v40"
+
+// What waits to be written, put into the file's song as the program does. Returns how many edits there were.
+priv fn write(mut b: NotesBench, json: str) -> (str, u64) fails { live.LiveError, std.Malformed } {
+    let edits = move b.app.pending_commits
+    b.app.pending_commits = Vec.new()
+    let text = json.clone()
+    let n = 0u64
+    for e in edits {
+        assert e.param_key == NOTES_EDIT_KEY
+        text = bench_put(text, e.part_id, e.word_val)?
+        b.app.sync_part_committed(e.part_idx, bench_info(text)?)
+        n = n + 1
+    }
+    see(mut b)
+    (text, n)
+}
+
+test "notes 1: a click of the pencil adds a note like the last one, on the grid, and asks for its sound" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.notes.tool = .Pencil
+        tap(mut b, 1.2, 60, 0)
+        assert said_notes(b) == "60@100+50v100* 64@200+50v80 67@200+50v60 60@400+50v40"
+        assert b.app.pending_commits.is_empty() && b.app.key_asked is .None
+        tap(mut b, 5.1, 62, 0)
+        assert said_notes(b) == "60@100+50v100 64@200+50v80 67@200+50v60 60@400+50v40 62@500+50v100*"
+        let .Some(k) = b.app.key_asked else { assert false; return }
+        assert k.key == 62 && k.vel == 100 && k.beat == 5.0 && k.length == 0.5 && k.part == b.app.selected_part
+        let (json, n) = write(mut b, bench_song())?
+        assert n == 1
+        // Saved, it is still the one that is picked.
+        assert said_notes(b) == "60@100+50v100 64@200+50v80 67@200+50v60 60@400+50v40 62@500+50v100*"
+        // Pulled longer at its end; the next is as long.
+        pull(mut b, 5.49, 62, 5.99, 62, 0)
+        assert said_notes(b).ends_with("62@500+100v100*")
+        let (json2, m) = write(mut b, json)?
+        assert m == 1
+        tap(mut b, 7.0, 65, 0)
+        assert said_notes(b).ends_with("65@700+100v100*") && b.app.pending_commits.len() == 1
+        let _ = write(mut b, json2)?
+        // Four points are a click still, five are not.
+        rest(mut b)
+        let (x, y) = spot(b, 6.1, 70)
+        press(mut b, x, y, 0); move_to(mut b, x + 3.9, y); let_go(mut b, x + 3.9, y)
+        assert b.app.pending_commits.len() == 1 && said_notes(b).contains("70@600")
+        rest(mut b)
+        let (x, y) = spot(b, 0.1, 70)
+        press(mut b, x, y, 0); move_to(mut b, x + 5.0, y); let_go(mut b, x + 5.0, y)
+        assert b.app.pending_commits.len() == 2 && said_notes(b).contains("70@0+100v")
+    }
+}
+
+// Quick clicks at one place, each let go at once.
+priv fn quick(mut b: NotesBench, beat: f64, key: i32, n: u64) {
+    rest(mut b)
+    let (x, y) = spot(b, beat, key)
+    for _ in 0..n { press(mut b, x, y, 0); let_go(mut b, x, y) }
+}
+
+test "notes 1: quick clicks on a note write nothing and take nothing away, with both tools" {
+    provide { std.sys.Host } {
+        for tool in [NotesTool.Arrow, NotesTool.Pencil] { for n in 2..5 {
+            let b = bench("a")?
+            b.app.notes.tool = tool
+            quick(mut b, 1.2, 60, n)
+            assert said_notes(b) == "60@100+50v100* 64@200+50v80 67@200+50v60 60@400+50v40" && b.app.pending_commits.is_empty()
+            // The second one a little beside it.
+            rest(mut b)
+            let (x, y) = spot(b, 1.5, 60)
+            press(mut b, x - 1.5, y, 0); let_go(mut b, x - 1.5, y); press(mut b, x + 1.5, y, 0); let_go(mut b, x + 1.5, y)
+            assert said_notes(b) == "60@100+50v100* 64@200+50v80 67@200+50v60 60@400+50v40" && b.app.pending_commits.is_empty()
+            // The pencil, which is to write, says why nothing came.
+            assert b.app.notice_text == if tool is .Pencil { "There is a C4 at this place already" } else { "" }
+            // Delete does it.
+            b.w.input(mut b.app, ui.Input.Key { key: .Backspace })
+            assert said_notes(b) == "64@200+50v80 67@200+50v60 60@400+50v40" && b.app.pending_commits.len() == 1
+        } }
+    }
+}
+
+test "notes 1: quick clicks of the pencil on one empty place leave one new note" {
+    provide { std.sys.Host } {
+        for step in [0.25f64, 1.0] { for n in 2..5 {
+            let b = bench("a")?
+            b.app.notes.tool = .Pencil
+            b.app.notes.step = step
+            b.app.notes.last_len = 0.5
+            // With whole beats the new note does not come as far as the pointer.
+            quick(mut b, 6.8, 62, n)
+            let at = if step == 1.0 { "600" } else { "675" }
+            assert said_notes(b) == "60@100+50v100 64@200+50v80 67@200+50v60 60@400+50v40 62@$at+50v90*" && b.app.pending_commits.len() == 1 && b.app.notice_text == ""
+            // Later, on the note: it stays.
+            quick(mut b, if step == 1.0 { 6.2 } else { 6.8 }, 62, 2)
+            assert b.app.song.parts[0].notes.len() == 5 && b.app.pending_commits.len() == 1
+        } }
+    }
+}
+
+test "notes 1: moved by its body, on the grid, and the new pitch is asked for once" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        rest(mut b)
+        let (x, y) = spot(b, 1.2, 60)
+        press(mut b, x, y, 0)
+        let (x1, y1) = spot(b, 1.72, 62)
+        move_to(mut b, x1, y1)
+        assert (b.app.key_asked is .Some(k)) && k.key == 62
+        b.app.key_asked = .None
+        move_to(mut b, x1 + 3.0, y1)
+        assert b.app.key_asked is .None && b.app.pending_commits.is_empty()
+        let_go(mut b, x1 + 3.0, y1)
+        assert said_notes(b) == "62@150+50v100* 64@200+50v80 67@200+50v60 60@400+50v40" && b.app.pending_commits.len() == 1
+        // Moved and brought back: nothing to write.
+        b.app.pending_commits.clear()
+        rest(mut b)
+        press(mut b, x1, y1, 0); move_to(mut b, x1 + 200.0, y1); move_to(mut b, x1, y1); let_go(mut b, x1, y1)
+        assert b.app.pending_commits.is_empty()
+    }
+}
+
+test "notes 2: a frame picks what it touches, Shift adds and takes away, and one hand moves, ends and deletes all" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        let (x, y) = hold(mut b, 0.5, 69, 2.2, 59, 0)
+        assert b.app.notes_hand.hold is .Frame
+        see(mut b)
+        no_dropped(b.w)
+        let_go(mut b, x, y)
+        assert said_notes(b) == "60@100+50v100* 64@200+50v80* 67@200+50v60* 60@400+50v40" && b.app.pending_commits.is_empty() && b.app.key_asked is .None
+        // Shift and a click, on a picked one and on another.
+        tap(mut b, 1.2, 60, SHIFT)
+        tap(mut b, 4.2, 60, SHIFT)
+        assert said_notes(b) == "60@100+50v100 64@200+50v80* 67@200+50v60* 60@400+50v40*"
+        // Shift and a frame: turned round.
+        pull(mut b, 0.5, 65, 2.2, 59, SHIFT)
+        assert said_notes(b) == "60@100+50v100* 64@200+50v80 67@200+50v60* 60@400+50v40*"
+        pull(mut b, 2.8, 65, 2.2, 63, SHIFT)
+        assert said_notes(b) == "60@100+50v100* 64@200+50v80* 67@200+50v60* 60@400+50v40*"
+        // All go together, by a beat and two pitches.
+        pull(mut b, 2.2, 64, 3.2, 66, 0)
+        assert said_notes(b) == "62@200+50v100* 66@300+50v80* 69@300+50v60* 62@500+50v40*"
+        let (json, n) = write(mut b, bench_song())?
+        assert n == 1 && said_notes(b) == "62@200+50v100* 66@300+50v80* 69@300+50v60* 62@500+50v40*"
+        pull(mut b, 3.49, 66, 3.74, 66, 0)
+        assert said_notes(b) == "62@200+75v100* 66@300+75v80* 69@300+75v60* 62@500+75v40*"
+        let (json, n) = write(mut b, json)?
+        assert n == 1
+        // A click beside them only lets them go.
+        tap(mut b, 7.0, 57, 0)
+        assert said_notes(b) == "62@200+75v100 66@300+75v80 69@300+75v60 62@500+75v40" && b.app.pending_commits.is_empty()
+        pull(mut b, 2.5, 70, 6.0, 65, 0)
+        b.w.input(mut b.app, ui.Input.Key { key: .Backspace })
+        assert said_notes(b) == "62@200+75v100 62@500+75v40"
+        let (json, n) = write(mut b, json)?
+        assert n == 1 && bench_info(json)?.parts[0].notes.len() == 2
+    }
+}
+
+test "notes 2: several stop together at every edge, and keep their differences" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        pull(mut b, 0.5, 69, 2.2, 59, 0)
+        // The beginning.
+        pull(mut b, 2.2, 64, 0.1, 64, 0)
+        assert said_notes(b) == "60@0+50v100* 64@100+50v80* 67@100+50v60* 60@400+50v40"
+        // Another note of the same pitch: C4 stops before it, and the others with it.
+        pull(mut b, 1.2, 64, 4.7, 64, 0)
+        assert said_notes(b) == "60@350+50v100* 60@400+50v40 64@450+50v80* 67@450+50v60*"
+        // Their ends: C4 has no room at all, so none gets longer; shorter they go to a step.
+        pull(mut b, 4.99, 64, 6.0, 64, 0)
+        assert said_notes(b) == "60@350+50v100* 60@400+50v40 64@450+50v80* 67@450+50v60*"
+        pull(mut b, 4.99, 64, 4.1, 64, 0)
+        assert said_notes(b) == "60@350+25v100* 60@400+50v40 64@450+25v80* 67@450+25v60*"
+        // The end of the song.
+        b.app.view.from_beat = 24.0
+        for i in 0..4 { let n = b.app.song.parts[0].notes[i]; n.beat = n.beat + 24.0; b.app.song.parts[0].notes[i] = n }
+        see(mut b)
+        pull(mut b, 28.6, 64, 31.9, 64, 0)
+        assert said_notes(b) == "60@2800+50v40 60@3075+25v100* 64@3175+25v80* 67@3175+25v60*"
+        // The highest and the lowest pitch.
+        b.app.notes.low_key = 110.0
+        for i in 0..4 { let n = b.app.song.parts[0].notes[i]; n.key = n.key + 56; b.app.song.parts[0].notes[i] = n }
+        see(mut b)
+        pull(mut b, 31.8, 120, 31.8, 127, 0)
+        assert said_notes(b) == "116@2800+50v40 120@3075+25v100* 124@3175+25v80* 127@3175+25v60*"
+        b.app.notes.low_key = 0.0
+        for i in 0..4 { let n = b.app.song.parts[0].notes[i]; n.key = n.key - 114; b.app.song.parts[0].notes[i] = n }
+        see(mut b)
+        pull(mut b, 31.8, 10, 31.8, 1, 0)
+        assert said_notes(b) == "2@2800+50v40 0@3075+25v100* 4@3175+25v80* 7@3175+25v60*"
+    }
+}
+
+test "notes 3: with Option the first ones stay and copies go with the hand" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        pull(mut b, 1.2, 60, 1.2, 65, OPTION)
+        assert said_notes(b) == "60@100+50v100 65@100+50v100* 64@200+50v80 67@200+50v60 60@400+50v40"
+        let (json, n) = write(mut b, bench_song())?
+        assert n == 1
+        pull(mut b, 1.8, 69, 2.3, 63, 0)
+        pull(mut b, 2.2, 64, 5.2, 65, OPTION)
+        assert said_notes(b) == "60@100+50v100 65@100+50v100 64@200+50v80 67@200+50v60 60@400+50v40 65@500+50v80* 68@500+50v60*"
+        let (json, n) = write(mut b, json)?
+        assert n == 1 && bench_info(json)?.parts[0].notes.len() == 7
+        // Let go where it came from: refused with a reason, nothing written.
+        rest(mut b)
+        let (x, y) = spot(b, 1.2, 60)
+        press(mut b, x, y, OPTION); move_to(mut b, x + 150.0, y); move_to(mut b, x, y); let_go(mut b, x, y)
+        assert b.app.song.parts[0].notes.len() == 7 && b.app.pending_commits.is_empty()
+        assert b.app.notice_text.contains("Not copied")
+    }
+}
+
+test "notes 4: dots set the strength, together and with their differences, heard every 60 ms" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        let r = dots_box(b)
+        assert r.w > 800.0 && r.h > 40.0
+        let g = notes_grid_for(b.app, r.w, 100.0)
+        let pn = b.app.song.parts[0].notes
+        let dots = strength_dots(g, pn[0..pn.len()])
+        assert dots.len() == 4 && dots[2].x - dots[1].x == 7.0
+        let one = dot_room(r.h) / 127.0
+        // The nearest of the chord: G4.
+        let (x, y) = (r.x + dots[2].x + 1.0, r.y + dots[2].y_in(r.h))
+        press(mut b, x, y, 0)
+        move_to(mut b, x, y - one * 20.0)
+        assert said_notes(b).contains("67@200+50v80*") && b.app.pending_commits.is_empty()
+        b.app.keys_in_time(b.t)
+        assert (b.app.key_asked is .Some(k)) && k.key == 67 && k.vel == 80
+        b.app.key_asked = .None
+        // Three moves in 48 ms: one more key, and the last strength.
+        for v in [21.0f32, 22.0, 23.0] { move_to(mut b, x, y - one * v); b.app.keys_in_time(b.t); assert b.app.key_asked is .None }
+        b.t = b.t + 16000000
+        b.app.keys_in_time(b.t)
+        assert (b.app.key_asked is .Some(k2)) && k2.vel == 83
+        let_go(mut b, x, y - one * 23.0)
+        assert said_notes(b) == "60@100+50v100 64@200+50v80 67@200+50v83* 60@400+50v40" && b.app.pending_commits.len() == 1
+        let (json, _) = write(mut b, bench_song())?
+        // The picked one of the chord is taken, also from over the other.
+        rest(mut b)
+        let x0 = r.x + dots[1].x
+        press(mut b, x0, r.y + dots[1].y_in(r.h), 0)
+        move_to(mut b, x0, r.y + dots[1].y_in(r.h) + one * 10.0)
+        let_go(mut b, x0, r.y + dots[1].y_in(r.h) + one * 10.0)
+        assert said_notes(b).contains("64@200+50v80 67@200+50v73*")
+        let (json, _) = write(mut b, json)?
+        // All, far up: the strongest stops at 127 and all with it. One edit.
+        pull(mut b, 0.5, 69, 5.0, 59, 0)
+        rest(mut b)
+        press(mut b, x0, r.y + 30.0, 0); move_to(mut b, x0, r.y - 300.0); let_go(mut b, x0, r.y - 300.0)
+        assert said_notes(b) == "60@100+50v127* 64@200+50v107* 67@200+50v100* 60@400+50v67*"
+        let (json, n) = write(mut b, json)?
+        assert n == 1 && bench_info(json)?.parts[0].notes[0].vel == 127
+        // A new note is as strong as the one that was pulled last.
+        b.app.notes.tool = .Pencil
+        tap(mut b, 7.0, 57, 0)
+        assert said_notes(b).ends_with("57@700+50v107*")
+    }
+}
+
+test "notes 5: a key of the piano sounds and picks its notes" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        let .Some(p) = b.w.rect_of(notes_id().child("roll_area").child("piano")) else { assert false; return }
+        let (_, y) = spot(b, 0.0, 60)
+        press(mut b, p.x + 10.0, y, 0); let_go(mut b, p.x + 10.0, y)
+        assert said_notes(b) == "60@100+50v100* 64@200+50v80 67@200+50v60 60@400+50v40*" && b.app.pending_commits.is_empty()
+        assert (b.app.key_asked is .Some(k)) && k.key == 60
+        let (_, y) = spot(b, 0.0, 64)
+        ui.App.on(mut b.app, StudioMsg.NotesPiano { y: y - p.y, h: p.h, shift: true }, mut ui.Cmds.new<StudioMsg>())
+        assert b.app.picked_notes() == 3
+        ui.App.on(mut b.app, StudioMsg.NotesPiano { y: y - p.y, h: p.h, shift: true }, mut ui.Cmds.new<StudioMsg>())
+        assert b.app.picked_notes() == 2
+        // Names stand on the keys that are used, and on no other.
+        let r = roll_box(b)
+        let g = notes_grid_for(b.app, r.w, r.h)
+        let pn = b.app.song.parts[0].notes
+        let names = ""
+        for n in piano_names(g, pn[0..pn.len()], -1) { names = "$names${pitch_name(n.key)} " }
+        assert names == "G4 E4 C4 "
+    }
+}
+
+test "notes: a taken place is refused with a reason, and so are a locked part, a group and a recording" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        // The step of the click begins inside a note that ends in the middle of it.
+        b.app.notes.step = 1.0
+        b.app.notes.tool = .Pencil
+        tap(mut b, 1.8, 60, 0)
+        assert b.app.notice_text.contains("C4") && b.app.pending_commits.is_empty() && b.app.key_asked is .None && said_notes(b) == AS_IT_WAS
+
+        let b = bench("b")?
+        for turn in 0..5 {
+            b.app.notice_text = ""
+            b.app.notes.tool = if turn == 0 { .Pencil } else { .Arrow }
+            if turn == 0 { tap(mut b, 6.0, 60, 0) }
+            if turn == 1 { pull(mut b, 1.2, 60, 3.0, 60, 0) }
+            if turn == 2 { pull(mut b, 1.49, 60, 3.0, 60, 0) }
+            if turn == 3 { pull(mut b, 1.2, 60, 3.0, 60, OPTION) }
+            if turn == 4 { tap(mut b, 1.2, 60, 0); b.w.input(mut b.app, ui.Input.Key { key: .Backspace }) }
+            assert b.app.notice_text.contains("b is locked")
+            assert b.app.pending_commits.is_empty() && b.app.song.parts[1].notes.len() == 4 && b.app.song.parts[1].notes[0].beat == 1.0
+            let _ = b.app.leave_notes()
+        }
+        b.app.notice_text = ""
+        rest(mut b)
+        let r = dots_box(b)
+        let x = r.x + r.w / 8.0 + 3.5
+        press(mut b, x, r.y + 20.0, 0); move_to(mut b, x, r.y + 50.0); let_go(mut b, x, r.y + 50.0)
+        assert b.app.notice_text.contains("b is locked") && b.app.song.parts[1].notes[0].vel == 100
+        // Picking and hearing are free.
+        pull(mut b, 0.5, 69, 2.2, 59, 0)
+        assert b.app.picked_notes() == 3
+        let .Some(p) = b.w.rect_of(notes_id().child("roll_area").child("piano")) else { assert false; return }
+        let (_, y) = spot(b, 0.0, 60)
+        press(mut b, p.x + 10.0, y, 0); let_go(mut b, p.x + 10.0, y)
+        assert b.app.picked_notes() == 2 && b.app.key_asked is .Some(_)
+
+        let b = bench("c")?
+        b.app.notes.tool = .Pencil
+        tap(mut b, 6.0, 60, 0)
+        assert b.app.notice_text.contains("is a group") && b.app.pending_commits.is_empty() && b.app.song.parts[2].notes.is_empty()
+        let b = bench("a")?
+        b.app.song.parts[0].records = true
+        b.app.notes.tool = .Pencil
+        see(mut b)
+        tap(mut b, 6.0, 60, 0)
+        assert b.app.notice_text.contains("is a recording") && b.app.pending_commits.is_empty()
+    }
+}
+
+test "notes: Escape puts every pull back and writes nothing, then drops the picking, then closes" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        for (from, key, to, to_key, mods) in [(1.2f64, 60i32, 6.0f64, 65i32, 0u32), (1.49, 60, 3.5, 60, 0), (1.2, 60, 6.0, 65, OPTION), (0.5, 69, 2.2, 59, 0)] {
+            let (x, y) = hold(mut b, from, key, to, to_key, mods)
+            assert b.app.notes_held()
+            escape(mut b)
+            assert !b.app.notes_held() && b.app.notes.open
+            // The hand is still down and goes on: nothing follows it.
+            move_to(mut b, x + 40.0, y); let_go(mut b, x + 40.0, y)
+            assert said_notes(b).replace("*", "") == AS_IT_WAS && b.app.pending_commits.is_empty()
+            b.app.leave_notes()
+        }
+        rest(mut b)
+        let r = dots_box(b)
+        let x = r.x + r.w / 8.0 + 3.5
+        press(mut b, x, r.y + 20.0, 0); move_to(mut b, x, r.y + 50.0)
+        assert b.app.song.parts[0].notes[0].vel < 100
+        escape(mut b)
+        let_go(mut b, x, r.y + 50.0)
+        assert said_notes(b).replace("*", "") == AS_IT_WAS && b.app.pending_commits.is_empty() && b.app.notes_hand.waits is .None
+        assert b.app.picked_notes() == 1
+        escape(mut b)
+        assert b.app.picked_notes() == 0 && b.app.notes.open
+        escape(mut b)
+        assert !b.app.notes.open
+    }
+}
+
+test "notes: a new song, another part and closing leave no hand and nothing picked" {
+    provide { std.sys.Host } {
+        for how in 0..3 {
+            let b = bench("a")?
+            let (x, y) = hold(mut b, 1.2, 60, 6.0, 65, 0)
+            assert b.app.song.parts[0].notes[0].key == 65
+            let cm = ui.Cmds.new<StudioMsg>()
+            if how == 0 { b.app.apply_reloaded_song(bench_info(bench_song())?, [false; 32], Vec.new(), Vec.new(), "") }
+            if how == 1 { ui.App.on(mut b.app, StudioMsg.OpenInstrument { index: 1u64 }, mut cm) }
+            if how == 2 { ui.App.on(mut b.app, StudioMsg.ToggleNotes, mut cm) }
+            assert !b.app.notes_held() && b.app.picked_notes() == 0
+            assert b.app.song.parts[0].notes[0].key == 60 && b.app.song.parts[0].notes[0].beat == 1.0
+            move_to(mut b, x + 9.0, y); let_go(mut b, x + 9.0, y)
+            assert b.app.pending_commits.is_empty() && b.app.song.parts[0].notes[0].key == 60
+        }
+    }
+}
+
+test "notes: Undo and Redo wait while a note is in the hand" {
+    provide { std.sys.Host } {
+        for pencil in [false, true] {
+            let b = bench("a")?
+            b.app.can_undo = true
+            b.app.can_redo = true
+            if pencil { b.app.notes.tool = .Pencil }
+            let (x, y) = if pencil { hold(mut b, 5.1, 62, 6.5, 62, 0) } else { hold(mut b, 1.2, 60, 6.0, 65, 0) }
+            let held = said_notes(b)
+            b.w.input(mut b.app, ui.Input.Key { key: .Char { ch: 122u32 }, mods: ui.Mods { cmd: true } })
+            b.w.input(mut b.app, ui.Input.Key { key: .Char { ch: 122u32 }, mods: ui.Mods { cmd: true, shift: true } })
+            assert !b.app.undo_requested && !b.app.redo_requested && b.app.notes_held() && said_notes(b) == held
+            let_go(mut b, x, y)
+            assert b.app.pending_commits.len() == 1
+            b.w.input(mut b.app, ui.Input.Key { key: .Char { ch: 122u32 }, mods: ui.Mods { cmd: true } })
+            assert b.app.undo_requested
+        }
+    }
+}
+
+test "notes: a note longer than the view is pulled at the edge of the view" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.song.parts[0].notes[3].len = 20.0
+        see(mut b)
+        let r = roll_box(b)
+        let (_, y) = spot(b, 5.0, 60)
+        rest(mut b)
+        press(mut b, r.x + r.w - 2.0, y, 0)
+        let (x, _) = spot(b, 6.0, 60)
+        move_to(mut b, x, y); let_go(mut b, x, y)
+        assert said_notes(b).ends_with("60@400+200v40*") && b.app.pending_commits.len() == 1
+    }
+}
+
+test "notes: a new note is left to the song when the line comes to it within a beat" {
+    provide { std.sys.Host } {
+        for (head, playing, asks) in [(4.5f64, true, false), (4.5, false, true), (5.2, true, true), (3.5, true, true)] {
+            let b = bench("a")?
+            b.app.head_beat = head
+            b.app.playing = playing
+            b.app.notes.tool = .Pencil
+            tap(mut b, 5.1, 62, 0)
+            assert b.app.pending_commits.len() == 1 && (b.app.key_asked is .Some(_)) == asks
+        }
+    }
+}
+
+test "notes: six hundred in view are all drawn, with their dots, and the smallest window keeps the roll" {
+    provide { std.sys.Host } {
+        let b = bench_at("a", 900.0, 600.0)?
+        assert roll_box(b).h >= 90.0
+        let many: Vec<live.NoteInfo> = []
+        for i in 0..600 { many.push(live.NoteInfo { beat: (i / 6).to_f32() * 0.3, len: 0.2, key: 48 + (i % 6).to_i32() * 3, vel: (20 + i % 100).to_u8() }) }
+        b.app.song.parts[0].notes = move many
+        b.app.view.span_beats = 32.0
+        b.app.notes.low_key = 46.0
+        b.app.notes.key_span = 24.0
+        pull(mut b, 1.0, 69, 20.0, 47, 0)
+        see(mut b)
+        no_dropped(b.w)
+        let r = roll_box(b)
+        let pn = b.app.song.parts[0].notes
+        assert roll_notes(notes_grid_for(b.app, r.w, r.h), pn[0..pn.len()], b.app.notes_hand.picked).len() == 600
+        assert strength_dots(notes_grid_for(b.app, r.w, r.h), pn[0..pn.len()]).len() == 600
+        // The last canvas of each is there.
+        assert b.w.rect_of(notes_id().child("roll_area").child("roll").child("notes2")) is .Some(_)
+        // All in one edit.
+        b.app.notes_hand.picked = Vec.filled<bool>(600, true)
+        b.w.input(mut b.app, ui.Input.Key { key: .Backspace })
+        assert b.app.pending_commits.len() == 1 && b.app.pending_commits[0].word_val.split(";").len() == 600
+        // How the room is shared.
+        for room in 90..500 {
+            let (a, d) = notes_heights(room.to_f32())
+            assert a + d == room.to_f32() && a >= 90.0 && (d == 0.0 || d >= 36.0)
+        }
+    }
+}
+
+test "notes: Delete takes the picked note away with the window of a sound open too" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.instrument_open = true
+        b.app.notes_hand.picked = [true, false, false, false]
+        see(mut b)
+        b.w.input(mut b.app, ui.Input.Key { key: .Backspace })
+        assert said_notes(b) == "64@200+50v80 67@200+50v60 60@400+50v40" && b.app.pending_commits.len() == 1
+    }
+}
+
+test "fewer bars in the notes begin at the bar of the line, if the line is in view" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        let cm = ui.Cmds.new<StudioMsg>()
+        app.head_beat = 163.999999
+        ui.App.on(mut app, StudioMsg.NotesSetSpan { bars: 4.0 }, mut cm)
+        assert app.view.from_beat == 164.0 && app.view.span_beats == 16.0
+        app.view.from_beat = 40.0
+        ui.App.on(mut app, StudioMsg.NotesSetSpan { bars: 2.0 }, mut cm)
+        assert app.view.from_beat == 40.0
+    }
+}
+
+test "tools: one click of the arrow beside the notes only drops the picking, a second one at once writes a note" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.notes.last_len = 0.5
+        tap(mut b, 2.2, 67, 0)
+        assert b.app.picked_notes() == 1
+        quick(mut b, 6.1, 62, 1)
+        assert said_notes(b) == AS_IT_WAS && b.app.pending_commits.is_empty() && b.app.key_asked is .None && b.app.notice_text == ""
+        // Later it is a first click again.
+        quick(mut b, 6.1, 62, 1)
+        assert b.app.pending_commits.is_empty()
+        tap(mut b, 2.2, 67, 0)
+        quick(mut b, 6.1, 62, 2)
+        assert said_notes(b) == "$AS_IT_WAS 62@600+50v60*" && b.app.notes.tool is .Arrow
+        assert (b.app.key_asked is .Some(k)) && k.key == 62
+        let (_, n) = write(mut b, bench_song())?
+        assert n == 1 && said_notes(b) == "$AS_IT_WAS 62@600+50v60*"
+    }
+}
+
+test "tools: three quick clicks of the arrow and more write one note, also when it is short of the pointer" {
+    provide { std.sys.Host } {
+        for step in [0.25f64, 1.0] { for n in 2..6 {
+            let b = bench("a")?
+            b.app.notes.step = step
+            b.app.notes.last_len = 0.5
+            quick(mut b, 6.8, 62, n)
+            assert b.app.song.parts[0].notes.len() == 5 && b.app.picked_notes() == 1 && b.app.pending_commits.len() == 1 && b.app.notice_text == ""
+        } }
+    }
+}
+
+test "tools: the second click of the arrow held and pulled sets the length, and Escape takes the note back" {
+    provide { std.sys.Host } {
+        for esc in [false, true] {
+            let b = bench("a")?
+            rest(mut b)
+            let (x, y) = spot(b, 5.1, 62)
+            let (x1, _) = spot(b, 6.55, 62)
+            press(mut b, x, y, 0); let_go(mut b, x, y); press(mut b, x, y, 0)
+            assert b.app.pointer_shape(b.w) is .Pencil
+            for i in 1..11 { move_to(mut b, x + (x1 - x) * i.to_f32() / 10.0, y) }
+            assert said_notes(b).ends_with("62@500+150v90*") && b.app.pending_commits.is_empty()
+            if esc { escape(mut b) }
+            let_go(mut b, x1, y)
+            if esc { assert said_notes(b) == AS_IT_WAS && b.app.pending_commits.is_empty() }
+                else { assert said_notes(b).ends_with("62@500+150v90*") && b.app.pending_commits.len() == 1 && b.app.notes.last_len == 1.5 }
+        }
+    }
+}
+
+test "tools: of two clicks at the edge of a note, a frame between them, or places too far apart, none is a double one" {
+    provide { std.sys.Host } {
+        // First beside the note, then on it: it is picked, as by one click. The other way round: nothing more.
+        for first_empty in [true, false] {
+            let b = bench("a")?
+            let (x, y) = spot(b, 1.5, 60)
+            let (p, q) = if first_empty { (x + 1.5, x - 1.5) } else { (x - 1.5, x + 1.5) }
+            rest(mut b)
+            press(mut b, p, y, 0); let_go(mut b, p, y); press(mut b, q, y, 0); let_go(mut b, q, y)
+            assert said_notes(b) == "60@100+50v100* 64@200+50v80 67@200+50v60 60@400+50v40" && b.app.pending_commits.is_empty()
+        }
+        // Click, frame, click, all quick, at one place.
+        let b = bench("a")?
+        rest(mut b)
+        let (x, y) = spot(b, 6.1, 62)
+        press(mut b, x, y, 0); move_to(mut b, x + 60.0, y + 30.0); let_go(mut b, x + 60.0, y + 30.0)
+        press(mut b, x, y, 0); let_go(mut b, x, y)
+        assert said_notes(b) == AS_IT_WAS && b.app.pending_commits.is_empty()
+        // Too far apart.
+        rest(mut b)
+        press(mut b, x, y, 0); let_go(mut b, x, y); press(mut b, x + 5.0, y, 0); let_go(mut b, x + 5.0, y)
+        assert said_notes(b) == AS_IT_WAS && b.app.pending_commits.is_empty()
+        // Another part in between.
+        rest(mut b)
+        press(mut b, x, y, 0); let_go(mut b, x, y)
+        b.app.leave_notes()
+        press(mut b, x, y, 0); let_go(mut b, x, y)
+        assert said_notes(b) == AS_IT_WAS && b.app.pending_commits.is_empty()
+    }
+}
+
+test "tools: two quick clicks of the arrow where nothing can be written say why" {
+    provide { std.sys.Host } {
+        for who in ["b", "c"] {
+            let b = bench(who)?
+            let before = said_notes(b)
+            quick(mut b, 6.1, 62, 1)
+            assert b.app.notice_text == ""
+            quick(mut b, 6.1, 62, 2)
+            assert said_notes(b) == before && b.app.pending_commits.is_empty() && b.app.notice_text.starts_with(if who == "b" { "b is locked" } else { "c is a group" })
+        }
+        // No room: with whole beats the place belongs to the note before it.
+        let b = bench("a")?
+        b.app.notes.step = 1.0
+        quick(mut b, 1.8, 60, 2)
+        assert said_notes(b) == AS_IT_WAS && b.app.pending_commits.is_empty() && b.app.notice_text == "There is a C4 at this place already"
+    }
+}
+
+test "tools: the pencil pulled while it is pressed sets the length by Snap, in one edit" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.notes.tool = .Pencil
+        let (x, y) = hold(mut b, 5.1, 62, 6.55, 62, 0)
+        assert said_notes(b).ends_with("62@500+150v90*") && b.app.pending_commits.is_empty()
+        assert (b.app.key_asked is .Some(k)) && k.key == 62
+        b.app.key_asked = .None
+        let_go(mut b, x, y)
+        let (json, n) = write(mut b, bench_song())?
+        assert n == 1 && b.app.key_asked is .None && said_notes(b).ends_with("62@500+150v90*")
+        // The next is as long. To the left it is one step, to the right it stops at the next note and at the song's end.
+        tap(mut b, 6.6, 65, 0)
+        assert said_notes(b).ends_with("65@650+150v90*")
+        pull(mut b, 3.3, 71, 1.0, 71, 0)
+        assert said_notes(b).contains("71@325+25v90*")
+        pull(mut b, 3.1, 60, 7.0, 60, 0)
+        assert said_notes(b).contains("60@300+100v90*")
+        let (_, n) = write(mut b, json)?
+        assert n == 3
+        // Escape takes it out of the hand again.
+        let before = said_notes(b).replace("*", "")
+        let (x, y) = hold(mut b, 0.1, 66, 1.0, 66, 0)
+        escape(mut b)
+        let_go(mut b, x, y)
+        assert said_notes(b).replace("*", "") == before && b.app.pending_commits.is_empty()
+    }
+}
+
+test "another part by key with the notes open: the pointer lies where it lay" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.notes_hand.over = NotesOver { area: .Roll, x: 200.0, y: 100.0, w: 900.0, h: 300.0 }
+        let cm = ui.Cmds.new<StudioMsg>()
+        ui.App.on(mut b.app, StudioMsg.SelectNext, mut cm)
+        assert b.app.selected_part != 0u64 && b.app.notes.open && b.app.notes_hand.over.area is .Roll && b.app.notes_hand.over.x == 200.0
+        ui.App.on(mut b.app, StudioMsg.ToggleNotes, mut cm)
+        assert !(b.app.notes_hand.over.area is .Roll)
+    }
+}
+
+test "tools: a slip of the pencil keeps the length that was shown, up, down, to the left and within a step" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.notes.tool = .Pencil
+        b.app.notes.last_len = 3.0
+        let step = { let (x0, _) = spot(b, 0.0, 70); let (x1, _) = spot(b, 0.25, 70); x1 - x0 }
+        assert step > 20.0
+        let slips: Vec<(f32, f32)> = [(0.0, 6.0), (0.0, -90.0), (3.0, 40.0), (8.0, 0.0), (-3.0, 60.0), (-20.0, 0.0), (-16.0, 9.0)]
+        for i in 0..slips.len() {
+            let d = slips[i]
+            let key = 70 - i.to_i32()
+            rest(mut b)
+            let (x, y) = spot(b, 5.1, key)
+            press(mut b, x, y, 0); move_to(mut b, x + d.0, y + d.1); let_go(mut b, x + d.0, y + d.1)
+            assert said_notes(b).contains("${key}@500+300v") && b.app.notes.last_len == 3.0
+        }
+        // In another step it goes with the hand, and back again.
+        rest(mut b)
+        let (x, y) = spot(b, 5.1, 58)
+        press(mut b, x, y, 0); move_to(mut b, x + step * 4.0, y)
+        assert said_notes(b).contains("58@500+100v")
+        move_to(mut b, x, y + 30.0)
+        assert said_notes(b).contains("58@500+25v")
+        let_go(mut b, x, y)
+        assert b.app.notes.last_len == 0.25
+    }
+}
+
+test "tools: Cmd gives the other one while it is held, buttons and keys change it, and it stays over parts and closing" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        tap(mut b, 6.1, 62, CMD)
+        assert b.app.song.parts[0].notes.len() == 5 && b.app.notes.tool is .Arrow
+        // By the hand: the button opens the list, and the row takes the tool.
+        push_middle(mut b, notes_id().child("bar").child("tool"))
+        assert b.app.notes.list == 1u8
+        push_middle(mut b, tool_row_id("pencil"))
+        assert b.app.notes.list == 0u8
+        assert b.app.notes.tool is .Pencil
+        tap(mut b, 7.1, 57, CMD)
+        assert b.app.song.parts[0].notes.len() == 5 && b.app.picked_notes() == 0
+        let cm = ui.Cmds.new<StudioMsg>()
+        ui.App.on(mut b.app, StudioMsg.OpenInstrument { index: 1u64 }, mut cm)
+        ui.App.on(mut b.app, StudioMsg.CloseInstrument, mut cm)
+        b.app.apply_reloaded_song(bench_info(bench_song())?, [false; 32], Vec.new(), Vec.new(), "")
+        assert b.app.notes.tool is .Pencil
+        if !b.app.notes.open { ui.App.on(mut b.app, StudioMsg.ToggleNotes, mut cm) }
+        see(mut b)
+        b.w.input(mut b.app, ui.Input.Key { key: .Char { ch: 97u32 } })
+        assert b.app.notes.tool is .Arrow
+        b.w.input(mut b.app, ui.Input.Key { key: .Char { ch: 100u32 } })
+        assert b.app.notes.tool is .Pencil
+        // With the window of a sound open too.
+        b.app.instrument_open = true
+        see(mut b)
+        b.w.input(mut b.app, ui.Input.Key { key: .Char { ch: 97u32 } })
+        assert b.app.notes.tool is .Arrow
+    }
+}
+
+test "tools: Cmd+A picks every note of the part, also those out of view, and Delete takes them in one edit" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.song.parts[0].notes[3].beat = 28.0
+        b.app.song.parts[0].notes[2].key = 100
+        see(mut b)
+        b.w.input(mut b.app, ui.Input.Key { key: .Char { ch: 97u32 }, mods: ui.Mods { cmd: true } })
+        assert b.app.picked_notes() == 4 && b.app.notes.tool is .Arrow
+        b.w.input(mut b.app, ui.Input.Key { key: .Backspace })
+        assert b.app.song.parts[0].notes.is_empty() && b.app.pending_commits.len() == 1
+    }
+}
+
+test "tools: under the sheet of keys or while one is chosen to stand beside, the keys of the notes do nothing" {
+    provide { std.sys.Host } {
+        for open in [false, true] {
+            for list in [false, true] {
+                let b = bench("a")?
+                b.app.instrument_open = open
+                b.app.notes.tool = .Pencil
+                b.app.notes_hand.picked = [true, false, false, false]
+                if list { b.app.beside_picking = true } else { b.app.show_keys_sheet = true }
+                see(mut b)
+                b.w.input(mut b.app, ui.Input.Key { key: .Char { ch: 97u32 }, mods: ui.Mods { cmd: true } })
+                assert b.app.picked_notes() == 1
+                for k in [ui.KeyIn.Backspace, ui.KeyIn.Delete, ui.KeyIn.Char { ch: 97u32 }] { b.w.input(mut b.app, ui.Input.Key { key: k }) }
+                assert b.app.notes.tool is .Pencil && b.app.song.parts[0].notes.len() == 4 && b.app.pending_commits.is_empty()
+                b.app.notes.tool = .Arrow
+                b.w.input(mut b.app, ui.Input.Key { key: .Char { ch: 100u32 } })
+                assert b.app.notes.tool is .Arrow
+                // Closed, they work again.
+                escape(mut b)
+                b.w.input(mut b.app, ui.Input.Key { key: .Backspace })
+                assert b.app.song.parts[0].notes.len() == 3 && b.app.pending_commits.len() == 1
+            }
+        }
+    }
+}
+
+priv struct Spot { word: str, area: NotesArea, x: f32, y: f32 }
+
+// One place of every kind.
+priv fn spots(b: NotesBench) -> Vec<Spot> {
+    let r = roll_box(b)
+    let d = dots_box(b)
+    let p = b.w.rect_of(notes_id().child("roll_area").child("piano")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    let out: Vec<Spot> = []
+    for (word, beat, key) in [("body", 1.2f64, 60i32), ("end", 1.49, 60), ("picked", 2.2, 64), ("empty", 6.1, 62), ("taken", 1.8, 60)] { let (x, y) = spot(b, beat, key); out.push(Spot { word: word.clone(), area: .Roll, x, y }) }
+    out.push(Spot { word: "ruler", area: .Roll, x: r.x + 200.0, y: r.y + 6.0 })
+    let (_, y) = spot(b, 0.0, 62)
+    out.push(Spot { word: "key", area: .Piano, x: p.x + 12.0, y })
+    out.push(Spot { word: "dot", area: .Dots, x: d.x + d.w / 8.0 + 3.5, y: d.y + 20.0 })
+    out.push(Spot { word: "no dot", area: .Dots, x: d.x + d.w * 0.9, y: d.y + 20.0 })
+    out
+}
+
+test "the pencil between two beats of a drum note writes a hit, and the note gives way; one step, and Escape puts both back" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.song.parts[0].strikes = true
+        b.app.song.parts[0].notes = [live.NoteInfo { beat: 1.0, len: 1.0, key: 60, vel: 100 }, live.NoteInfo { beat: 2.0, len: 1.0, key: 60, vel: 80 }]
+        b.app.notes.tool = .Pencil
+        b.app.notes.step = 0.25
+        b.app.notes.write_len = 1.0
+        see(mut b)
+        let (x, y) = spot(b, 1.55, 60)
+        rest(mut b)
+        move_to(mut b, x, y)
+        assert b.app.pointer_shape(b.w) is .Pencil && b.app.notes_light().faint is .Some(n) && n.beat == 1.5 && n.len == 0.5
+        press(mut b, x, y, 0)
+        assert said_notes(b) == "60@100+50v100 60@150+50v90* 60@200+100v80"
+        escape(mut b)
+        let_go(mut b, x, y)
+        assert said_notes(b).replace("*", "") == "60@100+100v100 60@200+100v80" && b.app.pending_commits.is_empty()
+        tap(mut b, 1.55, 60, 0)
+        assert said_notes(b) == "60@100+50v100 60@150+50v90* 60@200+100v80" && b.app.pending_commits.len() == 1
+        std.test.assert_eq("its name", b.app.pending_commits[0].called, "Add note")
+        std.test.assert_eq("the step", b.app.pending_commits[0].word_val, "pull|60,1.0000,1.0000,100|60,1.0000,0.5000,100;put|0,0.0000,0.0000,0|60,1.5000,0.5000,90")
+        // On its own line the note is taken and moved, as ever.
+        pull(mut b, 2.1, 60, 3.1, 60, 0)
+        assert b.app.pending_commits.len() == 2 && b.app.pending_commits[1].word_val.starts_with("move|60,2.0000,1.0000,80|60,3.0000,1.0000,80")
+        // In the hand the new one gets longer, up to the next.
+        b.app.song.parts[0].notes = [live.NoteInfo { beat: 1.0, len: 2.0, key: 60, vel: 100 }]
+        see(mut b)
+        let (x2, y2) = hold(mut b, 1.55, 60, 5.0, 60, 0)
+        assert said_notes(b) == "60@100+50v100 60@150+350v80*"
+        let_go(mut b, x2, y2)
+    }
+}
+
+test "a drum hit played just before the line is taken by a click there, and not cut to a sliver" {
+    provide { std.sys.Host } {
+        for (begins, step, cut) in [(0.99f32, 0.25f64, false), (0.95f32, 0.25f64, false), (0.93f32, 0.25f64, true), (0.75f32, 0.25f64, true), (0.99f32, 1.0f64, false), (0.95f32, 1.0f64, false), (0.75f32, 1.0f64, true), (0.6f32, 1.0f64, true)] {
+            let b = bench("a")?
+            b.app.song.parts[0].strikes = true
+            b.app.song.parts[0].notes = [live.NoteInfo { beat: begins, len: 0.5, key: 60, vel: 100 }]
+            b.app.notes.tool = .Pencil
+            b.app.notes.step = step
+            see(mut b)
+            rest(mut b)
+            tap(mut b, 1.05, 60, 0)
+            std.test.assert_eq("$begins, a step of $step: ${said_notes(b)}", b.app.pending_commits.len() == 1 && b.app.song.parts[0].notes.len() == 2, cut)
+            if !cut { assert b.app.pending_commits.is_empty() && b.app.song.parts[0].notes[0].len == 0.5 }
+        }
+    }
+}
+
+test "the pencil on a note that is held picks it and says that one is there; the arrow says nothing" {
+    provide { std.sys.Host } {
+        for pencil in [true, false] {
+            let b = bench("a")?
+            // A name says nothing: a "Heartbeat pad" is held.
+            b.app.ink_kinds = [TrackKind.Drums, .Notes, .Notes]
+            b.app.song.parts[0].notes = [live.NoteInfo { beat: 1.0, len: 2.0, key: 60, vel: 100 }]
+            b.app.notes.tool = if pencil { .Pencil } else { .Arrow }
+            b.app.notes.step = 0.5
+            see(mut b)
+            tap(mut b, 2.1, 60, 0)
+            assert said_notes(b) == "60@100+200v100*" && b.app.pending_commits.is_empty()
+            std.test.assert_eq("the bar", b.app.notice_text, if pencil { "There is a C4 at this place already" } else { "" })
+        }
+    }
+}
+
+test "light: the notes closed under the pointer and opened again know no old place" {
+    provide { std.sys.Host } {
+        for by_key in [false, true] {
+            let b = bench("a")?
+            b.app.notes.tool = .Pencil
+            let (x, y) = spot(b, 6.1, 62)
+            move_to(mut b, x, y)
+            assert b.app.notes_hand.over.area is .Roll
+            if by_key { escape(mut b) } else { ui.App.on(mut b.app, StudioMsg.ToggleNotes, mut ui.Cmds.new<StudioMsg>()) }
+            see(mut b)
+            assert !b.app.notes.open
+            // Over the song now; it opens again by its key.
+            move_to(mut b, 700.0, 200.0)
+            ui.App.on(mut b.app, StudioMsg.ToggleNotes, mut ui.Cmds.new<StudioMsg>())
+            see(mut b)
+            assert b.app.notes.open && b.app.notes_hand.over.area is .Away
+        }
+    }
+}
+
+test "tools: at every kind of place, with each tool and key, the press does what the pointer says" {
+    provide { std.sys.Host } {
+        let bad = ""
+        let seen = ""
+        for who in ["a", "b"] { for tool in [NotesTool.Arrow, NotesTool.Pencil] { for mods in [0u32, CMD, OPTION, SHIFT, CMD | OPTION] { for at in 0..9 {
+            let b = bench(who)?
+            b.app.notes.tool = tool
+            b.app.notes.step = 1.0
+            b.app.notes_hand.picked = [false, true, true, false]
+            see(mut b)
+            let q = spots(b)[at]
+            rest(mut b)
+            // The pointer comes, then the key goes down with the mouse at rest.
+            point(mut b, MOVE, q.x, q.y, 0)
+            see(mut b)
+            b.app.keys_down = mods
+            let shape = b.app.pointer_shape(b.w)
+            let part = b.app.selected_part
+            let (was, picked, head) = (b.app.song.parts[part].notes.clone(), b.app.notes_hand.picked.clone(), b.app.head_beat)
+            // Pressed, pulled, let go, as the area sends it.
+            let area = if q.area is .Dots { dots_box(b) } else { roll_box(b) }
+            let cm = ui.Cmds.new<StudioMsg>()
+            let held: HandShape = .Arrow
+            for phase in [0u8, 1u8, 2u8] {
+                let (dx, dy): (f32, f32) = if phase == 0u8 { (0.0, 0.0) } else if q.area is .Dots { (0.0, 12.0) } else { (330.0, 0.0) }
+                let (x, y) = (q.x - area.x + dx, q.y - area.y + dy)
+                match q.area {
+                    .Dots => ui.App.on(mut b.app, StudioMsg.NotesDot { phase, x, y, w: area.w, h: area.h, clicks: 1, mods }, mut cm),
+                    .Piano => if phase == 0u8 { ui.App.on(mut b.app, StudioMsg.NotesPiano { y, h: area.h, shift: mods == SHIFT }, mut cm) },
+                    _ => ui.App.on(mut b.app, StudioMsg.NotesPointer { phase, x, y, w: area.w, h: area.h, clicks: 1, mods }, mut cm),
+                }
+                if phase == 1u8 { held = b.app.pointer_shape(b.w) }
+            }
+            // What came of it, told from the song alone.
+            let now = b.app.song.parts[part].notes
+            let (longer, louder, moved) = (0u64, 0u64, 0u64)
+            for i in 0..was.len() {
+                if now[i].len != was[i].len { longer = longer + 1 }
+                if now[i].vel != was[i].vel { louder = louder + 1 }
+                if now[i].beat != was[i].beat { moved = moved + 1 }
+            }
+            let new_picked = now.len() > was.len() && b.app.notes_hand.picked[now.len() - 1]
+            let did: HandShape = if b.app.head_beat != head || b.app.notes_hand.lit >= 0 { .Finger } else if now.len() == was.len() + 1 && now[now.len() - 1].len == 2.0 { .Pencil }
+                else if new_picked { .Plus } else if longer > 0 { .Sideways } else if louder > 0 { .UpDown } else if moved > 0 { .Open } else { .Arrow }
+            let says = "$who ${if tool is .Arrow { "arrow" } else { "pencil" }} $mods ${q.word}: shows ${hand_word(shape)}, does ${hand_word(did)}, held ${hand_word(held)}"
+            if shape != did { bad = "$bad$says; " }
+            // While it is pulled the same pointer stays, and the hand closes.
+            if held != (if shape is .Open { .Closed } else if q.area is .Roll && q.word == "empty" && shape is .Arrow && (mods & SHIFT != 0 || !(b.app.tool_with(mods) is .Pencil)) { .Cross } else { shape }) && q.area is .Roll && q.word != "taken" { bad = "$bad(held) $says; " }
+            if who == "a" && tool is .Pencil { seen = "$seen${hand_word(shape)} " }
+        } } } }
+        assert bad == ""
+        // Every pointer has its place.
+        for h in ["arrow", "finger", "sideways", "updown", "open", "plus", "pencil"] { assert seen.contains(h) }
+    }
+}
+
+test "light: the note under the pointer, its key, and the faint note of the pencil are what the press takes and writes" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        let (x, y) = spot(b, 2.2, 64)
+        rest(mut b)
+        move_to(mut b, x, y)
+        let l = b.app.notes_light()
+        assert l.note == 1 && l.key == 64 && l.faint is .None
+        // What is there stays where it is, whether something is lit or not.
+        see(mut b)
+        let ids = [notes_id().child("roll_area").child("roll").child("notes0"), notes_id().child("roll_area").child("piano").child("names"), notes_id().child("strengths").child("dots").child("dots0"), notes_id().child("bar").child("octaves")]
+        let lit: Vec<ui.Rect> = []
+        for id in ids { lit.push(b.w.rect_of(id) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)) }
+        no_dropped(b.w)
+        move_to(mut b, 5.0, 5.0)
+        assert b.app.notes_light().note == std.u64.MAX && b.app.notes_light().key == -1
+        see(mut b)
+        for i in 0..ids.len() { let r = b.w.rect_of(ids[i]) ?? ui.Rect.new(1.0, 1.0, 1.0, 1.0); assert r.x == lit[i].x && r.y == lit[i].y && r.w == lit[i].w && r.h == lit[i].h && r.w > 0.0 }
+        // The dot lights its note, and the key of the piano its row.
+        let d = dots_box(b)
+        move_to(mut b, d.x + d.w / 8.0 + 3.5, d.y + 20.0)
+        assert b.app.notes_light().note == 0 && b.app.notes_light().key == 60
+        // The faint note is the one that is written.
+        b.app.notes.tool = .Pencil
+        for (beat, key) in [(5.1f64, 62i32), (3.6, 60), (31.9, 70)] {
+            if beat > 30.0 { b.app.view.from_beat = 24.0; see(mut b) }
+            let (x, y) = spot(b, beat, key)
+            rest(mut b)
+            move_to(mut b, x, y)
+            let .Some(n) = b.app.notes_light().faint else { assert false; return }
+            press(mut b, x, y, 0); let_go(mut b, x, y)
+            let all = b.app.song.parts[0].notes
+            let m = all[all.len() - 1]
+            assert m.beat == n.beat && m.len == n.len && m.key == n.key && m.vel == n.vel
+        }
+        // While it is pulled the light goes with it.
+        b.app.view.from_beat = 0.0
+        see(mut b)
+        let _ = hold(mut b, 1.2, 60, 6.2, 57, 0)
+        assert b.app.notes_light().note == 0 && b.app.notes_light().key == 57
+    }
+}
+
+test "the left end of a note pulls its beginning, the end stays, and one edit writes it" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        rest(mut b)
+        // C4 from 4 to 4.5: its first points are the left end.
+        let (x, y) = spot(b, 4.0, 60)
+        let (to, _) = spot(b, 3.0, 60)
+        b.w.input(mut b.app, ui.Input.Move { x: x + 3.0, y })
+        assert b.app.notes_shape() is .Some(shape) && shape is .Sideways
+        press(mut b, x + 3.0, y, 0)
+        move_to(mut b, to, y)
+        let n = b.app.song.parts[0].notes[3]
+        assert n.beat == 3.0 && n.len == 1.5
+        // To the right no further than the shortest note.
+        let (far, _) = spot(b, 6.0, 60)
+        move_to(mut b, far, y)
+        let n = b.app.song.parts[0].notes[3]
+        assert n.beat == 4.25 && n.len == 0.25
+        // To the left no further than the note before of the same pitch, which ends at 1.5.
+        let (near, _) = spot(b, 0.25, 60)
+        move_to(mut b, near, y)
+        let n = b.app.song.parts[0].notes[3]
+        assert n.beat == 1.5 && n.len == 3.0
+        move_to(mut b, to, y)
+        let_go(mut b, to, y)
+        assert b.app.pending_commits.len() == 1 && b.app.pending_commits[0].word_val.starts_with("pull|60,4")
+        let (json, count) = write(mut b, bench_song())?
+        assert count == 1u64
+        let song = bench_info(json)?
+        let there = false
+        for n in song.parts[0].notes { if n.key == 60 && n.beat == 3.0 && n.len == 1.5 { there = true } }
+        assert there && song.parts[0].notes.len() == 4
+        // Escape puts it back.
+        rest(mut b)
+        let (x, y) = spot(b, 1.0, 60)
+        press(mut b, x + 3.0, y, 0)
+        let (to, _) = spot(b, 0.0, 60)
+        move_to(mut b, to, y)
+        assert b.app.song.parts[0].notes[0].beat == 0.0
+        escape(mut b)
+        assert b.app.song.parts[0].notes[0].beat == 1.0 && b.app.pending_commits.is_empty()
+    }
+}
+
+priv fn two_fingers(mut b: NotesBench, x: f32, y: f32, dx: f32, dy: f32) { b.w.input(mut b.app, ui.Input.Wheel { x, y, dx, dy }); see(mut b) }
+
+test "two fingers over the piano and over the strengths show other keys too" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        for area in [notes_id().child("roll_area").child("piano"), notes_id().child("strengths").child("dots")] {
+            b.app.notes.low_key = 54.0
+            see(mut b)
+            let r = b.w.rect_of(area) ?? ui.Rect.zero()
+            assert r.w > 0.0
+            for _ in 0..40u64 { two_fingers(mut b, r.x + r.w * 0.5, r.y + r.h * 0.5, 0.0, 3.0) }
+            assert b.app.notes.low_key < 52.0
+        }
+    }
+}
+
+test "two fingers over the notes go along the song and up and down the piano, and with Cmd they show fewer bars" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        let (x, y) = spot(b, 4.0, 60)
+        two_fingers(mut b, x, y, 200.0, 0.0)
+        assert b.app.view.from_beat > 0.5 && b.app.view.span_beats == 8.0 && b.app.notes.low_key == 54.0
+        let from = b.app.view.from_beat
+        // Little steps add up to whole keys, down and up again.
+        for _ in 0..40u64 { two_fingers(mut b, x, y, 0.0, 3.0) }
+        let low = b.app.notes.low_key
+        assert low < 52.0 && low == low.floor() && b.app.view.from_beat == from
+        for _ in 0..40u64 { two_fingers(mut b, x, y, 0.0, -3.0) }
+        assert (b.app.notes.low_key - 54.0).abs() <= 1.0
+        for _ in 0..400u64 { two_fingers(mut b, x, y, 0.0, -30.0) }
+        assert b.app.notes.low_key == 110.0
+        b.app.keys_down = CMD
+        see(mut b)
+        two_fingers(mut b, x, y, 0.0, -20.0)
+        assert b.app.view.span_beats < 8.0 && b.app.notes.low_key == 110.0
+        // A note in the hand stays where it is.
+        b.app.keys_down = 0
+        b.app.notes.low_key = 54.0
+        see(mut b)
+        rest(mut b)
+        let (x, y) = spot(b, 4.25, 60)
+        press(mut b, x, y, 0)
+        let from = b.app.view.from_beat
+        b.w.input(mut b.app, ui.Input.Wheel { x, y, dx: 90.0, dy: 90.0 })
+        assert b.app.view.from_beat == from && b.app.notes.low_key == 54.0
+        escape(mut b)
+    }
+}
+
+
+priv fn tool_row_id(word: str) -> ui.Id { ui.key("window").child("tool_list").child("card").child(word) }
+
+priv fn push_middle(mut b: NotesBench, id: ui.Id) {
+    b.app.bring_chosen_row(mut b.w, b.t)
+    see(mut b)
+    let r = b.w.rect_of(id) ?? ui.Rect.zero()
+    assert r.w > 10.0
+    rest(mut b)
+    press(mut b, r.x + r.w * 0.5, r.y + r.h * 0.5, 0)
+    let_go(mut b, r.x + r.w * 0.5, r.y + r.h * 0.5)
+    b.app.bring_chosen_row(mut b.w, b.t)
+    see(mut b)
+}
+
+priv fn letter(mut b: NotesBench, ch: u32) { b.w.input(mut b.app, ui.Input.Key { key: .Char { ch } }); b.app.bring_chosen_row(mut b.w, b.t); see(mut b) }
+
+test "tools: T opens the list and a second T takes the arrow; the second list is the tool with Cmd; Esc and a press beside it close it" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        letter(mut b, 116)
+        assert b.app.notes.list == 1u8 && b.w.rect_of(tool_row_id("eraser")) is .Some(_) && b.app.theme is .Light
+        letter(mut b, 120)
+        assert b.app.notes.tool is .Scissors && b.app.notes.list == 0u8
+        letter(mut b, 116)
+        letter(mut b, 116)
+        assert b.app.notes.tool is .Arrow && b.app.notes.list == 0u8
+        push_middle(mut b, notes_id().child("bar").child("second"))
+        assert b.app.notes.list == 2u8
+        push_middle(mut b, tool_row_id("eraser"))
+        assert b.app.notes.tool is .Arrow && b.app.notes.second is .Eraser && b.app.tool_with(CMD) is .Eraser
+        // The same in both would leave Cmd without a use: then it is the arrow.
+        letter(mut b, 119)
+        assert b.app.notes.tool is .Eraser && b.app.tool_with(CMD) is .Arrow
+        letter(mut b, 116)
+        escape(mut b)
+        assert b.app.notes.list == 0u8 && b.app.notes.open
+        // A press beside the open list only closes it: under it lies a note.
+        letter(mut b, 116)
+        tap(mut b, 4.2, 60, 0)
+        assert b.app.notes.list == 0u8 && said_notes(b) == AS_IT_WAS && b.app.pending_commits.is_empty()
+    }
+}
+
+test "scissors: a note is cut on the nearest line of Snap inside it, in one edit, and undo gives it back" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        letter(mut b, 120)
+        // From 1 to 1.5: the only line inside is 1.25, wherever in it the hand is.
+        tap(mut b, 1.05, 60, 0)
+        assert said_notes(b) == "60@100+25v100 60@125+25v100 64@200+50v80 67@200+50v60 60@400+50v40"
+        let (text, n) = write(mut b, bench_song())?
+        assert n == 1 && said_notes(b) == "60@100+25v100 60@125+25v100 64@200+50v80 67@200+50v60 60@400+50v40"
+        // No line goes through what is left: it says so and does nothing.
+        tap(mut b, 1.1, 60, 0)
+        assert b.app.pending_commits.is_empty() && b.app.notice_text.contains("No line of Snap")
+        // Beside a note they do nothing.
+        tap(mut b, 6.0, 60, 0)
+        assert b.app.pending_commits.is_empty() && bench_info(text)?.parts[0].notes.len() == 5
+        // A quick second click does not cut the half again.
+        let c = bench("a")?
+        c.app.notes.step = 0.125
+        letter(mut c, 120)
+        rest(mut c)
+        let (x, y) = spot(c, 1.26, 60)
+        press(mut c, x, y, 0); let_go(mut c, x, y)
+        c.t = c.t + 50000000
+        press(mut c, x, y, 0); let_go(mut c, x, y)
+        assert c.app.pending_commits.len() == 1 && c.app.song.parts[0].notes.len() == 5
+    }
+}
+
+test "scissors and eraser: a picked note takes the picked ones with it, another one only itself" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        tap(mut b, 2.2, 64, 0)
+        tap(mut b, 2.2, 67, SHIFT)
+        letter(mut b, 120)
+        tap(mut b, 2.2, 64, 0)
+        assert said_notes(b) == "60@100+50v100 64@200+25v80* 67@200+25v60* 64@225+25v80* 67@225+25v60* 60@400+50v40" && b.app.pending_commits.len() == 1
+        letter(mut b, 119)
+        tap(mut b, 1.2, 60, 0)
+        assert said_notes(b) == "64@200+25v80* 67@200+25v60* 64@225+25v80* 67@225+25v60* 60@400+50v40" && b.app.pending_commits.len() == 2
+        tap(mut b, 2.1, 67, 0)
+        assert said_notes(b) == "60@400+50v40" && b.app.pending_commits.len() == 3
+        let (_, n) = write(mut b, bench_song())?
+        assert n == 3 && said_notes(b) == "60@400+50v40"
+        // A locked part keeps its notes.
+        let c = bench("b")?
+        for ch in [120u32, 119, 113] { letter(mut c, ch); tap(mut c, 1.2, 60, 0) }
+        assert c.app.pending_commits.is_empty() && c.app.song.parts[1].notes.len() == 4
+    }
+}
+
+test "Control in a pull takes a note off the grid, and letting it go puts it back on, with the mouse at rest" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        let (x, y) = hold(mut b, 4.2, 60, 5.27, 60, 0)
+        assert said_notes(b).contains("60@500+50v40")
+        b.app.keys_down = KEY_CONTROL
+        b.app.keys_changed()
+        assert said_notes(b).contains("60@507+50v40")
+        b.app.keys_down = 0
+        b.app.keys_changed()
+        assert said_notes(b).contains("60@500+50v40")
+        b.app.keys_down = KEY_CONTROL
+        b.app.keys_changed()
+        let_go(mut b, x, y)
+        let (_, n) = write(mut b, bench_song())?
+        assert n == 1 && said_notes(b).contains("60@507+50v40")
+        // The end of a note, no shorter than a thirty-second of a beat.
+        b.app.keys_down = 0
+        let c = bench("a")?
+        c.app.keys_down = KEY_CONTROL
+        pull(mut c, 1.48, 60, 0.2, 60, 0)
+        assert said_notes(c).starts_with("60@100+3v100")
+    }
+}
+
+priv fn some_notes(all: [(f64, f64, i32, u8)]) -> Vec<live.NoteInfo> {
+    let out: Vec<live.NoteInfo> = []
+    for (beat, len, key, vel) in all { let n = NO_NOTE; n.beat = beat.to_f32(); n.len = len.to_f32(); n.key = key; n.vel = vel; out.push(n) }
+    out
+}
+
+priv fn said_fates(notes: Vec<live.NoteInfo>, picked: Vec<bool>, step: f64) -> str {
+    let out = ""
+    for f in quantized(notes[0..notes.len()], picked, step, 16.0) { out = "$out${if out == "" { "" } else { " " }}${(f.note.beat * 100.0).round().to_i32()}+${(f.note.len * 100.0).round().to_i32()}v${f.note.vel}${if f.close { "=" } else { "" }}" }
+    out
+}
+
+test "quantize: the nearest line, the length kept, of several of a key on one line only one goes there, and what is not picked stays" {
+    provide { std.sys.Host } {
+        let all = Vec.filled<bool>(9, true)
+        // Early, late, and exactly between two lines: that one goes on.
+        assert said_fates(some_notes([(0.9, 0.3, 60, 90), (2.1, 0.3, 60, 90), (3.125, 0.3, 60, 90)]), all, 0.25) == "100+30v90 200+30v90 325+30v90"
+        // Several for one line: the nearest goes, of two as near the harder, and the others stay. Where one that stays is in the way, all stay.
+        assert said_fates(some_notes([(0.95, 0.4, 60, 50), (1.05, 0.2, 60, 100)]), all, 0.25) == "95+40v50= 105+20v100="
+        assert said_fates(some_notes([(0.95, 0.2, 60, 100), (1.05, 0.4, 60, 50)]), all, 0.25) == "95+20v100= 105+40v50="
+        assert said_fates(some_notes([(0.95, 0.2, 60, 60), (1.0, 0.1, 60, 80), (1.05, 0.4, 60, 70)]), all, 0.25) == "95+20v60= 100+10v80= 105+40v70="
+        assert said_fates(some_notes([(0.02, 0.05, 60, 60), (0.12, 0.05, 60, 80), (0.27, 0.05, 60, 70)]), all, 0.25) == "0+5v60 12+5v80= 25+5v70"
+        // Two keys on one line are a chord.
+        assert said_fates(some_notes([(0.95, 0.4, 60, 50), (1.05, 0.2, 64, 100)]), all, 0.25) == "100+40v50 100+20v100"
+        // One that begins ends the one before it.
+        assert said_fates(some_notes([(1.1, 0.5, 60, 90), (1.6, 0.5, 60, 90), (1.85, 0.3, 60, 90)]), all, 0.5) == "100+50v90 150+50v90 200+30v90"
+        assert said_fates(some_notes([(0.8, 0.6, 60, 90), (1.45, 0.5, 60, 90)]), all, 0.25) == "75+60v90 150+50v90"
+        assert said_fates(some_notes([(0.9, 0.55, 60, 90), (1.45, 0.5, 60, 90)]), all, 1.0) == "100+45v90 145+50v90="
+        // Only the first is picked; the second is in the way and the first stays, then there is room.
+        assert said_fates(some_notes([(0.9, 0.05, 60, 90), (1.0, 0.5, 60, 90)]), [true, false], 0.25) == "90+5v90 100+50v90"
+        assert said_fates(some_notes([(0.9, 0.5, 60, 90), (1.6, 0.5, 60, 90)]), [true, false], 1.0) == "100+50v90 160+50v90"
+        assert said_fates(some_notes([(0.9, 0.7, 60, 90), (1.6, 0.5, 60, 90)]), [true, false], 1.0) == "100+60v90 160+50v90"
+        // One that has to stay keeps the next one off too.
+        assert said_fates(some_notes([(0.6, 0.35, 60, 90), (0.96, 0.03, 60, 90), (1.0, 0.5, 60, 90)]), [true, true, false], 1.0) == "60+35v90= 96+3v90 100+50v90"
+        // One that stays begins right after the line: nothing to hear would be left, so the picked one stays too.
+        assert said_fates(some_notes([(2.005, 0.3, 60, 90), (2.45, 0.9, 60, 90)]), [false, true], 1.0) == "201+30v90 245+90v90"
+        // Not over the end of the song.
+        assert said_fates(some_notes([(15.9, 0.1, 60, 90)]), all, 0.25) == "1575+10v90"
+    }
+}
+
+priv fn roll(mut seed: u64) -> f64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    ((seed >> 8) % 10000).to_f64() / 10000.0
+}
+
+test "quantize: whatever it is given, every note is still there and no two of a key lie on each other" {
+    provide { std.sys.Host } {
+        let seed = 7u64
+        for turn in 0..400u64 {
+            let step = note_step_value(turn % 5)
+            let notes: Vec<live.NoteInfo> = []
+            // Notes as a hand plays them: of one key one after the other.
+            for key in 60..63i32 {
+                let at = roll(mut seed) * 0.3
+                while at < 15.0 {
+                    let n = NO_NOTE
+                    n.key = key
+                    n.beat = at.to_f32()
+                    n.len = (0.02 + roll(mut seed) * 0.9).to_f32()
+                    n.vel = (1.0 + roll(mut seed) * 120.0).to_u8()
+                    at = at + n.len.to_f64() + 0.001 + roll(mut seed) * 0.4
+                    notes.push(n)
+                }
+            }
+            let picked: Vec<bool> = []
+            for _ in 0..notes.len() { picked.push(turn % 2 == 0 || roll(mut seed) < 0.6) }
+            let kept: Vec<live.NoteInfo> = []
+            let kept_picked: Vec<bool> = []
+            let fates = quantized(notes[0..notes.len()], picked, step, 16.0)
+            for i in 0..notes.len() {
+                let f = fates[i]
+                if !picked[i] { assert !f.close && f.note.beat == notes[i].beat && f.note.len == notes[i].len && f.note.vel == notes[i].vel }
+                assert (f.note.beat - notes[i].beat).abs().to_f64() <= step * 0.5 + 0.001 && f.note.len > 0.0
+                kept.push(f.note)
+                kept_picked.push(picked[i])
+            }
+            for i in 0..kept.len() { for j in 0..i {
+                let (a, b) = (kept[i], kept[j])
+                if a.key == b.key && a.beat < b.beat + b.len - 0.0005 && b.beat < a.beat + a.len - 0.0005 { assert "$turn $step: ${a.beat}+${a.len} on ${b.beat}+${b.len}" == "" }
+            } }
+        }
+    }
+}
+
+test "Q puts the picked notes on the grid, or all, in one edit, and says what it did" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.notes.step = 1.0
+        letter(mut b, 113)
+        assert b.app.pending_commits.is_empty() && b.app.notice_text.contains("already")
+        let song = bench_song().replace("[1,", "[1.13,").replace("[4,", "[3.8,")
+        let c = bench_with(song, "a")?
+        c.app.notes.step = 0.25
+        tap(mut c, 1.3, 60, 0)
+        letter(mut c, 113)
+        assert said_notes(c) == "60@125+50v100* 64@200+50v80 67@200+50v60 60@380+50v40" && c.app.pending_commits.len() == 1
+        pick_none(mut c.app)
+        letter(mut c, 113)
+        assert said_notes(c) == "60@125+50v100 64@200+50v80 67@200+50v60 60@375+50v40"
+        let (_, n) = write(mut c, song)?
+        assert n == 2 && said_notes(c) == "60@125+50v100 64@200+50v80 67@200+50v60 60@375+50v40"
+        // One on the line already, one that would land on it: nothing goes, and it says so.
+        let d = bench_with(bench_song().replace("[1,", "[3.9,"), "a")?
+        d.app.notes.step = 1.0
+        letter(mut d, 113)
+        assert d.app.notice_text == "Nothing changed, 1 left, closer than Snap" && d.app.pending_commits.is_empty()
+        // The list does not come back with the notes.
+        letter(mut d, 116)
+        assert d.app.notes.list == 1u8
+        letter(mut d, 112)
+        letter(mut d, 112)
+        assert d.app.notes.open && d.app.notes.list == 0u8
+    }
+}
+
+test "Q with nothing picked on the hat of the song takes no note away, and says how many it left" {
+    provide { std.sys.Host } {
+        let info = new_song()?
+        let hat = iv_find_part(info, "hat")
+        let notes = info.parts[hat].notes.clone()
+        let app = StudioState.new(move info, .Light, false)
+        ui.App.on(mut app, StudioMsg.SelectPart { index: hat }, mut ui.Cmds.new<StudioMsg>())
+        ui.App.on(mut app, StudioMsg.ToggleNotes, mut ui.Cmds.new<StudioMsg>())
+        app.notes.step = 0.25
+        let left = 0u64
+        for f in quantized(notes[0..notes.len()], Vec.filled<bool>(notes.len(), true), 0.25, app.song.beats) { if f.close && !on_line(f.note.beat.to_f64(), 0.25) { left = left + 1 } }
+        ui.App.on(mut app, StudioMsg.NotesQuantize, mut ui.Cmds.new<StudioMsg>())
+        assert notes.len() == 450 && app.song.parts[hat].notes.len() == 450
+        assert left > 0 && app.notice_text == "Nothing changed, $left left, closer than Snap" && app.pending_commits.is_empty()
+        // On a coarser Snap the same: all are there.
+        app.notes.step = 1.0
+        ui.App.on(mut app, StudioMsg.NotesQuantize, mut ui.Cmds.new<StudioMsg>())
+        assert app.song.parts[hat].notes.len() == 450
+        for c in app.pending_commits { assert !c.word_val.contains("del|") }
+    }
+}
+
+test "between two short notes the pencil writes, and so do two quick clicks of the arrow; the arrow pulls their ends beside them" {
+    provide { std.sys.Host } {
+        let near = bench_song().replace("[1,0.5,", "[1,0.25,").replace("[2,0.5,64", "[1.5,0.25,60")
+        for tool in [NotesTool.Pencil, NotesTool.Arrow] { for at in [1.29f64, 1.33, 1.375, 1.41, 1.44] {
+            let b = bench_with(near, "a")?
+            b.app.notes.tool = tool
+            b.app.view.span_beats = 32.0
+            see(mut b)
+            let before = b.app.song.parts[selected_index(b.app)].notes.len()
+            quick(mut b, at, 60, if tool is .Arrow { 2 } else { 1 })
+            assert b.app.song.parts[selected_index(b.app)].notes.len() == before + 1
+            assert said_notes(b).contains("60@125+")
+        } }
+        let b = bench_with(near, "a")?
+        b.app.notes.tool = .Arrow
+        b.app.view.span_beats = 32.0
+        see(mut b)
+        let (x, y) = spot(b, 1.29, 60)
+        b.w.input(mut b.app, ui.Input.Move { x, y })
+        assert b.app.pointer_shape(b.w) is .Sideways
+        // Over bare ground, where nothing is near, there is nothing to take.
+        let (x, y) = spot(b, 6.0, 60)
+        b.w.input(mut b.app, ui.Input.Move { x, y })
+        assert b.app.pointer_shape(b.w) is .Arrow
+    }
+}
+
+// Keys as the window gets them.
+priv fn cmd_key(mut b: NotesBench, ch: u32) { b.w.input(mut b.app, ui.Input.Key { key: .Char { ch }, mods: ui.Mods { cmd: true } }); see(mut b) }
+
+test "notes are copied, cut and pasted at the playhead with their distances and pitches, one step each, and are picked then" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.notes.tool = .Arrow
+        cmd_key(mut b, 118)
+        assert b.app.notice_text == "Nothing was cut or copied yet"
+        // The hand is in the notes and none is picked: the part is not meant.
+        tap(mut b, 6.0, 70, 0)
+        cmd_key(mut b, 120)
+        assert b.app.notice_text == "No note is picked" && b.app.pending_commits.is_empty()
+        cmd_key(mut b, 97)
+        cmd_key(mut b, 99)
+        assert b.app.notice_text == "Copied 4 notes" && b.app.pending_commits.is_empty()
+        // The first note comes to the playhead, on the nearest line of Snap.
+        b.app.head_beat = 10.03
+        cmd_key(mut b, 118)
+        assert said_notes(b) == "60@100+50v100 64@200+50v80 67@200+50v60 60@400+50v40 60@1000+50v100* 64@1100+50v80* 67@1100+50v60* 60@1300+50v40*"
+        assert b.app.pending_commits.len() == 1 && b.app.pending_commits[0].called == "Paste notes" && b.app.pending_commits[0].tells == "Pasted 4 notes"
+        let (_, n) = write(mut b, bench_song())?
+        assert n == 1 && b.app.picked_notes() == 4
+        cmd_key(mut b, 120)
+        assert said_notes(b) == "60@100+50v100 64@200+50v80 67@200+50v60 60@400+50v40" && b.app.pending_commits.len() == 1 && b.app.pending_commits[0].tells == "Cut 4 notes"
+    }
+}
+
+test "pasted over the same notes they go right behind them, and say so" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.notes.tool = .Arrow
+        tap(mut b, 6.0, 70, 0)
+        cmd_key(mut b, 97)
+        cmd_key(mut b, 99)
+        b.app.head_beat = 1.0
+        cmd_key(mut b, 118)
+        assert said_notes(b) == "60@100+50v100 64@200+50v80 67@200+50v60 60@400+50v40 60@500+50v100* 64@600+50v80* 67@600+50v60* 60@800+50v40*"
+        assert b.app.pending_commits.len() == 1 && b.app.pending_commits[0].tells == "Pasted 4 notes, behind those that are there"
+    }
+}
+
+test "past the end of the song: what has room is pasted, and the rest is said" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.notes.tool = .Arrow
+        cmd_key(mut b, 97)
+        cmd_key(mut b, 99)
+        b.app.head_beat = 30.75
+        cmd_key(mut b, 118)
+        assert b.app.pending_commits.len() == 1 && b.app.pending_commits[0].tells == "Pasted 3 of 4 notes: the song ends before the others; 2 cut short at the song's end"
+        let b = bench("a")?
+        cmd_key(mut b, 97)
+        cmd_key(mut b, 99)
+        b.app.head_beat = 32.0
+        cmd_key(mut b, 118)
+        assert b.app.pending_commits.is_empty() && b.app.notice_text == "Not pasted: the song ends before these notes"
+        // Still there for another place.
+        b.app.head_beat = 20.0
+        cmd_key(mut b, 118)
+        assert b.app.pending_commits.len() == 1
+    }
+}
+
+test "a locked part lets its notes be copied, and neither cut nor pasted into; a group has none" {
+    provide { std.sys.Host } {
+        let b = bench("b")?
+        b.app.notes.tool = .Arrow
+        cmd_key(mut b, 97)
+        cmd_key(mut b, 120)
+        assert b.app.pending_commits.is_empty() && b.app.notice_text == "b is locked: its notes stay as they are"
+        cmd_key(mut b, 99)
+        assert b.app.notice_text == "Copied 4 notes"
+        b.app.head_beat = 12.0
+        cmd_key(mut b, 118)
+        assert b.app.pending_commits.is_empty() && b.app.notice_text == "b is locked: its notes stay as they are"
+        ui.App.on(mut b.app, StudioMsg.SelectPart { index: 2u64 }, mut ui.Cmds.new<StudioMsg>())
+        see(mut b)
+        cmd_key(mut b, 118)
+        assert b.app.pending_commits.is_empty() && b.app.notice_text.contains("is a group")
+    }
+}
+
+test "what was picked last counts: the part after its name, the notes of the bars after a click on them; in a name the keys are the name's" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.notes.tool = .Arrow
+        cmd_key(mut b, 97)
+        assert b.app.clip_from() is .Notes
+        ui.App.on(mut b.app, StudioMsg.SelectPart { index: 0u64 }, mut ui.Cmds.new<StudioMsg>())
+        see(mut b)
+        assert b.app.clip_from() is .Part
+        cmd_key(mut b, 120)
+        assert b.app.pending_commits.len() == 2 && b.app.pending_commits[0].word_val == "keep" && b.app.pending_commits[1].word_val == "cut"
+        b.app.pending_commits.clear()
+        // Another one is in hand by now: it is not taken by the same key.
+        cmd_key(mut b, 120)
+        assert b.app.pending_commits.is_empty() && b.app.notice_text.starts_with("Nothing is picked. To cut a track")
+        // A copy that is still on its way is what Paste means.
+        ui.App.on(mut b.app, StudioMsg.SelectPart { index: 0u64 }, mut ui.Cmds.new<StudioMsg>())
+        cmd_key(mut b, 99)
+        cmd_key(mut b, 118)
+        assert b.app.pending_commits.len() == 2 && b.app.pending_commits[1].word_val == "paste|"
+        b.app.pending_commits.clear()
+        let row = ui.key("window").child("root").child("chassis").child("tracks").index(0u64)
+        let .Some(r) = b.w.rect_of(row.child("lanebox")) else { assert false; return }
+        let (x, y) = (r.x + r.w * 0.3 * 0.5, r.y + 12.0)
+        b.w.input(mut b.app, ui.Input.Down { x, y })
+        b.w.input(mut b.app, ui.Input.Up { x, y })
+        see(mut b)
+        assert b.app.picked_block().is_some() && b.app.clip_from() is .Bars
+        cmd_key(mut b, 99)
+        assert b.app.notice_text.starts_with("Copied ") && b.app.notice_text.contains("note") && b.app.pending_commits.is_empty()
+        // Cut twice: the second time the bars are empty and no longer picked, and the part is not taken instead.
+        cmd_key(mut b, 120)
+        assert b.app.pending_commits.len() == 1 && b.app.pending_commits[0].param_key == NOTES_EDIT_KEY
+        b.app.pending_commits.clear()
+        cmd_key(mut b, 120)
+        assert b.app.pending_commits.is_empty() && b.app.clip is .Notes { .. } && b.app.clip_from() is .Nothing
+        ui.App.on(mut b.app, StudioMsg.PartName, mut ui.Cmds.new<StudioMsg>())
+        see(mut b)
+        for ch in [120u32, 118, 99] { cmd_key(mut b, ch) }
+        assert b.app.pending_commits.is_empty() && b.app.naming is .Some(_)
+    }
+}
+
+test "the pencil's length: a quarter, an eighth, a sixteenth, or like the last; pulled, a note has its own length and is the last then" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.notes.tool = .Pencil
+        for (name, beats) in [("quarter", 100u64), ("eighth", 50), ("sixteenth", 25)] {
+            push_middle(mut b, notes_id().child("bar").child("length").child(name))
+            tap(mut b, 5.1, 62, 0)
+            assert "$name ${said_notes(b)}" == "$name 60@100+50v100 64@200+50v80 67@200+50v60 60@400+50v40 62@500+${beats}v90*"
+            b.app.pending_commits.clear()
+            b.app.song.parts[selected_index(b.app)].notes.pop()?
+            pick_none(mut b.app)
+        }
+        // A note written with a chosen length is the last one, too.
+        push_middle(mut b, notes_id().child("bar").child("length").child("eighth"))
+        tap(mut b, 5.1, 62, 0)
+        push_middle(mut b, notes_id().child("bar").child("length").child("last"))
+        tap(mut b, 7.1, 62, 0)
+        assert said_notes(b).contains("62@700+50")
+        for _ in 0..2u64 { b.app.song.parts[selected_index(b.app)].notes.pop()? }
+        b.app.pending_commits.clear()
+        pick_none(mut b.app)
+        push_middle(mut b, notes_id().child("bar").child("length").child("sixteenth"))
+        // The choice stays, and what was pulled is the last.
+        pull(mut b, 5.1, 62, 6.99, 62, 0)
+        assert said_notes(b).ends_with("62@500+200v90*")
+        tap(mut b, 7.1, 65, 0)
+        assert said_notes(b).ends_with("65@700+25v90*")
+        push_middle(mut b, notes_id().child("bar").child("length").child("last"))
+        pull(mut b, 5.1, 70, 5.99, 70, 0)
+        assert said_notes(b).contains("70@500+100")
+        tap(mut b, 7.1, 71, 0)
+        assert said_notes(b).contains("71@700+100")
+    }
+}
+
+test "the arrow keys move the picked notes and stay in the part; with none picked up and down go to another part" {
+    provide { std.sys.Host } {
+        let b = bench("a")?
+        b.app.notes_hand.picked = [false, true, true, false]
+        see(mut b)
+        nh_press(mut b, .Down, false)
+        assert b.app.selected_part == 0u64 && b.app.song.parts[0].notes[1].key == 63 && b.app.song.parts[0].notes[2].key == 66 && b.app.song.parts[0].notes[0].key == 60
+        assert b.app.pending_commits.len() == 1 && b.app.picked_notes() == 2u64
+        nh_press(mut b, .Up, true)
+        assert b.app.song.parts[0].notes[1].key == 75 && b.app.pending_commits.len() == 2
+        nh_press(mut b, .Right, false)
+        assert b.app.song.parts[0].notes[1].beat == 2.25 && b.app.song.parts[0].notes[0].beat == 1.0
+        nh_press(mut b, .Left, false)
+        assert b.app.song.parts[0].notes[1].beat == 2.0 && b.app.pending_commits.len() == 4
+        // No room: nothing moves, nothing is written, and it is said. The part stays.
+        for _ in 0..3u64 { nh_press(mut b, .Up, true) }
+        let (many, key) = (b.app.pending_commits.len(), b.app.song.parts[0].notes[2].key)
+        for _ in 0..3u64 { nh_press(mut b, .Up, true) }
+        assert b.app.song.parts[0].notes[2].key <= 127 && b.app.pending_commits.len() >= many && b.app.notice_text == "No room there for the picked notes" && b.app.song.parts[0].notes[2].key >= key && b.app.selected_part == 0u64
+        // None picked: the part below.
+        b.app.notes_hand.picked = []
+        see(mut b)
+        nh_press(mut b, .Down, false)
+        assert b.app.selected_part == 1u64
+    }
+}
+priv fn nh_press(mut b: NotesBench, key: ui.KeyIn, shift: bool) { b.w.input(mut b.app, ui.Input.Key { key, mods: ui.Mods { shift } }); see(mut b) }
+
+priv fn nh_curve(v: f64) -> f64 { if v <= 0.03928 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+priv fn nh_light(rgb: u32) -> f64 {
+    let (r, g, b) = ((rgb >> 16u32) & 255u32, (rgb >> 8u32) & 255u32, rgb & 255u32)
+    0.2126 * nh_curve(r.to_f64() / 255.0) + 0.7152 * nh_curve(g.to_f64() / 255.0) + 0.0722 * nh_curve(b.to_f64() / 255.0)
+}
+test "picked notes can be seen in the dark too: a contrast of 3 to the ground at least" {
+    for (ink, ground) in [(ACCENT, NOTE_ROW), (ACCENT_NIGHT, studio_night_rgb(NOTE_ROW))] {
+        let (a, b) = (nh_light(ink), nh_light(ground))
+        assert (std.f64.max(a, b) + 0.05) / (std.f64.min(a, b) + 0.05) >= 3.0
+    }
+}

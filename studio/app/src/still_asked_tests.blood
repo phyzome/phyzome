@@ -1,0 +1,107 @@
+namespace app
+
+/// A song's text as one line, to compare and to look into: its file has a line for each thing.
+fn one_line(t: str) -> str { let v = std.json.Value.parse(t) catch { _ => return t.clone() }; v.encode() }
+priv fn also_line(base: str, here: str, next: str) -> Option<str> { match also_there(base, here, next) { .Some(t) => .Some(one_line(t)), .None => .None } }
+
+test "a step beside another program's change goes into the song from before as well; one on the same thing cannot" {
+    let base = "{\"bpm\":140,\"parts\":{\"a\":{\"x\":1,\"y\":1},\"b\":{\"x\":1}},\"lines\":{\"l\":[1,2]}}"
+    // The other: another tempo, a new part, and b is gone.
+    let here = "{\"bpm\":131,\"parts\":{\"a\":{\"x\":1,\"y\":1},\"c\":{\"x\":3}},\"lines\":{\"l\":[1,2]}}"
+    let mine = here.replace("\"y\":1", "\"y\":2").replace("[1,2]", "[1,2,3]")
+    let got = also_line(base, here, mine) ?? "none"
+    std.test.assert_eq(got, got == base.replace("\"y\":1", "\"y\":2").replace("[1,2]", "[1,2,3]"), true)
+    // A new part of one's own stands where it was put, before what follows it.
+    let part = also_line(base, here, here.replace(",\"c\"", ",\"d\":{\"x\":9},\"c\"")) ?? "none"
+    std.test.assert_eq(part, part == base.replace(",\"b\"", ",\"d\":{\"x\":9},\"b\""), true)
+    // The same thing.
+    assert also_line(base, here, here.replace("131", "120")) is .None
+    assert also_line(base, here, here.replace("\"x\":3", "\"x\":4")) is .None
+    assert also_line(base, base.replace("[1,2]", "[1,2,4]"), base.replace("[1,2]", "[1,2,4,5]")) is .None
+    // Written another way it is still the same, and a group that only came with them is no quarrel.
+    assert also_line("{\"p\":{\"x\":1.0,\"y\":2}}", "{\"p\":{\"x\":1,\"y\":3}}", "{\"p\":{\"x\":5,\"y\":3}}") == .Some("{\"p\":{\"x\":5,\"y\":2}}")
+    assert also_line("{\"a\":1}", "{\"a\":1,\"mix\":{\"pan\":2}}", "{\"a\":1,\"mix\":{\"pan\":2,\"gain\":3}}") == .Some("{\"a\":1,\"mix\":{\"gain\":3}}")
+    // The other took a part away, and its sound changed for the one that is left: it could not come back as it was.
+    let two = "{\"parts\":{\"a\":{\"sound\":\"s\",\"line\":\"l\"},\"b\":{\"sound\":\"s\",\"line\":\"l\"}},\"sounds\":{\"s\":{\"cut\":1}},\"lines\":{\"l\":[1]}}"
+    let one = two.replace("\"a\":{\"sound\":\"s\",\"line\":\"l\"},", "")
+    assert also_line(two, one, one.replace("\"cut\":1", "\"cut\":2")) is .None && also_line(two, one, one.replace("[1]", "[1,2]")) is .None
+    // Taken back by hand: nothing is left of it there.
+    assert also_line(base, here, here.replace("131", "140")) == .Some(base.clone())
+}
+
+test "Refuse after steps of one's own takes back only the other program's change; Undo of it ends the question" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("still-asked", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let i = ss_find_part(sess.current_info, "pad")
+        assert put(mut sess, step(i, "pad", "gain", 0.5, "")) == ""
+        let ours = read_song_file(path)?
+        atomic_write_text(path, ours.replace("\"bpm\": 140", "\"bpm\": 131"))?
+        assert sess.poll_external(1u64, true).is_some() && sess.has_external_changes
+        // Two steps and an Undo: it is still asked.
+        assert put(mut sess, step(i, "pad", "gain", 0.7, "")) == "" && sess.has_external_changes && !sess.took_it_in
+        let d = new_desk(sess.current_info)
+        still_asked(mut d.app, mut sess)
+        assert d.app.has_external_changes && d.app.asks() && d.app.change_summary == STILL_ASKED
+        assert put(mut sess, step(i, "pad", "pan", 0.25, "")) == "" && sess.has_external_changes
+        assert sess.undo().is_some() && sess.has_external_changes
+        assert sess.current_info.bpm == 131.0
+        assert sess.refuse_external().is_some() && !sess.has_external_changes
+        let now = read_song(read_song_file(path)?)?
+        std.test.assert_eq("${now.bpm} ${now.parts[i].gain}", now.bpm == 140.0 && (now.parts[i].gain - 0.7).abs() < 0.001, true)
+        // Refusing is a step: Undo brings all of it back.
+        assert sess.undo().is_some() && sess.current_info.bpm == 131.0
+        // Undo of the change itself.
+        let before = read_song_file(path)?
+        atomic_write_text(path, before.replace("\"bpm\": 131", "\"bpm\": 120"))?
+        assert sess.poll_external(9000000000u64, true).is_some() && sess.has_external_changes
+        assert sess.undo().is_some() && !sess.has_external_changes && !sess.took_it_in
+        // Two changes to one thing, and Undo of the second: the first is still asked about.
+        atomic_write_text(path, before.replace("\"bpm\": 131", "\"bpm\": 120"))?
+        assert sess.poll_external(29000000000u64, true).is_some()
+        atomic_write_text(path, before.replace("\"bpm\": 131", "\"bpm\": 118"))?
+        assert sess.poll_external(39000000000u64, true).is_some()
+        assert sess.undo().is_some() && sess.current_info.bpm == 120.0 && sess.has_external_changes && !sess.took_it_in
+        assert sess.undo().is_some() && sess.current_info.bpm == 131.0 && !sess.has_external_changes && !sess.took_it_in
+        // A step on the very same thing: it is kept, and said.
+        atomic_write_text(path, before.replace("\"bpm\": 131", "\"bpm\": 120"))?
+        assert sess.poll_external(49000000000u64, true).is_some() && sess.has_external_changes
+        d.app.tempo_asked = .None
+        assert put(mut sess, app_ui.PendingFileEdit { part_idx: std.u64.MAX, part_id: "", param_key: app_ui.TEMPO_KEY, is_word: false, num_val: 125.0, word_val: "", off_mask: 0u32 }) == ""
+        assert !sess.has_external_changes && sess.took_it_in
+        still_asked(mut d.app, mut sess)
+        assert d.app.notice_text == BUILDS_ON_IT && !sess.took_it_in && NOTICE_MOST >= BUILDS_ON_IT.len()
+    }
+}
+
+test "a song from before that was laid out in another way: taken back by hand, by the other program or by its version, nothing is asked" {
+    provide { std.sys.Host } {
+        // As other programs write it: without spaces.
+        let first = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("asked-laid-out", std.json.Value.parse(first)?.encode())?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let was = read_song_file(path)?
+        let laid = one.song_text(std.json.Value.parse(was)?)
+        assert laid != was
+        let theirs = laid.replace("\"bpm\": 140", "\"bpm\": 131")
+        // The hand sets the tempo back.
+        atomic_write_text(path, theirs)?
+        assert sess.poll_external(1u64, true).is_some() && sess.has_external_changes
+        assert put(mut sess, app_ui.PendingFileEdit { part_idx: std.u64.MAX, part_id: "", param_key: app_ui.TEMPO_KEY, is_word: false, num_val: 140.0, word_val: "", off_mask: 0u32 }) == ""
+        assert sess.current_info.bpm == 140.0 && !sess.has_external_changes
+        // The other program does.
+        sess.baseline_json = was.clone()
+        atomic_write_text(path, theirs)?
+        assert sess.poll_external(9000000000u64, true).is_some() && sess.has_external_changes
+        atomic_write_text(path, laid)?
+        assert sess.poll_external(19000000000u64, true).is_some() && !sess.has_external_changes
+        // The version it began with is this song, though its text is another one.
+        assert sess.opens_version(1u64).is_none()
+        std.test.assert_eq("open", sess.not_written, "The song is this version already")
+        let .Some(o) = sess.open_version else { assert false; return }
+        assert o.n == 1u64 && o.json == sess.history.current_json()
+    }
+}

@@ -1,0 +1,54 @@
+namespace command
+
+// The one table of names. A command is called here what it is called everywhere: in help, in the pages, in every refusal. To rename one, change
+// it here and in command/pages; `old` are words that are understood without being shown.
+
+struct Option_ { name: str, value: str, about: str }
+/// `group`: under which heading help lists it; "" if it is understood and not listed.
+struct Command { id: str, group: str, form: str, about: str, example: str, options: Vec<Option_>, least: u64, most: u64, old: str }
+
+const PROGRAM: str = "phyzome"
+priv const BARS: str = "only these bars, such as 5-8 or 5"
+priv const TRACKS: str = "only these tracks, with commas between them"
+priv const VERSION: str = "the song as it was in this version"
+
+priv fn c(id: str, group: str, form: str, about: str, example: str, least: u64, most: u64, old: str, options: [(str, str, str)]) -> Command {
+    let list: Vec<Option_> = []
+    for (name, value, about_) in options { list.push(Option_ { name: name.clone(), value: value.clone(), about: about_.clone() }) }
+    Command { id: id.clone(), group: group.clone(), form: form.clone(), about: about.clone(), example: example.clone(), options: move list, least, most, old: old.clone() }
+}
+fn commands() -> Vec<Command> {
+    [
+        c("new", "Begin", "new SONG", "Makes an empty song: a folder with this name.", "new night --tempo 96 --bars 16", 1, 1, "create init", [("tempo", "NUMBER", "beats a minute, 20 to 400; 120 if left out"), ("bars", "NUMBER", "how long, 1 to 1024; a bar has 4 beats; 16 if left out"), ("title", "TEXT", "its title; the name of the folder if left out")]),
+        c("sounds", "Begin", "sounds [WORDS]", "Lists the ready sounds, or those that fit the words.", "sounds warm bass", 0, 99, "instruments presets ready-sounds", []),
+        c("add", "Begin", "add SONG WHAT", "Puts in a ready sound, the file of a saved sound (.json) or a recording (.wav), as a new track.", "add night round_bass --track bass --notes '[[0,1,40,100],[2,1,43,90]]'", 2, 2, "take", [("track", "NAME", "what the new track is called"), ("notes", "NOTES", "[[beat, length, key, strength], ...], or a file with that; key 60 is middle C, strength 1 to 127"), ("at", "BEATS", "for a recording: the beats on which it plays, with commas; 0 if left out")]),
+        c("show", "Read and change", "show SONG [TRACK [KNOB]]", "Shows the song at a glance; one track with its knobs and notes; or one knob, as it is drawn over the song.", "show night bass", 1, 3, "read knobs points inspect info", [("bars", "BARS", BARS), ("version", "N", VERSION)]),
+        c("change", "Read and change", "change SONG CHANGE...", "Makes the changes, all of them or none, as one version. What a change can be: phyzome guide changes.", "change night '{\"set\":\"bass.tone\",\"to\":900}' --wish \"Bass a bit brighter\"", 1, 4096, "edit set", [("from", "FILE", "takes a list of changes, [CHANGE, ...], out of a file"), ("wish", "TEXT", "the words of whoever asked; they stand in the versions")]),
+        c("copy-bars", "Read and change", "copy-bars SONG TRACK", "Copies the notes of some bars to other bars. Notes that were there are replaced.", "copy-bars night bass --bars 1-2 --to 3,5,7", 2, 2, "repeat copy", [("bars", "BARS", "the bars to copy, such as 1-2"), ("to", "BARS", "where each copy begins, such as 3,5,7; or bars to fill with copies, such as 3-8"), ("up", "KEYS", "moves the copies up by so many keys, down with a minus")]),
+        c("undo", "Read and change", "undo SONG", "Goes back one version.", "undo night", 1, 1, "", []),
+        c("redo", "Read and change", "redo SONG", "Goes forward again after undo.", "redo night", 1, 1, "", []),
+        c("versions", "Read and change", "versions SONG", "Lists every version there has been, the newest last.", "versions night", 1, 1, "history log", [("last", "NUMBER", "only so many, the newest; 20 if left out")]),
+        c("restore", "Read and change", "restore SONG N", "Jumps to any earlier version, by its number. Undo takes it back.", "restore night 2", 2, 2, "revert rollback", []),
+        c("render", "Listen and measure", "render SONG OUT.wav", "For trying: checks the song, writes it as a WAV and measures it, in one answer. What rings behind the last beat is in it. Give away what finish makes.", "render night drop.wav --bars 5-8 --tracks bass,kick", 2, 2, "hear bounce play", [("bars", "BARS", BARS), ("tracks", "NAMES", TRACKS), ("over-time", "", "also how loud it is on the way, in at most 32 lines; with --bars closer, down to single bars"), ("each", "", "every track as a file of its own, OUT-TRACK.wav, all beginning at the same moment"), ("version", "N", VERSION), ("without-missing", "", "makes the file although a recording is missing")]),
+        c("check", "Listen and measure", "check SONG", "Says only whether the song is whole. Quick.", "check night", 1, 1, "validate", []),
+        c("measure", "Listen and measure", "measure SONG [TRACK]", "The numbers without a file: how loud, how bright, where it starts, how wide; and the key, if a track plays its notes one at a time.", "measure night bass", 1, 2, "loudness analyze", [("bars", "BARS", BARS), ("over-time", "", "also how loud it is on the way, in at most 32 lines; with --bars closer, down to single bars"), ("version", "N", VERSION)]),
+        c("hidden", "Listen and measure", "hidden SONG", "Works out which track is hidden by which, in at most 16 bars.", "hidden night --bars 5-8", 1, 1, "covers masking mask", [("bars", "BARS", "these bars; the first 16 if left out")]),
+        c("compare", "Listen and measure", "compare SONG A B OUT.wav", "Writes two versions as OUT-A.wav and OUT-B.wav, equally loud, so that louder does not win. A and B are numbers from versions, or now.", "compare night 3 now try.wav", 4, 4, "", [("bars", "BARS", BARS), ("tracks", "NAMES", TRACKS)]),
+        c("finish", "Finish", "finish SONG OUT.wav", "For giving away: makes the song as loud as it should be, no peak over -1 dB, and writes the finished file. The loudness stays in the song; finish SONG --off takes it out again.", "finish night night.wav --loudness normal --length 30 --fade 4", 1, 2, "export master deliver", [("loudness", "WORD", "calm (-14 LUFS), normal (-11) or loud (-8.6); normal if left out"), ("length", "SECONDS", "exactly so long: cut, or with silence behind"), ("fade", "SECONDS", "the last seconds fade out"), ("off", "", "writes nothing: takes only the loudness out of the song, and keeps later changes"), ("without-missing", "", "makes the file although a recording is missing")]),
+        c("save-sound", "Finish", "save-sound SONG TRACK FILE.json", "Writes the sound of a track to a new file, for another song.", "save-sound night bass my-bass.json", 3, 3, "preset", []),
+        c("cues", "Finish", "cues SONG", "Says in seconds where sections and bars fall: for a video.", "cues night", 1, 1, "times markers", [("tracks", "NAMES", "also every note of these tracks"), ("bars", "BARS", BARS)]),
+        // Nobody has a song from an older PHYZOME before the first one is out. It works, for ours, and is listed once there is an older one.
+        c("renew", "", "renew SONG", "For a song whose sounds follow older sound rules: writes them for those of now.", "renew night", 1, 1, "bring update migrate upgrade", []),
+        c("help", "Help", "help [COMMAND or WORDS]", "All commands; one command; or how to get what you want to hear.", "help \"far away\"", 0, 99, "how look-up", []),
+        c("guide", "Help", "guide [PAGE]", "The pages an AI agent works from, one at a time; without a page the list of them. Begin with song.", "guide song", 0, 1, "docs manual skill", []),
+        c("version", "Help", "version", "The number of this ${brand.NAME}, and what it was built from.", "version", 0, 0, "about", []),
+    ]
+}
+fn command_of(word: str) -> Option<Command> {
+    for x in commands() {
+        if x.id == word { return .Some(x.clone()) }
+        for o in x.old.split(" ") { if o != "" && o == word { return .Some(x.clone()) } }
+    }
+    .None
+}
+fn command_names() -> Vec<str> { let t: Vec<str> = []; for x in commands() { if x.group != "" { t.push(x.id.clone()) } }; t }

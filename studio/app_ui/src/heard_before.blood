@@ -1,0 +1,69 @@
+namespace app_ui
+
+// What has come into the effects of the picked part in the last seconds, for the pictures of Echo, Room and Space.
+// It is kept by the window alone, from what the window knows anyway: the sounding notes the engine tells it of, the waves
+// of the recordings under the head of the song, and the levels of the parts of a group. The thread that plays does nothing for it.
+
+/// One step of it, and how many: a little more than the longest room.
+const HEARD_STEP: f32 = 0.025
+const HEARD_STEPS: u64 = 500
+
+/// `steps[at]` is now; before it, back in a ring, `known` steps that were.
+pub struct LastNote { part: str, steps: [f32; 500], at: u64, known: u64, waited: f32 }
+
+pub fn no_last_note() -> LastNote { LastNote { part: "", steps: [0.0; 500], at: 0u64, known: 0u64, waited: 0.0 } }
+
+/// How strong the sound was that went into the effects so many seconds ago: 0 silent, 1 strong.
+fn coming_in(s: StudioState, i: u64, ago: f32) -> f32 {
+    if i >= s.song.parts.len() || i >= 32u64 || !s.is_heard(i) { return 0.0 }
+    let p = s.song.parts[i]
+    if p.is_group {
+        let most: f32 = 0.0
+        for k in 0..std.num.min(32u64, s.song.parts.len()) { if s.song.parts[k].group is .Some(g) { if g == p.id { most = std.f32.max(most, s.loud[k]) } } }
+        return most
+    }
+    if p.records { return if s.playing { loud_of(taken_top(s, p, s.head_beat - (ago * beats_a_second(s)).to_f64())) } else { 0.0 } }
+    let most: f32 = 0.0
+    if s.live_notes.part == i { for k in 0..s.live_notes.n {
+        let n = s.live_notes.notes[k]
+        if n.age / (RATE_MS * 1000.0) >= ago { most = std.f32.max(most, n.level) }
+    } }
+    // A held note is as strong as its envelope: half of it is strong already.
+    loud_of(most * 0.5)
+}
+
+// How high the recordings of a part stand at a beat, over one step.
+fn taken_top(s: StudioState, p: live.PartInfo, beat: f64) -> f32 {
+    let most: f32 = 0.0
+    for q in p.pieces {
+        if beat < q.at || beat >= q.at + q.beats { continue }
+        let at = q.from + q.late + (beat - q.at) * 60.0 / std.f64.max(1.0, s.song.bpm)
+        for w in s.waves { if w.of == q.of { most = std.f32.max(most, wave_top(w.tops, w.seconds, std.f64.max(0.0, at - HEARD_STEP.to_f64()), at)) } }
+    }
+    most
+}
+
+/// So many seconds of sound went by.
+fn remember_sound(mut s: StudioState, seconds: f32) {
+    let i = selected_index(s)
+    if i >= s.song.parts.len() { return }
+    if s.last_note.part != s.song.parts[i].id { s.last_note = no_last_note(); s.last_note.part = s.song.parts[i].id.clone() }
+    s.last_note.waited = s.last_note.waited + std.f32.min(seconds, HEARD_STEP * HEARD_STEPS.to_f32())
+    while s.last_note.waited >= HEARD_STEP {
+        s.last_note.waited = s.last_note.waited - HEARD_STEP
+        s.last_note.at = (s.last_note.at + 1u64) % HEARD_STEPS
+        s.last_note.known = std.num.min(HEARD_STEPS, s.last_note.known + 1u64)
+        let was = coming_in(s, i, s.last_note.waited)
+        s.last_note.steps[s.last_note.at] = was
+    }
+    // The strongest within one step counts: a short click is not lost.
+    let now = coming_in(s, i, 0.0)
+    if s.last_note.known > 0u64 { s.last_note.steps[s.last_note.at] = std.f32.max(s.last_note.steps[s.last_note.at], now) }
+}
+
+/// How strong it was so many seconds ago. With Reduce Motion nothing lights.
+fn heard_before(s: StudioState, p: live.PartInfo, ago: f32) -> f32 {
+    if s.calm || s.last_note.part != p.id || ago < 0.0 { return 0.0 }
+    let back = (ago / HEARD_STEP).round().to_u64()
+    if back >= s.last_note.known { 0.0 } else { s.last_note.steps[(s.last_note.at + HEARD_STEPS - back) % HEARD_STEPS] }
+}

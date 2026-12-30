@@ -1,0 +1,145 @@
+namespace one
+
+// A recorded voice with retune: is it on the beat? The voice is made up: 110 Hz
+// with overtones, a stroke every 0.4 s that comes in within 2 ms.
+priv fn voice_sung() -> takes.Tape {
+    let l: Vec<f32> = Vec.with_capacity(192000)
+    for i in 0..192000u64 {
+        let (t, at) = (i.to_f64() / 48000.0, i % 19200)
+        let env = if at < 96 { at.to_f64() / 96.0 } else if at < 12000 { 1.0 } else if at < 12960 { (12960 - at).to_f64() / 960.0 } else { 0.0 }
+        let x = 0.0f64
+        for h in 1..12u64 { x = x + std.f64.sin(6.283185307179586 * std.f64.fract(110.0 * h.to_f64() * t)) / h.to_f64() }
+        l.push((0.3 * env * x).to_f32())
+    }
+    takes.Tape { sum: "a", of: takes.Facts.none(), l: move l, r: [] }
+}
+priv const SUNG: str = "{\"as\":\"a\",\"at\":1,\"of\":\"memo\",\"from\":0,\"to\":1.2,\"fades\":[0,0]},{\"as\":\"b\",\"at\":4.5,\"of\":\"memo\",\"from\":0.4,\"to\":2.4,\"fades\":[0,0]},{\"as\":\"c\",\"at\":9.25,\"of\":\"memo\",\"from\":0,\"to\":3,\"fades\":[0,0]}"
+priv fn sung_song(effect: str, group: bool) -> std.json.Value {
+    change(taped(if group { ",\"into\":\"g\"},\"g\":{\"sound\":\"near\"" } else { "" }, SUNG, ",\"after\":[$effect]"))
+}
+// The frames on which a stroke begins after a silence of 20 ms. The phase of a voice
+// that is moved depends on what it sang before; where it begins does not.
+priv fn strokes_of(x: [f32]) -> Vec<u64> {
+    let (all, still): (Vec<u64>, u64) = ([], 0)
+    for n in 0..x.len / 2 { if x[2 * n].abs() > 0.0005 { if still >= 960 { all.push(n) }; still = 0 } else { still = still + 1 } }
+    all
+}
+// From the frame that is heard next in `a` (`frame` is up to a row further): the same song begun afresh there.
+priv fn sung_afresh(a: Player, p: Plan, shelf: takes.Shelf, frames: u64) -> Vec<f32> {
+    let b = player_with(p, shelf, false)
+    if a.loops { go_round(mut b, p, true, a.loop_from, a.loop_to) }
+    seek(mut b, p, place(a))
+    ready_with(mut b, p, shelf)
+    hear(mut b, p, shelf, frames, 256)
+}
+priv fn sung_lands(mut a: Player, p: Plan, shelf: takes.Shelf) needs { std.test.Asserts } {
+    let most = 0u64
+    while on_its_way(a) { let _ = hear(mut a, p, shelf, 16, 16); most = most + 16; if most > 96000 { break } }
+    std.test.assert_eq("still on its way", on_its_way(a), false)
+}
+
+test "a recorded voice with retune is on the beat after start, jump, loop turn and another tempo, alone and in a group" {
+    for group in [false, true] { for to in ["0", "45.4"] {
+        let still = to == "0"
+        let v = sung_song("{\"as\":\"tunes\",\"do\":\"retune\",\"to\":$to}", group)
+        let w = sung_song(NOTHING, group)
+        let (p, q) = (plan(v)?, plan(w)?)
+        let texts = ["{\"set\":\"bpm\",\"to\":97}"]
+        let (p2, q2) = (plan(after(v, texts)?)?, plan(after(w, texts)?)?)
+        let bad = ""
+        let shelf = on_shelf([voice_sung(), takes.missing("")])
+        // With `to` at 0 beside the song without retune, else beside one begun afresh there.
+        for step in ["start", "jump", "loop", "tempo"] {
+            let a = player_with(p, shelf, false)
+            let now = p.clone()
+            let plain = q.clone()
+            if step != "start" { let _ = hear(mut a, p, shelf, 30000, 256) }
+            if step == "jump" { seek(mut a, p, 101007) }
+            if step == "loop" { go_round(mut a, p, true, 20000, 65000) }
+            if step == "tempo" {
+                let fresh = player_with(p2, shelf, false)
+                take_over_with(mut fresh, p2, shelf, mut a, p, shelf)
+                a = move fresh
+                now = p2.clone()
+                plain = q2.clone()
+            }
+            if step != "start" { sung_lands(mut a, now, shelf) }
+            // Past the 4 ms in which the old place goes out, and what it says after that.
+            if step != "start" { let _ = hear(mut a, now, shelf, 4096, 256) }
+            let want = sung_afresh(a, if still { plain } else { now }, shelf, 120000)
+            let got = hear(mut a, now, shelf, 120000, 256)
+            let skip = if step == "start" { 0u64 } else { 30000 }
+            assert(loudest_of(want[2 * skip..want.len()]) > 0.2)
+            if still {
+                let off = far(got[2 * skip..got.len()], want[2 * skip..want.len()])
+                if off > 0.0005 { bad.push("$step, group $group: $off apart; ") }
+            } else {
+                let (x, y) = (strokes_of(got[2 * skip..got.len()]), strokes_of(want[2 * skip..want.len()]))
+                assert y.len() >= 2
+                if x.len() != y.len() { bad.push("$step, group $group: ${x.len()} strokes for ${y.len()}; "); continue }
+                for k in 0..x.len() { if x[k] > y[k] + 1 || y[k] > x[k] + 1 { bad.push("$step, group $group: ${x[k]} for ${y[k]}; ") } }
+            }
+        }
+        off(move shelf)
+        std.test.assert_eq("$bad", bad.len(), 0u64)
+    } }
+}
+
+test "a song with recordings that are read in later: made without them it still begins on the beat" {
+    let (p, q) = (plan(sung_song("{\"as\":\"tunes\",\"do\":\"retune\",\"to\":0}", false))?, plan(sung_song(NOTHING, false))?)
+    let shelf = on_shelf([voice_sung(), takes.missing("")])
+    let (a, b) = (player_new(p, false), player_with(q, shelf, false))
+    let (x, y) = (hear(mut a, p, shelf, 90000, 256), hear(mut b, q, shelf, 90000, 256))
+    off(move shelf)
+    std.test.assert_eq("${far(x, y)}", far(x, y) < 0.0005 && loudest_of(x) > 0.2, true)
+}
+
+test "a changed song with recordings and late parts takes over without memory" {
+    let v = sung_song("{\"as\":\"tunes\",\"do\":\"retune\",\"to\":45.4}", true)
+    let p = plan(v)?
+    let v1 = after(v, ["{\"set\":\"bpm\",\"to\":97}"])?
+    let v2 = after(v1, ["{\"set\":\"parts.lead.mix.gain\",\"to\":0.5}"])?
+    let v3 = after(v2, ["{\"drop\":\"sounds.near.after\"}"])?
+    let v4 = after(v3, ["{\"set\":\"sounds.near.after\",\"to\":[{\"as\":\"tunes\",\"do\":\"retune\",\"to\":45}]}"])?
+    let plans = [plan(v1)?, plan(v2)?, plan(v3)?, plan(v4)?]
+    let shelf = on_shelf([voice_sung(), takes.missing("")])
+    let a = player_ready(p, false)
+    let _ = hear(mut a, p, shelf, 30000, 256)
+    let took = ""
+    for k in 0..plans.len() {
+        let q = plans[k]
+        let fresh = player_ready(q, false)
+        let before = std.perf.heap_allocs() + std.perf.buffer_copies()
+        take_over_with(mut fresh, q, shelf, mut a, p, shelf)
+        let n = std.perf.heap_allocs() + std.perf.buffer_copies() - before
+        if n > 0 { took = "$took change $k: $n;" }
+        a = move fresh
+        p = q.clone()
+        let _ = hear(mut a, p, shelf, 5000, 256)
+    }
+    off(move shelf)
+    std.test.assert_eq(took, took.is_empty(), true)
+}
+
+test "a recorded piece at beat 0 with retune begins on the first frame, from silence, from standing and round a loop" {
+    let words = "{\"as\":\"a\",\"at\":0,\"of\":\"memo\",\"from\":0,\"to\":1.2,\"fades\":[0,0]}"
+    for group in ["", ",\"into\":\"g\"},\"g\":{\"sound\":\"near\""] {
+        let p = plan(change(taped(group, words, ",\"after\":[{\"as\":\"tunes\",\"do\":\"retune\",\"to\":0}]")))?
+        let q = plan(change(taped(group, words, ",\"after\":[$NOTHING]")))?
+        let shelf = on_shelf([voice_sung(), takes.missing("")])
+        let bad = ""
+        for way in ["silence", "standing", "loop"] {
+            let (a, b) = (player_with(p, shelf, false), player_with(q, shelf, false))
+            // Whole rows, or the rest of one is still to be given out.
+            if way == "standing" { stand(mut a); let _ = hear(mut a, p, shelf, 4992, 256); go(mut a, p); sung_waits(mut a, p, shelf) }
+            if way == "loop" { go_round(mut a, p, true, 0, 48000); go_round(mut b, q, true, 0, 48000) }
+            let (x, y) = (hear(mut a, p, shelf, 120000, 256), hear(mut b, q, shelf, 120000, 256))
+            let off = far(x, y)
+            if off > 0.0005 || loudest_of(y) < 0.2 { bad.push("$way: $off; ") }
+        }
+        off(move shelf)
+        std.test.assert_eq("$bad", bad.len(), 0u64)
+    }
+}
+// From standing it waits in silence until the late parts are there.
+priv fn sung_waits(mut a: Player, p: Plan, shelf: takes.Shelf) { ready_with(mut a, p, shelf) }

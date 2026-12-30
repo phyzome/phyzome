@@ -1,0 +1,250 @@
+namespace app_ui
+
+// The small pictures on the cards of the picked part. What moves is measured: the level of the part and the way of its
+// newest note. The rest is drawn from the values of the sound and moves only with its knobs.
+
+/// So wide a name and a picture beside it still have room.
+const CARD_SIDE_BY_SIDE: f32 = 121.0
+const PICTURE_W: f32 = 65.0
+const PICTURE_H: f32 = 35.0
+const BACK: u64 = 18
+/// One bar of the levels that were.
+const BACK_SECONDS: f32 = 0.06
+
+/// The last levels of the picked part, newest last.
+pub struct CardBack { part: str, waited: f32, bars: [f32; 18], shape: SumShape }
+
+pub fn no_back() -> CardBack { CardBack { part: "", waited: 0.0, bars: [0.0; 18], shape: no_shape() } }
+
+/// Whether the newest note of the picked part is asked for, for the dot on the card of its envelope.
+pub fn StudioState.cards_follow_notes(s: StudioState) -> bool { !s.calm && !s.notes.open }
+
+fn step_back(mut s: StudioState, seconds: f32) {
+    remember_sound(mut s, seconds)
+    let part = selected_index(s)
+    if part >= s.song.parts.len() || part >= 32u64 { return }
+    // By its name: a part that is deleted moves the others up.
+    if s.card_back.part != s.song.parts[part].id { s.card_back = no_back(); s.card_back.part = s.song.parts[part].id.clone() }
+    let of = shape_of_knobs(s, s.song.parts[part])
+    if !same_stand(of, s.card_back.shape.of) { s.card_back.shape = shape_made(s, s.song.parts[part], of) }
+    if s.calm { return }
+    s.card_back.waited = s.card_back.waited + seconds
+    while s.card_back.waited >= BACK_SECONDS {
+        s.card_back.waited = s.card_back.waited - BACK_SECONDS
+        for i in 1..BACK { s.card_back.bars[i - 1u64] = s.card_back.bars[i] }
+        s.card_back.bars[BACK - 1u64] = s.loud[part]
+    }
+}
+
+/// What the pictures of a part are drawn from.
+fn look_of(p: live.PartInfo) -> live.SoundLook { p.look ?? live.no_look() }
+
+// Where a number of the sound stands now, with the hand on it and with the line that moves it.
+fn stands(s: StudioState, p: live.PartInfo, at: live.Place) -> f32 {
+    let .Some(slot) = at.knob else { return at.at }
+    if slot >= p.knobs.len() { return at.at }
+    if s.playing && !s.calm && s.own_part == p.index && slot < s.own_now.len() { if s.own_now[slot] is .Some(x) { return x } }
+    if has_edit(s, p.index, slot) { s.part_edit[p.index * SLOT_COUNT + slot] } else { p.knobs[slot].now.to_f32() }
+}
+
+@derive(Copy)
+struct Frame { x: f32, y: f32, w: f32, h: f32, ink: ui.Color, soft: ui.Color, ground: ui.Color }
+
+fn Frame.at(f: Frame, u: f32, v: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(f.x + u * f.w, f.y + f.h - v.clamp(0.0, 1.0) * f.h) }
+fn Frame.pen(f: Frame) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width: 1.8, ink: f.ink, caps: ui.CAP_ROUND } }
+
+// A curve of 41 heights, with the ground under it when it has one.
+fn draw_curve(mut c: ui.canvas.Ctx, f: Frame, ys: [f32; 41], ground: bool) {
+    if ground { draw_ground(mut c, f, ys) }
+    for i in 0..40u64 { if ys[i] > 0.0 || ys[i + 1u64] > 0.0 { c.line(f.at(i.to_f32() / 40.0, ys[i]), f.at((i + 1u64).to_f32() / 40.0, ys[i + 1u64]), f.pen()) } }
+}
+
+fn draw_ground(mut c: ui.canvas.Ctx, f: Frame, ys: [f32; 41]) {
+    let n = (f.w * 0.5).floor().to_u64()
+    for i in 0..n {
+        let u = (i.to_f32() * 2.0 + 1.0) / f.w
+        let k = (u * 40.0).clamp(0.0, 39.99)
+        let j = k.floor().to_u64()
+        let y = ys[j] + (ys[j + 1u64] - ys[j]) * (k - j.to_f32())
+        if y > 0.03 { c.line(f.at(u, 0.0), f.at(u, y), ui.canvas.StrokeStyle { width: 2.0, ink: f.ground }) }
+    }
+}
+
+fn draw_dot(mut c: ui.canvas.Ctx, f: Frame, u: f32, v: f32, left: f32) {
+    let at = f.at(u, v)
+    c.line(at, at, ui.canvas.StrokeStyle { width: 6.0 * std.f32.sqrt(left.clamp(0.0, 1.0)), ink: f.ink, caps: ui.CAP_ROUND })
+}
+
+// One turn of a voice, from -1 to 1.
+fn turn_at(turn: live.Turn, x: f32) -> f32 {
+    let u = x - x.floor()
+    match turn { .Saw => if u < 0.93 { u / 0.93 * 2.0 - 1.0 } else { 1.0 - (u - 0.93) / 0.07 * 2.0 }, .Triangle => 1.0 - 4.0 * (u - 0.5).abs(), .Pulse => if u < 0.5 { 1.0 } else { -1.0 }, _ => std.f32.sin(u * 6.2831855) }
+}
+
+fn filter_norm_at(freq_hz: f32, cutoff_hz: f32, res: f32, mode: visuals.FilterMode) -> f32 {
+    let db = visuals.filter_response_db(freq_hz, cutoff_hz, res, mode)
+    ((db + 36.0) / 54.0).clamp(0.0, 1.0)
+}
+
+fn far(ms: f32) -> f32 { (std.f32.log10(std.f32.max(1.0, ms)) / 3.7).clamp(0.0, 1.0) }
+
+// Where the times of an envelope put its corners, each on the scale of the ear.
+fn envelope_corners(attack: f32, decay: f32, sustain: f32, release: f32) -> (f32, f32, f32) {
+    let a = 0.03 + 0.24 * far(attack)
+    let d = a + if sustain > 0.99 { 0.0 } else { 0.04 + 0.3 * far(decay) }
+    (a, d, 0.97 - 0.3 * far(release))
+}
+
+fn envelope_height(u: f32, a: f32, d: f32, su: f32, r: f32) -> f32 {
+    0.96 * if u < a { u / a } else if u < d { 1.0 - (1.0 - su) * (u - a) / (d - a) } else if u < r { su } else { su * (1.0 - u) / (1.0 - r) }
+}
+
+// The place of a note on its envelope, along the picture, and how much of the dot is left. None: it is over.
+// Let go before the last corner it stays where it is and fades, as in the large picture.
+fn note_along(n: LiveNote, attack: f32, decay: f32, sustain: f32, release: f32) -> Option<(f32, f32)> {
+    let (a, d, r) = envelope_corners(attack, decay, sustain, release)
+    let (ta, td, tr) = (std.f32.max(1.0, attack * RATE_MS), if sustain > 0.99 { 0.0 } else { std.f32.max(1.0, decay * RATE_MS) }, std.f32.max(1.0, release * RATE_MS))
+    if n.age > n.gate { let k = (n.age - n.gate) / tr; if k >= 1.0 { return .None }; if n.gate >= ta + td && !(n.by_hand && n.gate < ta + td + BY_HAND_FRAMES) { return .Some((r + (1.0 - r) * k, 1.0)) }; return .Some((if n.gate < ta + td { held_at(n.gate, ta, td, a, d) } else { d + (r - d) * (n.gate - ta - td) / BY_HAND_FRAMES }, 1.0 - k)) }
+    if n.age < ta + td { return .Some((held_at(n.age, ta, td, a, d), 1.0)) }
+    // A note that is held goes along to the last corner: in time for its end, or in two seconds.
+    let whole = if n.gate < HELD_FRAMES && !n.by_hand { std.f32.max(1.0, n.gate - ta - td) } else { BY_HAND_FRAMES }
+    .Some((d + (r - d) * std.f32.min(1.0, (n.age - ta - td) / whole), 1.0))
+}
+
+fn held_at(age: f32, ta: f32, td: f32, a: f32, d: f32) -> f32 { if age < ta { a * age / ta } else { a + (d - a) * std.f32.min(1.0, (age - ta) / std.f32.max(1.0, td)) } }
+
+/// Draws the picture of one side. A side without one stays with its words.
+fn draw_side(s: StudioState, p: live.PartInfo, look: live.SoundLook, title: str, f: Frame, mut c: ui.canvas.Ctx) {
+    let loud = if p.index < 32u64 { s.loud[p.index] } else { 0.0 }
+    let ys: [f32; 41] = [0.0; 41]
+    let title = if title == live.TAB_DRUMS { "Main" } else { title }
+    match title {
+        "Main" | "Space" => {
+            let space = title == "Space"
+            let n = std.num.min(BACK, (f.w / 3.6).floor().to_u64())
+            for i in 0..n {
+                // Main ends with now; Space begins with it, and what was is fainter and smaller.
+                let back = if space { i } else { n - 1u64 - i }
+                let was = if s.calm { loud } else { s.card_back.bars[BACK - 1u64 - back] }
+                let v = if space { was * std.f32.pow(0.87, back.to_f32()) } else { was }
+                let tall = std.f32.max(0.9, v * f.h * 0.5)
+                let x = f.x + (i.to_f32() + 0.5) * f.w / n.to_f32()
+                let ink = if space { between_inks(f.ink, f.soft, i.to_f32() / n.to_f32()) } else { f.ink }
+                c.line(ui.canvas.Pt.new(x, f.y + f.h * 0.5 - tall), ui.canvas.Pt.new(x, f.y + f.h * 0.5 + tall), ui.canvas.StrokeStyle { width: 2.1, ink })
+            }
+        },
+        "Tone" | "FM" | "Movement" => {
+            let a = if title == "Movement" { 0.36 } else { (0.25 + 0.75 * loud) * 0.42 }
+            let bend = if title == "FM" { 0.07 } else { 0.0 }
+            let turn: live.Turn = if title == "Tone" { look.turn } else { .Sine }
+            if title == "Tone" && turn is .None { return }
+            let turns: f32 = if title == "Movement" { 1.0 } else { 2.0 }
+            let more = title == "Tone" && look.voices > 1u64
+            for k in 0..if more { 2u64 } else { 1u64 } {
+                let off = if more && k == 0u64 { 0.17 } else { 0.0 }
+                for i in 0..41u64 { let x = i.to_f32() / 40.0 * turns + 0.25 - off; ys[i] = 0.5 + a * turn_at(turn, x + bend * std.f32.sin(x * 18.849556)) }
+                draw_curve(mut c, Frame { x: f.x, y: f.y, w: f.w, h: f.h, ink: if more && k == 0u64 { f.soft } else { f.ink }, soft: f.soft, ground: f.ground }, ys, false)
+            }
+        },
+        "Noise" => {
+            let n = (f.w / 3.6).floor().to_u64()
+            for i in 0..n {
+                let part = std.f32.sin((i * 37u64 + 11u64).to_f32() * 12.9898) * 43.7585
+                let tall = (0.2 + 0.8 * (part - part.floor())) * (0.25 + 0.75 * loud) * f.h * 0.46
+                let x = f.x + (i.to_f32() + 0.5) * f.w / n.to_f32()
+                c.line(ui.canvas.Pt.new(x, f.y + f.h * 0.5 - tall), ui.canvas.Pt.new(x, f.y + f.h * 0.5 + tall), ui.canvas.StrokeStyle { width: 1.8, ink: f.ink })
+            }
+        },
+        "Filter" => {
+            // A described sound: all its filters, as they stand in it.
+            if p.sums is .Some(_) { if shape_now(s, p).filter is .Some(all) { draw_curve(mut c, f, all, true) }; return }
+            if look.filter == 0u8 { return }
+            let mode: visuals.FilterMode = if look.filter == 2u8 { .Band } else if look.filter == 3u8 { .High } else { .Low }
+            let (hz, res) = (stands(s, p, look.cutoff).clamp(20.0, 20000.0), stands(s, p, look.resonance).clamp(0.0, 1.0))
+            for i in 0..41u64 { ys[i] = filter_norm_at(visuals.freq_at_norm(i.to_f32() / 40.0), hz, res, mode) }
+            draw_curve(mut c, f, ys, true)
+        },
+        "Drive" => {
+            if !look.has_drive { return }
+            let (much, color, fold, clip) = (stands(s, p, look.drive), stands(s, p, look.color), stands(s, p, look.fold), stands(s, p, look.clip))
+            for i in 0..41u64 { ys[i] = 0.94 * drive_transfer_sample(i.to_f32() / 40.0, much, color, fold, clip) }
+            draw_curve(mut c, f, ys, true)
+        },
+        "Envelope" => {
+            if !look.has_envelope { return }
+            let (at, de, su, re) = (stands(s, p, look.attack), stands(s, p, look.decay), stands(s, p, look.sustain).clamp(0.0, 1.0), stands(s, p, look.release))
+            // One that falls by itself, however long it is held: its own way, and the dot on it.
+            if p.sums is .Some(_) { if shape_now(s, p).envelope is .Some(own) {
+                draw_curve(mut c, f, own, true)
+                if !s.calm && s.live_notes.part == p.index && s.live_notes.n > 0u64 { if shape_note(s.live_notes.notes[0], re) is .Some((u, left)) { draw_dot(mut c, f, u, height_along(own, u), left) } }
+                return
+            } }
+            let (a, d, r) = envelope_corners(at, de, su, re)
+            for i in 0..41u64 { ys[i] = envelope_height(i.to_f32() / 40.0, a, d, su, r) }
+            draw_ground(mut c, f, ys)
+            // From corner to corner: a sharp attack lies between two points of a curve.
+            for (u, w) in [(0.0f32, a), (a, d), (d, r), (r, 1.0f32)] { if w > u { c.line(f.at(u, envelope_height(u, a, d, su, r)), f.at(w, envelope_height(w, a, d, su, r)), f.pen()) } }
+            if !s.calm && s.live_notes.part == p.index && s.live_notes.n > 0u64 { if note_along(s.live_notes.notes[0], at, de, su, re) is .Some((u, left)) { draw_dot(mut c, f, u, envelope_height(u, a, d, su, r), left) } }
+        },
+        "EQ" => {
+            if !look.has_eq { return }
+            let (low, high) = (stands(s, p, look.low_cut), stands(s, p, look.high_cut))
+            let (hz, db, q) = (stands(s, p, look.hill_hz), stands(s, p, look.hill_db), stands(s, p, look.hill_q))
+            for i in 0..41u64 {
+                let at = visuals.freq_at_norm(i.to_f32() / 40.0)
+                let sum = if db.abs() > 0.05 { live.eq_bell_db(at, db, hz, q) } else { 0.0 }
+                if low > 21.0 { sum = sum + visuals.filter_response_db(at, low, 0.0, .High) }
+                if high >= 20.0 && high < 19500.0 { sum = sum + visuals.filter_response_db(at, high, 0.0, .Low) }
+                ys[i] = (0.55 + sum / 40.0).clamp(0.0, 1.0)
+            }
+            draw_curve(mut c, f, ys, true)
+        },
+        "Comp" => {
+            if !look.has_press { return }
+            let (knee, ratio) = (((stands(s, p, look.over) + 48.0) / 48.0).clamp(0.0, 1.0), std.f32.max(1.0, stands(s, p, look.ratio)))
+            for i in 0..41u64 { let u = i.to_f32() / 40.0; ys[i] = 0.94 * if u < knee { u } else { knee + (u - knee) / ratio } }
+            draw_curve(mut c, f, ys, true)
+        },
+        "Level" => {
+            // Left and right, as the pan shares them.
+            let pan = if p.index < 32u64 { s.part_pan[p.index] } else { 0.0 }
+            for k in 0..2u64 {
+                let y = f.y + f.h * 0.5 + if k == 0u64 { -6.5 } else { 6.5 }
+                let v = loud * std.f32.min(1.0, if k == 0u64 { 1.0 - pan } else { 1.0 + pan })
+                let (x0, x1) = (f.x + 3.5, f.x + f.w - 3.5)
+                c.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x1, y), ui.canvas.StrokeStyle { width: 7.0, ink: f.ground, caps: ui.CAP_ROUND })
+                if v > 0.004 { c.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x0 + (x1 - x0) * v, y), ui.canvas.StrokeStyle { width: 7.0, ink: f.ink, caps: ui.CAP_ROUND }) }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn between_inks(a: ui.Color, b: ui.Color, t: f32) -> ui.Color { if t < 0.35 { a } else { b } }
+
+fn side_has_picture(title: str) -> bool {
+    for t in ["Main", live.TAB_DRUMS, "Tone", "FM", "Noise", "Filter", "Drive", "Envelope", "Movement", "EQ", "Comp", "Space", "Level"] { if t == title { return true } }
+    false
+}
+
+// Beside a picture a long value is only its first half: "8 ms" of "8 ms, 200 ms", never a number without its unit.
+fn value_beside(value: str, room: f32) -> str {
+    if value.len().to_f32() * 6.2 <= room { return value.clone() }
+    let halves: Vec<str> = value.split(", ")
+    if halves.len() > 1 { return halves[0].clone() }
+    // "cut 12.5 kHz": the card says already which side it is.
+    let words: Vec<str> = value.split(" ")
+    if words.len() > 2 { "${words[words.len() - 2]} ${words[words.len() - 1]}" } else { value.clone() }
+}
+
+fn picture_w(wide: f32) -> f32 { std.f32.min(PICTURE_W, wide - 84.0).floor() }
+
+fn draw_card_picture(s: StudioState, look: live.SoundLook, title: str, wide: f32, ink: u32, strength: f32, mut v: ui.View<StudioMsg>) {
+    let p = s.song.parts[selected_index(s)]
+    let w = picture_w(wide)
+    let clear = v.style(ui.Style { clip_children: true, blocks_input: false, opacity: strength })
+    v.canvas_styled("picture", ui.Size { w: wide, h: 52.0 }, clear) { mut c, _t =>
+        draw_side(s, p, look, title, Frame { x: wide - 8.0 - w, y: 8.0, w, h: PICTURE_H, ink: ui.Color.from_rgb(ink, 1.0), soft: ui.Color.from_rgb(ink, 0.35), ground: ui.Color.from_rgb(ink, 0.1) }, mut c)
+    }
+    v.decorative()
+}

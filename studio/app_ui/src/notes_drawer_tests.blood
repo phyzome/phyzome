@@ -1,0 +1,125 @@
+namespace app_ui
+
+priv fn nt_note(beat: f32, len: f32, key: i32, vel: u8) -> live.NoteInfo {
+    live.NoteInfo { beat, len, key, vel }
+}
+
+priv fn nt_near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0e-3
+}
+
+test "grid snap divisions and pitch names match expected values" {
+    assert nt_near(note_step_value(0u64), 1.0)
+    assert nt_near(note_step_value(1u64), 0.5)
+    assert nt_near(note_step_value(2u64), 1.0 / 3.0)
+    assert nt_near(note_step_value(3u64), 0.25)
+    assert nt_near(note_step_value(4u64), 0.125)
+
+    assert nt_near(snap_down(3.99, 0.25), 3.75)
+    assert nt_near(snap_down(2.0, 0.5), 2.0)
+    assert nt_near(snap_down(0.67, 1.0 / 3.0), 2.0 / 3.0)
+    assert nt_near(snap_round(1.13, 0.25), 1.25)
+    assert nt_near(snap_round(1.12, 0.25), 1.0)
+
+    assert pitch_name(60i32) == "C4"
+    assert pitch_name(61i32) == "C#4"
+    assert pitch_name(66i32) == "F#4"
+    assert pitch_name(48i32) == "C3"
+    assert pitch_name(0i32) == "C-1"
+    assert pitch_name(127i32) == "G9"
+    assert !is_black_key(60i32)
+    assert is_black_key(61i32)
+    assert !is_black_key(64i32)
+    assert is_black_key(66i32)
+    assert is_black_key(70i32)
+}
+
+test "clash detection, fitted length, moved/ended bounds and octave fit ranges" {
+    let notes: [live.NoteInfo; 2] = [
+        nt_note(1.0, 1.0, 60i32, 90u8),
+        nt_note(3.0, 1.0, 60i32, 80u8),
+    ]
+    assert notes_clash(1.5, 0.5, 60i32, notes[0..2], -1i64)
+    assert !notes_clash(2.0, 1.0, 60i32, notes[0..2], -1i64)
+    assert !notes_clash(1.5, 0.5, 62i32, notes[0..2], -1i64)
+    assert !notes_clash(1.0, 1.0, 60i32, notes[0..2], 0i64)
+
+    let fl = notes_fitted_len(2.0, 4.0, 60i32, notes[0..2], -1i64, 16.0)
+    assert nt_near(fl, 1.0)
+
+    let dr = notes_make_drawn(3.99, 60i32, 0.25, 1.0, 80u8, 4.0)
+    assert nt_near(dr.beat.to_f64(), 3.75)
+    assert nt_near(dr.len.to_f64(), 0.25)
+    assert dr.key == 60i32
+
+    let (lo, sp) = notes_fit_range(notes[0..2], 220.0)
+    assert lo >= 0.0 && lo + sp <= 128.0
+    assert lo <= 60.0 && 60.0 < lo + sp
+    assert sp >= NOTES_MIN_KEYS.to_f64()
+
+    let wide: [live.NoteInfo; 2] = [
+        nt_note(0.0, 1.0, 0i32, 80u8),
+        nt_note(0.0, 1.0, 127i32, 80u8),
+    ]
+    let (wlo, wsp) = notes_fit_range(wide[0..2], 220.0)
+    assert nt_near(wlo, 0.0) && nt_near(wsp, 128.0)
+
+    let (o1l, o1s) = notes_octave_range(1i32, 65.0)
+    assert nt_near(o1l, 60.0) && nt_near(o1s, 12.0)
+    let (o2l, o2s) = notes_octave_range(2i32, 60.0)
+    assert nt_near(o2s, 24.0) && o2l <= 60.0 && 60.0 < o2l + o2s
+    let (o4l, o4s) = notes_octave_range(4i32, 60.0)
+    assert nt_near(o4s, 48.0) && o4l <= 60.0 && 60.0 < o4l + o4s
+    let (oal, oas) = notes_octave_range(0i32, 60.0)
+    assert nt_near(oal, 0.0) && nt_near(oas, 128.0)
+
+    assert format_note_readout(nt_note(4.0, 1.0, 60i32, 100u8)) == "C4  2.1  1.00b  v100"
+    assert format_note_edit_word("put", nt_note(0.0, 0.0, 0i32, 0u8), nt_note(0.125, 0.3333, 60i32, 90u8)) == "put|0,0.0000,0.0000,0|60,0.1250,0.3333,90"
+    assert format_note_edit_word("move", nt_note(1.125, 0.5, 60i32, 90u8), nt_note(2.0, 0.333333, 64i32, 85u8)) == "move|60,1.1250,0.5000,90|64,2.0000,0.3333,85"
+}
+
+test "NoteGrid coordinate round-trip and hit testing body vs right edge" {
+    let g = NoteGrid { from: 0.0, beats: 16.0, low: 48.0, keys: 24.0, w: 800.0, h: 210.0 }
+    let x = NoteGrid.x_of(g, 4.0)
+    assert nt_near(NoteGrid.beat_at(g, x), 4.0)
+    let y = NoteGrid.y_of(g, 60i32) + NoteGrid.key_h(g) * 0.5
+    assert NoteGrid.key_at(g, y) == 60i32
+
+    let notes: [live.NoteInfo; 1] = [nt_note(2.0, 2.0, 60i32, 95u8)]
+    let .Some(bx) = NoteGrid.rect_of(g, notes[0u64]) else { assert false; return }
+    let .Some(h_body) = NoteGrid.hit_test(g, notes[0..1], bx.x + bx.w * 0.3, bx.y + bx.h * 0.5) else { assert false; return }
+    assert h_body.index == 0u64 && !h_body.at_end
+    let .Some(h_end) = NoteGrid.hit_test(g, notes[0..1], bx.x + bx.w - 2.0, bx.y + bx.h * 0.5) else { assert false; return }
+    assert h_end.index == 0u64 && h_end.at_end
+}
+
+test "each end of a note has five points to hold at every width, and the middle stays to move it by" {
+    // From one point wide, as in the view of the whole song, to more than a hundred.
+    for wide in [1.0f32, 2.0, 3.0, 5.0, 6.0, 8.0, 11.0, 14.0, 17.0, 18.0, 20.0, 24.0, 40.0, 140.0] {
+        let g = NoteGrid { from: 0.0, beats: 100.0, low: 48.0, keys: 24.0, w: 1000.0, h: 210.0 }
+        let notes: [live.NoteInfo; 1] = [nt_note(40.0, (wide + 1.0) / 10.0, 60i32, 95u8)]
+        let .Some(bx) = NoteGrid.rect_of(g, notes[0u64]) else { assert false; return }
+        let (starts, moves, ends) = (0u64, 0u64, 0u64)
+        for k in 0..1600u64 {
+            let x = 380.0 + k.to_f32() * 0.125
+            let .Some(hit) = NoteGrid.hit_test(g, notes[0..1], x, bx.y + bx.h * 0.5) else { continue }
+            if hit.at_start { starts = starts + 1 } else if hit.at_end { ends = ends + 1 } else { moves = moves + 1 }
+            // Only what is not on the note counts as beside it.
+            assert !hit.beside || x < bx.x - 0.5 || x > bx.x + bx.w + 0.5
+        }
+        assert starts >= 39 && ends >= 39 && moves >= 47
+    }
+}
+
+test "beside a short note its neighbour is taken where it lies, and at the left edge of the view there is no start to pull" {
+    let g = NoteGrid { from: 0.0, beats: 100.0, low: 48.0, keys: 24.0, w: 1000.0, h: 210.0 }
+    let notes: [live.NoteInfo; 2] = [nt_note(40.0, 0.5, 60i32, 95u8), nt_note(40.5, 0.5, 60i32, 95u8)]
+    let y = NoteGrid.y_of(g, 60i32) + 4.0
+    let .Some(first) = NoteGrid.hit_test(g, notes[0..2], 402.0, y) else { assert false; return }
+    let .Some(second) = NoteGrid.hit_test(g, notes[0..2], 407.0, y) else { assert false; return }
+    assert first.index == 0 && !first.beside && second.index == 1 && !second.beside
+    let .Some(last) = NoteGrid.hit_test(g, notes[0..2], 412.0, y) else { assert false; return }
+    assert last.index == 1 && last.at_end && last.beside
+    let later = NoteGrid { from: 40.2, beats: 100.0, low: 48.0, keys: 24.0, w: 1000.0, h: 210.0 }
+    for x in [0.0f32, 1.0, 2.0] { if NoteGrid.hit_test(later, notes[0..1], x, y) is .Some(h) { assert !h.at_start } }
+}

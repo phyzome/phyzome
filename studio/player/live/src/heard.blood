@@ -1,0 +1,226 @@
+namespace input
+
+// From the ear to the recorder. What is sung before the song plays is part of a take, but only once the song plays is it
+// known on which frame it began. So a take is kept here until then, and goes to the recorder from its first frame on:
+// that is the frame of the card with which the first click of the count-in left. How late somebody hears and answers
+// is not taken off here: it belongs to the session, as `late_ms`. If the card leaves out a little, the take goes on.
+//
+//     turn          in every round without a take
+//     begins        before the player's count_in
+//     goes          in every round of one
+//     stops         at the end, then Run.finish
+//
+// goes and stops want to know where the song began, `None` as long as it does not play. It is asked for each time, so that
+// a window that hung while the song began loses nothing, whatever it calls next.
+
+/// How fast the crystals of two devices ran while this take was made: frames and seconds of the Mac's time since five seconds after they were opened, for each side. Written
+/// beside the take, as `hook.wav.clocks.json` beside `hook.wav`, before the input is closed. From it follows by how much the take is longer or
+/// shorter than the song it was sung to. With one device there is nothing to say, and nothing is written: false.
+pub fn keeps_clocks(h: u64, recording: str) -> bool needs { Input, std.sys.Fs } fails { std.sys.IoError } {
+    let text = clocks_text(h)
+    if text == "" { return false }
+    std.sys.Fs.write("$recording.clocks.json", std.bytes.of_str(text))?
+    true
+}
+/// What stands there, for whoever writes it beside the window; "": nothing.
+pub fn clocks_text(h: u64) -> str needs { Input } {
+    let v: [f64; 6] = [0.0; 6]
+    let is = Input.clocks(h, mut v[..])
+    if is == 0 { return "" }
+    let all = if is == 1 { ",\"in\":{\"rate\":${v[4]},\"frames\":${v[0]},\"seconds\":${v[1]}},\"out\":{\"rate\":${v[5]},\"frames\":${v[2]},\"seconds\":${v[3]}}" } else { "" }
+    "{\"one_clocks\":1,\"measured\":${is == 1}$all}\n"
+}
+
+/// The same for the take that runs, so that the song it goes into knows how much longer than the song it is: in every round beside `goes`,
+/// and once more after `stops` and before `Run.finish`. With one device it does nothing.
+pub fn tells_clocks(h: u64, mut run: record.Run) needs { Input, std.sys.Fs } {
+    let v: [f64; 6] = [0.0; 6]
+    if Input.clocks(h, mut v[..]) == 1 { if record.longer_of(v[4], v[0], v[1], v[5], v[2], v[3]) is .Some(x) { run.runs(x) } }
+}
+
+/// The same for a take whose file is written beside the window.
+pub fn says_clocks(h: u64, q: record.Queue) needs { Input } {
+    let v: [f64; 6] = [0.0; 6]
+    if Input.clocks(h, mut v[..]) == 1 { if record.longer_of(v[4], v[0], v[1], v[5], v[2], v[3]) is .Some(x) { q.is_longer(x) } }
+}
+
+/// All of the window's side. `rate` is the card's. `top`: the loudest that came in the last round.
+pub struct Heard { ear: u64, pub rate: u64, pub top: f32, asked: bool, count: u64, since: Option<u64>, first: Option<u64>, next: Option<u64>, missing: bool, lost: u64, holds: Vec<Block>, given: u64, room: Vec<f32>, late: Vec<f64>, late_at: u64, song_next: f64, holes: Holes,
+    /// It has ended: nothing more belongs to it.
+    over: bool = false }
+// What the card left out in a take that went on: how often, how many of its frames, how many of these are silence in the
+// take, and how many frames of the card lie before the first. What is not silence is not in the take at all.
+priv struct Holes { many: u64, frames: u64, silent: u64, first: u64 }
+priv const NO_HOLES: Holes = Holes { many: 0, frames: 0, silent: 0, first: 0 }
+// `song`: the frame of the song's stream that left with its first one.
+priv struct Block { frame: u64, song: f64, x: Vec<f32> }
+/// The mean of the way is of so many blocks.
+priv const WAYS: u64 = 256
+/// So many seconds after its count-in a song has to play, or the run ends.
+priv const PATIENCE: u64 = 5
+/// A take goes on over a hole of up to a tenth of a second, and over a second in all. More ends it: whole notes are missing then.
+priv const HOLES_IN_A_SECOND: u64 = 10
+
+/// `ear`: as pz_ear_new gave it, and as pz_input_start got it. A new one for each start of the card.
+pub fn Heard.new(ear: u64, rate: u64) -> Heard requires rate > 0 { Heard { ear, rate, top: 0.0, asked: false, count: 0, since: .None, first: .None, next: .None, missing: false, lost: 0, holds: [], given: 0, room: Vec.filled(4096, 0.0f32), late: [], late_at: 0, song_next: 0.0, holes: NO_HOLES } }
+/// The way from the input to the ear in ms, the mean of the last blocks; none came yet: none.
+pub fn Heard.late_ms(h: Heard) -> Option<f64> {
+    if h.late.is_empty() { return .None }
+    let all = 0.0f64
+    for x in h.late { all = all + x }
+    .Some(1000.0 * all / h.late.len().to_f64())
+}
+/// Whether a take can be placed: with two devices only once both have run for half a second, and headphones without a cable may need a second
+/// or two to begin at all. Before that no count-in may begin, or nothing is recorded. `turn` has to run meanwhile.
+pub fn Heard.ready(h: Heard) -> bool { !h.late.is_empty() }
+/// A take is wanted. After `Queue.start` and before the player's `count_in`. `count`: frames of the card, from record.count_in.
+pub fn Heard.begins(mut h: Heard, count: u64) needs { Input } {
+    // What came while the paper was being written belongs to nobody, and is not to count as waiting.
+    h.ends()
+    h.fetches()
+    h.asked = true; h.count = count; h.lost = Input.ear_lost(h.ear)
+    // From here on nothing is lost while the window does not come round: a menu that stays open, a panel of the Mac.
+    Input.ear_keeps(h.ear, 1)
+}
+/// So many frames of the song's stream after its end still belong to a take, beside the way of the sound: a round of the window, as when it comes at once.
+priv const LAST: f64 = 960.0
+/// No take any more. What was held for it is let go.
+pub fn Heard.ends(mut h: Heard) { h.asked = false; h.since = .None; h.first = .None; h.next = .None; h.missing = false; h.holds = []; h.given = 0; h.holes = NO_HOLES; h.over = false }
+/// Whether it does not know yet where the song began.
+pub fn Heard.waits(h: Heard) -> bool { h.asked && h.first.is_none() && !h.missing }
+/// The song began with frame `stream` of what `pz_fill_one` gave to this card. With `s` the player's `step` while the
+/// song plays without a jump: s.filled - handed.filled - (s.frame - the frame it began with).
+/// The first frame of the take is looked for in the block that left with the first click, not worked out from a later
+/// one: the card may have left something out since.
+priv fn Heard.song_began(mut h: Heard, began: Option<u64>) needs { Input } {
+    let .Some(stream) = began else { return }
+    if !h.waits() { return }
+    h.fetches()
+    let per = 48000.0 / h.rate.to_f64()
+    let at = stream.to_f64() - h.count.to_f64() * per
+    for b in h.holds {
+        // Half a frame more: the blocks touch each other, and the count-in is a whole number of the card's frames.
+        if b.song > at + 0.5 * per { break }
+        if at < b.song + (b.x.len().to_f64() + 0.5) * per { h.first = .Some(b.frame + std.f64.max(0.0, ((at - b.song) / per).round()).to_u64()) }
+    }
+    h.missing = h.first.is_none()
+}
+// All that came, into `holds`.
+priv fn Heard.fetches(mut h: Heard) needs { Input } {
+    let about: [f64; 3] = [0.0; 3]
+    loop {
+        let n = Input.ear_next(h.ear, mut h.room[..], mut about[..])
+        if n == 0 { return }
+        if h.late.len() < WAYS { h.late.push(about[2]) } else { h.late[h.late_at % WAYS] = about[2] }
+        h.late_at = h.late_at + 1
+        for x in h.room[0..n] { h.top = std.f32.max(h.top, x.abs()) }
+        if h.asked { h.holds.push(Block { frame: about[0].to_u64(), song: about[1], x: h.room[0..n].to_vec() }) }
+    }
+}
+/// Fetches what came, and gives the recorder what belongs to the take, a second of it at most. `goes` does this and asks
+/// the recorder too.
+pub fn Heard.turn(mut h: Heard, q: record.Queue) needs { Input } {
+    h.top = 0.0
+    // Asked before: what is missing by now came after all that is fetched here, or shows as a jump.
+    let lost = Input.ear_lost(h.ear) > h.lost
+    if !h.over { h.fetches() }
+    if !h.asked { return }
+    let n = q.runs()
+    if h.missing { q.ends(n, if lost { record.FULL } else { record.GAP }); h.holds = []; h.given = 0; return }
+    let .Some(first) = h.first else {
+        // Its place is not known yet. A song that does not begin must not be waited for for ever.
+        if h.holds.is_empty() { return }
+        let (from, now) = (h.since.unwrap_or(h.holds[0].frame), h.holds[h.holds.len() - 1].frame)
+        h.since = .Some(from)
+        if now - from > h.count + PATIENCE * h.rate { q.ends(n, record.NOT_THERE); h.ends() }
+        return
+    }
+    let (given, done) = (0u64, h.given)
+    while done < h.holds.len() && given < h.rate {
+        let b = h.holds[done]
+        // Whoever writes stands still: it stays here until there is room.
+        if q.room_left() < b.x.len() + h.rate / HOLES_IN_A_SECOND { break }
+        done = done + 1
+        if b.frame + b.x.len() <= first { continue }
+        let from = if b.frame < first { first - b.frame } else { 0u64 }
+        // A jump: the card left something out, or there was no room for it here.
+        let (frame, next, per) = (b.frame + from, h.next.unwrap_or(first), 48000.0 / h.rate.to_f64())
+        if frame > next && frame - next <= h.rate / HOLES_IN_A_SECOND && h.holes.frames + (frame - next) <= h.rate && !lost && h.next.is_some() && q.runs() != 0 {
+            // The song says how long the silence is. It stands still when the card leaves out a whole round, and who sings
+            // to it waits with it: silence there would lay all that follows too late.
+            let silent = std.num.min(std.f64.max(0.0, ((b.song - h.song_next) / per).round()).to_u64(), frame - next)
+            let gone = h.holes.frames - h.holes.silent
+            if h.holes.many == 0 { h.holes.first = next - first }
+            h.holes.many = h.holes.many + 1; h.holes.frames = h.holes.frames + (frame - next); h.holes.silent = h.holes.silent + silent
+            let none: Vec<f32> = Vec.filled(silent, 0.0f32)
+            let _ = q.hears(none[..], none[0..0], next - gone)
+        }
+        else if frame != next { q.ends(n, if lost { record.FULL } else { record.GAP }) }
+        let _ = q.hears(b.x[from..b.x.len()], b.x[0..0], frame - (h.holes.frames - h.holes.silent))
+        h.next = .Some(b.frame + b.x.len())
+        h.song_next = b.song + b.x.len().to_f64() * per
+        given = given + b.x.len() - from
+    }
+    h.given = done
+    // After a long wait there is much of it: what was given is not taken out block by block.
+    if done == h.holds.len() { h.holds = []; h.given = 0 } else if 2 * done > h.holds.len() { h.holds = h.holds[done..h.holds.len()].to_vec(); h.given = 0 }
+    if lost && h.holds.is_empty() { q.ends(n, record.FULL) }
+}
+/// As `goes`, for a take whose file is written beside the window.
+pub fn Heard.goes_beside(mut h: Heard, q: record.Queue, began: Option<u64>) -> bool needs { Input } {
+    h.song_began(began)
+    h.turn(q)
+    if h.waits() && q.runs() != 0 { return true }
+    q.plays(std.perf.now_ns())
+    q.runs() != 0
+}
+/// As the beginning of `stops`: from here on nothing more belongs to it. Then `hands_over`, until it is true.
+pub fn Heard.last(mut h: Heard, began: Option<u64>, until: Option<u64>) needs { Input } {
+    h.song_began(began)
+    h.fetches()
+    h.cuts(until)
+    h.over = true
+}
+priv fn Heard.cuts(mut h: Heard, until: Option<u64>) {
+    let .Some(x) = until else { return }
+    let most = x.to_f64() + 48.0 * (h.late_ms() ?? 0.0) + LAST
+    while h.holds.len() > h.given && h.holds[h.holds.len() - 1].song > most { let _ = h.holds.pop() ?? break }
+}
+/// All of the take is with whoever writes it, and the run has stopped. False: there is no room yet, once more in the next round.
+pub fn Heard.hands_over(mut h: Heard, q: record.Queue) -> bool needs { Input } {
+    while !h.waits() && !h.holds.is_empty() && q.runs() != 0 {
+        let had = h.holds.len() - h.given
+        h.turn(q)
+        if !h.holds.is_empty() && h.holds.len() - h.given == had { return false }
+    }
+    q.left_out(h.holes.many, h.holes.frames, h.holes.first)
+    q.stop()
+    Input.ear_keeps(h.ear, 0)
+    h.ends()
+    true
+}
+/// One round of a take: `turn`, and `Run.turn` as soon as the song plays. Before that the recorder must not be asked: it
+/// would take the silence of a long count-in for a card that is gone. False: the run has ended and all of it was fetched; then `stops`.
+pub fn Heard.goes(mut h: Heard, q: record.Queue, mut run: record.Run, now: i64, began: Option<u64>) -> bool needs { Input, std.sys.Fs, record.Drive } {
+    h.song_began(began)
+    h.turn(q)
+    if h.waits() && q.runs() != 0 { return true }
+    let on = run.turn(q, now)
+    on || (!h.holds.is_empty() && q.runs() != 0)
+}
+/// The end, by hand or because the card is gone: all that came until now goes to the recorder, and the run stops. Then Run.finish.
+/// `until`: the song has ended by itself, with this frame of its stream. If the window comes only now, what came long after it is no part of the take.
+pub fn Heard.stops(mut h: Heard, q: record.Queue, mut run: record.Run, began: Option<u64>, until: Option<u64>) needs { Input, std.sys.Fs, record.Drive } {
+    h.song_began(began)
+    if until is .Some(x) {
+        h.fetches()
+        h.cuts(.Some(x))
+    }
+    h.turn(q)
+    while !h.waits() && !h.holds.is_empty() && q.runs() != 0 { let _ = run.turn(q, 0); h.turn(q) }
+    q.stop()
+    while run.turn(q, 0) {}
+    Input.ear_keeps(h.ear, 0)
+    run.left_out(h.holes.many, h.holes.frames, h.holes.first)
+    h.ends()
+}

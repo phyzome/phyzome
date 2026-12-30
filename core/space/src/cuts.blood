@@ -1,0 +1,68 @@
+namespace space
+
+// What a room and an echo hear can be cut below `low` and above `high`, 12 dB an octave each: so the
+// voice itself keeps its depth and its air, and only what rings has less of them. At 20 Hz and at
+// 20000 Hz an end is off, and with both off no sample changes.
+
+@derive(Copy)
+priv struct Side { b: f32, l: f32 }
+/// One end for both sides. `g`: where it stands; `much`: how far it is on, 0 to 1.
+@derive(Copy)
+priv struct End { g: f32, much: f32, left: Side, right: Side }
+@derive(Copy)
+pub struct Cuts { priv low: End, priv high: End, priv fresh: bool }
+
+priv fn end_new() -> End { End { g: 0.0, much: 0.0, left: Side { b: 0.0, l: 0.0 }, right: Side { b: 0.0, l: 0.0 } } }
+pub fn cuts_new() -> Cuts { Cuts { low: end_new(), high: end_new(), fresh: true } }
+
+priv fn end_empty(e: End) -> bool { e.left.b == 0.0 && e.left.l == 0.0 && e.right.b == 0.0 && e.right.l == 0.0 }
+priv fn place_of(hz: f32) -> f32 {
+    let x = if hz > 10.0 { std.f32.min(hz, 20500.0) } else { 10.0 }
+    std.f32.tan(x * 6.5449847e-5)
+}
+// Tiny numbers are slow, and what is no number would stay.
+priv fn kept(x: f32) -> f32 { if x.abs() > 1.0e-9 && x.abs() < 1.0e6 { x } else { 0.0 } }
+
+/// Cuts a stretch of what is heard. `low` and `high`: where the ends stand as it is over.
+pub fn cuts_row(mut c: Cuts, low: f32, high: f32, mut l: [f32], mut r: [f32]) {
+    let (deep, top) = (low > 20.001, high < 19999.9)
+    if c.fresh { c.fresh = false; c.low.much = if deep { 1.0 } else { 0.0 }; c.high.much = if top { 1.0 } else { 0.0 } }
+    if deep || c.low.much > 0.0 { end_row(mut c.low, low, deep, true, mut l, mut r) }
+    if top || c.high.much > 0.0 { end_row(mut c.high, high, top, false, mut l, mut r) }
+}
+
+priv fn end_row(mut e: End, hz: f32, on: bool, deep: bool, mut l: [f32], mut r: [f32]) {
+    let count = std.num.min(l.len, r.len)
+    if count == 0 { return }
+    // One that is on its way out stays where it was.
+    let goal = if on { place_of(hz) } else { e.g }
+    if end_empty(e) { e.g = goal }
+    let by = (goal - e.g) / count.to_f32()
+    let step = (if on { 1.0f32 } else { -1.0 }) / 480.0
+    for n in 0..count {
+        let g = if n + 1 == count { goal } else { e.g + by * (n + 1).to_f32() }
+        let a = 1.0 / (1.0 + g * (g + 1.4142135))
+        let much = std.f32.max(std.f32.min(e.much + step * (n + 1).to_f32(), 1.0), 0.0)
+        l[n] = one_side(mut e.left, l[n], g, a, much, deep)
+        r[n] = one_side(mut e.right, r[n], g, a, much, deep)
+    }
+    e.g = goal
+    e.much = std.f32.max(std.f32.min(e.much + step * count.to_f32(), 1.0), 0.0)
+    e.left = Side { b: kept(e.left.b), l: kept(e.left.l) }
+    e.right = Side { b: kept(e.right.b), l: kept(e.right.l) }
+    if e.much == 0.0 { e = end_new() }
+}
+
+@inline(always)
+priv fn one_side(mut s: Side, x: f32, g: f32, a: f32, much: f32, deep: bool) -> f32 {
+    let v = x - s.l
+    let band = a * (s.b + g * v)
+    let below = s.l + g * band
+    s.b = 2.0 * band - s.b
+    s.l = 2.0 * below - s.l
+    let cut = if deep { x - 1.4142135 * band - below } else { below }
+    if much == 1.0 { cut } else { x + much * (cut - x) }
+}
+
+pub fn room_cuts(mut r: Room, low: f32, high: f32, mut x: [f32], mut y: [f32]) { cuts_row(mut r.cuts, low, high, mut x, mut y) }
+pub fn echo_cuts(mut e: Echo, low: f32, high: f32, mut x: [f32], mut y: [f32]) { cuts_row(mut e.cuts, low, high, mut x, mut y) }

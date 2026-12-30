@@ -1,0 +1,200 @@
+namespace amps
+
+// Tone controls, a guitar speaker, and the two halves of a sound for bass.
+// All of them are rows of small filters, each worked out frame by frame, so
+// rows of any length give the same samples. Knobs are read every 16 frames; what
+// they make of the filters goes straight on in between.
+
+/// So many filters at most stand in one row.
+priv const MOST: u64 = 6
+
+/// A filter as three numbers that move its two memories, and three that say
+/// how much of the sound and of each memory comes out.
+@derive(Copy)
+priv struct Way { a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, x: simd<f32, 4>, m: simd<f32, 4>, n: simd<f32, 4> }
+
+/// What a row of filters remembers.
+pub struct Bank {
+    used: u64, turn: u64, fresh: bool, moves: bool, quiet: u64,
+    now: [Way; 6], by: [Way; 6], goal: [Way; 6],
+    // The memories: left and right.
+    one: [simd<f32, 4>; 6], two: [simd<f32, 4>; 6],
+    // Where the knobs are on their way, Hz as octaves.
+    at: [f32; 5],
+}
+priv fn same(x: f32) -> Way { let z = k4(0.0); Way { a: z, b: z, c: z, x: k4(x), m: z, n: z } }
+pub fn bank_new() -> Bank {
+    Bank { used: 0, turn: 0, fresh: true, moves: false, quiet: 64, now: [same(1.0); 6], by: [same(0.0); 6], goal: [same(1.0); 6], one: [k4(0.0); 6], two: [k4(0.0); 6], at: [0.0; 5] }
+}
+/// Whether nothing is left in it.
+pub fn bank_rests(q: Bank) -> bool { q.quiet >= 64 }
+/// As if it had never been played.
+pub fn bank_fresh(mut q: Bank) { q = bank_new() }
+
+priv fn octaves(hz: f32) -> f32 { std.f64.log2(std.f32.max(hz, 1.0).to_f64()).to_f32() }
+priv fn hz_of(octaves: f32) -> f64 { std.f64.exp2(octaves.to_f64()) }
+/// On the way from `now` to `asked`, by `most` at a time.
+@inline(always)
+priv fn nearer(now: f32, asked: f32, most: f32) -> f32 { now + std.f32.min(std.f32.max(asked - now, -most), most) }
+
+priv enum Sort { Below, Above, Bell, Deep, High }
+/// `Below` takes away what is below `hz`, `Above` what is above, 12 dB an octave;
+/// `Bell` gives `db` around it, `Deep` below it, `High` above it.
+priv fn way(sort: Sort, hz: f64, q: f64, db: f64) -> Way {
+    let a = std.f64.exp2(db / 12.041199826559248)
+    let g = std.f64.tan(3.141592653589793 * std.num.min(std.num.max(hz, 10.0), 20500.0) / 48000.0)
+    let k: f64 = 1.0 / q
+    let (x, m, n): (f64, f64, f64) = match sort {
+        .Below => (1.0, -k, -1.0),
+        .Above => (0.0, 0.0, 1.0),
+        .Bell => { k = k / a; (1.0, k * (a * a - 1.0), 0.0) },
+        .Deep => { g = g / a.sqrt(); (1.0, k * (a - 1.0), a * a - 1.0) },
+        .High => { g = g * a.sqrt(); (a * a, k * (1.0 - a) * a, 1.0 - a * a) },
+    }
+    let one = 1.0 / (1.0 + g * (g + k))
+    Way { a: k4(one.to_f32()), b: k4((g * one).to_f32()), c: k4((g * g * one).to_f32()), x: k4(x.to_f32()), m: k4(m.to_f32()), n: k4(n.to_f32()) }
+}
+@inline(always)
+priv fn on(v: Way, by: Way) -> Way { Way { a: v.a + by.a, b: v.b + by.b, c: v.c + by.c, x: v.x + by.x, m: v.m + by.m, n: v.n + by.n } }
+priv fn step_to(v: Way, w: Way) -> Way { let s = k4(1.0 / 16.0); Way { a: (w.a - v.a) * s, b: (w.b - v.b) * s, c: (w.c - v.c) * s, x: (w.x - v.x) * s, m: (w.m - v.m) * s, n: (w.n - v.n) * s } }
+
+/// The knobs as asked for, each going at most its `most` in 16 frames. Whether
+/// the filters have to be worked out anew.
+priv fn asked_of(mut q: Bank, asked: [f32; 5], most: [f32; 5]) -> bool {
+    if q.moves { q.now = q.goal; q.moves = false }
+    if q.fresh || q.quiet >= 64 { let anew = q.fresh || asked != q.at; q.at = asked; return anew }
+    if asked == q.at { return false }
+    for i in 0..5 { q.at[i] = nearer(q.at[i], asked[i], most[i]) }
+    true
+}
+priv fn set(mut q: Bank, ways: [Way]) {
+    q.used = ways.len
+    for i in 0..ways.len { q.goal[i] = ways[i] }
+    if q.fresh || q.quiet >= 64 { q.now = q.goal; q.fresh = false; return }
+    for i in 0..ways.len { q.by[i] = step_to(q.now[i], ways[i]) }
+    q.moves = true
+}
+/// One frame of both sides through all of them.
+@inline(always)
+priv fn frame(mut q: Bank, l: f32, r: f32) -> (f32, f32) {
+    let (l, r) = (fine(l), fine(r))
+    q.turn = (q.turn + 1) % 16
+    if q.moves { for i in 0..q.used { q.now[i] = on(q.now[i], q.by[i]) } }
+    if l != 0.0 || r != 0.0 { q.quiet = 0 } else if q.quiet >= 64 { return (0.0, 0.0) }
+    let v = std.simd.f32x4.from_array([l, r, 0.0, 0.0])
+    let left = k4(0.0)
+    for i in 0..std.num.min(q.used, MOST) {
+        let w = q.now[i]
+        let rest = v - q.two[i]
+        let one = w.a * q.one[i] + w.b * rest
+        let two = q.two[i] + w.b * q.one[i] + w.c * rest
+        q.one[i] = one + one - q.one[i]
+        q.two[i] = two + two - q.two[i]
+        left = left + std.simd.f32x4.abs(q.one[i]) + std.simd.f32x4.abs(q.two[i])
+        v = w.x * v + w.m * one + w.n * two
+    }
+    // Far below anything heard it is nothing, so that it can rest.
+    if l == 0.0 && r == 0.0 {
+        if left.lane(0) + left.lane(1) < 0.00000001 { q.quiet = q.quiet + 1 } else { q.quiet = 0 }
+        if q.quiet >= 64 { q.one = [k4(0.0); 6]; q.two = [k4(0.0); 6] }
+    }
+    (v.lane(0), v.lane(1))
+}
+
+/// `low`, `middle` and `high` in dB, -15 to 15: below 150 Hz, around `at`
+/// (200 to 3000 Hz) and above 2.8 kHz.
+@inline(never)
+pub fn tone_row(mut q: Bank, k: [[f32; 16]], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    for n in 0..count {
+        if q.turn == 0 && asked_of(mut q, [k[0][n], k[1][n], k[2][n], octaves(k[3][n]), 0.0], [1.0, 1.0, 1.0, 0.15, 0.0]) {
+            let s = q.at
+            set(mut q, [way(.Deep, 150.0, 0.7, s[0].to_f64()), way(.Bell, hz_of(s[3]), 0.6, s[1].to_f64()), way(.High, 2800.0, 0.7, s[2].to_f64())])
+        }
+        let (l, r) = frame(mut q, left[n], right[n])
+        left[n] = l
+        right[n] = r
+    }
+}
+
+/// A speaker in its box with a microphone before it. `from` and `to` in Hz: where
+/// it begins and where it ends, steeply; `body` in dB: how much the box adds just
+/// above `from`; `bite` in dB: how much the cone adds between 2 and 3 kHz; `middle`
+/// in dB around 400 Hz.
+@inline(never)
+pub fn speaker_row(mut q: Bank, k: [[f32; 16]], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    for n in 0..count {
+        if q.turn == 0 && asked_of(mut q, [octaves(k[0][n]), octaves(k[1][n]), k[2][n], k[3][n], k[4][n]], [0.15, 0.15, 1.0, 1.0, 1.0]) {
+            let s = q.at
+            let (from, to) = (hz_of(s[0]), hz_of(s[1]))
+            set(mut q, [way(.Below, from, 0.75, 0.0), way(.Bell, from * 1.5, 1.2, s[2].to_f64()), way(.Bell, 400.0, 0.9, s[4].to_f64()),
+                way(.Bell, std.num.min(2600.0, 0.6 * to), 1.1, s[3].to_f64()), way(.Above, to, 0.541, 0.0), way(.Above, to, 1.307, 0.0)])
+        }
+        let (l, r) = frame(mut q, left[n], right[n])
+        left[n] = l
+        right[n] = r
+    }
+}
+
+/// Takes away what is below `from` and above `to`, in Hz, 12 dB an octave each: `cut`
+/// as the engine has it.
+@inline(never)
+pub fn cut_row(mut q: Bank, k: [[f32; 16]], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    for n in 0..count {
+        if q.turn == 0 && asked_of(mut q, [octaves(k[0][n]), octaves(k[1][n]), 0.0, 0.0, 0.0], [0.15, 0.15, 0.0, 0.0, 0.0]) {
+            set(mut q, [way(.Below, hz_of(q.at[0]), 0.70710678, 0.0), way(.Above, hz_of(q.at[1]), 0.70710678, 0.0)])
+        }
+        let (l, r) = frame(mut q, left[n], right[n])
+        left[n] = l
+        right[n] = r
+    }
+}
+
+/// Only what is above `hz`, 24 dB an octave. With `lows_row` at the same `hz` it
+/// makes up the whole sound again.
+@inline(never)
+pub fn highs_row(mut q: Bank, k: [[f32; 16]], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    for n in 0..count {
+        if q.turn == 0 && asked_of(mut q, [octaves(k[0][n]), 0.0, 0.0, 0.0, 0.0], [0.15, 0.0, 0.0, 0.0, 0.0]) {
+            let hz = hz_of(q.at[0])
+            set(mut q, [way(.Below, hz, 0.70710678, 0.0), way(.Below, hz, 0.70710678, 0.0)])
+        }
+        let (l, r) = frame(mut q, left[n], right[n])
+        left[n] = l
+        right[n] = r
+    }
+}
+
+pub const LATEST: u64 = 512
+/// The lows of something earlier in the chain, kept until what lies between has come out.
+pub struct Lows { bank: Bank, knobs: Glides, line_l: Vec<f32>, line_r: Vec<f32>, at: u64, quiet: u64 }
+pub fn lows_new() -> Lows { Lows { bank: bank_new(), knobs: glides_new(), line_l: lanes.zeros(LATEST), line_r: lanes.zeros(LATEST), at: 0, quiet: LATEST } }
+pub fn lows_rests(q: Lows) -> bool { q.quiet >= LATEST && bank_rests(q.bank) }
+pub fn lows_fresh(mut q: Lows) { bank_fresh(mut q.bank); q.knobs = glides_new(); for n in 0..LATEST { q.line_l[n] = 0.0; q.line_r[n] = 0.0 }; q.at = 0; q.quiet = LATEST }
+/// `to` becomes what `from` is, in the memory it has.
+pub fn lows_over(mut to: Lows, from: Lows) {
+    to.bank = from.bank.clone(); to.knobs = from.knobs; to.at = from.at; to.quiet = from.quiet
+    for n in 0..LATEST { to.line_l[n] = from.line_l[n]; to.line_r[n] = from.line_r[n] }
+}
+/// Adds what lies below `hz` in `l` and `r`, `late` frames later, `add` times.
+/// `late`: how much later the sound itself has become since then, below 512.
+@inline(never)
+pub fn lows_row(mut q: Lows, k: [[f32; 16]], late: u64, l: [f32; 16], r: [f32; 16], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    let back = LATEST - std.num.min(late, LATEST - 1)
+    for n in 0..count {
+        if q.bank.turn == 0 && asked_of(mut q.bank, [octaves(k[0][n]), 0.0, 0.0, 0.0, 0.0], [0.15, 0.0, 0.0, 0.0, 0.0]) {
+            let hz = hz_of(q.bank.at[0])
+            set(mut q.bank, [way(.Above, hz, 0.70710678, 0.0), way(.Above, hz, 0.70710678, 0.0)])
+        }
+        if l[n] != 0.0 || r[n] != 0.0 { q.quiet = 0 } else if q.quiet < LATEST { q.quiet = q.quiet + 1 }
+        q.line_l[q.at] = l[n]
+        q.line_r[q.at] = r[n]
+        let from = (q.at + back) % LATEST
+        let (x, y) = frame(mut q.bank, q.line_l[from], q.line_r[from])
+        if q.quiet >= LATEST { q.knobs.fresh = true }
+        let add = glide(mut q.knobs, 0, k[1][n], SOON)
+        q.knobs.fresh = false
+        left[n] = left[n] + add * x
+        right[n] = right[n] + add * y
+        q.at = (q.at + 1) % LATEST
+    }
+}

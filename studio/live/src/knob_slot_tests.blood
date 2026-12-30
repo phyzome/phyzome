@@ -1,0 +1,36 @@
+namespace live
+
+test "a slot takes a number of a new sound as it is, and only its own" {
+    let bus = SettingsBus.new()
+    // Of all sizes: every sound has other knobs in these places.
+    bus.set_slot(3u64, 0u64, 9000.0)
+    bus.set_slot(3u64, 51u64, -120.0)
+    assert bus.get_slot(3u64, 0u64) == Option<f32>.Some(9000.0)
+    assert bus.get_slot(3u64, 51u64) == Option<f32>.Some(-120.0)
+    for part in 0..MAX_PARTS { for slot in 0..PARAM_COUNT {
+        if part == 3u64 && (slot == 0u64 || slot == 51u64) { continue }
+        assert bus.get_slot(part, slot) is .None
+    } }
+    bus.set_slot(3u64, 0u64, std.f32.NAN)
+    bus.set_slot(3u64, 0u64, std.f32.INFINITY)
+    bus.set_slot(MAX_PARTS, 0u64, 1.0)
+    bus.set_slot(0u64, PARAM_COUNT, 1.0)
+    assert bus.get_slot(3u64, 0u64) == Option<f32>.Some(9000.0)
+    assert bus.get_slot(4u64, 0u64) is .None
+    // The one who listens sees a new number once.
+    let .Some((v, seq)) = bus.poll_param(3u64, 0u64, 0u64) else { assert false; return }
+    assert v == 9000.0f32
+    assert bus.poll_param(3u64, 0u64, seq) is .None
+    bus.set_slot(3u64, 0u64, 9000.0)
+    assert bus.poll_param(3u64, 0u64, seq) is .Some(_)
+}
+
+test "a knob knows its way, even and log" {
+    let k = KnobInfo { id: "cutoff", name: "Cutoff", unit: "Hz", low: 100.0, high: 10000.0, log: true, start: 1000.0, now: 1000.0, main: 1u64, group: "Filter", ends: ("", ""), hand: true }
+    assert (k.place(1000.0) - 0.5).abs() < 1.0e-9
+    assert (k.value(0.25) - 316.227766).abs() < 1.0e-3
+    assert k.value(2.0) == 10000.0 && k.value(-1.0) == 100.0
+    k.log = false
+    assert (k.value(0.5) - 5050.0).abs() < 1.0e-9
+    assert k.place(100.0) == 0.0
+}

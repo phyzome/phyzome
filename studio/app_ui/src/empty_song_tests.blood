@@ -1,0 +1,56 @@
+namespace app_ui
+
+fn no_parts() -> live.SongInfo {
+    live.SongInfo { title: "Nothing", bpm: 120.0, beats: 256.0, score_frames: 6144000u64, sections: [], parts: [] }
+}
+
+test "an empty song: every key, every item of the menus, and the mouse all over the window" {
+    provide { std.sys.Host } {
+        for (wide, high) in [(1440.0f32, 900.0f32), (900.0, 600.0)] {
+            let app = StudioState.new(no_parts(), .Light, false)
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, wide, high)
+            w.prefer(.Instant)
+            rows_come(mut app, mut w, mut sh)
+            for r in menu_rows(app, "", "") {
+                // Without an input only a track for notes can be asked for, plain or with a sound of the list.
+                if r.menu == "Track" && r.id != 0 { assert r.on == (r.id == MENU_MIDI || r.title.starts_with("$WITH_SOUND/")) }
+                if menu_step(app, r.id) is .Some(m) { ui.App.on(mut app, m, mut ui.Cmds.new<StudioMsg>()); rows_come(mut app, mut w, mut sh) }
+            }
+            // All were asked for, also the grey one for recordings, which the Mac does not let anybody press.
+            // And the song itself can be made longer or shorter, and fade, before anything is in it.
+            let fresh = 0u64
+            for p in app.pending_commits { if p.param_key == SONG_EDIT_KEY { continue }; assert p.part_id == "" && p.word_val.starts_with("new|"); fresh = fresh + 1u64 }
+            std.test.assert_eq("tracks asked for", fresh, 2u64 + live.SOUND_LIST.len())
+            app.pending_commits.clear()
+            for ch in 32u32..127 { w.input(mut app, ui.Input.Key { key: .Char { ch }, mods: ui.Mods {} }); rows_come(mut app, mut w, mut sh) }
+            for key in [ui.KeyIn.Enter, .Backspace, .Escape] { w.input(mut app, ui.Input.Key { key, mods: ui.Mods {} }); rows_come(mut app, mut w, mut sh) }
+            ui.App.on(mut app, StudioMsg.ToggleNotes, mut ui.Cmds.new<StudioMsg>())
+            assert app.notice_text == NO_PART_YET && !app.notes.open && !app.instrument_open
+            for row in 0..30u64 { for col in 0..24u64 {
+                let (x, y) = (wide * (col.to_f32() + 0.5) / 24.0, high * (row.to_f32() + 0.5) / 30.0)
+                w.input(mut app, ui.Input.Down { x, y })
+                w.input(mut app, ui.Input.Move { x: x + 9.0, y: y + 5.0 })
+                w.input(mut app, ui.Input.Up { x: x + 9.0, y: y + 5.0 })
+                rows_come(mut app, mut w, mut sh)
+            } }
+            // The row of Write Notes may be pressed as well.
+            for p in app.pending_commits { assert p.param_key == TEMPO_KEY || p.word_val == "new|$PLAIN_SOUND" }
+        }
+    }
+}
+
+test "Lock in the Track menu: a tick when it is on, and off again" {
+    provide { std.sys.Host } {
+        let app = mt_app(false)?
+        let i = app.selected_part
+        for on in [true, false] {
+            let .Some(r) = menu_find(menu_rows(app, "", ""), "Track/Lock") else { assert false; return }
+            assert r.on && r.tick != on
+            let .Some(m) = menu_step(app, r.id) else { assert false; return }
+            ui.App.on(mut app, m, mut ui.Cmds.new<StudioMsg>())
+            assert app.song.parts[i].locked == on
+        }
+        assert app.pending_commits.len() == 2u64 && app.pending_commits[0].param_key == "__lock__"
+    }
+}

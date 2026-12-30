@@ -1,0 +1,80 @@
+namespace app
+
+// How much work a sum is, from its text alone, as the engine does it: what does not change from sample to sample is worked out once for
+// sixteen of them, each such piece as large as it can be, and only the rest is done for every sample. See `split` in the engine.
+
+/// The steps for every sample, and the steps once for sixteen.
+@derive(Copy)
+struct SumSteps { pub fast: u64, pub slow: u64 }
+
+priv struct SumWords { words: Vec<str>, at: u64, fast: Vec<str>, slow: u64 }
+
+/// `fast`: the names of what changes from sample to sample.
+fn sum_steps(sum: str, fast: Vec<str>) -> SumSteps {
+    let q = SumWords { words: sum_words(sum), at: 0, fast: fast.clone(), slow: 0 }
+    let x = sum_added(mut q)
+    if x.fast == 0 { return x }
+    let n = sum_whole(mut q, x)
+    SumSteps { fast: n, slow: q.slow }
+}
+
+fn sum_words(sum: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = sum
+    let i = 0u64
+    while i < b.len {
+        let from = i
+        let digit = b[i] >= '0' && b[i] <= '9' || b[i] == '.'
+        while i < b.len && (b[i] >= '0' && b[i] <= '9' || (if digit { b[i] == '.' } else { b[i] == '_' || b[i] >= 'a' && b[i] <= 'z' || b[i] >= 'A' && b[i] <= 'Z' })) { i = i + 1 }
+        // 1e-7 is one number.
+        if digit && i + 1 < b.len && b[i] == 'e' {
+            let n = if b[i + 1] == '-' || b[i + 1] == '+' { i + 2 } else { i + 1 }
+            if n < b.len && b[n] >= '0' && b[n] <= '9' { i = n; while i < b.len && b[i] >= '0' && b[i] <= '9' { i = i + 1 } }
+        }
+        if i == from {
+            i = i + 1
+            // A sign of more than a byte is none of these: not cut in the middle.
+            if b[from] >= 128 || !"+-*/(),".contains(sum[from..i]) { continue }
+        }
+        out.push(sum[from..i].clone())
+    }
+    out
+}
+priv fn SumWords.next(q: SumWords) -> str { if q.at < q.words.len() { q.words[q.at].clone() } else { "" } }
+
+// The slow piece that goes with it is one the engine works out by itself.
+priv fn sum_whole(mut q: SumWords, x: SumSteps) -> u64 { q.slow = q.slow + x.slow; x.fast }
+priv fn sum_joined(mut q: SumWords, a: SumSteps, b: SumSteps, how: str) -> SumSteps {
+    if a.fast == 0 && b.fast == 0 { return SumSteps { fast: 0, slow: a.slow + b.slow + 1 } }
+    if how == "*" || (how == "/" && b.fast == 0) {
+        let more = if a.slow > 0 && b.slow > 0 { 1u64 } else if how == "/" && b.slow > 0 { 2 } else { 0 }
+        return SumSteps { fast: a.fast + b.fast + (if a.fast == 0 || b.fast == 0 { 0u64 } else { 1 }), slow: a.slow + b.slow + more }
+    }
+    let n = sum_whole(mut q, a)
+    SumSteps { fast: n + sum_whole(mut q, b) + 1, slow: 0 }
+}
+priv fn sum_added(mut q: SumWords) -> SumSteps {
+    let x = sum_times(mut q)
+    while q.next() == "+" || q.next() == "-" { let how = q.next(); q.at = q.at + 1; let y = sum_times(mut q); x = sum_joined(mut q, x, y, how) }
+    x
+}
+priv fn sum_times(mut q: SumWords) -> SumSteps {
+    let x = sum_one(mut q)
+    while q.next() == "*" || q.next() == "/" { let how = q.next(); q.at = q.at + 1; let y = sum_one(mut q); x = sum_joined(mut q, x, y, how) }
+    x
+}
+priv fn sum_one(mut q: SumWords) -> SumSteps {
+    let w = q.next()
+    q.at = q.at + 1
+    if w == "-" { let y = sum_one(mut q); return sum_joined(mut q, SumSteps { fast: 0, slow: 1 }, y, "-") }
+    if w == "(" { let x = sum_added(mut q); q.at = q.at + 1; return x }
+    if w == "min" || w == "max" {
+        q.at = q.at + 1
+        let a = sum_added(mut q)
+        q.at = q.at + 1
+        let b = sum_added(mut q)
+        q.at = q.at + 1
+        return sum_joined(mut q, a, b, w)
+    }
+    if q.fast.contains(w) { SumSteps { fast: 1, slow: 0 } } else { SumSteps { fast: 0, slow: 1 } }
+}

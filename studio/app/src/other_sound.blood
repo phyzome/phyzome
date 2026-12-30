@@ -1,0 +1,111 @@
+namespace app
+
+// Another sound for a track that is there, one of those a new track can have. Its notes, its volume, its group and the effects a hand has put
+// on it stay; what belonged to the old sound goes with it: its knobs, the lines that move them and the effects it brought itself.
+
+/// Whether a knob, a block or a line is of an effect that a hand has put in: those are called `fx_`, or belong to a card of several blocks.
+priv fn put_on(name: str, cards: Vec<str>) -> bool {
+    if name.starts_with("fx_") { return true }
+    for c in cards { if name == c || name.starts_with("${c}_") { return true } }
+    false
+}
+
+/// What of this list of names or fields is kept, as a text; empty if nothing is.
+priv fn kept_of(v: std.json.Value, cards: Vec<str>, mix: bool) -> str {
+    let out = ""
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if put_on(keys[i], cards) || mix && (keys[i] == "mix" || keys[i].starts_with("mix.")) { out.push("${if out == "" { "" } else { "," }}${std.json.encode(keys[i])}:${values[i].encode()}") } }
+        return if out == "" { "" } else { "{$out}" }
+    }
+    if v is .List { items } {
+        for i in 0..items.len() { if put_on(items[i].as_str() ?? "", cards) { out.push("${if out == "" { "" } else { "," }}${items[i].encode()}") } }
+        return if out == "" { "" } else { "[$out]" }
+    }
+    ""
+}
+
+/// The new sound with the effects of the old one that stay behind its own.
+priv fn sound_of_its_own(new: std.json.Value, old: std.json.Value, cards: Vec<str>) -> str {
+    let (knobs, row) = ("", "")
+    if old.get_view("knobs") is .Some(k) { knobs = kept_of(k, cards, false) }
+    let blocks: Vec<RowCard> = []
+    let stays: Vec<str> = []
+    for c in row_of(old) { if put_on(c.id, cards) || word_in(c.text, "piece") != "" { stays.push(c.id.clone()); blocks.push(c.clone()) } }
+    for i in 0..blocks.len() { if blocks[i].hears != "" && !holds(stays, blocks[i].hears) && !holds(cards, blocks[i].hears) { blocks[i].hears = "" } }
+    if !blocks.is_empty() { let t = row_text(blocks); row = t[1..t.len() - 1u64].clone() }
+    let (out, after) = ("", false)
+    if new is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let t = values[i].encode()
+            if keys[i] == "knobs" && knobs != "" { t = if t == "{}" { knobs.clone() } else { "${t[0..t.len() - 1u64]},${knobs[1..knobs.len()]}" } }
+            if keys[i] == "after" { after = true; if row != "" { t = if t == "[]" { "[$row]" } else { "${t[0..t.len() - 1u64]},$row]" } } }
+            out.push("${if out == "" { "" } else { "," }}${std.json.encode(keys[i])}:$t")
+        }
+    }
+    if !after && row != "" { out.push(",\"after\":[$row]") }
+    if !cards.is_empty() { for key in ["pieces", "made_for"] { let t = word_at(old, [key.clone()]); if t != "" { out.push(",\"$key\":$t") } } }
+    "{$out}"
+}
+
+// A name without the number behind it.
+fn stem_of(name: str) -> str {
+    let n = name.len()
+    let at = std.bytes.of_str(name)
+    while n > 1u64 && at[n - 1u64] >= 48u8 && at[n - 1u64] <= 57u8 { n = n - 1u64 }
+    name[0..n].clone()
+}
+
+/// `kind`: "new" counts in NEW_VOICES, "ready" in READY_VOICES. A track that is still called as its sound is called as the new one.
+fn sound_changes(song: std.json.Value, info: live.SongInfo, id: str, kind: str, which: u64, mut out: NewEdit) fails { live.LiveError } {
+    let p = info.parts[part_in(info, id)?]
+    if p.is_group || p.records { fail live.LiveError { why: "$id plays no notes: it has no sound to choose" } }
+    if p.locked { fail live.LiveError { why: "$id is locked" } }
+    if kind == "new" && which >= NEW_VOICES.len() || kind != "new" && which >= READY_VOICES.len() { fail live.LiveError { why: "there is no such sound" } }
+    let (name, voice) = if kind == "new" { NEW_VOICES[which] } else { READY_VOICES[which] }
+    let was = name_at(song, ["parts", id.clone(), "sound"])
+    let (.Some(sounds), .Some(all)) = (song.get_view("sounds"), song.get_view("parts")) else { fail live.LiveError { why: "there is no such sound" } }
+    let (.Some(old), .Some(part)) = (sounds.get_view(was), all.get_view(id)) else { fail live.LiveError { why: "there is no such sound" } }
+    let new = std.json.Value.parse(voice_to_begin(name, voice)) catch { _ => fail live.LiveError { why: "there is no such sound" } }
+    let cards = keys_at(old, "pieces")
+    let sound = free_sound(song, name)?
+    out.changes.push("{\"set\":\"=sounds.$sound\",\"to\":${sound_of_its_own(new, old, cards)}}")
+    let mix = mix_goes_with(part, stem_of(was), name)
+    let text = if mix == "" { "" } else { "\"mix\":$mix" }
+    if part is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let t = match keys[i] {
+                "sound" => "\"$sound\"",
+                "mix" => "",
+                "set" | "drawn" => kept_of(values[i], cards, true),
+                "off" => kept_of(values[i], cards, false),
+                _ => values[i].encode(),
+            }
+            if t != "" { text.push("${if text == "" { "" } else { "," }}${std.json.encode(keys[i])}:$t") }
+        }
+    }
+    // What a person has typed stays its name.
+    let typed = typed_in(song, id)
+    if typed != "" { out.changes.push("{\"set\":\"=sounds.$sound.look\",\"to\":${look_named(new, id, typed, "")}}") }
+    if typed == "" && stem_of(id) == stem_of(was) && stem_of(id) != stem_of(name) {
+        let (to, _) = free_names(song, name)?
+        called_anew(song, id, to, "{$text}", mut out)
+    } else { out.changes.push("{\"set\":\"=parts.$id\",\"to\":{$text}}") }
+    let used = false
+    for o in keys_at(song, "parts") { if o != id && name_at(song, ["parts", o.clone(), "sound"]) == was { used = true } }
+    if !used { out.changes.push("{\"drop\":\"=sounds.$was\"}") }
+}
+
+/// The part under another name, with this text: first the new name, then all who named the old one, then the old one goes. The song holds at every step.
+fn called_anew(song: std.json.Value, id: str, name: str, text: str, mut out: NewEdit) {
+    let all = keys_at(song, "parts")
+    let at = 0u64
+    for k in 0..all.len() { if all[k] == id { at = k } }
+    out.changes.push("{\"set\":\"=parts.$name\",\"to\":$text,\"at\":$at}")
+    for o in all {
+        if o == id { continue }
+        if name_at(song, ["parts", o.clone(), "into"]) == id { out.changes.push("{\"set\":\"=parts.$o.into\",\"to\":\"$name\"}") }
+        if name_at(song, ["parts", o.clone(), "duck", "by"]) == id { out.changes.push("{\"set\":\"=parts.$o.duck.by\",\"to\":\"$name\"}") }
+    }
+    out.changes.push("{\"drop\":\"=parts.$id\"}")
+    out.part = name.clone()
+}

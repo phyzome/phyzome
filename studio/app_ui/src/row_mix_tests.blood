@@ -1,0 +1,85 @@
+namespace app_ui
+
+test "the fill follows the loudness: up in 25 ms, down in 320, ink for what is not heard, and never past its lightest" {
+    provide { std.sys.Host } {
+        let s = new_window(.Light)?
+        let levels: [f32; 32] = [1.0; 32]
+        s.sync_loud(levels[0..32], 0.025)
+        assert s.loud[3] > 0.6 && s.loud[3] < 0.66
+        for _ in 0..40u64 { s.sync_loud(levels[0..32], 0.025) }
+        assert s.loud[3] > 0.999
+        for i in 0..32u64 { levels[i] = 0.0 }
+        s.sync_loud(levels[0..32], 0.32)
+        assert s.loud[3] > 0.35 && s.loud[3] < 0.39
+        // It comes to rest, and then nothing changes any more.
+        for _ in 0..200u64 { s.sync_loud(levels[0..32], 0.016) }
+        for i in 0..32u64 { assert s.loud[i] == 0.0 }
+        // Soft is between, and what the ear hardly hears is none.
+        assert loud_of(0.1) > 0.4 && loud_of(0.1) < 0.7 && loud_of(0.005) == 0.0 && loud_of(9.0) == 1.0
+        // Another part's S, and its own M.
+        for i in 0..32u64 { levels[i] = 1.0 }
+        s.part_mute[3] = true
+        s.sync_loud(levels[0..32], 1.0)
+        assert s.loud[3] == 0.0 && s.loud[4] > 0.9
+        s.rest_loud()
+        assert s.loud[4] == 0.0
+        // Reduce Motion: slowly.
+        s.calm = true
+        s.sync_loud(levels[0..32], 0.025)
+        assert s.loud[4] > 0.0 && s.loud[4] < 0.03
+    }
+}
+
+test "the pan is a line in the panel: right is right, a click changes nothing, two bring it to the middle, and it says where it stands" {
+    provide { std.sys.Host } {
+        let app = new_open("kick", .Light)?
+        app.instrument_open = false
+        app.settling = false
+        app.panel.wish = .Some(true)
+        let i = 1u64
+        app.selected_part = i
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+        app.part_pan[i] = 0.0
+        let .Some(r) = w.rect_of(panel_part("level", "pan").child("slider")) else { assert false; return }
+        let (x, y) = (r.x + 40.0, r.y + 8.0)
+        w.input(mut app, ui.Input.Move { x, y })
+        w.input(mut app, ui.Input.Down { x, y })
+        // With a tremble, too, and where it stands aside.
+        app.part_pan[i] = 0.3
+        w.input(mut app, ui.Input.Move { x: x + 1.5, y })
+        w.input(mut app, ui.Input.Up { x: x + 1.5, y })
+        assert app.part_pan[i] == 0.3 && app.pending_commits.is_empty()
+        app.part_pan[i] = 0.0
+        w.input(mut app, ui.Input.Tick { now_ns: 3000000000u64 })
+        rows_come(mut app, mut w, mut sh)
+        w.input(mut app, ui.Input.Down { x, y })
+        w.input(mut app, ui.Input.Move { x: x + (r.w - 8.0) * 0.25, y })
+        assert (app.part_pan[i] - 0.5).abs() < 0.01 && row_reading(app, i) == "right 50" && app.pointer_shape(w) is .Sideways
+        w.input(mut app, ui.Input.Move { x: x - (r.w - 8.0) * 0.125, y })
+        assert row_reading(app, i) == "left 25"
+        w.input(mut app, ui.Input.Up { x: x - (r.w - 8.0) * 0.125, y })
+        assert row_reading(app, i).contains(".") && app.pending_commits.len() == 1 && app.pending_commits[0].param_key == "pan"
+        ui.App.on(mut app, StudioMsg.MixReset { index: i, is_pan: true }, mut ui.Cmds.new<StudioMsg>())
+        assert app.part_pan[i] == 0.0 && pan_words(0.0) == "middle"
+    }
+}
+
+test "the panel is opened and closed in a song without a track too, and the next song has it as a hand left it" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        app.panel.by_width = true
+        app.panel.wide = 1440.0
+        app.song.parts = []
+        assert app.panel_open() && app.panel.kept() == 0
+        for open in [false, true, false] {
+            ui.App.on(mut app, StudioMsg.Panel { step: .Toggle }, mut ui.Cmds.new<StudioMsg>())
+            ui.App.on(mut app, StudioMsg.Panel { step: PanelStep.Fold { which: 4u64 } }, mut ui.Cmds.new<StudioMsg>())
+            let next = PanelState { by_width: true, wide: 1440.0 }
+            next.takes(app.panel.kept())
+            assert app.panel_open() == open && next.wish == .Some(open) && next.folded == app.panel.folded
+        }
+    }
+}

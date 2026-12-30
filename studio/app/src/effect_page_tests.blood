@@ -1,0 +1,184 @@
+namespace app
+
+priv fn ep_part(info: live.SongInfo, id: str) -> u64 { for i in 0..info.parts.len() { if info.parts[i].id == id { return i } }; 0u64 }
+priv fn ep_turn(part: str, id: str, to: f64) -> app_ui.PendingFileEdit { app_ui.PendingFileEdit { part_idx: 0u64, part_id: part.clone(), param_key: "one.$id", is_word: false, num_val: to, word_val: "", off_mask: 0u32, called: "" } }
+priv fn ep_put(json: str, part: str, word: str) -> str fails { live.LiveError } { new_edit(json, read_song(json)?, app_ui.PendingFileEdit { part_idx: 0u64, part_id: part.clone(), param_key: app_ui.CHAIN_EDIT_KEY, is_word: true, num_val: 0.0, word_val: word.clone(), off_mask: 0u32, called: "" })?.json }
+
+test "every input of every effect the engine has can be turned, and its ends lie within the engine's" {
+    let missing = ""
+    let table = one.blocks()
+    for b in 0..table.len() {
+        let known = false
+        for t in 0..TURNS.len { if TURNS[t].0 == table[b].name { known = true } }
+        if !known { continue }
+        for i in 0..table[b].inputs.len() {
+            let q = table[b].inputs[i]
+            if q.name == "in" { continue }
+            match turn_of(table[b].name, q.name) {
+                .None => missing.push("${table[b].name}.${q.name} "),
+                .Some((_, low, high, _, log)) => if low < q.low.to_f64() - 0.0001 || high > q.high.to_f64() + 0.0001 || low >= high || log && low <= 0.0 { missing.push("${table[b].name}.${q.name}: ends ") },
+            }
+        }
+    }
+    std.test.assert_eq("missing", missing, "")
+}
+
+test "every effect of the song and every one behind the plus has a page of its own with something to turn" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        for o in live.chain_offers() {
+            let info = read_song(ep_put(json, "lead", "add|${o.id}|0")?)?
+            let e = info.parts[ep_part(info, "lead")].effects[0].same()
+            std.test.assert_eq("${o.id}", !e.knobs.is_empty() && e.side.starts_with(e.title), true)
+        }
+        let info = read_song(json)?
+        let (many, drawn) = (0u64, 0u64)
+        for p in info.parts {
+            let pages: Vec<str> = []
+            for e in p.effects {
+                std.test.assert_eq("${p.id} ${e.title}", e.knobs.is_empty() || pages.contains(e.side), false)
+                pages.push(e.side.clone())
+                for id in e.knobs { assert p.knob_slot(id).is_some() }
+                if e.kind == "echo" || e.kind == "room" || e.kind == "space" || e.kind == "tremble" || e.kind == "center" { if e.drawn { drawn = drawn + 1 } } else { assert !e.drawn }
+                many = many + 1
+            }
+            // A side of the sound with the name of a page would hide its own knobs.
+            for k in p.knobs { for e in p.effects { if k.group == e.side { std.test.assert_eq("${p.id}: ${k.id} on ${e.side}", e.knobs.contains(k.id), true) } } }
+        }
+        std.sys.Stdio.eprintln("$many effects, $drawn of them with a moving picture")
+        assert many > 0 && drawn > 0
+    }
+}
+
+test "the first turn makes a knob where the number stood: this part goes there, another with the same sound stays, and one step takes it back" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let info = read_song(json)?
+        let many = 0u64
+        for p in info.parts { for k in p.knobs {
+            if !k.id.starts_with(FIXED) { continue }
+            for to in [k.low, k.high] {
+                let next = new_edit(json, info, ep_turn(p.id, k.id, to))?.json
+                if to == k.now { continue }
+                let now = read_song(next)?
+                let q = now.parts[ep_part(now, p.id)]
+                let name = k.id[FIXED.len()..k.id.len()].clone()
+                let .Some(slot) = q.knob_slot(name) else { std.test.assert_eq("${p.id} ${k.id}", "no knob", ""); continue }
+                std.test.assert_eq("${p.id} ${k.id} at ${q.knobs[slot].now}, not $to", (q.knobs[slot].now - to).abs() <= 0.001 * (k.high - k.low), true)
+                assert (q.knobs[slot].start - k.start).abs() < 0.000001 && q.knob_slot(k.id).is_none() && q.effects.len() == p.effects.len()
+                for other in now.parts { if other.id != p.id && other.knob_slot(name) is .Some(n) && info.parts[ep_part(info, other.id)].knob_slot(name).is_none() { assert other.knobs[n].now == k.now } }
+            }
+            // Where it stands already nothing is written.
+            assert new_edit(json, info, ep_turn(p.id, k.id, k.now))?.json == json
+            many = many + 1
+        } }
+        std.sys.Stdio.eprintln("$many fixed numbers")
+        assert many > 20
+    }
+}
+
+test "opening every page leaves the file as it is, byte for byte; the first turn is one step" {
+    provide { std.sys.Host } {
+        let path = saved_as("effect-pages", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        let first = read_song_file(path)?
+        for i in 0..sess.current_info.parts.len() { for e in sess.current_info.parts[i].effects {
+            d.app.open_sound(i, e.side.clone())
+            std.test.assert_eq("page", d.app.active_stage, e.side)
+        } }
+        assert drain_pending_commits(mut sess, mut d.app).failed_parts.is_empty() && read_song_file(path)? == first && !sess.can_undo()
+        let p = sess.current_info.parts[0].id.clone()
+        for q in sess.current_info.parts { for k in q.knobs { if k.id.starts_with(FIXED) && k.now < k.high { 
+            assert put(mut sess, ep_turn(q.id, k.id, k.high)) == "" && read_song_file(path)? != first
+            assert sess.undo().is_some() && !sess.can_undo() && read_song_file(path)? == first
+            return
+        } } }
+        assert p == ""
+    }
+}
+
+test "a double click puts a fixed number back after its first turn too, and writes nothing where nobody turned" {
+    provide { std.sys.Host } {
+        let path = saved_as("effect-home", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        let i = ep_part(sess.current_info, "snare")
+        let first = read_song_file(path)?
+        let page = ""
+        let (at, was) = (0u64, 0.0f64)
+        for e in sess.current_info.parts[i].effects { for k in 0..e.knobs.len() { if page == "" && k < 6 && e.knobs[k].starts_with(FIXED) { page = e.side.clone(); at = k; was = sess.current_info.parts[i].knobs[sess.current_info.parts[i].knob_slot(e.knobs[k]) ?? 0u64].now } } }
+        assert page != ""
+        d.app.open_sound(i, page)
+        for turns in 1..3u64 {
+            for n in 0..turns {
+                d.does(app_ui.StudioMsg.InstPickKnob { slot: at })
+                for m in 0..4u64 { d.does(app_ui.StudioMsg.InstStepKnob { dir: 1i32, fine: false }) }
+                assert drain_pending_commits(mut sess, mut d.app).failed_parts.is_empty()
+            }
+            let turned = read_song_file(path)?
+            assert turned != first
+            d.does(app_ui.StudioMsg.InstKnobReset { slot: at })
+            assert !d.app.pending_commits.is_empty()
+            let _ = drain_pending_commits(mut sess, mut d.app)
+            let q = sess.current_info.parts[i]
+            let near = false
+            for e in q.effects { if e.side == page { near = (q.knobs[q.knob_slot(e.knobs[at]) ?? 0u64].now - was).abs() < 0.00001 } }
+            assert near && read_song_file(path)? != turned
+            while sess.undo().is_some() {}
+            d.app.apply_reloaded_song(clone_song_info(sess.current_info), [false; 32], Vec.new(), Vec.new(), "")
+            assert read_song_file(path)? == first
+            // A fixed number again, and where it stood: the double click writes nothing.
+            d.does(app_ui.StudioMsg.InstKnobReset { slot: at })
+            let _ = drain_pending_commits(mut sess, mut d.app)
+            assert read_song_file(path)? == first
+        }
+    }
+}
+
+test "a page says before the turn that another part's lock holds the sound" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let info = read_song(json)?
+        for p in info.parts { for e in p.effects { assert e.held == "" } }
+        let twin = new_edit(json, info, step(0u64, "snare", app_ui.PART_EDIT_KEY, 0.0, "copy"))?.json
+        // A copy has a sound of its own; this song has two parts that share one, as somebody else may write it.
+        let v = std.json.Value.parse(twin)?
+        for id in keys_at(v, "parts") { if id != "snare" && id.starts_with("snare") { let (w, _) = one.changed_all(v, ["{\"set\":\"=parts.$id.sound\",\"to\":\"${name_at(v, ["parts", "snare", "sound"])}\"}"])?; twin = w.encode() } }
+        let now = read_song(twin)?
+        let (a, b) = (ep_part(now, "snare"), 0u64)
+        for i in 0..now.parts.len() { if now.parts[i].id != "snare" && now.parts[i].id.starts_with("snare") { b = i } }
+        assert b != 0 && now.parts[b].effects[0].also == "snare" && now.parts[b].effects[0].held == ""
+        let path = saved_as("effect-held", twin)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        assert put(mut sess, step(a, "snare", "__lock__", 1.0, "")) == "" && sess.current_info.parts[a].locked
+        assert sess.current_info.parts[b].effects[0].held == "snare" && sess.current_info.parts[a].effects[0].held == ""
+        for k in sess.current_info.parts[b].knobs { if k.id.starts_with(FIXED) && k.now < k.high { assert put(mut sess, ep_turn(sess.current_info.parts[b].id, k.id, k.high)).contains("snare"); return } }
+        assert "no fixed number" == ""
+    }
+}
+
+test "taking away the effect whose page is open leads to Main, not to another of its name" {
+    provide { std.sys.Host } {
+        let one = ep_put(read_song_file("studio/tests/studio/new-song.json")?, "lead", "add|room|0")?
+        let json = ep_put(one, "lead", "add|room|1")?
+        let path = saved_as("effect-gone", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        let i = ep_part(sess.current_info, "lead")
+        for k in 0..2u64 {
+            let e = sess.current_info.parts[i].effects[k].same()
+            d.app.open_sound(i, e.side.clone())
+            assert d.app.active_stage == e.side
+            d.app.pending_commits.push(app_ui.PendingFileEdit { part_idx: i, part_id: "lead", param_key: app_ui.CHAIN_EDIT_KEY, is_word: true, num_val: 0.0, word_val: "away|${e.id}", off_mask: 0u32 })
+            assert drain_pending_commits(mut sess, mut d.app).failed_parts.is_empty()
+            std.test.assert_eq("page", d.app.active_stage, "Main")
+            let _ = sess.undo()
+            d.app.apply_reloaded_song(clone_song_info(sess.current_info), [false; 32], Vec.new(), Vec.new(), "")
+        }
+    }
+}

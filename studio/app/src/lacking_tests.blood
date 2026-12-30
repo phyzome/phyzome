@@ -1,0 +1,61 @@
+namespace app
+
+priv fn lk_song(block: str) -> str {
+    "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":16,\"sections\":{\"a\":[1,4]},\"sounds\":{\"k\":{\"title\":\"Warm Lamp\",\"rules\":2,\"knobs\":{\"bell\":{\"low\":0,\"high\":1,\"start\":0.5}},\"main\":[\"bell\"],\"voice\":[{\"as\":\"keys\",\"do\":\"$block\",\"bell\":\"bell\"}],\"out\":\"keys\"},\"b\":${NEW_VOICES[0].1}},\"lines\":{\"n\":[[0,1,60,100]],\"m\":[[0,2,40,100]]},\"parts\":{\"keys\":{\"sound\":\"k\",\"line\":\"n\"},\"low\":{\"sound\":\"b\",\"line\":\"m\"}}}"
+}
+
+test "a song with an instrument that is not here opens, says so, and is saved and taken back with that track as it was" {
+    provide { std.sys.Host } {
+        for block in ["tine", "bar", "strings"] {
+            let what = one.lacking(block)
+            let path = saved_as("lacking-$block", lk_song(block))?
+            defer away(path)
+            let sess = SongSession.open(path, .None)?
+            std.test.assert_eq(block, sess.adds, "keys is silent: this version has no $what")
+            std.test.assert_eq("room in the bar", sess.adds.len() <= NOTICE_MOST, true)
+            assert sess.current_info.parts.len() == 2 && sess.current_info.parts[0].called == "Not in this version: Warm Lamp" && sess.current_info.parts[0].notes.len() == 1
+            let begins = read_song_file(path)?
+            let kept = word_at(std.json.Value.parse(begins)?, ["sounds", "k"])
+            // The other track is turned down, then the silent one's own knob is turned: both are written, and its sound stays letter for letter.
+            for (at, id, key) in [(1u64, "low", "mix.gain"), (0, "keys", "bell")] {
+                let _ = sess.commit_edit(ss_make_edit(at, id, key, 0.25))?
+                let now = read_song_file(path)?
+                std.test.assert_eq("$block: $id is written", now != begins, true)
+                std.test.assert_eq("$block: the sound stays", word_at(std.json.Value.parse(now)?, ["sounds", "k"]), kept)
+                sess.hand = sess.hand + 1u64
+            }
+            assert sess.undo().is_some() && sess.undo().is_some()
+            std.test.assert_eq("$block: both taken back", read_song_file(path)?, begins)
+            // It comes in from outside: said once, not again with each change.
+            assert silent_says(begins, begins) == "" && silent_says(begins, "{}") != ""
+        }
+    }
+}
+
+priv fn lk_parts(block: str, ids: [str]) -> str {
+    let parts = ""
+    for id in ids { parts.push("${if parts == "" { "" } else { "," }}\"$id\":{\"sound\":\"k\",\"line\":\"n\"}") }
+    "{\"one\":1,\"sounds\":{\"k\":{\"voice\":[{\"as\":\"keys\",\"do\":\"$block\"}]}},\"parts\":{$parts}}"
+}
+test "the track that is silent is called as it was typed, and a long name leaves room for the rest" {
+    for block in ["tine", "bar", "strings"] {
+        if one.lacking(block) == "" { continue }
+        for (typed, said) in [("Großes Klavier", "Großes Klavier"), ("keys, the very long one that nobody reads", "keys, the very long one…")] {
+            let text = lk_song(block).replace("{\"title\":\"Warm Lamp\"", "{\"look\":{\"names\":{\"keys\":${std.json.encode(typed)}}},\"title\":\"Warm Lamp\"")
+            let says = silent_says(text, "")
+            std.test.assert_eq(block, says, "$said is silent: this version has no ${one.lacking(block)}")
+            assert says.char_count() <= NOTICE_MOST
+            let song = read_song(text)?
+            assert song.parts[0].typed == typed && song.parts[0].called == "${live.NOT_HERE}Warm Lamp" && live.track_read(song.parts[0]) == typed
+            std.test.assert_eq("read once", live.line_read(says, song.parts), says)
+        }
+    }
+}
+test "several such tracks are named where the bar has room for it, and counted where it has none" {
+    let missing: Vec<str> = []
+    for block in ["tine", "bar", "strings"] { if one.lacking(block) != "" { missing.push(block.clone()) } }
+    if missing.is_empty() { return }
+    std.test.assert_eq("two", silent_says(lk_parts(missing[0], ["lamp", "glow"]), ""), "lamp, glow are silent: this version has no ${one.lacking(missing[0])}")
+    let many = silent_says(lk_parts(missing[0], ["a_long_name_of_a_track", "another_long_name", "one_more_long_name"]), "")
+    std.test.assert_eq("many", many, "3 tracks are silent: this version has no ${one.lacking(missing[0])}")
+}

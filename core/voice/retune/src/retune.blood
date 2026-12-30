@@ -1,0 +1,196 @@
+namespace retune
+
+// Brings a sung note to the note of a guide. Each note moves as a whole:
+// its vibrato, its slides and how it begins stay. Where there is no guide, or
+// nobody sings, or the voice is on its way to another note, it is the voice as it came.
+
+/// So many frames later than it came in does the voice come out, whatever the knobs say.
+pub const LATE: u64 = 1920
+/// The most a try may hold it back.
+pub const MOST: u64 = 2880
+
+pub struct State {
+    priv voice: sung.Voice, priv pair: sung.Pair, priv quiet: u64, priv look: u64,
+    priv back_l: Vec<f32>, priv back_r: Vec<f32>,
+    // The guide and how much, kept for as long as the voice is held back.
+    priv to: Vec<f32>, priv much: Vec<f32>,
+    // Whether pieces are laid at marks, or the voice is read straight on.
+    priv moves: bool,
+    // How far the voice stands from the guide, for the last 18 hundredths of a second of this note.
+    priv far: [f64; 18], priv count: u64, priv hop: u64, priv mean: f64, priv last: f64,
+    // The last three keys at which it turned, and how long it went between them.
+    priv ends: [f64; 3], priv times: [u64; 2], priv turns: u64, priv top: f64, priv top_at: u64, priv since: u64, priv rises: bool, priv keys: f64,
+    // The key it hears, 0 for none. Only told, never used.
+    priv key: f64,
+}
+
+/// Makes `to` the same as `from`. Takes no memory.
+pub fn into(from: State, mut to: State) {
+    sung.voice_into(from.voice, mut to.voice)
+    let _ = std.slice.copy_from(mut to.back_l[..], from.back_l[..])
+    let _ = std.slice.copy_from(mut to.back_r[..], from.back_r[..])
+    let _ = std.slice.copy_from(mut to.to[..], from.to[..])
+    let _ = std.slice.copy_from(mut to.much[..], from.much[..])
+    to.pair = from.pair; to.quiet = from.quiet; to.look = from.look; to.moves = from.moves; to.far = from.far; to.count = from.count
+    to.hop = from.hop; to.mean = from.mean; to.last = from.last; to.ends = from.ends; to.times = from.times; to.turns = from.turns
+    to.top = from.top; to.top_at = from.top_at; to.since = from.since; to.rises = from.rises; to.keys = from.keys; to.key = from.key
+}
+priv const LINE: u64 = 4096
+
+pub fn new() -> State { looking(LATE) }
+/// For tries: held back by another number of frames.
+pub fn looking(look: u64) -> State {
+    assert look <= MOST
+    State { voice: sung.voice_new(), pair: straight(look), quiet: sung.RING, look, back_l: lanes.zeros(LINE), back_r: lanes.zeros(LINE),
+        to: lanes.zeros(LINE), much: lanes.zeros(LINE), moves: false, far: [0.0; 18], count: 0, hop: 0, mean: 0.0, last: 0.0, ends: [0.0; 3], times: [0; 2], turns: 0, top: 0.0, top_at: 0, since: 0, rises: true, keys: 0.0, key: 0.0 }
+}
+priv fn straight(look: u64) -> sung.Pair {
+    let p = sung.pair_new()
+    p.old.from = -look.to_f64()
+    p.new.from = -look.to_f64()
+    p
+}
+/// Whether nothing is left in it, and the next phrase finds it as the first one did.
+pub fn rests(s: State) -> bool { s.quiet >= sung.RING && s.voice.now == 0 }
+/// As if it had never been played.
+pub fn fresh(mut s: State) {
+    sung.voice_fresh(mut s.voice)
+    s.pair = straight(s.look); s.quiet = sung.RING; s.moves = false; s.count = 0; s.hop = 0; s.mean = 0.0; s.last = 0.0; s.turns = 0; s.top_at = 0; s.since = 0; s.keys = 0.0; s.key = 0.0; s.far = [0.0; 18]; s.ends = [0.0; 3]; s.times = [0; 2]
+    for n in 0..LINE { s.back_l[n] = 0.0; s.back_r[n] = 0.0; s.to[n] = 0.0; s.much[n] = 0.0 }
+}
+/// `to`, which is new, becomes what `from` is, in the memory it has. Every field has to stand here.
+pub fn over(mut to: State, from: State) {
+    sung.voice_over(mut to.voice, from.voice)
+    if from.voice.now > 0 { for n in 0..LINE { to.back_l[n] = from.back_l[n]; to.back_r[n] = from.back_r[n]; to.to[n] = from.to[n]; to.much[n] = from.much[n] } }
+    to.pair = from.pair; to.quiet = from.quiet; to.look = from.look; to.moves = from.moves; to.far = from.far; to.count = from.count; to.hop = from.hop; to.mean = from.mean; to.last = from.last
+    to.ends = from.ends; to.times = from.times; to.turns = from.turns; to.top = from.top; to.top_at = from.top_at; to.since = from.since; to.rises = from.rises; to.keys = from.keys; to.key = from.key
+}
+
+/// The key it hears right now, 0 for none, for a window to show.
+pub fn hears(s: State) -> f64 { s.key }
+/// How far it moves the voice right now, in keys, for a window to show.
+pub fn moved(s: State) -> f64 { s.keys }
+
+// Once every 10 ms: how far the voice at `place` is to be moved.
+priv fn aim(mut s: State, place: f64) {
+    let i = place.to_u64() % LINE
+    let (to, much) = (s.to[i].to_f64(), s.much[i].to_f64())
+    let hz = sung.pitch_near(s.voice, place)
+    s.key = if hz == 0.0 { 0.0 } else { 69.0 + 12.0 * std.f64.log2(hz / 440.0) }
+    if hz == 0.0 || to <= 0.0 { s.count = 0; s.turns = 0; if hz == 0.0 { s.keys = 0.0 } else { s.keys = 0.8 * s.keys }; return }
+    let key = 69.0 + 12.0 * std.f64.log2(hz / 440.0)
+    let far = to - key
+    // More than this is no wrong note but another one, or the way there.
+    if far.abs() > 1.5 && !shakes(s, key) { s.count = 0; s.turns = 0; s.keys = 0.8 * s.keys; return }
+    turn(mut s, key)
+    if shakes(s, key) {
+        // A wide vibrato: the note stands in the middle between its ends.
+        s.mean = to - 0.25 * (s.ends[0] + 2.0 * s.ends[1] + s.ends[2])
+        s.last = far
+        s.count = std.num.max(s.count, 18)
+        for k in 0..18u64 { s.far[k] = s.mean }
+        if s.mean.abs() < 0.6 { s.keys = s.keys + 0.3 * (s.mean * much - s.keys) } else { s.keys = 0.8 * s.keys }
+        return
+    }
+    // Faster than a usual vibrato: on the way to another note. What it was moved by goes along.
+    let fast = (far - s.last).abs() > 0.22
+    s.last = far
+    if fast { s.count = 0; return }
+    // The voice went to another note, or the guide did: counted anew.
+    if (far - s.mean).abs() > 0.7 { s.count = 0 }
+    s.far[s.count % 18] = far
+    s.count = s.count + 1
+    // The mean over one turn of a vibrato: what is left is where the note as a whole stands.
+    let n = std.num.min(s.count, 18)
+    let sum = 0.0f64
+    for k in 0..n { sum = sum + s.far[k] }
+    s.mean = sum / n.to_f64()
+    // Nobody changes notes in the same moment as the guide. Far from its note it
+    // waits 150 ms, whether the one or the other catches up; near it, it begins
+    // slowly, since the first half of a vibrato says little about the note.
+    if s.mean.abs() > 0.6 && s.count < 15 { s.keys = 0.8 * s.keys; return }
+    s.keys = s.keys + 0.3 * std.num.min(n, 9).to_f64() / 9.0 * (s.mean * much - s.keys)
+}
+// Notes where the voice turns: up, down, up. `top` is the furthest it went since the last turn.
+priv fn turn(mut s: State, key: f64) {
+    s.since = s.since + 1
+    if s.turns == 0 { s.turns = 1; s.top = key; s.rises = true; s.since = 0; s.top_at = 0; return }
+    if (key > s.top) == s.rises { s.top = key; s.top_at = s.since; return }
+    if (key - s.top).abs() < 0.15 { return }
+    s.ends[0] = s.ends[1]; s.ends[1] = s.ends[2]; s.ends[2] = s.top
+    s.times[0] = s.times[1]; s.times[1] = s.top_at
+    s.turns = std.num.min(s.turns + 1, 4)
+    s.since = s.since - s.top_at
+    s.top_at = s.since
+    s.top = key
+    s.rises = !s.rises
+}
+// Whether the last three turns are those of a wide vibrato: 4 to 8 a second, back to where it was, and still inside.
+priv fn shakes(s: State, key: f64) -> bool {
+    let (lo, hi) = (std.f64.min(s.ends[1], s.ends[2]), std.f64.max(s.ends[1], s.ends[2]))
+    s.turns == 4 && hi - lo > 0.8 && hi - lo < 3.0 && (s.ends[0] - s.ends[2]).abs() < 0.3 && s.times[1] >= 6 && s.times[1] <= 13 && s.since < 16 && key > lo - 0.3 && key < hi + 0.3
+}
+
+priv fn next(mut s: State) {
+    let q = s.pair
+    let look = s.look.to_f64()
+    let hop = std.num.max(q.new.u - look, 0.0).to_u64() / sung.HOP
+    while s.hop <= hop { let h = s.hop; aim(mut s, (h * sung.HOP).to_f64()); s.hop = h + 1 }
+    let u = q.new.u + q.step
+    let m = sung.near(mut s.voice, std.num.max(u - look, 0.0))
+    q.old = q.new
+    if m.long > 0.0 && !s.moves && s.keys.abs() > 0.02 {
+        // It begins to move on a mark, where straight on and laid anew are the same.
+        let v = m.from + look
+        if v > q.old.u + 32.0 { u = v } else { u = v + m.long }
+        s.moves = true
+        q.new = sung.Piece { u, from: u - look, size: 1.0 }
+        q.step = m.long * std.f64.exp2(-s.keys / 12.0)
+    } else if m.long > 0.0 && s.moves {
+        q.new = sung.Piece { u, from: m.from, size: 1.0 }
+        q.step = m.long * std.f64.exp2(-s.keys / 12.0)
+        if s.keys.abs() < 0.01 {
+            // Nothing to move any more: back to where the voice is, at most 9 cents off, and then straight on.
+            let off = u - look - m.from
+            off = off - (off / m.long + 0.5).floor() * m.long
+            if off.abs() < 0.02 { s.moves = false; q.new.from = u - look; q.step = 240.0 } else { q.step = m.long - std.num.clamp(off, -0.005 * m.long, 0.005 * m.long) }
+        }
+    } else {
+        s.moves = false
+        q.new = sung.Piece { u, from: u - look, size: 1.0 }
+        q.step = 240.0
+    }
+    s.pair = q
+}
+
+// A knob inside its ends; what is no number is `none`, so that it cannot stay in here.
+@inline(always)
+priv fn held(x: f32, low: f32, high: f32, none: f32) -> f32 { if x > high { high } else if x >= low { x } else if x < low { low } else { none } }
+
+@inline(always)
+priv fn usable(x: f32) -> f32 { if x.abs() < 1000000.0 { x } else { 0.0 } }
+
+/// Changes a stretch of stereo sound in place. The voice is what both sides share; what they do not share stays as it is.
+///   to       the key of the guide's note, 0 for none
+///   amount   0 to 1: how much of the way it goes
+pub fn play(mut s: State, to: [f32], amount: [f32], mut left: [f32], mut right: [f32]) {
+    for n in 0..left.len {
+        let (l, r) = (usable(left[n]), usable(right[n]))
+        if l != 0.0 || r != 0.0 { s.quiet = 0 } else if s.quiet >= sung.RING { if s.voice.now > 0 { fresh(mut s) }; left[n] = 0.0; right[n] = 0.0; continue } else { s.quiet = std.num.min(s.quiet + 1, sung.RING) }
+        let i = s.voice.now
+        s.back_l[i % LINE] = l
+        s.back_r[i % LINE] = r
+        s.to[i % LINE] = held(to[n], 0.0, 127.0, 0.0)
+        s.much[i % LINE] = held(amount[n], 0.0, 1.0, 0.0)
+        sung.hear(mut s.voice, 0.5 * (l + r))
+        while s.pair.new.u <= i.to_f64() { next(mut s) }
+        let then = (i + LINE - s.look) % LINE
+        let (a, b) = if i >= s.look { (s.back_l[then], s.back_r[then]) } else { (0.0f32, 0.0f32) }
+        let q = s.pair
+        // Straight on in both pieces: to the bit.
+        let plain = q.old.u - q.old.from == s.look.to_f64() && q.new.u - q.new.from == s.look.to_f64()
+        let more = if plain { 0.0f32 } else { sung.pair_at(s.voice, q, i.to_f64()).to_f32() - 0.5 * (a + b) }
+        left[n] = a + more
+        right[n] = b + more
+    }
+}

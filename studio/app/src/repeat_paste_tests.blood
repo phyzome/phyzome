@@ -1,0 +1,128 @@
+namespace app
+
+// Repeat of a take, of bars and of notes, and Paste twice, each written, taken back and opened again.
+
+priv fn rp_edit(part: str, key: str, word: str, called: str) -> app_ui.PendingFileEdit { app_ui.PendingFileEdit { part_idx: 0u64, part_id: part.clone(), param_key: key.clone(), is_word: true, num_val: 0.0, word_val: word.clone(), off_mask: 0u32, called: called.clone(), tells: called.clone() } }
+priv fn rp_opened(path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, live.LiveError } { let s = SongSession.open(path, .None)?; s.history.current_json() }
+
+priv fn rp_at(at: f64, beats: f64) -> live.PieceInfo { live.PieceInfo { id: "x", of: "y", at, beats, from: 0.0, to: beats } }
+priv fn rp_n(at: f64, len: f64, key: i32) -> live.NoteInfo { live.NoteInfo { beat: at.to_f32(), len: len.to_f32(), key, vel: 100u8 } }
+
+test "Paste twice at one place puts the second right behind the first, on through the next gap; each is one Undo and is there when opened again" {
+    provide { std.sys.Host } {
+        let path = tc_song("repeat-paste")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let first = read_song_file(path)?
+        let d = new_desk(sess.current_info)
+        let long = sess.current_info.bpm / 60.0
+        tc_pick(mut d, 4.0)
+        d.does(app_ui.StudioMsg.ClipCopy)
+        d.app.head_beat = 12.0
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert tc_goes(mut sess, mut d) && d.app.notice_text == "Paste take"
+        let one_more = read_song_file(path)?
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert tc_goes(mut sess, mut d)
+        std.test.assert_eq("${d.app.notice_text}", d.app.notice_text == "Paste take, behind the take that lies there", true)
+        let p = d.app.song.parts[tc_track(d)].pieces.len()
+        assert p == 3u64
+        let last = d.app.picked_piece() ?? 99u64
+        let q = d.app.song.parts[tc_track(d)].pieces[last].same()
+        assert q.id == "p1_3" && (q.at - 12.0 - long).abs() < 0.000001 && q.of == "low" && q.from == 0.5 && q.to == 1.5
+        assert tc_line(path)?.contains("\"as\":\"p1_3\"") && rp_opened(path)? == read_song_file(path)?
+        // Before a take and too near to it: it goes behind that one.
+        d.app.head_beat = 3.0
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert tc_goes(mut sess, mut d)
+        let q = d.app.song.parts[tc_track(d)].pieces[d.app.picked_piece() ?? 99u64].same()
+        assert (q.at - 4.0 - long).abs() < 0.000001
+        assert keys_at(std.json.Value.parse(read_song_file(path)?)?, "recordings").len() == 2u64
+        assert sess.undo().is_some() && sess.undo().is_some() && read_song_file(path)? == one_more
+        assert sess.undo().is_some() && read_song_file(path)? == first && !sess.can_undo()
+    }
+}
+
+test "Repeat puts a take right behind itself, picks it, and goes on from there; behind the end of the song it says so" {
+    provide { std.sys.Host } {
+        let path = tc_song("repeat-take")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let first = read_song_file(path)?
+        let d = new_desk(sess.current_info)
+        let long = sess.current_info.bpm / 60.0
+        let id = "p1"
+        for k in 1..4u64 {
+            d.app.pending_commits.push(rp_edit("sings", app_ui.PIECE_EDIT_KEY, "copy|$id|behind", "Repeat take"))
+            d.app.selected_part = tc_track(d)
+            assert tc_goes(mut sess, mut d) && d.app.notice_text == "Repeat take"
+            let q = d.app.song.parts[tc_track(d)].pieces[d.app.picked_piece() ?? 99u64].same()
+            id = q.id.clone()
+            std.test.assert_eq("$k ${q.at}", (q.at - 4.0 - long * k.to_f64()).abs() < 0.000001, true)
+        }
+        assert rp_opened(path)? == read_song_file(path)?
+        // The first once more: the others lie there, and it goes behind them all.
+        d.app.pending_commits.push(rp_edit("sings", app_ui.PIECE_EDIT_KEY, "copy|p1|behind", "Repeat take"))
+        assert tc_goes(mut sess, mut d) && d.app.notice_text == "Repeat take, behind the take that lies there"
+        for _ in 0..4u64 { assert sess.undo().is_some() }
+        assert read_song_file(path)? == first
+        let e = put(mut sess, rp_edit("sings", app_ui.PIECE_EDIT_KEY, "copy|gone|behind", ""))
+        assert e == "this take is no longer there"
+        let near = "move|p1|${plain_number(sess.current_info.beats - long)}"
+        assert put(mut sess, rp_edit("sings", app_ui.PIECE_EDIT_KEY, near, "")) == ""
+        assert put(mut sess, rp_edit("sings", app_ui.PIECE_EDIT_KEY, "copy|p1|behind", "")) == "the song ends there"
+    }
+}
+
+test "a free place is behind everything that is in the way, whatever the order; bars go on by whole times of themselves" {
+    let all: Vec<live.PieceInfo> = [rp_at(8.0, 2.0), rp_at(4.0, 4.0), rp_at(13.0, 1.0)]
+    assert free_place(all, 0.0, 4.0) == 0.0 && free_place(all, 1.0, 4.0) == 14.0 && free_place(all, 5.0, 3.0) == 10.0 && free_place(all, 20.0, 9.0) == 20.0
+    assert free_place([], 3.5, 100.0) == 3.5
+}
+
+test "Repeat of bars leaves the notes behind them as they are and takes the next room; one Undo; a full song says so" {
+    provide { std.sys.Host } {
+        let song = "{\"one\":1,\"title\":\"X\",\"bpm\":120,\"beats\":16,\"sounds\":{\"bass\":${NEW_VOICES[0].1}},\"lines\":{\"low\":[[0,1,40,100],[3,3,43,90],[9,1,45,80]]},\"parts\":{\"bass\":{\"sound\":\"bass\",\"line\":\"low\"}}}"
+        let path = saved_as("repeat-bars", song)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let first = read_song_file(path)?
+        // What rings out of the bars does not count as in the way; the note of the third bar does.
+        assert free_bars(sess.current_info.parts[0], 0.0, 4.0, 16.0) == .Some(4.0)
+        assert free_bars(sess.current_info.parts[0], 4.0, 8.0, 16.0) == .Some(12.0)
+        assert put(mut sess, rp_edit("bass", app_ui.BLOCK_EDIT_KEY, "copy|0|4|behind", "Repeat bars")) == "" && sess.adds == ""
+        let line = word_at(std.json.Value.parse(read_song_file(path)?)?, ["lines", "low"])
+        std.test.assert_eq(line, line == "[[0,1,40,100],[3,1,43,90],[4,1,40,100],[7,3,43,90],[9,1,45,80]]", true)
+        assert put(mut sess, rp_edit("bass", app_ui.BLOCK_EDIT_KEY, "copy|4|8|behind", "Repeat bars")) == "" && sess.adds == "behind the notes that are there"
+        assert rp_opened(path)? == read_song_file(path)?
+        assert put(mut sess, rp_edit("bass", app_ui.BLOCK_EDIT_KEY, "copy|12|16|behind", "Repeat bars")) == "the song has no room behind them"
+        assert sess.undo().is_some() && sess.undo().is_some() && read_song_file(path)? == first
+    }
+}
+
+test "notes come again in time with themselves, behind those that are there, through the file and back" {
+    assert live.notes_span([rp_n(0.0, 0.5, 60i32), rp_n(3.0, 0.5, 60i32)], 0.25) == 4.0
+    assert live.notes_span([rp_n(0.0, 0.25, 60i32), rp_n(0.5, 0.25, 60i32)], 0.25) == 0.75 && live.notes_span([rp_n(0.0, 0.3, 60i32)], 0.0) > 0.29
+    assert live.notes_span([rp_n(0.0, 4.0, 60i32)], 0.25) == 4.0
+    let there = [rp_n(8.5, 1.0, 60i32), rp_n(12.5, 1.0, 60i32)]
+    assert live.notes_free(there, [rp_n(0.0, 1.0, 60i32)], 8.5, 4.0, 64.0) == 16.5
+    // Another key is no obstacle, nor one that only touches.
+    assert live.notes_free(there, [rp_n(0.0, 1.0, 62i32)], 8.5, 4.0, 64.0) == 8.5 && live.notes_free(there, [rp_n(0.0, 1.0, 60i32)], 9.5, 4.0, 64.0) == 9.5
+    provide { std.sys.Host } {
+        let song = "{\"one\":1,\"title\":\"X\",\"bpm\":120,\"beats\":16,\"sounds\":{\"bass\":${NEW_VOICES[0].1}},\"lines\":{\"low\":[[0.5,1,40,100],[2,1,43,90]]},\"parts\":{\"bass\":{\"sound\":\"bass\",\"line\":\"low\"}}}"
+        let path = saved_as("repeat-notes", song)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let first = read_song_file(path)?
+        for k in 1..3u64 {
+            let copied = [rp_n(0.0, 1.0, 40i32), rp_n(1.5, 1.0, 43i32)]
+            let at = live.notes_free(sess.current_info.parts[0].notes[..], copied, 0.5, live.notes_span(copied, 0.25), 16.0)
+            assert at == 0.5 + 3.0 * k.to_f64()
+            let word = ""
+            for c in copied { let m = live.NoteInfo { beat: (at + c.beat.to_f64()).to_f32(), len: c.len, key: c.key, vel: c.vel }; word = "$word${if word == "" { "" } else { ";" }}${note_word("put", rp_n(0.0, 0.0, 0i32), m)}" }
+            assert put(mut sess, rp_edit("bass", app_ui.NOTES_EDIT_KEY, word, "Repeat notes")) == ""
+        }
+        assert sess.current_info.parts[0].notes.len() == 6u64 && rp_opened(path)? == read_song_file(path)?
+        assert sess.undo().is_some() && sess.undo().is_some() && read_song_file(path)? == first
+    }
+}

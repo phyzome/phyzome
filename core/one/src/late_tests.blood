@@ -1,0 +1,308 @@
+namespace one
+
+// Parts that come out late, beside the same song where nothing is late: with `to`
+// at 0 a retune gives the voice as it came, so both must be the same on the beat.
+priv const FIRST: str = "{\"as\":\"tunes\",\"do\":\"retune\",\"to\":0}"
+priv const NOTHING: str = "{\"as\":\"tunes\",\"do\":\"lift\",\"db\":0}"
+priv const WET: str = "{\"as\":\"hall\",\"do\":\"room\",\"add\":0.3,\"time\":0.6}"
+priv const LINES_GO: str = "{\"set\":\"parts.bass.drawn\",\"to\":{\"cutoff\":[[0,200],[1.5,5000],[3,300]],\"mix.gain\":[[0,0.2],[1,1.5],[1.5,0.4],[4,1]],\"mix.pan\":[[0,-0.5],[2,0.5]]}}"
+priv const DUCKS: str = "{\"set\":\"parts.bass.duck\",\"to\":{\"by\":\"kick\",\"down\":18,\"attack\":1,\"release\":90}}"
+priv const GROUP: str = "{\"set\":\"parts.all\",\"to\":{\"sound\":\"sum\"}}"
+
+// Both songs: with what is late in the bass, in the kick, in a group of the parts named.
+priv struct Twins { late: std.json.Value, plain: std.json.Value }
+priv fn twins(bass: bool, kick: bool, group: [str], more: [str]) -> Twins fails { Wrong } {
+    let both: Vec<std.json.Value> = []
+    for late in [true, false] {
+        let it = if late { FIRST } else { NOTHING }
+        let v = after(song(), ["{\"drop\":\"sounds.growl.after.tape\"}", SHORT_LINE])?
+        v = after(v, ["{\"set\":\"sounds.growl.after\",\"to\":[${if bass { it } else { NOTHING }},$WET]}"])?
+        if kick { v = after(v, ["{\"set\":\"sounds.drum.after\",\"to\":[$it]}"])? }
+        if group.len > 0 {
+            v = after(v, ["{\"set\":\"sounds.sum\",\"to\":{\"title\":\"Sum\",\"knobs\":{},\"after\":[$it]}}", GROUP])?
+            for name in group { v = after(v, ["{\"set\":\"parts.$name.into\",\"to\":\"all\"}"])? }
+        }
+        both.push(after(v, more)?)
+    }
+    Twins { late: both[0].clone(), plain: both[1].clone() }
+}
+priv const SHORT_LINE: str = "{\"set\":\"lines.low\",\"to\":[[0,0.7,33,90],[0.75,0.7,40,127],[1.5,0.9,36,100],[2.5,1.2,45,110]]}"
+priv fn listed_cases() -> Vec<(str, bool, bool, Vec<str>, Vec<str>)> {
+    [("bass", true, false, [], []), ("bass and its lines", true, false, [], [LINES_GO]), ("both", true, true, [], [LINES_GO]),
+     ("bass gives way", true, false, [], [DUCKS]), ("both, and gives way", true, true, [], [DUCKS, LINES_GO]), ("kick, and the bass gives way", false, true, [], [DUCKS]),
+     ("a group", false, false, ["bass", "kick"], [LINES_GO]), ("a group that gives way", false, false, ["bass"], ["{\"set\":\"parts.all.duck\",\"to\":{\"by\":\"kick\",\"down\":18,\"attack\":1,\"release\":90}}"]),
+     ("late in a late group", true, false, ["bass", "kick"], [DUCKS, LINES_GO]), ("in a late group, gives way to one outside", false, false, ["bass"], [DUCKS]), ("all of it", true, true, ["bass"], [DUCKS, LINES_GO])]
+}
+// Two songs at the same place go on together: how far apart after `skip` frames.
+priv fn apart(mut a: Player, p: Plan, mut b: Player, q: Plan, frames: u64, skip: u64) -> (f32, f32) {
+    let (x, y) = (play(mut a, p, frames, 256), play(mut b, q, frames, 256))
+    (far(x[2 * skip..x.len()], y[2 * skip..y.len()]), loudest_of(x[2 * skip..x.len()]))
+}
+
+test "the songs of these tests can be read" {
+    for (name, bass, kick, group, more) in listed_cases() { let why = ""; let _ = twins(bass, kick, group, more) catch { Wrong { at, why: w } => { why = "$at $w"; Twins { late: .Null, plain: .Null } } }; std.test.assert_eq("$name: $why", why == "", true) }
+}
+
+test "a late part, a late group and who gives way to whom: every song is on the beat from its first frame" {
+    for (name, bass, kick, group, more) in listed_cases() {
+        let t = twins(bass, kick, group, more)?
+        let (p, q) = (plan(t.late)?, plan(t.plain)?)
+        let (a, b) = (player_new(p, false), player_new(q, false))
+        assert(!a.order.is_empty() && b.order.is_empty())
+        let (off, loud) = apart(mut a, p, mut b, q, 90000, 0)
+        std.test.assert_eq("$name: $off of $loud", off < 0.0005 && loud > 0.05, true)
+    }
+}
+
+test "round a loop late parts turn on the frame" { loops_even(0, 6)? }
+test "round a loop late parts turn on the frame, the other songs" { loops_even(6, 11)? }
+priv fn loops_even(first: u64, end: u64) needs { std.test.Asserts } fails { Wrong } {
+    let cases = listed_cases()
+    for c in first..end { let (name, bass, kick, group, more) = cases[c].clone()
+        let t = twins(bass, kick, group, more)?
+        let (p, q) = (plan(t.late)?, plan(t.plain)?)
+        for (from, to) in [(24000u64, 48000u64), (24005, 47001), (12000, 13500)] {
+            let (a, b) = (player_new(p, false), player_new(q, false))
+            let _ = go_round(mut a, p, true, from, to)
+            let _ = go_round(mut b, q, true, from, to)
+            let (off, loud) = apart(mut a, p, mut b, q, 90000, 0)
+            std.test.assert_eq("$name $from $to: $off of $loud", off < 0.02 * loud, true)
+        }
+    }
+}
+test "a loop that is left, made shorter or moved while it plays, also just before its turn" { loops_changed(0, 6)? }
+test "a loop that is left, made shorter or moved while it plays, the other songs" { loops_changed(6, 11)? }
+priv fn loops_changed(first: u64, end: u64) needs { std.test.Asserts } fails { Wrong } {
+    let cases = listed_cases()
+    for c in first..end { let (name, bass, kick, group, more) = cases[c].clone()
+        let t = twins(bass, kick, group, more)?
+        let (p, q) = (plan(t.late)?, plan(t.plain)?)
+        // Behind the turn already; an end behind the place; another beginning, 30 frames before the turn.
+        for (on, at, from, to) in [(false, 47040u64, 24000u64, 48000u64), (true, 47040, 24000, 46500), (true, 47970, 30005, 48000)] {
+            let (a, b) = (player_new(p, false), player_new(q, false))
+            let _ = go_round(mut a, p, true, 24000, 48000)
+            let _ = go_round(mut b, q, true, 24000, 48000)
+            let _ = play(mut a, p, at, 256)
+            let _ = play(mut b, q, at, 256)
+            let _ = go_round(mut a, p, on, from, to)
+            let _ = go_round(mut b, q, on, from, to)
+            let (off, loud) = apart(mut a, p, mut b, q, 60000, 24000)
+            std.test.assert_eq("$name left $on $at $to: $off of $loud, at ${place(a)} and ${place(b)}", off < 0.03 * loud && place(a) == place(b), true)
+        }
+    }
+}
+
+test "a jump of late parts: the old place plays on without a gap, then the new one is on the beat" {
+    for (name, bass, kick, group, more) in listed_cases() {
+        let t = twins(bass, kick, group, more)?
+        let (p, q) = (plan(t.late)?, plan(t.plain)?)
+        for (from, to) in [(30000u64, 60000u64), (50000, 24000), (36016, 30011)] {
+            let (a, b, c) = (player_new(p, false), player_new(q, false), player_new(q, false))
+            let _ = play(mut a, p, from, 64)
+            let _ = play(mut b, q, from, 64)
+            seek(mut a, p, to)
+            let waited = 0u64
+            while on_its_way(a) {
+                let (x, y) = (play(mut a, p, 16, 16), play(mut b, q, 16, 16))
+                waited = waited + 16
+                if on_its_way(a) { std.test.assert_eq("$name from $from: the old place, ${far(x, y)}", far(x, y) < 0.0005 && place(a) == from + waited, true) } else {
+                    // This row was already the new place.
+                    std.test.assert_eq("$name: the place", place(a), to + 16)
+                }
+            }
+            std.test.assert_eq("$name: heard after $waited", waited <= 960, true)
+            seek(mut c, q, to)
+            let _ = play(mut c, q, 16, 16)
+            // After 4 ms only what rang before is another one.
+            let (off, loud) = apart(mut a, p, mut c, q, 24000, 2000)
+            std.test.assert_eq("$name $from to $to: $off of $loud", off < 0.12 * loud, true)
+        }
+    }
+}
+
+test "from standing and from silence it starts when all is ready, on the beat and like a song just opened" { starts_ready(0, 6)? }
+test "from standing and from silence it starts when all is ready, the other songs" { starts_ready(6, 11)? }
+priv fn starts_ready(first: u64, end: u64) needs { std.test.Asserts } fails { Wrong } {
+    let cases = listed_cases()
+    for c in first..end { let (name, bass, kick, group, more) = cases[c].clone()
+        let t = twins(bass, kick, group, more)?
+        let (p, q) = (plan(t.late)?, plan(t.plain)?)
+        for to in [0u64, 36000] {
+            // Hushed and put there, as a window does it.
+            let (a, b) = (player_new(p, false), player_new(q, false))
+            let _ = play(mut a, p, 20000, 256)
+            let _ = play(mut b, q, 20000, 256)
+            hush(mut a); hush(mut b)
+            seek(mut a, p, to); seek(mut b, q, to)
+            arrive(mut a, p); arrive(mut b, q)
+            std.test.assert_eq("place", place(a), to)
+            // While it waits nothing is heard and the place stays.
+            let x = play(mut a, p, 16, 16)
+            if on_its_way(a) { std.test.assert_eq("waits", loudest_of(x) == 0.0 && place(a) == to, true) }
+            ready(mut a, p)
+            let gone = place(a) - to
+            if gone > 0 { let _ = play(mut b, q, gone, 16) }
+            let (off, loud) = apart(mut a, p, mut b, q, 40000, 0)
+            std.test.assert_eq("$name hushed to $to: $off of $loud", off < 0.001 && loud > 0.02, true)
+            // It stands, and goes on.
+            let (c, d) = (player_new(p, false), player_new(q, false))
+            stand(mut c); stand(mut d)
+            let _ = play(mut c, p, 1000, 256)
+            let _ = play(mut d, q, 1000, 256)
+            seek(mut c, p, to); seek(mut d, q, to)
+            go(mut c, p); go(mut d, q)
+            ready(mut c, p)
+            let (off, loud) = apart(mut c, p, mut d, q, 40000, 0)
+            std.test.assert_eq("$name standing at $to: $off of $loud", off < 0.001 && loud > 0.02, true)
+        }
+    }
+}
+
+test "another tempo while late parts play" { tempo_changes(0, 6)? }
+test "another tempo while late parts play, the other songs" { tempo_changes(6, 11)? }
+priv fn tempo_changes(first: u64, end: u64) needs { std.test.Asserts } fails { Wrong } {
+    let cases = listed_cases()
+    for c in first..end { let (name, bass, kick, group, more) = cases[c].clone()
+        let t = twins(bass, kick, group, more)?
+        let (p, q) = (plan(t.late)?, plan(t.plain)?)
+        for bpm in [97.0f64, 140.0] {
+            let text = "{\"set\":\"bpm\",\"to\":$bpm}"
+            let (_, _, p2) = changed(t.late, change(text))?
+            let (_, _, q2) = changed(t.plain, change(text))?
+            let (a, b) = (player_new(p, false), player_new(q, false))
+            let _ = play(mut a, p, 40000, 256)
+            let _ = play(mut b, q, 40000, 256)
+            let (c, d) = (player_bare(p2, false), player_bare(q2, false))
+            take_over(mut c, p2, mut a, p)
+            take_over(mut d, q2, mut b, q)
+            std.test.assert_eq("place", place(c), place(d))
+            let (off, loud) = apart(mut c, p2, mut d, q2, 60000, 28000)
+            std.test.assert_eq("$name at $bpm: $off of $loud", off < 0.15 * loud, true)
+        }
+    }
+}
+test "a late effect comes or goes while it plays: from the next note on all is as it should be" { comes_goes(0, 6)? }
+test "a late effect comes or goes while it plays, the other songs" { comes_goes(6, 11)? }
+priv fn comes_goes(first: u64, end: u64) needs { std.test.Asserts } fails { Wrong } {
+    let cases = listed_cases()
+    for c in first..end { let (name, bass, kick, group, more) = cases[c].clone()
+        let t = twins(bass, kick, group, more)?
+        let q = plan(t.plain)?
+        // From the one song to the other, and back.
+        for there in [true, false] {
+            let (first, then) = if there { (plan(t.plain)?, plan(t.late)?) } else { (plan(t.late)?, plan(t.plain)?) }
+            let (a, b) = (player_new(first, false), player_new(q, false))
+            let _ = play(mut a, first, 40000, 256)
+            let _ = play(mut b, q, 40000, 256)
+            let c = player_bare(then, false)
+            take_over(mut c, then, mut a, first)
+            // A note that sounds goes on at its age; the notes from the next one on are the same.
+            let (off, loud) = apart(mut c, then, mut b, q, 60000, 32000)
+            std.test.assert_eq("$name comes $there: $off of $loud", off < 0.03 * loud, true)
+        }
+    }
+}
+
+test "while a jump is on its way nothing is lost: a knob, a key, mute, another tempo, more clicks; and no memory is taken" {
+    let t = twins(true, true, ["bass"], [DUCKS, LINES_GO])?
+    let p = plan(t.late)?
+    let a = player_new(p, false)
+    for_hands(mut a, p)
+    let (l, r) = ([0.0f32; 256], [0.0f32; 256])
+    for _ in 0..100u64 { l = [0.0; 256]; r = [0.0; 256]; fill(mut a, p, mut l[..], mut r[..]) }
+    let took = std.perf.heap_allocs()
+    seek(mut a, p, 60000)
+    fill(mut a, p, mut l[0..64], mut r[0..64])
+    assert(on_its_way(a))
+    turn(mut a, p, 0, 1, 2.5)?
+    assert(press(mut a, p, 0, 60.0, 100.0))
+    mute(mut a, 1, true)
+    fill(mut a, p, mut l[..], mut r[..])
+    std.test.assert_eq("memory", std.perf.heap_allocs() - took, 0u64)
+    assert(!on_its_way(a) && place(a) > 60000 && place(a) < 60400)
+    assert(holds(a, 0, 60.0) && a.parts[1].muted)
+    std.test.assert_eq("the knob", one_value(p.parts[0].knobs[1], a.parts[0].goal[1]), 2.5f32)
+    // A click in each block: never further behind than two ways.
+    let last = 0u64
+    for n in 0..60u64 {
+        last = 24000 + 480 * n
+        seek(mut a, p, last)
+        fill(mut a, p, mut l[0..64], mut r[0..64])
+    }
+    let frames = 0u64
+    while on_its_way(a) { fill(mut a, p, mut l[0..16], mut r[0..16]); frames = frames + 16 }
+    std.test.assert_eq("the last click counts, after $frames", place(a) >= last && place(a) < last + 200 && frames < 960, true)
+    // A tempo change in the middle of a jump.
+    seek(mut a, p, 24000)
+    fill(mut a, p, mut l[0..64], mut r[0..64])
+    assert(on_its_way(a))
+    let (_, _, p2) = changed(t.late, change("{\"set\":\"bpm\",\"to\":60}"))?
+    let b = player_bare(p2, false)
+    take_over(mut b, p2, mut a, p)
+    let waited = 0u64
+    while on_its_way(b) { fill(mut b, p2, mut l[0..16], mut r[0..16]); waited = waited + 16 }
+    std.test.assert_eq("at the same beat, after $waited", place(b), 48016u64)
+    assert(holds(b, 0, 60.0) && b.parts[1].muted)
+}
+
+test "a song with late parts is the same in blocks of any size, through jumps and loops" {
+    let t = twins(true, false, ["bass", "kick"], [DUCKS, LINES_GO])?
+    let p = plan(t.late)?
+    let all: Vec<Vec<f32>> = []
+    for block in [256u64, 64, 7, 1000] {
+        let a = player_new(p, false)
+        let _ = go_round(mut a, p, true, 12007, 70001)
+        let out = play(mut a, p, 30000, block)
+        seek(mut a, p, 60000)
+        for x in play(mut a, p, 30000, block) { out.push(x) }
+        hush(mut a)
+        seek(mut a, p, 36000)
+        for x in play(mut a, p, 20000, block) { out.push(x) }
+        all.push(move out)
+    }
+    for n in 1..4u64 { std.test.assert_eq("$n: ${far(all[0], all[n])}", all[0] == all[n], true) }
+}
+
+// No gap and no jolt where the change is: a steady tone stays as loud as it was.
+test "a late effect that comes, goes or stands in a group leaves a held tone without a hole or a click" {
+    let base = after(song(), ["{\"drop\":\"sounds.growl.after.tape\"}", "{\"set\":\"lines.low\",\"to\":[[0,3.9,45,127]]}"])?
+    for (kind, at) in [("push", 9984u64), ("push", 9999), ("tune", 9984), ("tune", 9999)] {
+        let it = if kind == "push" { "{\"as\":\"tunes\",\"do\":\"push\",\"amount\":0}" } else { FIRST }
+        let soft = after(base, ["{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp * level\"}", "{\"drop\":\"parts.kick\"}", "{\"set\":\"sounds.growl.after\",\"to\":[]}"])?
+        let hard = after(soft, ["{\"set\":\"sounds.growl.after\",\"to\":[$it]}"])?
+        for there in [true, false] {
+            let (p, q) = if there { (plan(soft)?, plan(hard)?) } else { (plan(hard)?, plan(soft)?) }
+            let a = player_new(p, false)
+            let out = play(mut a, p, at, 256)
+            let own = step(out[2 * 5000..out.len()])
+            let b = player_bare(q, false)
+            take_over(mut b, q, mut a, p)
+            for x in play(mut b, q, 9000, 256) { out.push(x) }
+            let its = step(out[2 * 5000..out.len()])
+            let (most, where) = (0.0f32, 0u64)
+            for n in 1..out.len() / 2 { let d = (out[2 * n] - out[2 * n - 2]).abs(); if n > 5000 && d > most { most = d; where = n } }
+            std.test.assert_eq("$kind at $at comes $there: step $its at $where, own $own, ${out[2 * where - 4]} ${out[2 * where - 2]} ${out[2 * where]} ${out[2 * where + 2]}", its < 1.5 * own + 0.005, true)
+        }
+    }
+}
+
+test "a jump from one held tone into another neither clicks nor leaves a hole, with and without a room" {
+    let base = after(song(), ["{\"drop\":\"parts.kick\"}", "{\"set\":\"lines.low\",\"to\":[[0,3.9,45,127]]}", "{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp * level\"}"])?
+    for (kind, more) in [("push", ""), ("tune", ""), ("tune", ",$WET"), ("push", ",$WET")] {
+        let it = if kind == "push" { "{\"as\":\"tunes\",\"do\":\"push\",\"amount\":0}" } else { FIRST }
+        let p = plan(after(base, ["{\"set\":\"sounds.growl.after\",\"to\":[$it$more]}"])?)?
+        for (from, to) in [(20000u64, 50000u64), (20003, 50011), (50000, 20032)] {
+            let a = player_new(p, false)
+            let out = play(mut a, p, from, 256)
+            let own = step(out[2 * 5000..out.len()])
+            let loud = loudest_of(out[2 * 5000..out.len()])
+            seek(mut a, p, to)
+            for x in play(mut a, p, 9000, 64) { out.push(x) }
+            let (most, where) = (0.0f32, 0u64)
+            for n in 5001..out.len() / 2 { let d = (out[2 * n] - out[2 * n - 2]).abs(); if d > most { most = d; where = n } }
+            // Two waves going over in 192 frames: at most both of them in that time.
+            std.test.assert_eq("$kind $more $from to $to: step $most at $where, own $own, loud $loud", most < 1.5 * own + 2.0 * loud / 192.0 + 0.001, true)
+            std.test.assert_eq("$kind $more: loud ${loudest_of(out[2 * from..out.len()])} of $loud", loudest_of(out[2 * from..out.len()]) < 1.25 * loud, true)
+        }
+    }
+}

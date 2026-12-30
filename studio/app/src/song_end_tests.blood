@@ -1,0 +1,51 @@
+namespace app
+
+priv fn se_step(word: str) -> app_ui.PendingFileEdit { app_ui.PendingFileEdit { part_idx: std.u64.MAX, part_id: "", param_key: app_ui.SONG_EDIT_KEY, is_word: true, num_val: 0.0, word_val: word.clone(), off_mask: 0u32, called: "Song" } }
+priv fn se_do(json: str, word: str) -> str { try { let e = new_edit(json, read_song(json)?, se_step(word))?; e.json.clone() } catch { live.LiveError { why } => "no: $why" } }
+
+test "the song gets longer and shorter; what lies behind a new end is named, and nothing is cut off" {
+    provide { std.sys.Host } {
+        let json = std.json.Value.parse(read_song_file("studio/tests/studio/new-song.json")?)?.encode()
+        let was = read_song(json)?
+        let more = se_do(json, "beats|${was.beats.to_u64() + 64u64}")
+        std.test.assert_eq(more[0..std.num.min(80u64, more.len())].clone(), !more.starts_with("no: ") && read_song(more)?.beats == was.beats + 64.0, true)
+        let less = se_do(json, "beats|4")
+        std.test.assert_eq(less, less.starts_with("no: ") && less.contains(" in bar "), true)
+        let last = 0.0
+        for p in was.parts { for n in p.notes { last = std.f64.max(last, n.beat.to_f64()) } }
+        let here = se_do(json, "beats|${last.floor().to_u64()}")
+        std.test.assert_eq(here, here.starts_with("no: "), true)
+        // A note held over the end is no reason to refuse, but it is said.
+        let held = read_song(json)?
+        for p in 0..held.parts.len() { held.parts[p].notes = []; held.parts[p].pieces = [] }
+        held.sections = []
+        held.parts[1].notes = [live.NoteInfo { beat: 28.0, len: 16.0, key: 60, vel: 100u8 }]
+        held.beats = 32.0
+        assert behind(held, 32.0) is .None && held_over(held).contains("holds a note longer")
+        held.beats = 44.0
+        assert held_over(held) == ""
+        // Only a section is there: that is said as well.
+        let free = se_do(more, "beats|${was.beats.to_u64()}")
+        assert std.json.Value.parse(free)?.encode().len() == json.len() || read_song(free)?.beats == was.beats
+    }
+}
+
+test "the fade is one line on the Master, goes along with the end, and can be taken away" {
+    provide { std.sys.Host } {
+        let json = std.json.Value.parse(read_song_file("studio/tests/studio/new-song.json")?)?.encode()
+        let was = read_song(json)?
+        assert !was.fades
+        let faded = se_do(json, "fade|1")
+        std.test.assert_eq(faded[0..std.num.min(90u64, faded.len())].clone(), !faded.starts_with("no: "), true)
+        assert read_song(faded)?.fades && read_song(faded)?.master_written
+        // The end really goes to nothing.
+        let plan = one.plan_of(std.json.Value.parse(faded)?)?
+        assert plan.parts[plan.sum].lanes.len() == 1
+        let long = se_do(faded, "beats|${was.beats.to_u64() + 16u64}")
+        assert read_song(long)?.fades && read_song(long)?.beats == was.beats + 16.0
+        assert !read_song(se_do(faded, "fade|0"))?.fades
+        // A line somebody else has drawn stays theirs.
+        let own = with_changes(faded, ["{\"set\":\"=parts.master.drawn.mix.gain\",\"to\":[[0,0.5],[8,1]]}".clone()])?
+        assert !read_song(own)?.fades && se_do(own, "fade|1") == "no: a line moves the Master's volume already"
+    }
+}

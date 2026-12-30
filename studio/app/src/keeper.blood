@@ -1,0 +1,257 @@
+namespace app
+
+// The one who writes the song while the window goes on. Nobody else in Studio writes the song's file or its versions as long as this one lives. It does
+// one job after the other, in the order they were sent, and answers each. What it knows of the versions is its own; the window has another copy, which
+// is ahead of the disk, see ahead_of_disk.blood.
+//
+// If a step cannot be written, or another program wrote the song, all later steps of the same turn are left alone: they were made on a song
+// that is not there. The window decides about them and sends them anew, with the next turn.
+//
+// Every job gets one answer, and `Held` may come before it.
+
+enum KeepJob {
+    /// The first of all: the song, and how it stands.
+    Begins { keeper: Keeper },
+    /// One step: `next` in the place of `was`. `n`: the number its version is to have.
+    Save { id: u64, turn: u64, n: u64, was: str, next: str, made: str, edit: versions.Edit, to: u64 },
+    /// The song stays, and its version has these words.
+    Mark { id: u64, turn: u64, n: u64, was: str, what: str },
+    /// Steps that never reached the song, kept all the same. None: those that the disk refused are tried once more.
+    Aside { steps: Vec<(str, versions.Edit)> },
+    /// Whether the song's file is still the one that is known here. `refused`: a text that is no song, and that was said. `here`: the song of the
+    /// window, where the file is known to hold another text; "": the same.
+    Look { turn: u64, refused: str, here: str },
+    /// Where Undo and Redo lead, and what is there.
+    Ahead { says: LogSays, stands: bool },
+    Text { n: u64 },
+    /// The song over a file that is none.
+    PutBack { early: bool },
+    /// The song, or a new one, into a folder of its own. `opens`: it is opened then.
+    Copy { to: str, json: str, from: str, inks: str, opens: bool },
+    /// That the song is open, for programs that ask.
+    Open,
+    Inks { text: str },
+}
+
+enum KeepBack {
+    /// It is there for good, unless `unsure`. `log`: its version has another number than was foretold, and this is how they stand.
+    Saved { id: u64, n: u64, unsure: bool, log: Option<versions.Versions> },
+    /// It is not, and why.
+    Not { turn: u64, why: str },
+    /// Another program holds the versions: it is waited for.
+    Held,
+    /// Another song is in the file.
+    Other { turn: u64, seen: Seen, log: versions.Versions },
+    /// The file holds what is known, or cannot be read, or is no song.
+    Looked { seen: Seen, says: str },
+    Ahead { says: LogSays, texts: Vec<(u64, str)> },
+    Text { n: u64, text: Option<str> },
+    PutBack { good: bool, says: str },
+    /// `unsure`: it is there, and the disk did not confirm it.
+    Copied { made: Result<str, str>, opens: bool, unsure: bool },
+    /// So many steps that never reached the song are still no versions.
+    Kept { owes: u64 },
+    /// Nothing to say of it: it is done, or was left alone.
+    Done,
+}
+
+struct Keeper {
+    path: str,
+    log: Option<versions.Versions>,
+    /// What the song's file holds, as far as it is known here.
+    stands: str,
+    /// Steps of this turn and of those before it are left alone.
+    over: u64 = 0u64,
+    /// Steps that never reached the song and are not versions yet, for the disk refused them: they go before the next step.
+    owes: Vec<(str, versions.Edit)> = [],
+    /// So often in a row another program was faster. From the second time on the versions are held until the window has made its steps again on that
+    /// song: else a program that writes all the time would keep every step of the hand out.
+    beaten: u64 = 0u64,
+}
+/// The versions, held by the writer between two jobs, and since when.
+/// `owed`: songs of another program of which nobody knows yet whether they are versions, the oldest first, and how often that could not be read. See
+/// `asks`.
+struct Holds { fd: Option<std.os.Fd> = .None, since: u64 = 0u64, owed: Vec<Owed> = [], asked: u64 = 0u64 }
+/// `had`: what the file held before; `newest`: the last version that was known when it was seen.
+struct Owed { text: str, had: str, newest: u64 }
+priv const BEATEN_MOST: u64 = 2
+/// Others wait a second for the versions: they are held for less than that.
+const HOLDS_NS: u64 = 400000000
+
+/// So many times a second each is waited for a program that holds the versions. Two on a busy Mac that both write all the time need more than five.
+priv const HELD_MOST: u64 = 7
+
+/// Until nobody sends any more.
+fn keeps(jobs: std.sync.Channel<KeepJob>, back: std.sync.Channel<KeepBack>) needs { std.sys.Fs, std.sys.Clock } {
+    let k = Keeper { path: "", log: .None, stands: "" }
+    let holds = Holds {}
+    let more = true
+    while more {
+        if holds.fd.is_some() {
+            if std.perf.now_ns() - holds.since > HOLDS_NS { holds.lets_go(); continue }
+            if jobs.try_recv() is .Ok(j) { k.does(move j, back, mut holds) } else { std.time.sleep(std.time.millis(1)) }
+            continue
+        }
+        match try { Result<KeepJob, bool>.Ok(jobs.recv()?) } catch { _ => Result<KeepJob, bool>.Err(false) } {
+            .Ok(j) => k.does(move j, back, mut holds),
+            .Err(_) => { more = false },
+        }
+    }
+    holds.lets_go()
+    // The last chance to keep them.
+    let left = holds.owed.len() + 1u64
+    while !holds.owed.is_empty() && holds.owed.len() < left { left = holds.owed.len(); let _ = holds.asks(k.path) }
+    holds.ends()
+}
+fn Holds.ends(move h: Holds) needs { std.sys.Fs } { let Holds { fd, .. } = move h; if move fd is .Some(q) { std.sys.Fs.close_quiet(move q) } }
+fn Holds.lets_go(mut h: Holds) needs { std.sys.Fs } { if std.mem.replace(mut h.fd, .None) is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+// From here on the song stays as it is, until the window has answered or the time is over. Can they not be had, it goes on without.
+priv fn Keeper.keeps_out(mut k: Keeper, mut holds: Holds) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(v) = std.mem.replace(mut k.log, .None) else { return }
+    let got: Option<std.os.Fd> = try { .Some(v.keeps_out()?) } catch { std.sys.IoError { .. } => .None }
+    k.log = .Some(move v)
+    let .Some(fd) = move got else { return }
+    if std.mem.replace(mut holds.fd, .Some(move fd)) is .Some(old) { std.sys.Fs.close_quiet(move old) }
+    holds.since = std.perf.now_ns()
+}
+
+fn Keeper.does(mut k: Keeper, move job: KeepJob, back: std.sync.Channel<KeepBack>, mut holds: Holds) needs { std.sys.Fs, std.sys.Clock } {
+    // Only steps go through while the others are kept out.
+    if !(job is .Save { .. } || job is .Aside { .. }) { holds.lets_go() }
+    match move job {
+        .Begins { keeper } => { k = move keeper; answers(back, .Done) },
+        .Save { id, turn, n, was, next, made, edit, to } => {
+            if turn <= k.over { answers(back, .Done); return }
+            let step = Written { was: move was, next: move next, made: move made, edit: move edit, to, mark: "" }
+            k.writes(id, turn, n, step, back, mut holds)
+        },
+        .Mark { id, turn, n, was, what } => {
+            if turn <= k.over { answers(back, .Done); return }
+            let step = Written { next: was.clone(), was: move was, made: "saved", edit: versions.Edit { who: HERE, what: "", changes: [], hand: 0u64 }, to: 0u64, mark: move what }
+            k.writes(id, turn, n, step, back, mut holds)
+        },
+        .Aside { steps } => {
+            for s in steps { k.owes.push((s.0.clone(), s.1.clone())) }
+            let held = move k.log
+            k.log = .None
+            let v = match move held { .Some(v) => move v, .None => versions.Versions.of(k.path) }
+            let _ = try { k.pays(mut v, holds)?; true } catch { std.sys.IoError { .. } => false }
+            k.log = .Some(move v)
+            answers(back, KeepBack.Kept { owes: k.owes.len() })
+        },
+        .Look { turn, refused, here } => {
+            if turn <= k.over { answers(back, .Done); return }
+            let owed = holds.owed.len()
+            let seen = looks(k.path, if here == "" { k.stands.clone() } else { here.clone() }, k.stands, refused, mut k.log, mut holds)
+            if seen is .Same { here: is_here, text } {
+                if text != "" { k.stands = text.clone() } else if here != "" && here != k.stands && is_here { k.stands = here.clone() }
+            }
+            // The file first: what was written over in between is then seen. If that one is owed too, all of them were asked for just now.
+            let says = if owed > 0u64 && holds.owed.len() == owed { holds.asks(k.path) } else { "" }
+            k.tells(move seen, turn, back, says)
+        },
+        .Ahead { says, stands } => {
+            let says = looks_ahead(k.log, k.path, move says, stands, [], true)
+            let texts: Vec<(u64, str)> = []
+            for n in [says.to_back, says.to_forth] { if n != 0u64 { if k.text(n) is .Some(t) { texts.push((n, t)) } } }
+            answers(back, KeepBack.Ahead { says, texts })
+        },
+        .Text { n } => answers(back, KeepBack.Text { n, text: k.text(n) }),
+        .PutBack { early } => {
+            let (good, says) = puts_back(k.path, k.stands, early)
+            answers(back, KeepBack.PutBack { good, says })
+        },
+        .Copy { to, json, from, inks, opens } => {
+            let made = song_into(to, json, from)
+            let unsure = false
+            if made is .Ok(path) { inks_beside(path, inks); unsure = !versions.lies_there(path) }
+            answers(back, KeepBack.Copied { made: move made, opens, unsure })
+        },
+        .Open => { marks_open(k.path); answers(back, .Done) },
+        .Inks { text } => { inks_over(k.path, text); answers(back, .Done) },
+    }
+}
+priv fn answers(back: std.sync.Channel<KeepBack>, move b: KeepBack) { let _ = back.try_send(move b) }
+
+/// One step as it is written. `mark`: only a version with these words.
+priv struct Written { was: str, next: str, made: str, edit: versions.Edit, to: u64, mark: str }
+
+priv fn Keeper.writes(mut k: Keeper, id: u64, turn: u64, n: u64, step: Written, back: std.sync.Channel<KeepBack>, mut holds: Holds) needs { std.sys.Fs, std.sys.Clock } {
+    let held = 0u64
+    let looked = 0u64
+    loop {
+        match k.tries(step, holds) {
+            .Ok(.Some(unsure)) => {
+                if step.mark == "" { k.stands = step.next.clone() }
+                k.beaten = 0u64
+                let is_n = if k.log is .Some(v) { v.newest() } else { n }
+                if is_n != n { k.over = turn }
+                answers(back, KeepBack.Saved { id, n: is_n, unsure, log: if is_n != n { k.log.clone() } else { .None } })
+                return
+            },
+            // Another song is there.
+            .Ok(.None) => {
+                looked = looked + 1u64
+                if looked == 1u64 { k.beaten = k.beaten + 1u64 }
+                // Held before it is looked at: what the window is told of is then still there when it answers.
+                if k.beaten >= BEATEN_MOST && holds.fd.is_none() { k.keeps_out(mut holds) }
+                let seen = looks(k.path, k.stands, k.stands, "", mut k.log, mut holds)
+                // It changed back meanwhile.
+                if seen is .Same { text, .. } && looked < 3u64 { if text != "" { k.stands = text.clone() }; continue }
+                if seen is .New { .. } { k.tells(move seen, turn, back, ""); return }
+                k.over = turn
+                answers(back, KeepBack.Not { turn, why: IN_THE_WAY })
+                return
+            },
+            .Err(kind) => {
+                held = held + 1u64
+                if kind is .WouldBlock && held < HELD_MOST { answers(back, KeepBack.Held); continue }
+                k.over = turn
+                answers(back, KeepBack.Not { turn, why: if kind is .WouldBlock { LETS_NOT_GO } else { new_save_failed(k.path, kind) } })
+                return
+            },
+        }
+    }
+}
+/// The song's file is no song now, or cannot be read: a step stays in the window until it is one again.
+const IN_THE_WAY: str = "Not saved: the song's file is broken, or another program writes it"
+
+// .Some: it is written, and whether the disk did not confirm it. .None: the song is another one.
+priv fn Keeper.tries(mut k: Keeper, step: Written, holds: Holds) -> Result<Option<bool>, std.sys.IoKind> needs { std.sys.Fs, std.sys.Clock } {
+    let held = move k.log
+    k.log = .None
+    let v = match move held { .Some(v) => move v, .None => versions.Versions.of(k.path) }
+    // The step was made on the song of the window. Has another program only laid it out anew, it is still that song, and this is its text.
+    let was = if step.was != k.stands && one_song(step.was, k.stands) { k.stands.clone() } else { step.was.clone() }
+    let res: Result<Option<bool>, std.sys.IoKind> = try {
+        k.pays(mut v, holds)?
+        if step.mark != "" { .Ok(if (if holds.fd is .Some(fd) { v.mark_held(fd, was, HERE, step.mark)? } else { v.mark(was, HERE, step.mark)? }) == 0u64 { Option<bool>.None } else { .Some(false) }) }
+        else { match (if holds.fd is .Some(fd) { v.save_held(fd, was, step.next, step.made, step.edit, step.to)? } else { v.save_as(was, step.next, step.made, step.edit, step.to)? }) { .Done { unsure, .. } => .Ok(.Some(unsure)), _ => .Ok(.None) } }
+    } catch { std.sys.IoError { kind, .. } => .Err(kind) }
+    k.log = .Some(move v)
+    res
+}
+
+priv fn Keeper.pays(mut k: Keeper, mut v: versions.Versions, holds: Holds) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // One by one: what is kept is not kept a second time when a later one is refused.
+    while !k.owes.is_empty() {
+        let one: Vec<(str, versions.Edit)> = [(k.owes[0].0.clone(), k.owes[0].1.clone())]
+        if holds.fd is .Some(fd) { v.aside_held(fd, one)? } else { v.aside(one)? }
+        let _ = try { k.owes.remove(0u64)?; true } catch { std.NotFound { .. } => false }
+    }
+}
+
+priv fn Keeper.tells(mut k: Keeper, move seen: Seen, turn: u64, back: std.sync.Channel<KeepBack>, says: str) {
+    if seen is .New { json, from, .. } {
+        k.stands = if from != "" { from.clone() } else { json.clone() }
+        k.over = turn
+        let log = match k.log { .Some(v) => v.clone(), .None => return }
+        answers(back, KeepBack.Other { turn, seen: seen.also(says), log })
+        return
+    }
+    answers(back, KeepBack.Looked { seen: move seen, says: says.clone() })
+}
+
+priv fn Keeper.text(k: Keeper, n: u64) -> Option<str> needs { std.sys.Fs } {
+    if k.log is .Some(v) { v.text(n) catch { std.sys.IoError { .. } => .None } } else { .None }
+}

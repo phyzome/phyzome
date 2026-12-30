@@ -1,0 +1,111 @@
+namespace amps
+
+// An echo on a worn tape: each time round it gets duller, a little rounder, and
+// drifts in pitch. A new time runs the tape faster or slower until it is there, so
+// the echo bends as it does on a machine.
+priv const REEL: u64 = 131072
+
+pub struct WornEcho { l: Vec<f32>, r: Vec<f32>, at: u64, back: f32, wow: f64, flutter: f64, fresh: bool, quiet: u64,
+    dull_l: f32, dull_r: f32, more_l: f32, more_r: f32, deep_l: f32, deep_r: f32, cut: f32, cut_at: f32, knobs: Glides,
+    // While its tape is lent.
+    kept: [f32; 512], kept_at: u64 }
+/// Makes `to` the same as `from`. Takes no memory.
+pub fn worn_echo_into(from: WornEcho, mut to: WornEcho) {
+    let _ = std.slice.copy_from(mut to.l[..], from.l[..])
+    let _ = std.slice.copy_from(mut to.r[..], from.r[..])
+    to.at = from.at; to.back = from.back; to.wow = from.wow; to.flutter = from.flutter; to.fresh = from.fresh; to.quiet = from.quiet
+    to.dull_l = from.dull_l; to.dull_r = from.dull_r; to.more_l = from.more_l; to.more_r = from.more_r; to.deep_l = from.deep_l; to.deep_r = from.deep_r
+    to.cut = from.cut; to.cut_at = from.cut_at; to.knobs = from.knobs
+}
+pub fn worn_echo_new() -> WornEcho {
+    WornEcho { l: lanes.zeros(REEL), r: lanes.zeros(REEL), at: 0, back: 0.0, wow: 0.0, flutter: 0.0, fresh: true, quiet: REEL,
+        dull_l: 0.0, dull_r: 0.0, more_l: 0.0, more_r: 0.0, deep_l: 0.0, deep_r: 0.0, cut: 0.0, cut_at: 0.0, knobs: glides_new(), kept: [0.0; 512], kept_at: REEL }
+}
+/// `to`, which is empty, becomes what `from` is, in the memory it has.
+pub fn worn_echo_over(mut to: WornEcho, from: WornEcho) {
+    worn_echo_stands(mut to, from)
+    if !worn_echo_rests(from) { for n in 0..REEL { to.l[n] = from.l[n]; to.r[n] = from.r[n] } }
+}
+// All but the tape. Every field has to stand here.
+priv fn worn_echo_stands(mut to: WornEcho, from: WornEcho) {
+    to.at = from.at; to.back = from.back; to.wow = from.wow; to.flutter = from.flutter; to.fresh = from.fresh; to.quiet = from.quiet
+    to.dull_l = from.dull_l; to.dull_r = from.dull_r; to.more_l = from.more_l; to.more_r = from.more_r; to.deep_l = from.deep_l; to.deep_r = from.deep_r
+    to.cut = from.cut; to.cut_at = from.cut_at; to.knobs = from.knobs.clone()
+}
+/// Lending, as the rooms do it (`space/src/width.blood`): `from` plays at most 192 frames between `lends` and
+/// `fetches`. What it will write over stands in its `kept` meanwhile, from `kept_at` on; REEL: nothing does.
+priv fn worn_echo_lent(q: WornEcho) -> bool { q.quiet + 512 < REEL }
+pub fn worn_echo_stood(mut to: WornEcho, from: WornEcho) { if worn_echo_lent(from) { worn_echo_stands(mut to, from) } else { worn_echo_over(mut to, from) } }
+pub fn worn_echo_lends(mut q: WornEcho) {
+    q.kept_at = if worn_echo_lent(q) { q.at } else { REEL }
+    if q.kept_at < REEL { for n in 0..256u64 { let i = (q.kept_at + n) % REEL; q.kept[n] = q.l[i]; q.kept[256 + n] = q.r[i] } }
+}
+pub fn worn_echo_fetches(mut q: WornEcho) { if q.kept_at < REEL { for n in 0..256u64 { let i = (q.kept_at + n) % REEL; q.l[i] = q.kept[n]; q.r[i] = q.kept[256 + n] } } }
+pub fn worn_echo_back(mut to: WornEcho, mut from: WornEcho) {
+    if !worn_echo_lent(to) { return }
+    std.mem.swap(mut to.l, mut from.l)
+    std.mem.swap(mut to.r, mut from.r)
+}
+// The same sway as in `worn_echo_row`.
+fn worn_echo_tells(q: WornEcho) -> (f32, f32) {
+    if q.fresh { return (0.0, 0.0) }
+    let sway = q.knobs.now[4].to_f64() * (72.0 * (1.0 + std.f64.sin(6.283185307179586 * q.wow)) + 2.5 * (1.0 + std.f64.sin(6.283185307179586 * q.flutter)));
+    ((q.back + sway.to_f32()) / 48.0, sway.to_f32() / 48.0)
+}
+pub fn worn_echo_rests(q: WornEcho) -> bool { q.quiet >= REEL }
+/// As if it had never been played. At rest its tape is empty already.
+pub fn worn_echo_fresh(mut q: WornEcho) { if !worn_echo_rests(q) { for n in 0..REEL { q.l[n] = 0.0; q.r[n] = 0.0 } }; q.at = 0; q.fresh = true; q.quiet = REEL; q.wow = 0.0; q.flutter = 0.0
+    q.dull_l = 0.0; q.dull_r = 0.0; q.more_l = 0.0; q.more_r = 0.0; q.deep_l = 0.0; q.deep_r = 0.0; q.knobs = glides_new() }
+
+/// Between four frames of the tape, smoothly.
+@inline(always)
+priv fn between(v: Vec<f32>, i: u64, u: f32) -> f32 {
+    let (a, b, c, d) = (v[(i + 1) % REEL], v[i], v[(i + REEL - 1) % REEL], v[(i + REEL - 2) % REEL])
+    let (p, q, r) = (0.5 * (c - a), a - 2.5 * b + 2.0 * c - 0.5 * d, 0.5 * (d - a) + 1.5 * (b - c))
+    ((r * u + q) * u + p) * u + b
+}
+
+/// `add` 0 to 1; `seconds` 0.02 to 2.5; `again` 0 to 0.95; `dark` 500 to 12000 Hz:
+/// what lies above gets weaker each time; `drive` 0 to 1: how hard the tape is
+/// pushed; `wobble` 0 to 1.
+@inline(never)
+pub fn worn_echo_row(mut q: WornEcho, k: [[f32; 16]], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    for n in 0..count {
+        let (x, z) = (fine(left[n]), fine(right[n]))
+        let goal = std.f32.min(std.f32.max(k[1][n], 0.02), 2.5) * 48000.0
+        if x != 0.0 || z != 0.0 { if q.quiet >= REEL { q.fresh = true }; q.quiet = 0 } else if q.quiet >= REEL { continue }
+        if q.fresh { q.fresh = false; q.back = goal; q.knobs.fresh = true }
+        // At most half as fast again or half as slow, and softly to its place.
+        q.back = q.back + std.f32.min(std.f32.max((goal - q.back) * 0.0002, -0.5), 0.5)
+        if q.cut_at != k[3][n] { q.cut_at = k[3][n]; q.cut = 1.0 - std.f64.exp(-6.283185307179586 * std.f32.min(std.f32.max(k[3][n], 100.0), 12000.0).to_f64() / 48000.0).to_f32() }
+        let (add, again, cut) = (glide(mut q.knobs, 0, k[0][n], SOON), glide(mut q.knobs, 1, k[2][n], SOON), glide(mut q.knobs, 2, q.cut, SOON))
+        // The sway comes and goes slowly, or the pitch would leap.
+        let (push, wobble) = (0.5 + 4.0 * glide(mut q.knobs, 3, k[4][n], SOON), glide(mut q.knobs, 4, k[5][n], 0.0001))
+        q.knobs.fresh = false
+        q.wow = q.wow + 0.63 / 48000.0; if q.wow >= 1.0 { q.wow = q.wow - 1.0 }
+        q.flutter = q.flutter + 6.1 / 48000.0; if q.flutter >= 1.0 { q.flutter = q.flutter - 1.0 }
+        // 0.6% of pitch at the most from the slow swing, 0.2% from the quick one.
+        let sway = wobble.to_f64() * (72.0 * (1.0 + std.f64.sin(6.283185307179586 * q.wow)) + 2.5 * (1.0 + std.f64.sin(6.283185307179586 * q.flutter)))
+        let back = q.back + sway.to_f32()
+        let whole = back.to_u64()
+        let from = (q.at + 2 * REEL - whole) % REEL
+        let (a, b) = (between(q.l, from, back - whole.to_f32()), between(q.r, from, back - whole.to_f32()))
+        // Two mild cuts above, one below 90 Hz.
+        q.dull_l = q.dull_l + cut * (a - q.dull_l)
+        q.dull_r = q.dull_r + cut * (b - q.dull_r)
+        q.more_l = q.more_l + cut * (q.dull_l - q.more_l)
+        q.more_r = q.more_r + cut * (q.dull_r - q.more_r)
+        q.deep_l = q.deep_l + 0.0117 * (q.more_l - q.deep_l)
+        q.deep_r = q.deep_r + 0.0117 * (q.more_r - q.deep_r)
+        let (wet_l, wet_r) = (q.more_l - q.deep_l, q.more_r - q.deep_r)
+        let (in_l, in_r) = (x + again * wet_l, z + again * wet_r)
+        // The bend lets soft sound through as it is and holds loud sound back.
+        let (tape_l, tape_r) = (in_l / (1.0 + push * push * in_l * in_l).sqrt(), in_r / (1.0 + push * push * in_r * in_r).sqrt())
+        if tape_l.abs() + tape_r.abs() < 0.000001 { tape_l = 0.0; tape_r = 0.0; q.quiet = q.quiet + 1 } else { q.quiet = 0 }
+        q.l[q.at] = tape_l
+        q.r[q.at] = tape_r
+        left[n] = x + add * wet_l
+        right[n] = z + add * wet_r
+        q.at = (q.at + 1) % REEL
+    }
+}

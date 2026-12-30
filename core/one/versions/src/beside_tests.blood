@@ -1,0 +1,104 @@
+namespace versions
+
+priv fn told(v: Versions) -> str {
+    let t = "${v.steps()} ${v.words()} at ${v.stands_at()}"
+    for e in v.list() { t.push("\n${e.n} ${e.made} ${e.who} ${e.what} hand ${e.hand} to ${e.to} never ${e.never} ${e.size} ${e.sum} ${e.changes}") }
+    t
+}
+priv fn by(what: str, hand: u64) -> Edit { Edit { who: "test", what: what.clone(), changes: ["{\"set\":\"bpm\",\"to\":1}"], hand } }
+
+test "what is foretold of a step is what the log says once it is written, for every kind of step" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/music")?
+        std.sys.Fs.write(SONG, std.bytes.of_str(made(1u64)))?
+        let (disk, ahead) = (Versions.of(SONG), Versions.of(SONG))
+        let here = made(1u64)
+        for (n, hand) in [(2u64, 0u64), (3u64, 7u64), (4u64, 7u64), (5u64, 8u64)] {
+            assert(ahead.foresees(here, made(n), "edit", by("to $n", hand), 0u64, "") == ahead.newest())
+            assert(disk.save_as(here, made(n), "edit", by("to $n", hand), 0u64)? is .Done { unsure: false, .. })
+            here = made(n)
+            std.test.assert_eq("edit $n", told(ahead), told(disk))
+        }
+        for (made_by, back) in [("undo", true), ("undo", true), ("redo", false)] {
+            let to = ahead.leads_to(back, [])
+            let .Some(text) = disk.text(to)? else { assert(false); return }
+            let what = if back { ahead.words().0 } else { ahead.words().1 }
+            let _ = ahead.foresees(here, text, made_by, Edit { who: "test", what: what.clone(), changes: [], hand: 0u64 }, to, "")
+            assert(disk.save_as(here, text, made_by, Edit { who: "test", what, changes: [], hand: 0u64 }, to)? is .Done { .. })
+            here = text
+            std.test.assert_eq(made_by, told(ahead), told(disk))
+        }
+        let _ = ahead.foresees(here, here, "saved", Edit { who: "test", what: "mine", changes: [], hand: 0u64 }, 0u64, "")
+        assert(disk.mark(here, "test", "mine")? == ahead.newest())
+        std.test.assert_eq("mark", told(ahead), told(disk))
+        let gone: Vec<(str, Edit)> = [(made(20u64), by("gone", 0u64)), (made(21u64), by("gone too", 0u64))]
+        ahead.foresees_aside(gone, here, "")
+        disk.aside(gone)?
+        std.test.assert_eq("aside", told(ahead), told(disk))
+        // They can be opened, and the song and Undo are as before.
+        assert(is_kept(disk, made(20u64))? && is_kept(disk, made(21u64))? && now()? == here)
+        let _ = ahead.foresees(here, made(30u64), "edit", by("after", 0u64), 0u64, "")
+        assert(disk.save_as(here, made(30u64), "edit", by("after", 0u64), 0u64)? is .Done { .. })
+        std.test.assert_eq("after", told(ahead), told(disk))
+        std.test.assert_eq("read anew", told(Versions.open(SONG)?), told(disk))
+    }
+}
+
+test "a step on another song is refused, one that is there already is no second version, and beside a song that is gone nothing is made" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        begin(2u64)?
+        let v = Versions.open(SONG)?
+        assert(v.save_as(made(9u64), made(3u64), "edit", by("x", 0u64), 0u64)? is .Stale { .. } && now()? == made(2u64))
+        let many = v.list().len()
+        assert(v.save_as(made(1u64), made(2u64), "edit", by("again", 0u64), 0u64)? is .Done { unsure: false, .. } && v.list().len() == many)
+        std.sys.Fs.make_dir_all("/other")?
+        let w = Versions.of("/other/song.json")
+        let told = try { let _ = w.save_as(made(1u64), made(2u64), "edit", by("x", 0u64), 0u64)?; "" } catch { std.sys.IoError { kind, .. } => if kind is .NotFound { "gone" } else { "other" } }
+        assert(told == "gone" && std.sys.Fs.list("/other")?.is_empty())
+    }
+}
+
+// Several steps that waited are written one after the other.
+priv layer Queue: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } { begin(3u64)? }
+    fn run() fails { std.sys.IoError } {
+        let v = Versions.of(SONG)
+        for n in 4..7u64 { let _ = v.save_as(made(n - 1u64), made(n), "edit", by("to $n", 0u64), 0u64)? }
+        let _ = v.save_as(made(6u64), made(5u64), "undo", by("to 6", 0u64), 6u64)?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let there = now()?
+        // Whichever it is, all before it are kept.
+        for n in 3..7u64 { if there == made(n) { return whole_again(n, there, there)? } }
+        false
+    }
+}
+priv layer Asides: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } { begin(3u64)? }
+    fn run() fails { std.sys.IoError } { let v = Versions.of(SONG); v.aside([(made(20u64), by("a", 0u64)), (made(21u64), by("b", 0u64))])? }
+    fn verify() -> bool fails { std.sys.IoError } { whole_again(3u64, made(3u64), made(3u64))? }
+}
+test "stopped at any write of a row of steps, the song is one of them and its versions are whole" {
+    swept("queue", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Queue } { std.sim.sim_fs_cut_sweep()? })
+}
+test "stopped at any write while steps are kept that never reached the song" {
+    swept("aside", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Asides } { std.sim.sim_fs_cut_sweep()? })
+}
+
+test "whoever waits for the versions waits for so long by the clock, a second a time, and 20 seconds without a window" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live } {
+        let song = "/music/song.json"
+        std.sys.Fs.make_dir_all("/music")?
+        let v = Versions.of(song)
+        let _ = v.save(.None, made(1u64), by("new", 0u64))?
+        let (one, other) = (Versions.of(song), Versions.of(song))
+        let fd = one.keeps_out()?
+        let began = std.perf.now_ns()
+        let kind = try { let q = other.keeps_out()?; std.sys.Fs.close_quiet(move q); "had them" } catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { "waited" } else { "failed" } }
+        let took = std.perf.now_ns() - began
+        std.sys.Fs.close_quiet(move fd)
+        std.test.assert_eq("how", kind, "waited")
+        std.test.assert_eq("${took / 1000000} ms", took >= 900000000u64 && took < 1200000000u64, true)
+    }
+    std.test.assert_eq("patience", [patience_left(5u64, 5u64), patience_left(5u64, 5u64 + 19999999999u64), patience_left(5u64, 5u64 + 20000000000u64)] == [true, true, false], true)
+}

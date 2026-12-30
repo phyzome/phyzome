@@ -1,0 +1,304 @@
+namespace app
+
+priv fn err_line(s: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes("${s}\n")?
+        2u8
+    }
+    catch { std.sys.IoError { .. } => 2u8 }
+}
+
+fn out_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe("${s}\n")?
+}
+
+priv fn resolve_score_path(explicit_path: Option<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, live.LiveError } {
+    if explicit_path is .Some(p) {
+        return p.clone()
+    }
+    let candidates: [str; 3] = ["../song.json", "song.json", "../../song.json"]
+    for i in 0..3u64 {
+        let cand = candidates[i]
+        let ok = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+        if ok {
+            return cand.clone()
+        }
+    }
+    fail live.LiveError { why: "could not find song.json (tried ../song.json, song.json, ../../song.json; pass SONG.json)" }
+}
+
+priv fn load_ui_font(mut sh: ui.Window) needs { ui.WindowHost } {
+    let ok = sh.font(ui.FACE_USER, "Avenir Next", 0u8)
+    if !ok { ok = sh.font(ui.FACE_USER, "Helvetica Neue", 0u8) }
+    if !ok { let _ = sh.font(ui.FACE_USER, "SF Pro", 0u8) }
+}
+
+priv fn fmt_f64_1(x: f64) -> str {
+    let rounded = (x * 10.0).round()
+    let neg = rounded < 0.0
+    let abs_r = if neg { -rounded } else { rounded }
+    let whole = (abs_r / 10.0).floor().to_u64()
+    let frac = (abs_r - (whole.to_f64() * 10.0)).round().to_u64()
+    let prefix = if neg && (whole > 0u64 || frac > 0u64) { "-" } else { "" }
+    "${prefix}${whole}.${frac}"
+}
+
+priv fn ms_since(t0: u64) -> f64 needs { std.sys.Clock } {
+    (std.perf.now_ns() - t0).to_f64() / 1.0e6
+}
+
+// Opens the window state on a song, with a part pre-selected when `--part NAME` is given.
+// What stands over or under the song when Studio opens.
+const SONG_ONLY: u8 = 0
+const SOUND_WINDOW: u8 = 1
+
+priv fn open_state(move info: live.SongInfo, theme: ui.tokens.Theme, listening: bool, part_name: Option<str>, open_how: u8, stage_name: Option<str>, beside_stage: Option<str>, beside_part: Option<str>) -> Result<app_ui.StudioState, str> {
+    let app = app_ui.StudioState.new(move info, theme, listening)
+    app.ready_chains = ready_chains()
+    app.sees_the_music()
+    if part_name is .Some(name) {
+        if !app.set_selected_part_by_name(name) {
+            return .Err("--part: no part named ${name}")
+        }
+    }
+    app.bring_row = 4u8
+    if open_how == SOUND_WINDOW || stage_name is .Some(_) || beside_stage is .Some(_) || beside_part is .Some(_) {
+        app.instrument_open = true
+        if stage_name is .Some(st) {
+            if !app.set_active_stage(st) {
+                return .Err("--stage: no stage named ${st} on this part")
+            }
+            if beside_stage is .Some(_) && app.active_stage == "Main" {
+                return .Err("--beside-stage cannot be combined with --stage Main")
+            }
+        } else if beside_stage is .Some(bs) {
+            let first = app.first_other_stage(bs)
+            if first == "" || !app.set_active_stage(first) {
+                return .Err("--beside-stage: cannot open ${bs} on this part")
+            }
+        }
+        if beside_stage is .Some(bs) {
+            if !app.set_beside_stage(bs) {
+                return .Err("--beside-stage: cannot open ${bs} beside ${app.active_stage} on this part")
+            }
+        }
+    }
+    if beside_part is .Some(second) {
+        if beside_stage is .Some(_) { return .Err("--beside-part cannot be combined with --beside-stage") }
+        let found: Option<u64> = .None
+        for i in 0..app.song.parts.len() {
+            if app.song.parts[i].id == second {
+                found = .Some(i)
+                break
+            }
+        }
+        let Some(index) = found else { return .Err("--beside-part: no part named ${second}") }
+        let stage = app.active_stage.clone()
+        if !app.open_beside_part(index) { return .Err("--beside-part: ${second} is already open") }
+        app.active_stage = stage
+    }
+    .Ok(app)
+}
+
+priv fn parse_size(text: str) -> Option<(f32, f32)> {
+    let parts: Vec<str> = text.split("x")
+    if parts.len() != 2u64 { return .None }
+    let a = std.num.parse_u64(parts[0u64]) ?? 0u64
+    let b = std.num.parse_u64(parts[1u64]) ?? 0u64
+    if a < 400u64 || b < 300u64 || a > 8192u64 || b > 8192u64 { return .None }
+    .Some((a.to_f32(), b.to_f32()))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, record.RealDrive, ui.WindowHost, player.Desk, input.Input, Mic, Frame, Coder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t0 = std.perf.now_ns()
+        let args = std.os.args()
+        if versions_command(args) is .Some(code) { return code }
+        let picture_path: Option<str> = .None
+        let score_path: Option<str> = .None
+        let part_name: Option<str> = .None
+        let open_how = SONG_ONLY
+        let stage_name: Option<str> = .None
+        let beside_stage: Option<str> = .None
+        let beside_part: Option<str> = .None
+        let seek_beat: Option<f64> = .None
+        let listen = false
+        let quiet = false
+        let no_device = false
+        // With a recorder that is made up and hears nothing.
+        let pretend = false
+        let pretend_case = ""
+        // The same through the live part, with a card of memory that opens nothing.
+        let card: CardKind = .None
+        let traces = ""
+        let hand_path: Option<str> = .None
+        let theme = ui.tokens.Theme.Light
+        let look: Option<u8> = .None
+        let win_w: f32 = app_ui.STUDIO_W
+        let win_h: f32 = app_ui.STUDIO_H
+
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--hand" {
+                if i + 1u64 >= args.len() { return err_line("--hand requires FILE") }
+                hand_path = .Some(args[i + 1u64].clone())
+                i = i + 2u64
+            } else if a == "--picture" {
+                if i + 1u64 >= args.len() { return err_line("--picture requires FILE") }
+                picture_path = .Some(args[i + 1u64].clone())
+                i = i + 2u64
+            } else if a == "--part" {
+                if i + 1u64 >= args.len() { return err_line("--part requires NAME (for example growl)") }
+                part_name = .Some(args[i + 1u64].clone())
+                i = i + 2u64
+            } else if a == "--open" {
+                open_how = SOUND_WINDOW
+                i = i + 1u64
+            } else if a == "--stage" {
+                if i + 1u64 >= args.len() { return err_line("--stage requires NAME (for example Filter or Tone)") }
+                stage_name = .Some(args[i + 1u64].clone())
+                i = i + 2u64
+            } else if a == "--beside-part" {
+                if i + 1u64 >= args.len() { return err_line("${a} requires NAME (for example sub)") }
+                beside_part = .Some(args[i + 1u64].clone())
+                i = i + 2u64
+            } else if a == "--beside-stage" {
+                if i + 1u64 >= args.len() { return err_line("--beside-stage requires NAME (for example Drive)") }
+                beside_stage = .Some(args[i + 1u64].clone())
+                i = i + 2u64
+            } else if a == "--beat" {
+                if i + 1u64 >= args.len() { return err_line("--beat requires FLOAT") }
+                let bv = std.num.parse_f64(args[i + 1u64]) ?? -1.0
+                if !std.f64.is_finite(bv) || bv < 0.0 {
+                    return err_line("invalid --beat value")
+                }
+                seek_beat = .Some(bv)
+                i = i + 2u64
+            } else if a == "--size" {
+                if i + 1u64 >= args.len() { return err_line("--size requires WxH (for example 900x600)") }
+                if parse_size(args[i + 1u64]) is .Some((sw, sh_)) {
+                    win_w = sw
+                    win_h = sh_
+                } else {
+                    return err_line("invalid --size (use WxH, between 400x300 and 8192x8192)")
+                }
+                i = i + 2u64
+            } else if a == "--listen" {
+                listen = true
+                i = i + 1u64
+            } else if a == "--quiet" {
+                quiet = true
+                i = i + 1u64
+            } else if a == "--pretend-case" {
+                if i + 1u64 >= args.len() { return err_line("--pretend-case requires refused, none or speaker") }
+                pretend = true
+                pretend_case = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if a == "--pretend-card" {
+                card = .Memory
+                i = i + 1u64
+            } else if a == "--pretend-ear" {
+                if i + 1u64 >= args.len() { return err_line("--pretend-ear requires FILE") }
+                card = .Memory
+                traces = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if a == "--pretend" {
+                pretend = true
+                i = i + 1u64
+            } else if a == "--no-device" {
+                no_device = true
+                i = i + 1u64
+            } else if a == "--light" {
+                theme = .Light
+                look = .Some(1u8)
+                i = i + 1u64
+            } else if a == "--dark" {
+                theme = .Dark
+                look = .Some(2u8)
+                i = i + 1u64
+            } else if a.len() >= 1u64 && a.byte(0u64) == 45u8 {
+                return err_line("unknown argument: ${a}")
+            } else {
+                if score_path is .Some(_) { return err_line("more than one song given: ${a}") }
+                score_path = .Some(a.clone())
+                i = i + 1u64
+            }
+        }
+        if listen && no_device {
+            return err_line("--listen and --no-device cannot be used together")
+        }
+        try {
+            // Opened as an app, from the Finder or the Dock: with sound, and with the last song or a new one.
+            let (home, left) = (trial_home(), "")
+            let as_app = std.sys.Env.var_non_empty("PHYZOME_APP") is .Some(_) && score_path.is_none()
+            if as_app {
+                listen = !(std.sys.Env.var_non_empty("PHYZOME_APP") == Option<str>.Some("silent"))
+                let (last, songs) = (song_of_trial(last_song(), home), if home != "" { home.clone() } else { std.sys.Env.var_non_empty("PHYZOME_SONGS") ?? home_of_songs() })
+                left = passed_over(last, songs)
+                match song_to_begin(last, songs) { .Ok(p) => { score_path = .Some(p.clone()) }, .Err(why) => return cannot_begin(why, listen && hand_path.is_none()) }
+            }
+            let resolved_path = resolve_score_path(score_path)?
+            if kept_version(resolved_path) { return err_line("this is a kept version of a song; --version N --out FILE SONG gives a copy of it") }
+            if picture_path is .Some(out_path) {
+                let json = read_song_file(resolved_path)?
+                run_picture(out_path, resolved_path, json, theme, win_w, win_h, part_name, open_how, stage_name, beside_stage, beside_part, seek_beat, t0)?
+            } else {
+                // A real input only in a window started as an app: never by a written hand, and never in a check.
+                if as_app && listen && hand_path.is_none() && !pretend && card is .None { card = .Real }
+                let sound: SoundTo = if quiet { .Silence } else if listen { .Loudspeaker } else { .Nowhere }
+                let going = Going {
+                    card,
+                    home: home.clone(),
+                    traces: traces.clone(),
+                    pretend,
+                    case: pretend_case.clone(),
+                    steps: [],
+                    at: 0u64,
+                    next: "",
+                    says: left.clone(),
+                    times: 0u64,
+                    theme,
+                    look: look ?? 0u8
+                }
+                if look.is_none() && hand_path.is_none() { let (l, t) = first_look(); going.look = l; going.theme = t; theme = t }
+                if hand_path is .Some(path) {
+                    match hand_steps(read_song_file(path)?) { .Ok(v) => { going.steps = move v }, .Err(why) => return err_line(why) }
+                }
+                let menu = MacMenu { told: "", next: [], asked: "", side: "" }
+                // A sound file goes on being made when another song is opened. When Studio closes it is given up, and nothing is left of it.
+                let (audio, way) = (audio_desk(), audio_way())
+                let audio_jobs = std.sync.Channel.new<AudioJob>(8u64)
+                let audio_news = std.sync.Channel.new<AudioNews>(2u64)
+                defer std.sync.Channel.release(move audio_jobs)
+                defer std.sync.Channel.release(move audio_news)
+                let (bring, bring_jobs, bring_news) = (BringDesk {}, std.sync.Channel.new<SoundJob>(BRING_MOST), std.sync.Channel.new<SoundNews>(BRING_MOST))
+                defer std.sync.Channel.release(move bring_jobs)
+                defer std.sync.Channel.release(move bring_news)
+                scope {
+                    let bringer = fork { sound_helper(bring_jobs, bring_news) }
+                    defer std.tasks.Task.join_ok(move bringer)
+                    defer std.sync.Channel.close(bring_jobs)
+                    let audio_maker = fork { export_helper(audio_jobs, audio_news, way) }
+                    defer std.tasks.Task.join_ok(move audio_maker)
+                    defer audio_ends(audio_jobs, way)
+                    let code = run_interactive(sound, resolved_path, .None, theme, win_w, win_h, part_name, open_how, stage_name, beside_stage, beside_part, seek_beat, hand_path.is_some(), mut going, mut menu, mut audio, audio_jobs, audio_news, way, mut bring, bring_jobs, bring_news)?
+                    // Another song was chosen: the same Studio once more, with that one.
+                    while code == 0u8 && going.next != "" {
+                        going.names()
+                        let (path, colour) = (going.next.clone(), going.theme)
+                        code = run_interactive(sound, path, .None, colour, win_w, win_h, .None, SONG_ONLY, .None, .None, .None, .None, hand_path.is_some(), mut going, mut menu, mut audio, audio_jobs, audio_news, way, mut bring, bring_jobs, bring_news)?
+                    }
+                    code
+                }
+            }
+        } catch {
+            std.sys.IoError { .. } => err_line("I/O error (could not read the song or write the picture)"),
+            std.Malformed { .. } => err_line("score is not valid UTF-8"),
+            live.LiveError { why } => err_line(if is_from_early(why) { "Not opened: ${why}" } else { "live error: ${why}" }),
+            image.Error.Malformed => err_line("PNG encoding error: malformed"),
+            image.Error.Unsupported => err_line("PNG encoding error: unsupported"),
+            image.Error.PixelLimit { w, h } => err_line("PNG encoding error: pixel limit ${w}x${h}"),
+        }
+    }
+}

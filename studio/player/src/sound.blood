@@ -1,0 +1,111 @@
+namespace player
+
+// The desk between the window and the sound card: what is asked, the picture of the sound, and what goes back. The side of
+// the card itself is in one_side.blood.
+
+const PLAY: u64 = 1
+const PAUSE: u64 = 2
+const STOP: u64 = 3
+const SEEK: u64 = 4
+const LOOP: u64 = 5
+const TURN: u64 = 6
+const LET_GO: u64 = 8
+const MUTE: u64 = 9
+const SOLO: u64 = 10
+const LET_ALL_GO: u64 = 12
+const WATCH: u64 = 13
+/// The same number in desk.c, which times its way.
+const KEY: u64 = 14
+const KEYS_OFF: u64 = 15
+const CLICKS: u64 = 16
+
+/// Knobs of one part in the picture, then its level.
+const KNOBS: u64 = 59
+const ROW: u64 = 60
+const HEAD: u64 = 5
+/// The last 85 ms of the sound, both sides in one: several turns of a low bass.
+pub const MONO: u64 = 4096
+/// The desk has room for 8192.
+const PICTURE: u64 = 6096
+/// The sounding notes of two parts, at the end of the picture: the part, how many, and four numbers for each note.
+const NOTES: u64 = 6021
+const NOTE_ROW: u64 = 34
+/// The loop: on, its beginning and its end in two halves each.
+const ROUND: u64 = 6089
+/// Frames of a beat, whole and the rest.
+const PER_BEAT: u64 = 6094
+/// Sent somewhere else, and still fading out where it was.
+const ON_ITS_WAY: f32 = 0.25
+const NOWHERE: u64 = 0xFFFFFFFF
+/// No part is watched.
+const NONE: u64 = 65535
+/// The window has always played 12 dB below the song, so that a loud song is
+/// not a shock. The engine's own limit comes before it: nothing here clips.
+const OUT: f32 = 0.25118864
+// A level falls to a third in 80 ms.
+const FALLS: f32 = 0.9355
+/// Not played by this part.
+const NOT: f32 = -1e30
+
+@derive(Copy)
+@repr(C, nopad)
+pub struct FillShape { priv tag: u8 }
+@derive(Copy)
+@repr(C, nopad)
+pub struct WhereShape { priv tag: u8 }
+
+@target(os: "macos")
+pub shareable extern service Desk {
+    priv fn new() -> u64 = "pz_desk_new"
+    priv fn now() -> u64 = "pz_desk_now"
+    priv fn before(ns: u64) -> u64 = "pz_desk_before"
+    priv fn ask(desk: u64, words: [u64]) -> u32 = "pz_desk_ask"
+    priv fn next(desk: u64, mut words: [u64]) -> u32 = "pz_desk_next"
+    priv fn give(desk: u64, song: u64) -> u32 = "pz_desk_give"
+    priv fn fetch(desk: u64) -> u64 = "pz_desk_fetch"
+    fn lend_box(desk: u64) -> u64 = "pz_desk_lend_box"
+    fn lend_with(desk: u64, box: u64) = "pz_desk_lend_with"
+    fn lending(desk: u64) -> u32 = "pz_desk_lending"
+    fn lend(desk: u64, from: u32, to: u32) -> u32 = "pz_desk_lend"
+    fn gap(desk: u64) = "pz_desk_gap"
+    fn nap(us: u32) = "pz_desk_nap"
+    fn ago(from: u64) -> u64 = "pz_desk_ago"
+    priv fn show(desk: u64, p: [f32]) = "pz_desk_show"
+    priv fn look(desk: u64, mut p: [f32]) -> u32 = "pz_desk_look"
+    priv fn check(desk: u64) = "pz_desk_check"
+    priv fn start(desk: u64, side: u64, fill: Option<std.ffi.CFn<FillShape>>, rate: u32, block: u32, silent: u32) -> u32 = "pz_desk_start"
+    priv fn stop(desk: u64) = "pz_desk_stop"
+    priv fn opens(desk: u64, side: u64, fill: Option<std.ffi.CFn<FillShape>>, rate: u32, block: u32, silent: u32) -> u32 = "pz_desk_opens"
+    fn shut(desk: u64) -> u32 = "pz_desk_shut"
+    fn opened(desk: u64) -> u32 = "pz_desk_opened"
+    fn made_up(what: u32) = "pz_desk_made_up"
+    priv fn counts(desk: u64, mut out: [u64]) = "pz_desk_counts"
+    priv fn free(desk: u64) = "pz_desk_free"
+    fn dip(mut state: [f32], mut out: [f32], late: u32, gap: u32) = "pz_dip"
+    @c_symbol("pz_fill_one") priv fn fill_one_symbol() -> std.ffi.CFn<FillShape>
+    @c_symbol("pz_where") fn where_symbol() -> std.ffi.CFn<WhereShape>
+}
+
+// ---- What goes back to the window ----
+
+/// With so many waiting nothing more is taken in: what is asked waits in its own
+/// queue. One thing asked and one block give back five keys at most (three that
+/// sound, one that waits and the new one), and 63 wait then: 68, so `back`
+/// never takes memory. With more keys at once it needs more.
+const WAIT_BACK: u64 = 64
+fn backs_new() -> Vec<u64> { Vec.with_capacity(WAIT_BACK + 8) }
+
+/// A song or a key that is over goes to the window, which lets go of its memory.
+/// Without room in the queue it is kept, and nothing passes it.
+fn goes_back(mut back: Vec<u64>, desk: u64, place: u64) needs { Desk } {
+    if !back.is_empty() || Desk.give(desk, place) == 0 { back.push(place) }
+}
+
+/// Before each block: what found no room is offered again.
+fn send_back(mut back: Vec<u64>, desk: u64) needs { Desk } {
+    let n = 0u64
+    while n < back.len() && Desk.give(desk, back[n]) != 0 { n = n + 1 }
+    if n == 0 { return }
+    for i in n..back.len() { back[i - n] = back[i] }
+    back.truncate(back.len() - n)
+}

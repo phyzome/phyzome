@@ -1,0 +1,220 @@
+namespace visuals
+
+pub const SAMPLE_RATE: f32 = 48000.0
+pub const FFT_SIZE: u64 = 512
+pub const SPECTRUM_BANDS: u64 = 64
+pub const MIN_HZ: f32 = 30.0
+pub const MAX_HZ: f32 = 20000.0
+
+priv const HALF_FFT: u64 = 256
+priv const PI_F64: f64 = 3.14159265358979323846
+priv const TAU_F64: f64 = 6.28318530717958647692
+priv const MIN_HZ_F64: f64 = 30.0
+priv const MAX_HZ_F64: f64 = 20000.0
+priv const INV_NORM_DB_SPAN: f32 = 1.0 / 66.0
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !(x >= lo) { lo } else if x > hi { hi } else { x }
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if !(x >= lo) { lo } else if x > hi { hi } else { x }
+}
+
+pub fn freq_at_norm(u: f32) -> f32 {
+    let uc = clamp_f64(u.to_f64(), 0.0, 1.0)
+    let log_ratio = std.f64.log2(MAX_HZ_F64 / MIN_HZ_F64)
+    (MIN_HZ_F64 * std.f64.exp2(uc * log_ratio)).to_f32()
+}
+
+pub fn norm_at_freq(hz: f32) -> f32 {
+    if !(hz > MIN_HZ) { return 0.0 }
+    if hz >= MAX_HZ { return 1.0 }
+    let log_ratio = std.f64.log2(MAX_HZ_F64 / MIN_HZ_F64)
+    clamp_f64(std.f64.log2(hz.to_f64() / MIN_HZ_F64) / log_ratio, 0.0, 1.0).to_f32()
+}
+
+pub struct SpectrumAnalyzer {
+    window: [f32; 512],
+    bit_rev: [u64; 512],
+    tw_cos: [f32; 256],
+    tw_sin: [f32; 256],
+    re: [f32; 512],
+    im: [f32; 512],
+    bands: [f32; 64],
+}
+
+priv fn bit_reverse_9(index: u64) -> u64 {
+    let x = index
+    let rev = 0u64
+    for _ in 0..9u64 {
+        rev = (rev << 1) | (x & 1)
+        x = x >> 1
+    }
+    rev
+}
+
+pub fn SpectrumAnalyzer.new() -> SpectrumAnalyzer {
+    let window: [f32; 512] = [0.0; 512]
+    let bit_rev: [u64; 512] = [0u64; 512]
+    let tw_cos: [f32; 256] = [0.0; 256]
+    let tw_sin: [f32; 256] = [0.0; 256]
+    let re: [f32; 512] = [0.0; 512]
+    let im: [f32; 512] = [0.0; 512]
+    let bands: [f32; 64] = [0.0; 64]
+
+    for i in 0..FFT_SIZE {
+        let phase = TAU_F64 * i.to_f64() / FFT_SIZE.to_f64()
+        window[i] = (0.5 * (1.0 - std.f64.cos(phase))).to_f32()
+        bit_rev[i] = bit_reverse_9(i)
+    }
+
+    for k in 0..HALF_FFT {
+        let angle = -TAU_F64 * k.to_f64() / FFT_SIZE.to_f64()
+        tw_cos[k] = std.f64.cos(angle).to_f32()
+        tw_sin[k] = std.f64.sin(angle).to_f32()
+    }
+
+    SpectrumAnalyzer {
+        window: window,
+        bit_rev: bit_rev,
+        tw_cos: tw_cos,
+        tw_sin: tw_sin,
+        re: re,
+        im: im,
+        bands: bands,
+    }
+}
+
+pub fn SpectrumAnalyzer.reset(mut s: SpectrumAnalyzer) {
+    for i in 0..SPECTRUM_BANDS {
+        s.bands[i] = 0.0
+    }
+}
+
+priv fn bin_mag(s: SpectrumAnalyzer, bin: u64) -> f32 {
+    let re = s.re[bin]
+    let im = s.im[bin]
+    std.f32.sqrt(re * re + im * im)
+}
+
+priv fn interp_bin_mag(s: SpectrumAnalyzer, bin_f: f32) -> f32 {
+    let clamped = clamp_f32(bin_f, 0.0, HALF_FFT.to_f32())
+    let lo = clamped.to_u64()
+    if lo >= HALF_FFT { return bin_mag(s, HALF_FFT) }
+    let frac = clamped - lo.to_f32()
+    let m0 = bin_mag(s, lo)
+    let m1 = bin_mag(s, lo + 1)
+    m0 + (m1 - m0) * frac
+}
+
+pub fn SpectrumAnalyzer.update(mut s: SpectrumAnalyzer, samples: [f32]) {
+    let copy_len = if samples.len() < FFT_SIZE { samples.len() } else { FFT_SIZE }
+    for i in 0..FFT_SIZE {
+        let x = if i < copy_len { samples[i] } else { 0.0 }
+        s.re[i] = x * s.window[i]
+        s.im[i] = 0.0
+    }
+
+    for i in 0..FFT_SIZE {
+        let j = s.bit_rev[i]
+        if i < j {
+            let tmp = s.re[i]
+            s.re[i] = s.re[j]
+            s.re[j] = tmp
+        }
+    }
+
+    let half: u64 = 1
+    while half < FFT_SIZE {
+        let size = half * 2
+        let step = HALF_FFT / half
+        let base: u64 = 0
+        while base < FFT_SIZE {
+            for j in 0..half {
+                let tw = j * step
+                let wr = s.tw_cos[tw]
+                let wi = s.tw_sin[tw]
+                let i0 = base + j
+                let i1 = i0 + half
+                let tr = wr * s.re[i1] - wi * s.im[i1]
+                let ti = wr * s.im[i1] + wi * s.re[i1]
+                let ur = s.re[i0]
+                let ui = s.im[i0]
+                s.re[i0] = ur + tr
+                s.im[i0] = ui + ti
+                s.re[i1] = ur - tr
+                s.im[i1] = ui - ti
+            }
+            base = base + size
+        }
+        half = size
+    }
+
+    let bin_hz = SAMPLE_RATE / FFT_SIZE.to_f32()
+    let norm_ref = FFT_SIZE.to_f32() * 0.25
+    let denom = SPECTRUM_BANDS.to_f32()
+    for b in 0..SPECTRUM_BANDS {
+        let u0 = b.to_f32() / denom
+        let u1 = (b + 1).to_f32() / denom
+        let f0 = freq_at_norm(u0)
+        let f1 = freq_at_norm(u1)
+        let b0 = f0 / bin_hz
+        let b1 = f1 / bin_hz
+
+        let mag = if (b1 - b0) < 1.0 {
+            interp_bin_mag(s, 0.5 * (b0 + b1))
+        } else {
+            let best = std.f32.max(interp_bin_mag(s, b0), interp_bin_mag(s, b1))
+            let start = b0.to_u64() + 1
+            let stop = b1.to_u64()
+            let limit = if stop < HALF_FFT { stop } else { HALF_FFT }
+            let k = start
+            while k <= limit {
+                let m = bin_mag(s, k)
+                if m > best { best = m }
+                k = k + 1
+            }
+            best
+        }
+
+        let db = (20.0 * std.f64.log10((mag / norm_ref + 1.0e-7).to_f64())).to_f32()
+        let level = clamp_f32((db + 66.0) * INV_NORM_DB_SPAN, 0.0, 1.0)
+        let prev = s.bands[b]
+        s.bands[b] = if level > prev {
+            prev + 0.65 * (level - prev)
+        } else {
+            std.f32.max(level, prev * 0.84)
+        }
+    }
+}
+
+pub fn SpectrumAnalyzer.band(s: SpectrumAnalyzer, i: u64) -> f32 {
+    s.bands[i]
+}
+
+@derive(Copy, Eq)
+pub enum FilterMode { Low, Band, High }
+
+/// How much a filter lets through at a tone, in dB: what the pictures of filters are drawn from.
+pub fn filter_response_db(freq_hz: f32, cutoff_hz: f32, resonance: f32, mode: FilterMode) -> f32 {
+    let fc = clamp_f64(cutoff_hz.to_f64(), 35.0, 16000.0)
+    let res = clamp_f64(resonance.to_f64(), 0.0, 1.0)
+    let damping = 1.6 - 1.35 * res
+    let f = clamp_f64(freq_hz.to_f64(), 1.0, (SAMPLE_RATE * 0.499).to_f64())
+    let g_f = std.f64.tan(PI_F64 * f / SAMPLE_RATE.to_f64())
+    let g_c = std.f64.tan(PI_F64 * fc / SAMPLE_RATE.to_f64())
+    let w = g_f / g_c
+    let w2 = w * w
+    let dw = damping * w
+    let one_minus_w2 = 1.0 - w2
+    let den_sq = one_minus_w2 * one_minus_w2 + dw * dw
+    let num_sq = match mode {
+        .Low => 1.0,
+        .Band => dw * dw,
+        .High => w2 * w2,
+    }
+    let db = 10.0 * std.f64.log10(num_sq / den_sq + 1.0e-12)
+    clamp_f64(db, -36.0, 18.0).to_f32()
+}
+

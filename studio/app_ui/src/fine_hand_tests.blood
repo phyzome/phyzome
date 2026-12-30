@@ -1,0 +1,158 @@
+namespace app_ui
+
+// How far a hand moves a knob, and what becomes of a hold or an open side when the song changes from outside.
+
+// How far round the knob `key` of the picked track stands, from 0 to 1.
+priv fn fh_turn(app: StudioState, scale: RailScale, key: str) -> f64 { scale_turn(scale, own_value(app, app.selected_part, key)) }
+
+priv fn fh_say(mut app: StudioState, m: StudioMsg) { let cm = ui.Cmds.new<StudioMsg>(); ui.App.on(mut app, m, mut cm) }
+
+// A pull of the third knob on growl's Main, by so much to the right and up; how far it went round, and it is put back.
+priv fn fh_pull(mut app: StudioState, right: f32, up: f32, fine: bool) -> f64 {
+    let k = active_controls_for_part(app, app.song.parts[app.selected_part]).knobs[2].clone()
+    let was = fh_turn(app, k.scale, k.param_key)
+    fh_say(mut app, StudioMsg.InstKnobDrag { slot: 2u64, phase: 0u8, x: 100.0, y: 200.0, fine: false })
+    fh_say(mut app, StudioMsg.InstKnobDrag { slot: 2u64, phase: 1u8, x: 100.0 + right, y: 200.0 - up, fine })
+    let went = fh_turn(app, k.scale, k.param_key) - was
+    fh_say(mut app, StudioMsg.InstKnobDrag { slot: 2u64, phase: 3u8, x: 100.0, y: 200.0, fine: false })
+    went
+}
+
+priv fn fh_is(what: str, went: f64, want: f64) needs { std.test.Asserts } { std.test.assert_eq("$what: $went and not $want", (went - want).abs() < 0.0005, true) }
+
+test "a knob goes with the hand: up it moves whole, sideways half as far, and Shift makes a pull, a small value and an arrow key fine" {
+    provide { std.sys.Host } {
+        let app = new_open("growl", .Light)?
+        fh_say(mut app, StudioMsg.OpenInstrument { index: app.selected_part })
+        app.settling = false
+        fh_is("up", fh_pull(mut app, 0.0, 36.0, false), 0.2)
+        fh_is("to the right", fh_pull(mut app, 36.0, 0.0, false), 0.1)
+        fh_is("up with Shift", fh_pull(mut app, 0.0, 36.0, true), 0.03)
+
+        let k = active_controls_for_part(app, app.song.parts[app.selected_part]).knobs[2].clone()
+        fh_say(mut app, StudioMsg.InstPickKnob { slot: 2u64 })
+        for (fine, want) in [(false, 0.025f64), (true, 0.005f64)] {
+            let was = fh_turn(app, k.scale, k.param_key)
+            fh_say(mut app, StudioMsg.InstStepKnob { dir: 1, fine })
+            fh_is("an arrow key, fine $fine", fh_turn(app, k.scale, k.param_key) - was, want)
+        }
+
+        // The first small value there is.
+        let tried = false
+        for i in 0..app.song.parts.len() {
+            app.selected_part = i
+            for side in nv_sides(app) {
+                if tried || stage_controls_for_part(app.song.parts[i], side).small_vals.is_empty() { continue }
+                fh_say(mut app, StudioMsg.OpenInstrument { index: i })
+                app.settling = false
+                assert app.set_active_stage(side)
+                let sv = active_controls_for_part(app, app.song.parts[i]).small_vals[0].clone()
+                let way: f32 = if fh_turn(app, sv.scale, sv.param_key) < 0.5 { 64.0 } else { -64.0 }
+                for (fine, want) in [(false, 0.2f64), (true, 0.03f64)] {
+                    let was = fh_turn(app, sv.scale, sv.param_key)
+                    for (phase, x) in [(0u8, 200.0f32), (1u8, 200.0 + way)] { fh_say(mut app, StudioMsg.InstSmallValDrag { idx: 0u64, phase, x, fine }) }
+                    fh_is("a small value, fine $fine", (fh_turn(app, sv.scale, sv.param_key) - was).abs(), want)
+                    fh_say(mut app, StudioMsg.InstSmallValDrag { idx: 0u64, phase: 3u8, x: 200.0, fine })
+                }
+                tried = true
+            }
+        }
+        assert tried
+    }
+}
+
+test "a knob that is held while the song changes from outside gets the new song's value, in the window and in the sound" {
+    provide { std.sys.Host } {
+        let app = new_open("growl", .Light)?
+        let part = app.selected_part
+        fh_say(mut app, StudioMsg.OpenInstrument { index: part })
+        app.settling = false
+        let key = active_controls_for_part(app, app.song.parts[part]).knobs[2].param_key.clone()
+        nv_pull(mut app, 2u64, 40.0, 1u8)
+        let (settings, bus) = (live.SettingsBus.new(), live.MixerBus.new())
+        app.flush_settings(settings, bus)
+        let (slot, held) = (own_slot(app.song.parts[part], key) ?? 0u64, own_value(app, part, key))
+        assert app.inst_drag_on && any_bus_value(settings, app.song, part, key) is .Some(_)
+        let next = new_song()?
+        let k = next.parts[part].knobs[slot].clone()
+        let want = k.low + 0.3 * (k.high - k.low)
+        assert (want - held).abs() > 0.01 * (k.high - k.low)
+        next.parts[part].knobs[slot].now = want
+        app.apply_reloaded_song(move next, [false; 32], Vec.new(), Vec.new(), "")
+        app.flush_settings(settings, bus)
+        let told = (any_bus_value(settings, app.song, part, key) ?? -9.0f32).to_f64()
+        std.test.assert_eq("told $told, wanted $want, held $held", (told - want).abs() < 0.0001 * (k.high - k.low), true)
+        assert !app.inst_drag_on && (own_value(app, part, key) - want).abs() < 0.0001 * (k.high - k.low)
+    }
+}
+
+test "a second side that the new song has not closes when the song changes from outside, and the first stays" {
+    provide { std.sys.Host } {
+        let app = new_open("growl", .Light)?
+        let part = app.selected_part
+        fh_say(mut app, StudioMsg.OpenInstrument { index: part })
+        app.settling = false
+        assert app.set_active_stage("Filter") && app.set_beside_stage("Drive")
+        for has in [true, false] {
+            let next = new_song()?
+            if !has {
+                for i in 0..next.parts[part].knobs.len() { if next.parts[part].knobs[i].group == "Drive" { next.parts[part].knobs[i].group = "Tone" } }
+                let kept: Vec<live.EffectInfo> = []
+                for e in next.parts[part].effects { if e.side != "Drive" { kept.push(e.clone()) } }
+                next.parts[part].effects = move kept
+            }
+            app.apply_reloaded_song(move next, [false; 32], Vec.new(), Vec.new(), "")
+            std.test.assert_eq("Drive is there: $has", app.second_stage, if has { "Drive" } else { "" })
+            assert app.active_stage == "Filter"
+        }
+    }
+}
+
+// Where the red line of now stands in the notes of the two open sounds: the only upright line there that is two points wide.
+priv fn fh_red(app: StudioState) -> f32 needs { std.test.Asserts } {
+    let (w, sh) = (nv_scene(STUDIO_W, STUDIO_H), ui.Window.headless(.Light))
+    let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+    let d = w.slab.v.decl
+    let id = sound_body(app).child("pair_picture").child("pair_notes").child("plot").child("canvas")
+    let (at, many): (f32, u64) = (-1.0, 0u64)
+    for r in d.canvases {
+        if d.id[r.node.to_u64()] != id { continue }
+        for i in r.from.to_u64()..r.to.to_u64() {
+            let s = d.strokes[i]
+            if (std.simd.f32x4.lane(s.end_w, 2) - 1.0).abs() > 0.01 || (std.simd.f32x4.lane(s.ctrl, 0) - std.simd.f32x4.lane(s.end_w, 0)).abs() > 0.01 { continue }
+            at = std.simd.f32x4.lane(s.end_w, 0)
+            many = many + 1u64
+        }
+    }
+    std.test.assert_eq("lines of now", many, 1u64)
+    at
+}
+
+test "the red line goes through the notes of two sounds as the song plays" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        let (a, b) = (iv_find_part(app.song, "growl"), iv_find_part(app.song, "talk1"))
+        fh_say(mut app, StudioMsg.OpenInstrument { index: a })
+        app.settling = false
+        assert app.open_beside_part(b)
+        let at: Vec<f32> = []
+        for beat in [280.0f64, 282.0, 286.0] { app.head_beat = beat; at.push(fh_red(app)) }
+        // Two bars are eight beats: the second step is twice the first.
+        std.test.assert_eq("${at[0]}, ${at[1]}, ${at[2]}", at[1] > at[0] + 20.0 && ((at[2] - at[1]) - 2.0 * (at[1] - at[0])).abs() < 0.5, true)
+    }
+}
+
+test "the fold in the picture of a drive turns a loud wave round, and none leaves it as it is" {
+    let was: f32 = -2.0
+    let (falls, turns) = (0u64, 0u64)
+    for i in 0..41u64 {
+        let x = i.to_f32() / 40.0
+        let (plain, folded) = (drive_transfer_sample(x, 0.5, 0.0, 0.0, 0.0), drive_transfer_sample(x, 0.5, 0.0, 1.0, 0.0))
+        if plain < was - 0.0001 { falls = falls + 1u64 }
+        was = plain
+        if x > 0.3 && folded < plain - 0.5 { turns = turns + 1u64 }
+        // What is under the line is the same upside down.
+        assert (folded + drive_transfer_sample(0.0 - x, 0.5, 0.0, 1.0, 0.0)).abs() < 0.0001
+    }
+    std.test.assert_eq("falls $falls, turns $turns", falls == 0u64 && turns > 5u64, true)
+}

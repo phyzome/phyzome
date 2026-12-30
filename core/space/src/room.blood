@@ -1,0 +1,621 @@
+namespace space
+
+// A room: sixteen lines of delay that feed each other through a matrix which
+// keeps the energy, so that everything dies away at the one rate asked for.
+// Before them stand three rounds of short delays without any feedback: they
+// make a click dense before it goes in, and cannot ring. Sixteen ears along
+// the lines hear it before the lines have gone round once, so nothing gapes
+// at the start. Nothing moves in it, so no pitch wobbles. The delays grow with
+// the time: a short time is a small room. They were found by trying some
+// thousands.
+//
+// All work is done in cells of 64 frames, counted by the room itself, one cell
+// after they were heard. So the size of the blocks changes no sample.
+pub const CELL: u64 = 64
+priv const RING: u64 = 8192
+priv const SHORT: u64 = 1024
+// A ring goes on a little past its end, so that a cell is read in one piece.
+priv const LINE: u64 = 8320
+priv const SHORT_LINE: u64 = 1152
+priv const ROUND: u64 = 9216
+priv const SIZES: u64 = 10
+priv const LONGEST: f32 = 8000.0
+// Cells for a change of size: 43 ms.
+priv const FADE: u64 = 32
+// Cells for a turn of the time or the damping: 21 ms.
+priv const TURN: u64 = 16
+// The rounds make everything this much larger; taken off before.
+priv const ROUNDS: f32 = 0.044194174
+// Below this a number is silence: under the last bit of a 24 bit file.
+priv const NOTHING: f32 = 3.0e-8
+
+/// Every delay as a share of the longest line: 16 lines, 3 rounds of 8, 16
+/// ways from the last round into the lines, 8 ears on the left and 8 on the
+/// right.
+pub const SHAPE: [f32; 72] = [
+    0.43567, 0.86152, 0.67239, 0.53220, 0.37638, 1.00000, 0.62749, 0.49689,
+    0.70814, 0.35388, 0.32633, 0.57573, 0.85709, 0.79120, 0.31037, 0.45935,
+    0.00741, 0.00398, 0.01375, 0.01244, 0.00927, 0.00111, 0.00692, 0.00864,
+    0.01364, 0.00677, 0.00175, 0.02126, 0.00388, 0.01140, 0.01433, 0.02043,
+    0.00230, 0.00673, 0.01792, 0.02808, 0.00864, 0.02360, 0.01947, 0.01437,
+    0.01703, 0.02373, 0.01143, 0.01621, 0.01964, 0.00477, 0.00035, 0.01369,
+    0.00708, 0.00507, 0.00021, 0.02285, 0.02625, 0.02258, 0.01614, 0.01391,
+    0.05925, 0.08981, 0.23628, 0.27141, 0.12836, 0.00889, 0.02281, 0.03913,
+    0.07549, 0.22082, 0.14492, 0.17265, 0.10908, 0.23990, 0.02788, 0.03768]
+
+/// What the lines do to the sound on each way round, how loud it goes in, and
+/// how much of its top is taken off before.
+@derive(Copy)
+priv struct Turns { mid: [f32; 16], side: [f32; 16], loud: f32, dull: f32 }
+
+pub struct Room {
+    // The two sides as heard, what each of the rounds made of them, the lines.
+    priv heard: Vec<f32>, priv first: Vec<f32>, priv second: Vec<f32>, priv third: Vec<f32>, priv tank: Vec<f32>,
+    priv delays: Vec<[u64; 72]>,
+    priv at: u64, priv inside: u64,
+    // The size it has, the one it goes to, and the one the time asks for.
+    priv size: u64, priv goes: u64, priv wants: u64, priv fade: u64,
+    // As the knobs stood where the cell began, and as it is set.
+    priv asked: f32, priv wet: f32, priv time: f32, priv damp: f32,
+    // From and to in this cell, and where it goes in `turn` cells.
+    priv from: Turns, priv to: Turns, priv goal: Turns, priv turn: u64, priv moving: bool,
+    // Four frames of the cell before, then this one.
+    priv in_l: [f32; 68], priv in_r: [f32; 68], priv out_l: [f32; 64], priv out_r: [f32; 64],
+    priv row: Vec<f32>, priv low: Vec<f32>, priv high: Vec<f32>,
+    // Cells without a sound, in and inside.
+    priv quiet: u64,
+    /// What it hears may be cut before.
+    cuts: Cuts,
+}
+
+/// Makes `to` the same as `from`. Takes no memory.
+pub fn room_into(from: Room, mut to: Room) {
+    let _ = std.slice.copy_from(mut to.heard[..], from.heard[..])
+    let _ = std.slice.copy_from(mut to.first[..], from.first[..])
+    let _ = std.slice.copy_from(mut to.second[..], from.second[..])
+    let _ = std.slice.copy_from(mut to.third[..], from.third[..])
+    let _ = std.slice.copy_from(mut to.tank[..], from.tank[..])
+    let _ = std.slice.copy_from(mut to.delays[..], from.delays[..])
+    let _ = std.slice.copy_from(mut to.row[..], from.row[..])
+    let _ = std.slice.copy_from(mut to.low[..], from.low[..])
+    let _ = std.slice.copy_from(mut to.high[..], from.high[..])
+    to.at = from.at; to.inside = from.inside; to.size = from.size; to.goes = from.goes; to.wants = from.wants; to.fade = from.fade
+    to.asked = from.asked; to.wet = from.wet; to.time = from.time; to.damp = from.damp; to.from = from.from; to.to = from.to
+    to.goal = from.goal; to.turn = from.turn; to.moving = from.moving; to.in_l = from.in_l; to.in_r = from.in_r; to.out_l = from.out_l
+    to.out_r = from.out_r; to.quiet = from.quiet; to.cuts = from.cuts
+}
+
+priv fn is_prime(n: u64) -> bool {
+    if n % 2 == 0 { return n == 2 }
+    let d = 3u64
+    while d * d <= n { if n % d == 0 { return false }; d = d + 2 }
+    true
+}
+
+pub fn room_new() -> Room { room_shaped(SHAPE) }
+
+pub fn room_shaped(shape: [f32; 72]) -> Room {
+    let delays: Vec<[u64; 72]> = []
+    for s in 0..SIZES {
+        let row: [u64; 72] = [0; 72]
+        let longest = std.f32.min(18041.0 * std.f32.exp2((s.to_f32() - 12.0) * 0.3), LONGEST)
+        for i in 0..72u64 {
+            let d = (longest * shape[i]).to_u64()
+            if i < 16 { while !is_prime(d) { d = d - 1 } }
+            row[i] = d
+        }
+        delays.push(row)
+    }
+    let none = Turns { mid: [0.0; 16], side: [0.0; 16], loud: 0.0, dull: 0.0 }
+    Room { heard: lanes.zeros(2 * SHORT_LINE), first: lanes.zeros(ROUND), second: lanes.zeros(ROUND), third: lanes.zeros(ROUND), tank: lanes.zeros(16 * LINE), delays: move delays, at: 0, inside: 0,
+        size: 0, goes: 0, wants: 0, fade: 0, asked: 1.0, wet: 0.5, time: 0.0, damp: 0.0, from: none, to: none, goal: none, turn: 0, moving: false,
+        in_l: [0.0; 68], in_r: [0.0; 68], out_l: [0.0; 64], out_r: [0.0; 64],
+        row: lanes.zeros(512), low: lanes.zeros(512), high: lanes.zeros(512), quiet: 2 * RING / CELL, cuts: cuts_new() }
+}
+
+// The size of a room that rings for `time` seconds. From 4 s on it grows no more.
+priv fn size_of(time: f32) -> u64 {
+    std.num.min(std.f32.max(std.f32.log2(time / 12.0) * 1.8333333 + 12.0, 0.0).round().to_u64(), SIZES - 1)
+}
+
+priv fn turns_of(delays: [u64; 72], time: f32, damp: f32) -> Turns {
+    let t = Turns { mid: [0.0; 16], side: [0.0; 16], loud: 0.0, dull: 0.25 * damp }
+    let lost = 0.0f32
+    let longest = 0u64
+    for i in 0..16u64 { longest = std.num.max(longest, delays[i]) }
+    for i in 0..16u64 {
+        let g = std.f32.exp2(-9.965784 * delays[i].to_f32() / (48000.0 * time))
+        // Air and walls take the high notes, more the higher they are: a small
+        // filter of three frames, the stronger the longer the way.
+        let b = 1.0 - std.f32.exp2(-0.8625 * damp * delays[i].to_f32() / longest.to_f32())
+        t.mid[i] = 0.25 * g * (1.0 - 2.0 * b)
+        t.side[i] = 0.25 * g * b
+        lost = lost + 1.0 - g * g
+    }
+    // The room is as loud as what goes in, however long it rings: nine things
+    // are heard on each side, from sixteen lines. Set where the sound goes in:
+    // so what already rings keeps its loudness when the time is turned.
+    t.loud = ROUNDS * std.f32.sqrt(lost) / 12.0
+    t
+}
+
+/// Adds `add` times the room of what is heard to `left` and `right`. `time` is
+/// how many seconds it takes to fall by 60 dB, 0.1 to 12; `damp`, 0 to 1,
+/// shortens and softens the high notes.
+pub fn room_play(mut r: Room, hear_l: [f32], hear_r: [f32], add: [f32], time: [f32], damp: [f32], mut left: [f32], mut right: [f32]) {
+    let done = 0u64
+    while done < left.len {
+        if r.inside == 0 { r.asked = time[done]; r.wet = damp[done] }
+        let count = std.num.min(CELL - r.inside, left.len - done)
+        let from = r.inside
+        let to = from + count
+        heard_row(hear_l[done..done + count], mut r.in_l[from + 4..to + 4])
+        heard_row(hear_r[done..done + count], mut r.in_r[from + 4..to + 4])
+        add_rows(add[done..done + count], r.out_l[from..to], r.out_r[from..to], mut left[done..done + count], mut right[done..done + count])
+        r.inside = to
+        done = done + count
+        if r.inside == CELL { r.inside = 0; room_cell(mut r) }
+    }
+}
+
+// What is no number, or far too loud, would stay for ever.
+@inline(always)
+priv fn heard_row(x: [f32], mut out: [f32]) {
+    let count = std.num.min(x.len, out.len)
+    let n = 0u64
+    let (most, none) = (std.simd.f32x4.splat(64.0), std.simd.f32x4.splat(0.0))
+    while n + 4 <= count {
+        let v = std.simd.f32x4.load_slice(x, n)
+        std.simd.f32x4.store_slice(std.simd.f32x4.select(std.simd.f32x4.abs(v) < most, v, none), mut out, n)
+        n = n + 4
+    }
+    for n in n..count { out[n] = if x[n].abs() < 64.0 { x[n] } else { 0.0 } }
+}
+
+// Both sides at once: `much` is held between 0 and 1.
+@inline(always)
+priv fn add_rows(much: [f32], x: [f32], y: [f32], mut left: [f32], mut right: [f32]) {
+    let count = std.num.min(std.num.min(std.num.min(x.len, y.len), much.len), std.num.min(left.len, right.len))
+    let n = 0u64
+    let (one, none) = (std.simd.f32x4.splat(1.0), std.simd.f32x4.splat(0.0))
+    while n + 4 <= count {
+        let m = std.simd.f32x4.load_slice(much, n)
+        let by = std.simd.f32x4.select(m > none, std.simd.f32x4.select(m < one, m, one), none)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(left, n) + by * std.simd.f32x4.load_slice(x, n), mut left, n)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(right, n) + by * std.simd.f32x4.load_slice(y, n), mut right, n)
+        n = n + 4
+    }
+    for n in n..count {
+        let by = if much[n] > 0.0 { if much[n] < 1.0 { much[n] } else { 1.0 } } else { 0.0 }
+        left[n] = left[n] + by * x[n]
+        right[n] = right[n] + by * y[n]
+    }
+}
+
+/// Whether nothing sounds in it any more. It then costs next to nothing.
+pub fn room_rests(r: Room) -> bool { r.quiet >= 2 * RING / CELL }
+
+/// An empty room starts its cells anew, so that it does not matter when it was
+/// last played.
+pub fn room_anew(mut r: Room) { if room_rests(r) { r.inside = 0; r.at = 0 } }
+
+/// Silences a room that still sounds, at once, as if it had never been played.
+pub fn room_hush(mut r: Room) { if !room_rests(r) { room_clear(mut r) }; room_fresh(mut r) }
+
+/// An empty room as if it had never been played. Its lines hold nothing any more.
+pub fn room_fresh(mut r: Room) {
+    let none = Turns { mid: [0.0; 16], side: [0.0; 16], loud: 0.0, dull: 0.0 }
+    r.at = 0; r.inside = 0; r.size = 0; r.goes = 0; r.wants = 0; r.fade = 0
+    r.asked = 1.0; r.wet = 0.5; r.time = 0.0; r.damp = 0.0
+    r.from = none; r.to = none; r.goal = none; r.turn = 0; r.moving = false
+    r.in_l = [0.0; 68]; r.in_r = [0.0; 68]; r.out_l = [0.0; 64]; r.out_r = [0.0; 64]
+    r.quiet = 2 * RING / CELL
+    r.cuts = cuts_new()
+}
+
+priv fn room_clear(mut r: Room) {
+    for i in 0..2 * SHORT_LINE { r.heard[i] = 0.0 }
+    for i in 0..ROUND { r.first[i] = 0.0; r.second[i] = 0.0; r.third[i] = 0.0 }
+    for i in 0..16 * LINE { r.tank[i] = 0.0 }
+    for n in 0..CELL { r.out_l[n] = 0.0; r.out_r[n] = 0.0 }
+    r.quiet = 2 * RING / CELL
+}
+
+// Once a cell: where the time and the damping go from here.
+priv fn room_aim(mut r: Room, rests: bool) {
+    let time = if r.asked >= 0.1 { std.f32.min(r.asked, 12.0) } else { 0.1 }
+    let damp = if r.wet >= 0.0 { std.f32.min(r.wet, 1.0) } else { 0.0 }
+    let same = time == r.time && damp == r.damp
+    if !rests && r.fade == 0 && r.turn == 0 && same && r.wants == r.size { r.moving = false; return }
+    if time != r.time { r.wants = size_of(time) }
+    let grows = r.wants != r.goes && (rests || r.fade == 0)
+    if grows { r.goes = r.wants; r.fade = FADE }
+    if rests { r.size = r.goes; r.fade = 0 }
+    if grows || !same { r.goal = turns_of(r.delays[r.goes], time, damp) }
+    if grows || !same || rests { r.turn = if rests { 1 } else { TURN } }
+    r.time = time
+    r.damp = damp
+    r.from = r.to
+    r.moving = r.turn > 0
+    if r.turn > 0 {
+        let u = 1.0 / r.turn.to_f32()
+        for i in 0..16u64 {
+            r.to.mid[i] = r.to.mid[i] + (r.goal.mid[i] - r.to.mid[i]) * u
+            r.to.side[i] = r.to.side[i] + (r.goal.side[i] - r.to.side[i]) * u
+        }
+        r.to.loud = r.to.loud + (r.goal.loud - r.to.loud) * u
+        r.to.dull = r.to.dull + (r.goal.dull - r.to.dull) * u
+        r.turn = r.turn - 1
+        // At its goal to the last bit, or it would not cost and sound the same.
+        if r.turn == 0 { r.to = r.goal }
+        if rests { r.from = r.to; r.moving = false }
+    }
+}
+
+priv fn room_cell(mut r: Room) {
+    let rests = room_rests(r)
+    let silent = loudest(r.in_l[4..68]) + loudest(r.in_r[4..68]) == 0.0
+    if silent {
+        if rests { return }
+        r.quiet = r.quiet + 1
+        if room_rests(r) {
+            for n in 0..CELL { r.out_l[n] = 0.0; r.out_r[n] = 0.0 }
+            for n in 0..4u64 { r.in_l[n] = 0.0; r.in_r[n] = 0.0 }
+            return
+        }
+    } else { r.quiet = 0 }
+    room_aim(mut r, rests)
+    // Three ways through the same work: as it mostly is; while something
+    // changes; and while it dies away, when tiny numbers become none.
+    let most = if r.fade > 0 || r.moving { cell_work(mut r, true, silent) } else if silent { cell_work(mut r, false, true) } else { cell_work(mut r, false, false) }
+    if silent && most > 0.0 { r.quiet = 0 }
+    // Never seen, but what is no number would stay for ever and spread to all.
+    if !(r.out_l[0].abs() < 1.0e6) { room_clear(mut r); return }
+    r.at = (r.at + CELL) & (RING - 1)
+    if r.fade > 0 {
+        r.fade = r.fade - 1
+        if r.fade == 0 { r.size = r.goes }
+    }
+}
+
+@inline(always)
+priv fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+priv fn at8(x: [f32], n: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(x, n) }
+
+// Eight rows, each into every other, straight to where they go, `apart` from
+// each other. The energy grows by eight.
+@inline(always)
+priv fn mix8(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>, e: simd<f32, 8>, f: simd<f32, 8>, g: simd<f32, 8>, h: simd<f32, 8>, apart: u64, at: u64, mut out: [f32]) {
+    let (a0, a1, a2, a3) = (a + b, a - b, c + d, c - d)
+    let (a4, a5, a6, a7) = (e + f, e - f, g + h, g - h)
+    let (b0, b1, b2, b3) = (a0 + a2, a1 + a3, a0 - a2, a1 - a3)
+    let (b4, b5, b6, b7) = (a4 + a6, a5 + a7, a4 - a6, a5 - a7)
+    std.simd.f32x8.store_slice(b0 + b4, mut out, at)
+    std.simd.f32x8.store_slice(b1 + b5, mut out, apart + at)
+    std.simd.f32x8.store_slice(b2 + b6, mut out, 2 * apart + at)
+    std.simd.f32x8.store_slice(b3 + b7, mut out, 3 * apart + at)
+    std.simd.f32x8.store_slice(b0 - b4, mut out, 4 * apart + at)
+    std.simd.f32x8.store_slice(b1 - b5, mut out, 5 * apart + at)
+    std.simd.f32x8.store_slice(b2 - b6, mut out, 6 * apart + at)
+    std.simd.f32x8.store_slice(b3 - b7, mut out, 7 * apart + at)
+}
+
+@inline(always)
+priv fn loudest(x: [f32]) -> f32 {
+    let most = all(0.0)
+    for k in 0..x.len / 8 { most = std.simd.f32x8.max(most, std.simd.f32x8.abs(at8(x, 8 * k))) }
+    std.simd.f32x8.reduce_max(most)
+}
+
+// What goes in, its top taken off by `dull`, 0 to 0.25: the small filter of
+// the lines, twice.
+@inline(always)
+priv fn dull_row(x: [f32], from: Turns, to: Turns, mut out: [f32]) {
+    if x.len != 68 || out.len != 64 { return }
+    let c = 1.0 - 2.0 * to.dull
+    let (u, v, w) = (to.loud * (c * c + 2.0 * to.dull * to.dull), to.loud * 2.0 * to.dull * c, to.loud * to.dull * to.dull)
+    for n in 0..64u64 { out[n] = u * x[n + 2] + v * (x[n + 1] + x[n + 3]) + w * (x[n] + x[n + 4]) }
+    if from.dull == to.dull && from.loud == to.loud { return }
+    let d = 1.0 - 2.0 * from.dull
+    let (i, j, k) = (from.loud * (d * d + 2.0 * from.dull * from.dull), from.loud * 2.0 * from.dull * d, from.loud * from.dull * from.dull)
+    for n in 0..64u64 {
+        let old = i * x[n + 2] + j * (x[n + 1] + x[n + 3]) + k * (x[n] + x[n + 4])
+        out[n] = old + (out[n] - old) * (n + 1).to_f32() / 64.0
+    }
+}
+
+// Eight rows of a ring, each from its own place, mixed and put into the next.
+@inline(always)
+@overflow(wrap)
+priv fn round_rows(ring: [f32], p: [u64; 8], at: u64, mut out: [f32]) {
+    if out.len != ROUND { return }
+    let to = at & (SHORT - CELL)
+    let (a, b, c, d) = (ring[p[0]..p[0] + 64], ring[p[1]..p[1] + 64], ring[p[2]..p[2] + 64], ring[p[3]..p[3] + 64])
+    let (e, f, g, h) = (ring[p[4]..p[4] + 64], ring[p[5]..p[5] + 64], ring[p[6]..p[6] + 64], ring[p[7]..p[7] + 64])
+    for k in 0..8u64 {
+        let n = 8 * k
+        mix8(at8(a, n), at8(b, n), at8(c, n), at8(d, n), at8(e, n), at8(f, n), at8(g, n), at8(h, n), SHORT_LINE, to + n, mut out)
+    }
+}
+
+// The first rows of a ring stand once more behind its end.
+@inline(always)
+priv fn mirror(mut ring: [f32], lines: u64, line: u64, size: u64, at: u64) {
+    if at >= 2 * CELL { return }
+    for i in 0..lines { for n in 0..CELL { ring[i * line + size + at + n] = ring[i * line + at + n] } }
+}
+
+// Eight frames of one line, a bit duller and softer than they went in.
+@inline(always)
+priv fn worn(x: [f32], n: u64, mid: f32, side: f32) -> simd<f32, 8> { all(mid) * at8(x, n + 1) + all(side) * (at8(x, n) + at8(x, n + 2)) }
+
+@inline(always)
+priv fn line_rows(tank: [f32], p: [u64; 8], mid: [f32], side: [f32], mut out: [f32]) {
+    if out.len != 512 || mid.len != 8 || side.len != 8 { return }
+    let (a, b, c, d) = (tank[p[0]..p[0] + 66], tank[p[1]..p[1] + 66], tank[p[2]..p[2] + 66], tank[p[3]..p[3] + 66])
+    let (e, f, g, h) = (tank[p[4]..p[4] + 66], tank[p[5]..p[5] + 66], tank[p[6]..p[6] + 66], tank[p[7]..p[7] + 66])
+    for k in 0..8u64 {
+        let n = 8 * k
+        mix8(worn(a, n, mid[0], side[0]), worn(b, n, mid[1], side[1]), worn(c, n, mid[2], side[2]), worn(d, n, mid[3], side[3]),
+            worn(e, n, mid[4], side[4]), worn(f, n, mid[5], side[5]), worn(g, n, mid[6], side[6]), worn(h, n, mid[7], side[7]), 64, n, mut out)
+    }
+}
+
+@inline(always)
+priv fn copy64(x: [f32], mut out: [f32]) {
+    if x.len != 64 || out.len != 64 { return }
+    for k in 0..8u64 { std.simd.f32x8.store_slice(at8(x, 8 * k), mut out, 8 * k) }
+}
+
+// Puts a row into a ring, and once more behind its end if it is one of the first.
+@inline(always)
+priv fn put(mut ring: [f32], start: u64, at: u64, size: u64, x: [f32]) {
+    copy64(x, mut ring[start + at..start + at + 64])
+    if at < 2 * CELL { copy64(x, mut ring[start + size + at..start + size + at + 64]) }
+}
+
+// The last step of the matrix, what comes in added, and back into the lines.
+@inline(always)
+@overflow(wrap)
+priv fn pair_rows(low: [f32], high: [f32], in_a: [f32], in_b: [f32], dying: bool, at: u64, i: u64, mut most: simd<f32, 8>, mut tank: [f32]) {
+    if low.len != 512 || high.len != 512 || in_a.len != 64 || in_b.len != 64 || tank.len != 16 * LINE { return }
+    let to = at & (RING - CELL)
+    for k in 0..8u64 {
+        let n = 8 * k
+        let (x, y) = (at8(low, 64 * i + n), at8(high, 64 * i + n))
+        let p = x + y + at8(in_a, n)
+        let q = x - y + at8(in_b, n)
+        if dying {
+            p = std.simd.f32x8.select(std.simd.f32x8.abs(p) < all(NOTHING), all(0.0), p)
+            q = std.simd.f32x8.select(std.simd.f32x8.abs(q) < all(NOTHING), all(0.0), q)
+            most = std.simd.f32x8.max(most, std.simd.f32x8.max(std.simd.f32x8.abs(p), std.simd.f32x8.abs(q)))
+        }
+        std.simd.f32x8.store_slice(p, mut tank, i * LINE + to + n)
+        std.simd.f32x8.store_slice(q, mut tank, (8 + i) * LINE + to + n)
+    }
+}
+
+// What is heard on one side: a sum the matrix has made anyway, and eight ears.
+@inline(always)
+priv fn ear_rows(ring: [f32], p: [u64; 8], low: [f32], high: [f32], is_left: bool, mut out: [f32]) {
+    if low.len != 64 || high.len != 64 || out.len != 64 { return }
+    let (a, b, c, d) = (ring[p[0]..p[0] + 64], ring[p[1]..p[1] + 64], ring[p[2]..p[2] + 64], ring[p[3]..p[3] + 64])
+    let (e, f, g, h) = (ring[p[4]..p[4] + 64], ring[p[5]..p[5] + 64], ring[p[6]..p[6] + 64], ring[p[7]..p[7] + 64])
+    for n in 0..64u64 {
+        let x = if is_left { ((low[n] + high[n]) + (a[n] + c[n])) + (d[n] + f[n]) - ((b[n] + e[n]) + (g[n] + h[n])) }
+            else { ((low[n] - high[n]) + (a[n] + b[n])) + (d[n] + e[n]) - ((c[n] + f[n]) + (g[n] - h[n])) }
+        out[n] = x
+    }
+}
+
+// While the size or the time moves. `gone` and `come` say for each frame how
+// much of the old and the new place is heard.
+@inline(always)
+@overflow(wrap)
+priv fn moving_rows(ring: [f32], line: u64, size: u64, at: u64, old: [u64], new: [u64], gone: [f32], come: [f32], first: u64, group: u64, mut out: [f32]) {
+    if out.len != 512 || gone.len != 64 || come.len != 64 || old.len != 8 || new.len != 8 { return }
+    for i in 0..8u64 {
+        let start = (first + i / group) * line
+        let p = start + ((at - old[i]) & (size - 1))
+        let q = start + ((at - new[i]) & (size - 1))
+        let (a, b) = (ring[p..p + 64], ring[q..q + 64])
+        for n in 0..64u64 { out[64 * i + n] = gone[n] * a[n] + come[n] * b[n] }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn moving_lines(tank: [f32], first: u64, at: u64, old: [u64], new: [u64], gone: [f32], come: [f32], from: Turns, to: Turns, mut out: [f32]) {
+    if out.len != 512 || gone.len != 64 || come.len != 64 { return }
+    for i in 0..8u64 {
+        let j = first + i
+        let p = j * LINE + ((at - old[j] - 1) & (RING - 1))
+        let q = j * LINE + ((at - new[j] - 1) & (RING - 1))
+        let (a, b) = (tank[p..p + 66], tank[q..q + 66])
+        for n in 0..64u64 {
+            let u = (n + 1).to_f32() / 64.0
+            let mid = from.mid[j] + (to.mid[j] - from.mid[j]) * u
+            let side = from.side[j] + (to.side[j] - from.side[j]) * u
+            out[64 * i + n] = gone[n] * (mid * a[n + 1] + side * (a[n] + a[n + 2])) + come[n] * (mid * b[n + 1] + side * (b[n] + b[n + 2]))
+        }
+    }
+}
+
+// The matrix on eight rows in place.
+@inline(always)
+priv fn mix_rows(mut x: [f32]) {
+    if x.len != 512 { return }
+    for k in 0..8u64 {
+        let n = 8 * k
+        mix8(at8(x, n), at8(x, 64 + n), at8(x, 128 + n), at8(x, 192 + n), at8(x, 256 + n), at8(x, 320 + n), at8(x, 384 + n), at8(x, 448 + n), 64, n, mut x)
+    }
+}
+
+// Eight rows mixed and put into the next ring.
+@inline(always)
+priv fn rows_into(mut x: [f32], at: u64, mut ring: [f32]) {
+    mix_rows(mut x)
+    for i in 0..8u64 { copy64(x[64 * i..64 * i + 64], mut ring[i * SHORT_LINE + at..i * SHORT_LINE + at + 64]) }
+}
+
+priv const SIGN_L: [f32; 9] = [1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0]
+priv const SIGN_R: [f32; 9] = [1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0]
+
+@inline(always)
+@overflow(wrap)
+priv fn cell_work(mut r: Room, changes: bool, dying: bool) -> f32 {
+    let heard = r.heard.view_of_mut()
+    let first = r.first.view_of_mut()
+    let second = r.second.view_of_mut()
+    let third = r.third.view_of_mut()
+    let tank = r.tank.view_of_mut()
+    let row = r.row.view_of_mut()
+    let low = r.low.view_of_mut()
+    let high = r.high.view_of_mut()
+    let old = r.delays[r.size][..]
+    let new = r.delays[r.goes][..]
+    let short = r.at & (SHORT - 1)
+    let p: [u64; 8] = [0; 8]
+    let gone: [f32; 64] = [0.0; 64]
+    let come: [f32; 64] = [1.0; 64]
+    // The lines hear themselves: there the two must never add up to more than
+    // one, or a room whose size keeps changing grows louder for ever.
+    let (less, more) = (gone, come)
+    if changes && r.fade > 0 {
+        for n in 0..64u64 {
+            let u = ((FADE - r.fade) * 64 + n + 1).to_f32() / (FADE * 64).to_f32()
+            // Soft at both ends, or a low tone would click.
+            let w = u * u * u * (10.0 + u * (6.0 * u - 15.0))
+            more[n] = w
+            less[n] = 1.0 - w
+            come[n] = std.f32.sqrt(w)
+            gone[n] = std.f32.sqrt(std.f32.max(1.0 - w, 0.0))
+        }
+    }
+    dull_row(r.in_l[..], if changes { r.from } else { r.to }, r.to, mut row[0..64])
+    dull_row(r.in_r[..], if changes { r.from } else { r.to }, r.to, mut row[64..128])
+    for n in 0..4u64 { r.in_l[n] = r.in_l[64 + n]; r.in_r[n] = r.in_r[64 + n] }
+    put(mut heard, 0, short, SHORT, row[0..64])
+    put(mut heard, SHORT_LINE, short, SHORT, row[64..128])
+    // The three rounds. The first hears the two sides, the others the round before.
+    if changes {
+        moving_rows(heard, SHORT_LINE, SHORT, short, old[16..24], new[16..24], gone[..], come[..], 0, 4, mut row)
+        rows_into(mut row, short, mut first)
+        mirror(mut first, 8, SHORT_LINE, SHORT, short)
+        moving_rows(first, SHORT_LINE, SHORT, short, old[24..32], new[24..32], gone[..], come[..], 0, 1, mut row)
+        rows_into(mut row, short, mut second)
+        mirror(mut second, 8, SHORT_LINE, SHORT, short)
+        moving_rows(second, SHORT_LINE, SHORT, short, old[32..40], new[32..40], gone[..], come[..], 0, 1, mut row)
+        rows_into(mut row, short, mut third)
+    } else {
+        for i in 0..8u64 { p[i] = (i / 4) * SHORT_LINE + ((short - old[16 + i]) & (SHORT - 1)) }
+        round_rows(heard, p, short, mut first)
+        mirror(mut first, 8, SHORT_LINE, SHORT, short)
+        for i in 0..8u64 { p[i] = i * SHORT_LINE + ((short - old[24 + i]) & (SHORT - 1)) }
+        round_rows(first, p, short, mut second)
+        mirror(mut second, 8, SHORT_LINE, SHORT, short)
+        for i in 0..8u64 { p[i] = i * SHORT_LINE + ((short - old[32 + i]) & (SHORT - 1)) }
+        round_rows(second, p, short, mut third)
+    }
+    mirror(mut third, 8, SHORT_LINE, SHORT, short)
+    // The sixteen lines: each half is mixed here, and then in pairs.
+    if changes {
+        moving_lines(tank, 0, r.at, old, new, less[..], more[..], r.from, r.to, mut low)
+        moving_lines(tank, 8, r.at, old, new, less[..], more[..], r.from, r.to, mut high)
+        mix_rows(mut low)
+        mix_rows(mut high)
+    } else {
+        for i in 0..8u64 { p[i] = i * LINE + ((r.at - old[i] - 1) & (RING - 1)) }
+        line_rows(tank, p, r.to.mid[0..8], r.to.side[0..8], mut low)
+        for i in 0..8u64 { p[i] = (8 + i) * LINE + ((r.at - old[8 + i] - 1) & (RING - 1)) }
+        line_rows(tank, p, r.to.mid[8..16], r.to.side[8..16], mut high)
+    }
+    // Two of its sums are heard as they are.
+    copy64(low[320..384], mut r.out_l[..])
+    copy64(high[320..384], mut r.out_r[..])
+    let most = all(0.0)
+    for i in 0..8u64 {
+        let ring = i * SHORT_LINE
+        let pa = ring + ((short - new[40 + i]) & (SHORT - 1))
+        let pb = ring + ((short - new[48 + i]) & (SHORT - 1))
+        if changes {
+            let (qa, qb) = (ring + ((short - old[40 + i]) & (SHORT - 1)), ring + ((short - old[48 + i]) & (SHORT - 1)))
+            for n in 0..64u64 {
+                row[n] = gone[n] * third[qa + n] + come[n] * third[pa + n]
+                row[64 + n] = gone[n] * third[qb + n] + come[n] * third[pb + n]
+            }
+            pair_rows(low, high, row[0..64], row[64..128], dying, r.at, i, mut most, mut tank)
+        } else { pair_rows(low, high, third[pa..pa + 64], third[pb..pb + 64], dying, r.at, i, mut most, mut tank) }
+    }
+    mirror(mut tank, 16, LINE, RING, r.at)
+    copy64(r.out_l[..], mut row[0..64])
+    copy64(r.out_r[..], mut row[64..128])
+    if changes {
+        for side in 0..2u64 {
+            moving_rows(tank[side * 8 * LINE..(side + 1) * 8 * LINE], LINE, RING, r.at, old[56 + 8 * side..64 + 8 * side], new[56 + 8 * side..64 + 8 * side], gone[..], come[..], 0, 1, mut low)
+            for n in 0..64u64 {
+                let sign = if side == 0 { SIGN_L } else { SIGN_R }
+                let x = row[n] + sign[8] * row[64 + n]
+                for i in 0..8u64 { x = x + sign[i] * low[64 * i + n] }
+                if side == 0 { r.out_l[n] = x } else { r.out_r[n] = x }
+            }
+        }
+    } else {
+        for i in 0..8u64 { p[i] = i * LINE + ((r.at - old[56 + i]) & (RING - 1)) }
+        ear_rows(tank, p, row[0..64], row[64..128], true, mut r.out_l[..])
+        for i in 0..8u64 { p[i] = (8 + i) * LINE + ((r.at - old[64 + i]) & (RING - 1)) }
+        ear_rows(tank, p, row[0..64], row[64..128], false, mut r.out_r[..])
+    }
+    std.simd.f32x8.reduce_max(most)
+}
+
+/// `to`, which is empty, becomes what `from` is, in the memory it has.
+pub fn room_over(mut to: Room, from: Room) {
+    room_stands(mut to, from)
+    if room_rests(from) { return }
+    over(mut to.heard[..], from.heard[..])
+    over(mut to.first[..], from.first[..])
+    over(mut to.second[..], from.second[..])
+    over(mut to.third[..], from.third[..])
+    over(mut to.tank[..], from.tank[..])
+}
+// All but the lines. Every field has to stand here.
+priv fn room_stands(mut to: Room, from: Room) {
+    to.cuts = from.cuts
+    for i in 0..to.delays.len() { to.delays[i] = from.delays[i] }
+    over(mut to.row[..], from.row[..])
+    over(mut to.low[..], from.low[..])
+    over(mut to.high[..], from.high[..])
+    to.at = from.at; to.inside = from.inside; to.size = from.size; to.goes = from.goes; to.wants = from.wants; to.fade = from.fade; to.asked = from.asked
+    to.wet = from.wet; to.time = from.time; to.damp = from.damp; to.from = from.from; to.to = from.to; to.goal = from.goal; to.turn = from.turn
+    to.moving = from.moving; to.in_l = from.in_l; to.in_r = from.in_r; to.out_l = from.out_l; to.out_r = from.out_r; to.quiet = from.quiet
+}
+/// How much room it needs in a store.
+pub const ROOM_STORES: u64 = 2 + 42 * (STRETCH + 2 * CELL)
+priv fn room_lent(r: Room) -> bool { r.quiet + 8 < 2 * RING / CELL }
+/// Lending, see `width.blood`: `room_stood` and `room_lends`; then `from` plays; then `room_fetches` and `room_back`.
+pub fn room_stood(mut to: Room, from: Room) { if room_lent(from) { room_stands(mut to, from) } else { room_over(mut to, from) } }
+pub fn room_lends(mut from: Room, mut s: Store) {
+    notes(mut s, if room_lent(from) { from.at + 1 } else { 0 })
+    let at = from.at
+    if room_lent(from) { room_stretch(mut from, at, mut s, false) }
+}
+pub fn room_fetches(mut from: Room, mut s: Store) { let at = noted(mut s); if at > 0 { room_stretch(mut from, at - 1, mut s, true) } }
+pub fn room_back(mut to: Room, mut from: Room) {
+    if !room_lent(to) { return }
+    std.mem.swap(mut to.heard, mut from.heard)
+    std.mem.swap(mut to.first, mut from.first)
+    std.mem.swap(mut to.second, mut from.second)
+    std.mem.swap(mut to.third, mut from.third)
+    std.mem.swap(mut to.tank, mut from.tank)
+}
+priv fn room_stretch(mut r: Room, at: u64, mut s: Store, out: bool) {
+    let near = at & (SHORT - CELL)
+    stretch(mut s, mut r.heard[..], 2, SHORT_LINE, SHORT, near, STRETCH, out)
+    stretch(mut s, mut r.first[..], 8, SHORT_LINE, SHORT, near, STRETCH, out)
+    stretch(mut s, mut r.second[..], 8, SHORT_LINE, SHORT, near, STRETCH, out)
+    stretch(mut s, mut r.third[..], 8, SHORT_LINE, SHORT, near, STRETCH, out)
+    stretch(mut s, mut r.tank[..], 16, LINE, RING, at, STRETCH, out)
+}

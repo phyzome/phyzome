@@ -1,0 +1,44 @@
+namespace app
+
+// The volume of the whole song, from the file into the row and back.
+
+priv fn master_step(to: f64) -> app_ui.PendingFileEdit { step(std.u64.MAX, "", app_ui.MASTER_KEY, to, "") }
+
+test "the first turn of the Master writes one, later ones only its number, and Undo gives back every byte" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let info = read_song(json)?
+        let was = info.master_gain ?? -1.0
+        assert was > 0.0
+        // To where it stands is no change.
+        assert new_edit(json, info, master_step(was.to_f64()))?.json == json
+        let path = saved_as("master-one", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        assert sess.commit_edit(master_step(0.5))? is .Saved { .. }
+        let one_step = sess.history.current_json()
+        assert (sess.current_info.master_gain ?? 0.0) == 0.5 && sess.current_info.master_written
+        assert sess.commit_edit(master_step(1.25))? is .Saved { .. }
+        assert (sess.current_info.master_gain ?? 0.0) == 1.25
+        // It is no part of the list.
+        std.test.assert_eq("parts", sess.current_info.parts.len(), info.parts.len())
+        for p in sess.current_info.parts { assert p.id != "master" }
+        let _ = sess.undo()
+        std.test.assert_eq("one step back", sess.history.current_json() == one_step, true)
+        let _ = sess.undo()
+        std.test.assert_eq("as it was", sess.history.current_json() == json, true)
+        assert (sess.current_info.master_gain ?? 0.0) == was
+    }
+}
+
+test "a song with a part called master has none, and says why" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let named = json.replace("\"dust\"", "\"master\"")
+        assert named != json
+        let info = read_song(named)?
+        assert info.master_gain is .None
+        let why = try { let _ = new_edit(named, info, master_step(0.5))?; "" } catch { live.LiveError { why } => why.clone() }
+        std.test.assert_eq("said", why, "a track is called master: give it another name first")
+    }
+}

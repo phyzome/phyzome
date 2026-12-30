@@ -1,0 +1,188 @@
+namespace app_ui
+
+// How loud a take is and how it comes in and goes out, by hand: the two upper corners of a take are its fades and are pulled sideways,
+// a small handle in the middle of the picked one is its level and is pulled up and down. Two clicks on one of them put it back.
+// Nothing of it touches the recording, and each is one Undo.
+
+pub const FADE_LEAST: f64 = 3.0
+pub const FADE_MOST: f64 = 60000.0
+/// So near a corner the hand has the fade; lower down the same edge is the end of the take.
+const CORNER_WIDE: f32 = 7.0
+const CORNER_DEEP: f32 = 13.0
+/// A take narrower than this has no corners: its dots stand so far beside it.
+const CORNERS_FROM: f32 = 22.0
+const BESIDE_TAKE: f32 = 8.0
+/// The handle: half of its width, and how far its middle is from the lower edge of the row.
+const LEVEL_HALF: f32 = 11.0
+const LEVEL_UP: f32 = 9.0
+/// Decibels for each point of the hand; below the last one it is silent.
+const LEVEL_STEP: f64 = 0.25
+const LEVEL_LAST: f64 = -48.0
+const LEVEL_TOP: f64 = 12.0
+
+/// What a hand may ask for: neither under the shortest, and both together no longer than the take. The one that is not pulled stays.
+pub fn fades_that_fit(comes: f64, goes: f64, seconds: f64, pulls_in: bool) -> (f64, f64) {
+    let all = std.f64.min(seconds * 1000.0, FADE_MOST)
+    if all < 2.0 * FADE_LEAST { return (FADE_LEAST, FADE_LEAST) }
+    let (a, b) = (std.f64.max(FADE_LEAST, comes), std.f64.max(FADE_LEAST, goes))
+    if pulls_in { b = std.f64.min(b, all - FADE_LEAST); (std.f64.min(a, all - b), b) } else { a = std.f64.min(a, all - FADE_LEAST); (a, std.f64.min(b, all - a)) }
+}
+
+/// Decibels of a factor, and back; a factor of 0 is below the last of them.
+fn level_db(gain: f64) -> f64 { if gain <= 0.0 { LEVEL_LAST - 0.5 } else { 20.0 * std.f64.log10(gain) } }
+fn level_gain(db: f64) -> f64 { if db < LEVEL_LAST { 0.0 } else if db == 0.0 { 1.0 } else { std.f64.min(4.0, (std.f64.pow(10.0, db / 20.0) * 1000.0).round() / 1000.0) } }
+// One digit behind the point, always.
+priv fn tenth(x: f64) -> str { let n = (x.abs() * 10.0).round().to_u64(); "${if x < 0.0 && n > 0u64 { "\u{2212}" } else { "" }}${n / 10u64}.${n % 10u64}" }
+fn level_words(gain: f64) -> str { if gain <= 0.0 { "silent" } else { let db = (level_db(gain) * 2.0).round() / 2.0; "${if db > 0.0 { "+" } else { "" }}${tenth(db)} dB" } }
+fn fade_words(ms: f64) -> str { if ms <= FADE_LEAST { "no fade" } else if ms < 1000.0 { "${ms.round().to_u64()} ms" } else { "${tenth(ms / 1000.0)} s" } }
+
+/// Where the ends of its fades and its level lie in a row `w` wide: x of the fade in, of the fade out, and of the level, which is in the
+/// middle of what is seen. `aside`: the take is too narrow to have corners, so its two dots stand beside it.
+struct ShapeAt { comes: f32, goes: f32, level: f32, near: f32, aside: bool }
+fn StudioState.shape_places(s: StudioState, x: live.PieceInfo, w: f32) -> ShapeAt {
+    let px = w.to_f64() / std.f64.max(1.0e-6, s.view.span_beats)
+    let each = px * s.song.bpm / 60000.0
+    let (x0, x1) = (s.view.beat_to_x(x.at, w), s.view.beat_to_x(x.at + x.beats, w))
+    let (a, z) = (x0.clamp(0.0, w), x1.clamp(0.0, w))
+    if x1 - x0 < CORNERS_FROM { return ShapeAt { comes: x0 - BESIDE_TAKE, goes: x1 + BESIDE_TAKE, level: (a + z) * 0.5, near: 5.0, aside: true } }
+    // One of 3 ms is as good as none: its handle is in the corner.
+    let (i, o) = (if x.comes <= FADE_LEAST { 0.0 } else { x.comes * each }, if x.goes <= FADE_LEAST { 0.0 } else { x.goes * each })
+    ShapeAt { comes: x0 + i.to_f32(), goes: x1 - o.to_f32(), level: (a + z) * 0.5, near: std.f32.min(CORNER_WIDE, (x1 - x0) / 3.0), aside: false }
+}
+priv fn ShapeAt.corner(at: ShapeAt, here: f32, up: f32) -> Option<PieceGrip> {
+    let (a, b) = ((here - at.comes).abs(), (here - at.goes).abs())
+    if up > CORNER_DEEP || std.f32.min(a, b) > at.near { return .None }
+    .Some(if a <= b { .Comes } else { .Goes })
+}
+
+/// Which take of this track, and which of the three, is under the hand, `up` below the upper edge of the row. The picked one comes first:
+/// its handles are seen, and may stand beside it.
+pub fn StudioState.shape_at(s: StudioState, part: u64, beat: f64, up: f32, w: f32) -> Option<(u64, PieceGrip)> {
+    if !(up >= 0.0 && up <= ROW_H) || part >= s.song.parts.len() || !s.song.parts[part].records || s.rec.busy() { return .None }
+    let here = s.view.beat_to_x(beat, w)
+    if part == selected_index(s) && s.picked_piece() is .Some(k) {
+        let at = s.shape_places(s.song.parts[part].pieces[k], w)
+        if at.corner(here, up) is .Some(g) { return .Some((k, g)) }
+        if (here - at.level).abs() <= LEVEL_HALF + 3.0 && (up - (ROW_H - LEVEL_UP)).abs() <= 7.0 { return .Some((k, .Level)) }
+    }
+    let .Some((k, _)) = s.piece_at(part, beat, w) else { return .None }
+    let at = s.shape_places(s.song.parts[part].pieces[k], w)
+    if at.aside { return .None }
+    let g = at.corner(here, up) ?? return .None
+    .Some((k, g))
+}
+
+/// A press on one of the three of take `k`, which is the picked one then. Two clicks: as it was sung, or without a fade.
+fn StudioState.takes_shape(mut s: StudioState, part: u64, k: u64, g: PieceGrip, beat: f64, y: f32, twice: bool) {
+    let was = s.song.parts[part].pieces[k].same()
+    let id = s.song.parts[part].id.clone()
+    s.piece = PieceHold { on: true, part: id.clone(), id: was.id.clone(), grip: g, grab: beat, at: was.at, beats: was.beats, from: was.from, to: was.to, comes: was.comes, goes: was.goes, gain: was.gain, grab_y: y }
+    s.piece_pick = .Some(PiecePick { part: id, id: was.id.clone() })
+    s.block_pick = .None
+    s.last_pick = .Take
+    if !twice { return }
+    let h = move s.piece
+    s.piece = PieceHold {}
+    if refuse_locked(mut s, part) { return }
+    match g { .Comes => { h.comes = FADE_LEAST }, .Goes => { h.goes = FADE_LEAST }, _ => { h.gain = 1.0 } }
+    ask_shape(mut s, part, h, was)
+}
+
+// The hand has it: `per` seconds to a beat.
+fn StudioState.lay_shape(mut s: StudioState, was: live.PieceInfo, per: f64) {
+    let by = s.piece.by * per * 1000.0
+    match s.piece.grip {
+        .Level => {
+            let db = ((level_db(was.gain) + (s.piece.grab_y - s.hand_y).to_f64() * LEVEL_STEP) * 2.0).round() / 2.0
+            s.piece.gain = level_gain(std.f64.min(LEVEL_TOP, db))
+        },
+        .Comes => { let (a, b) = fades_that_fit((was.comes + by).round(), was.goes, was.to - was.from, true); s.piece.comes = a; s.piece.goes = b },
+        .Goes => { let (a, b) = fades_that_fit(was.comes, (was.goes - by).round(), was.to - was.from, false); s.piece.comes = a; s.piece.goes = b },
+        _ => {},
+    }
+}
+
+fn ask_shape(mut s: StudioState, part: u64, h: PieceHold, was: live.PieceInfo) {
+    let level = h.grip is .Level
+    if if level { h.gain == was.gain } else { h.comes == was.comes && h.goes == was.goes } { return }
+    let word = if level { "level|${h.id}|${h.gain}" } else { "fade|${h.id}|${h.comes}|${h.goes}" }
+    let called = if level { "Take level" } else { "Take fade" }
+    let tells = if level { "Take level ${level_words(h.gain)}" } else { shape_words(h) }
+    s.pending_commits.push(PendingFileEdit { part_idx: part, part_id: s.song.parts[part].id.clone(), param_key: PIECE_EDIT_KEY, is_word: true, num_val: 0.0, word_val: word, off_mask: 0u32, called, tells })
+}
+
+fn shape_words(h: PieceHold) -> str { match h.grip { .Level => level_words(h.gain), .Comes => "Fade in: ${fade_words(h.comes)}", _ => "Fade out: ${fade_words(h.goes)}" } }
+
+// ---------------------------------------------------------------- to be seen
+
+// As the hand has it, or as the song has it.
+priv fn StudioState.shape_now(s: StudioState, part: str, x: live.PieceInfo) -> live.PieceInfo {
+    let q = x.same()
+    if s.piece_held() && s.piece.part == part && s.piece.id == x.id { q.comes = s.piece.comes; q.goes = s.piece.goes; q.gain = s.piece.gain; q.at = s.piece.at; q.beats = s.piece.beats; q.from = s.piece.from; q.to = s.piece.to }
+    q
+}
+
+/// For the wave: how loud, the two fades in seconds, and how long it is.
+fn StudioState.shape_of(s: StudioState, part: str, x: live.PieceInfo) -> (f64, f64, f64, f64) { let q = s.shape_now(part, x); (q.gain, q.comes / 1000.0, q.goes / 1000.0, q.beats * 60.0 / s.song.bpm) }
+
+/// How much of the sound is heard `t` seconds into the take. The 3 ms at an end that every take has are not drawn.
+fn shaped(t: f64, gain: f64, comes: f64, goes: f64, long: f64) -> f32 {
+    let g = gain
+    if comes > 0.004 && t < comes { g = g * std.f64.max(0.0, t / comes) }
+    if goes > 0.004 && t > long - goes { g = g * std.f64.max(0.0, (long - t) / goes) }
+    g.to_f32()
+}
+
+/// Behind the name of a take that is not as loud as it was sung.
+fn level_note(s: StudioState, part: str, x: live.PieceInfo) -> str { let q = s.shape_now(part, x); if q.gain == 1.0 { "" } else { "  ${level_words(q.gain)}" } }
+
+/// The lines of the fades, and on the picked take the three handles: two dots above, a bar below.
+fn draw_shapes(s: StudioState, i: u64, mut c: ui.canvas.Ctx) {
+    let (w, h) = (c.bounds.w, c.bounds.h)
+    let p = s.song.parts[i]
+    let dark = ui.Color.from_rgb(s.row_rgb(i, wave_rgb(s.ink_of(i), s.theme)), 1.0)
+    let picked = if i == s.selected_part && !s.rec.busy() && !p.locked { s.picked_piece() } else { Option<u64>.None }
+    let left = 40u64
+    for k in 0..p.pieces.len() {
+        if left == 0u64 { break }
+        let x = s.shape_now(p.id, p.pieces[k])
+        let (x0, x1) = (s.view.beat_to_x(x.at, w), s.view.beat_to_x(x.at + x.beats, w))
+        if x1 <= 0.0 || x0 >= w { continue }
+        let at = s.shape_places(x, w)
+        let (top, foot) = (BLOCK_PAD + 1.0, h - BLOCK_PAD - 1.0)
+        let pen = ui.canvas.StrokeStyle { width: 1.25, ink: dark }
+        if !at.aside && at.comes - x0 >= 2.0 { left = left - 1u64; c.line(ui.canvas.Pt.new(x0 + 0.5, foot), ui.canvas.Pt.new(at.comes, top), pen) }
+        if !at.aside && x1 - at.goes >= 2.0 { left = left - 1u64; c.line(ui.canvas.Pt.new(at.goes, top), ui.canvas.Pt.new(x1 - 1.5, foot), pen) }
+        if picked != .Some(k) { continue }
+        let paper = ui.Color.from_rgb(0xfffdf6u32, 1.0)
+        for q in if at.aside { [at.comes, at.goes] } else { [std.f32.max(at.comes, x0 + 4.0), std.f32.min(at.goes, x1 - 5.0)] } {
+            for (wide, ink) in [(9.0f32, dark), (6.0f32, paper)] { c.line(ui.canvas.Pt.new(q, BLOCK_PAD + 4.5), ui.canvas.Pt.new(q + 0.01, BLOCK_PAD + 4.5), ui.canvas.StrokeStyle { width: wide, ink, caps: ui.CAP_ROUND }) }
+        }
+        let (y, half) = (h - LEVEL_UP, std.f32.max(1.0, std.f32.min(LEVEL_HALF - 3.5, (x1 - x0) * 0.5 - 6.0)))
+        for (wide, ink) in [(8.0f32, dark), (5.0f32, paper)] { c.line(ui.canvas.Pt.new(at.level - half, y), ui.canvas.Pt.new(at.level + half, y), ui.canvas.StrokeStyle { width: wide, ink, caps: ui.CAP_ROUND }) }
+    }
+}
+
+/// Where the words on a take begin and end: between the two ends of its fades, if there is room for them, so that no line goes through them.
+/// The third: whether none does. A level with a line through its minus would be read wrong.
+fn StudioState.words_on_take(s: StudioState, i: u64, k: u64, x0: f32, x1: f32, w: f32) -> (f32, f32, bool) {
+    let x = s.shape_now(s.song.parts[i].id, s.song.parts[i].pieces[k])
+    let (at, picked) = (s.shape_places(x, w), i == s.selected_part && s.picked_piece() == .Some(k))
+    let (a, z) = (std.f32.max(x0, 0.0) + 6.0, std.f32.min(x1, w) - 4.0)
+    if at.aside { return (a, z, x.comes <= FADE_LEAST && x.goes <= FADE_LEAST) }
+    let far: f32 = if picked { 8.0 } else { 5.0 }
+    let (b, y) = (std.f32.max(a, at.comes + far), std.f32.min(z, at.goes - far))
+    if picked && x.comes <= FADE_LEAST { b = std.f32.max(b, x0 + 12.0) }
+    if y - b >= 46.0 { (b, y, true) } else { (a, z, x.comes <= FADE_LEAST && x.goes <= FADE_LEAST) }
+}
+
+/// For a written hand: of each take of the picked track, where its two corners and its level are to be taken, in the window, and what they say.
+fn shape_lines(s: StudioState, i: u64, r: ui.Rect) -> Vec<str> {
+    let out: Vec<str> = []
+    if !s.song.parts[i].records { return move out }
+    for x in s.song.parts[i].pieces {
+        let at = s.shape_places(x, r.w)
+        out.push("shape\t${x.id}\t${(r.x + at.comes + if at.aside { 0.0f32 } else { 3.0f32 }).round()}\t${(r.x + at.goes - if at.aside { 0.0f32 } else { 3.0f32 }).round()}\t${(r.y + BLOCK_PAD + 4.5).round()}\t${(r.x + at.level).round()}\t${(r.y + r.h - LEVEL_UP).round()}\t${level_words(x.gain)}\t${fade_words(x.comes)}\t${fade_words(x.goes)}")
+    }
+    move out
+}

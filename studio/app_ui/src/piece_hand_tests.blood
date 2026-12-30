@@ -1,0 +1,168 @@
+namespace app_ui
+
+// 120 beats a minute: one beat is half a second. The lane is 1000 points wide and shows 100 beats.
+fn ph_desk() -> StudioState needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError, std.Malformed } {
+    let s = rc_new()?
+    let i = selected_index(s)
+    s.song.bpm = 120.0
+    s.song.beats = 100.0
+    s.view.total_beats = 100.0
+    s.view.from_beat = 0.0
+    s.view.span_beats = 100.0
+    s.song.parts[i].records = true
+    s.song.parts[i].is_group = false
+    s.song.parts[i].notes.clear()
+    s.song.parts[i].pieces = [
+        live.PieceInfo { id: "one", of: "voice", at: 16.0, beats: 8.0, from: 2.0, to: 6.0, whole: 8.0 },
+        live.PieceInfo { id: "two", of: "voice_2", at: 40.0, beats: 10.0, from: 0.0, to: 5.0, whole: 5.0 },
+    ]
+    s
+}
+fn ph_pull(mut s: StudioState, from: f64, to: f64) {
+    let i = selected_index(s)
+    s.press_piece(i, (from / 100.0).to_f32(), 1000.0)
+    s.pull_piece((to / 100.0).to_f32(), true)
+}
+fn ph_word(mut s: StudioState) -> str {
+    s.drop_piece()
+    if s.pending_commits.is_empty() { return "" }
+    let last = s.pending_commits.len() - 1
+    let out = s.pending_commits[last].word_val.clone()
+    s.pending_commits.clear()
+    // A whole number, however it is written.
+    let plain = "$out|".replace(".0|", "|")
+    plain[0..plain.len() - 1u64].clone()
+}
+
+test "moved by whole beats, inside the song, and not onto another take" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        ph_pull(mut s, 20.0, 22.3)
+        assert s.piece_held() && piece_words(s.piece, 120.0) == "To bar 5.3"
+        assert ph_word(mut s) == "move|one|18"
+        ph_pull(mut s, 20.0, 0.0)
+        assert ph_word(mut s) == "move|one|0"
+        ph_pull(mut s, 20.0, 40.0)
+        assert s.piece.blocked && ph_word(mut s) == "" && s.notice_text == "Another take lies there"
+        // Past it there is room again.
+        ph_pull(mut s, 20.0, 70.0)
+        assert !s.piece.blocked && ph_word(mut s) == "move|one|66"
+        ph_pull(mut s, 20.0, 20.2)
+        assert ph_word(mut s) == ""
+    }
+}
+
+test "the left edge comes out as far as the take has sound, the right one as far as it goes" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        ph_pull(mut s, 16.1, 14.1)
+        assert s.piece.grip is .Left && ph_word(mut s) == "trim|one|14|1|6"
+        ph_pull(mut s, 16.1, 3.0)
+        assert ph_word(mut s) == "trim|one|12|0|6"
+        ph_pull(mut s, 23.9, 21.9)
+        assert s.piece.grip is .Right && ph_word(mut s) == "trim|one|16|2|5"
+        ph_pull(mut s, 23.9, 60.0)
+        assert ph_word(mut s) == "trim|one|16|2|8"
+        // Never to nothing.
+        ph_pull(mut s, 23.9, 2.0)
+        assert s.piece.beats == PIECE_LEAST
+    }
+}
+
+test "an edge stops at the neighbour" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        s.song.parts[selected_index(s)].pieces[1].from = 4.0
+        s.song.parts[selected_index(s)].pieces[1].at = 25.0
+        s.song.parts[selected_index(s)].pieces[1].beats = 6.0
+        ph_pull(mut s, 23.9, 28.0)
+        assert s.piece.at + s.piece.beats == 25.0
+        s.drop_piece()
+        ph_pull(mut s, 25.1, 20.0)
+        assert s.piece.id == "two" && s.piece.at == 24.0
+    }
+}
+
+test "delete, a locked part, and a song that changed under the hand" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        ph_pull(mut s, 45.0, 45.0)
+        s.piece = PieceHold {}
+        assert s.picked_piece() == .Some(1) && s.delete_piece()
+        assert s.pending_commits[0].word_val == "delete|two"
+        // Once more: nothing, and nothing behind it either.
+        assert s.delete_piece() && s.pending_commits.len() == 1u64
+        s.pending_commits.clear()
+        s.song.parts[selected_index(s)].locked = true
+        ph_pull(mut s, 20.0, 30.0)
+        assert !s.piece_held() && s.notice_text.contains("locked")
+        s.song.parts[selected_index(s)].locked = false
+        ph_pull(mut s, 20.0, 30.0)
+        s.song.parts[selected_index(s)].pieces.clear()
+        assert ph_word(mut s) == ""
+    }
+}
+
+test "the highest of a stretch, and no fall over the ends" {
+    let t: Vec<f32> = [0.1, 0.9, 0.3, 0.2]
+    assert wave_top(t, 4.0, 0.0, 1.0) == 0.1 && wave_top(t, 4.0, 0.0, 4.0) == 0.9 && wave_top(t, 4.0, 3.5, 9.0) == 0.2 && wave_top([], 4.0, 0.0, 1.0) == 0.0
+}
+
+priv fn ph_menu(s: StudioState) -> str { let out = ""; for r in menu_rows(s, "", "") { if r.id >= 23u64 && r.id <= 26u64 && r.id != 24u64 { out = "$out${r.title}${if r.on { "" } else { " (grey)" }}|" } }; out }
+priv fn ph_bin(s: StudioState, beat: f64) -> f32 { s.density[(beat / StudioState.total_beats(s) * 128.0).floor().to_u64()] }
+
+test "with a take picked Delete, Cut and Copy are about the take, never the part behind it" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        let i = selected_index(s)
+        rc_send(mut s, StudioMsg.SelectPart { index: i })
+        assert ph_menu(s).starts_with("Cut Track|Copy Track|")
+        ph_pull(mut s, 45.0, 45.0)
+        s.piece = PieceHold {}
+        assert ph_menu(s) == "Cut Take|Copy Take|Delete Take|"
+        rc_send(mut s, StudioMsg.ClipCopy)
+        assert s.pending_commits.len() == 1u64 && s.pending_commits[0].word_val == "keep|two" && s.clip_comes() is .Take
+        s.pending_commits.clear()
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        let sh = ui.Window.headless(.Light)
+        let _ = w.step(s, mut sh, ui.OutlineText { advance: 7.5 })
+        w.input(mut s, ui.Input.Key { key: .Backspace, mods: ui.Mods {} })
+        assert s.pending_commits.len() == 1u64 && s.pending_commits[0].word_val == "delete|two"
+        // The part is meant again as soon as it is clicked.
+        s.pending_commits.clear()
+        rc_send(mut s, StudioMsg.SelectPart { index: i })
+        rc_send(mut s, StudioMsg.ClipCopy)
+        assert s.pending_commits.len() == 1u64 && s.pending_commits[0].word_val == "keep"
+    }
+}
+
+test "a held take keeps the song still under the hand while it plays with Follow on" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        s.view.span_beats = 20.0
+        s.view.from_beat = 10.0
+        s.view.follow = true
+        s.playing = true
+        s.press_piece(selected_index(s), 0.4, 1000.0)
+        assert s.piece.on
+        s.sync_audio(live.song_frame_at_beat(s.song, 70.0), visuals.SpectrumAnalyzer.new())
+        assert s.view.from_beat == 10.0
+        s.piece = PieceHold {}
+        s.sync_audio(live.song_frame_at_beat(s.song, 70.0), visuals.SpectrumAnalyzer.new())
+        assert s.view.from_beat != 10.0
+    }
+}
+
+test "a song of recordings alone is seen in the strip" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        for i in 0..s.song.parts.len() { s.song.parts[i].notes.clear() }
+        s.takes_changed()
+        // 16 to 24 and 40 to 50 of the song's beats.
+        assert ph_bin(s, 20.0) == 1.0 && ph_bin(s, 45.0) == 1.0 && ph_bin(s, 30.0) == 0.0 && ph_bin(s, 60.0) == 0.0
+    }
+}
+
+test "behind the end of its file a wave has no height" {
+    assert wave_top([1.0f32, 1.0], 2.0, 1.9, 2.5) == 1.0 && wave_top([1.0f32, 1.0], 2.0, 2.0, 2.5) == 0.0
+}

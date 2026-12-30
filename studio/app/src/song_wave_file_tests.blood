@@ -1,0 +1,27 @@
+namespace app
+
+// The wave is that of the sound: found by its sum, whatever the file is called now.
+test "a renamed recording has its wave, and another file under its name has none" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let path = saved_as("wave-file", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let at = folder.folder_of(path)
+        std.sys.Fs.make_dir_all(at)?
+        let q = record.Queue.new(48000u64, 1u64)
+        let r = record.begin(path, record.Want { name: "voice", part: "x", line: "x", start: 0.0, beat: 0.0, bpm: 120.0, session: "s", title: "", late_ms: 0.0, late_from: "unknown" }, 48000u64, 1u64, [])?
+        r.n = q.start()
+        let sung: Vec<f32> = Vec.filled(9600, 0.5f32)
+        let _ = q.hears(sung[..], sung[0..0], 0u64)
+        q.stop()
+        while r.turn(q, 0i64) {}
+        let rec = match r.finish() { .Ok(d) => { let x = d.rec.clone(); d.not_saved(); x }, .Err(u) => { let _ = u.lies(); assert false; return } }
+        assert wave_of(rec, path).tops.len() == 10u64
+        std.sys.Fs.rename("$at/${rec.file}", "$at/other.wav")?
+        assert wave_of(rec, path).tops.len() == 10u64
+        std.sys.Fs.rename("$at/other.wav", "$at/${rec.file}")?
+        let bytes = std.sys.Fs.read("$at/${rec.file}")?.view_of().to_vec()
+        bytes[200] = bytes[200] ^ 1u8
+        std.sys.Fs.write("$at/${rec.file}", bytes)?
+        assert wave_of(rec, path).tops.is_empty()
+    }
+}

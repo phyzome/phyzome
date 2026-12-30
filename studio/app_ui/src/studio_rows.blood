@@ -1,0 +1,79 @@
+namespace app_ui
+
+// A click in a row of the song, and which parts are heard.
+
+/// Eight bars.
+const CLIP_BEATS: f64 = 32.0
+
+/// A press on a row of the song, until it is let go or becomes a pull.
+struct LanePress { on: bool, part: u64, x: f32, y: f32, ratio: f32, twice: bool, name: bool, id: str }
+
+/// Whether a press on a row was a click: it counts when the hand lets go where it pressed.
+fn StudioState.lane_click(mut s: StudioState, phase: u8, x: f32, y: f32) -> bool {
+    if !s.lane.on { return false }
+    let (dx, dy) = (x - s.lane.x, y - s.lane.y)
+    let still = phase != 3u8 && (dx * dx + dy * dy).sqrt() <= CLICK_PT && s.lane.part < s.song.parts.len() && s.song.parts[s.lane.part].id == s.lane.id
+    s.lane.on = still && phase == 1u8
+    still && phase == 2u8
+}
+
+/// One click on a block shows its notes, a double one on an empty place opens the notes there with the pencil.
+fn StudioState.click_in_song(mut s: StudioState, part: u64, ratio: f32, twice: bool) {
+    // A locked part shows its notes too; a group and a recording have none, and say so.
+    if s.song.parts[part].records { return }
+    let why = note_readonly_reason(s.song.parts[part])
+    if note_part_readonly(s.song.parts[part]) && why != "locked" { let _ = refuse_notes(mut s, part); return }
+    let beat = s.view.from_beat + ratio.to_f64() * s.view.span_beats
+    let (on_block, begins) = (false, beat)
+    for b in s.lane_blocks[part] { if beat >= b.from_beat.to_f64() && beat < b.to_beat.to_f64() { on_block = true; begins = b.from_beat.to_f64() } }
+    if !on_block && !twice { return }
+    if !on_block { s.notes.tool = .Pencil }
+    opens_notes(mut s, ratio, beat, begins)
+}
+
+/// `ratio`: how far across the lane the hand is, at `beat`; `begins`: what is to stay in sight to its left.
+fn opens_notes(mut s: StudioState, ratio: f32, beat: f64, begins: f64) {
+    // Open already: they show this part, and the bars on screen stay.
+    if s.notes.open { ensure_notes_keys(mut s, 210.0); return }
+    cancel_all_inst_drags(mut s)
+    s.leave_notes()
+    s.show_keys_sheet = false
+    s.beside_picking = false
+    s.below_held = false
+    s.notes.open = true
+    s.notes_last = true
+    s.bring_row = 4u8
+    // The notes come under the hand: the second press of a double click writes none.
+    s.settling = true
+    s.settled_at = 0u64
+    // Notes and song share the bars on screen: near enough to read, with this place under the pointer.
+    if s.view.span_beats > CLIP_BEATS {
+        let was = s.view
+        s.view.zoom_around(s.view.span_beats / CLIP_BEATS, ratio.to_f64())
+        s.view.follow = false
+        // The first note of the block stays in sight, if the place under the hand does too: then its bar is the first one.
+        let bar = (begins / BAR_BEATS + 1.0e-6).floor() * BAR_BEATS
+        if bar < s.view.from_beat && beat < bar + s.view.span_beats * 0.98 { s.view.from_beat = bar }
+        // The first music of a song stays large when they close.
+        if music_end(s.song) > 0.0 { s.before_notes = .Some((was, s.view.from_beat, s.view.span_beats)) }
+    }
+    ensure_notes_keys(mut s, 210.0)
+}
+
+/// Whether the mixer lets this part through: not muted, and with any S lit only that part, its group or its members.
+pub fn part_heard(s: StudioState, i: u64) -> bool {
+    if i >= 32u64 { return true }
+    let group = s.song.parts[i].group
+    let any = false
+    let mine = s.part_solo[i]
+    for j in 0..std.num.min(32u64, s.song.parts.len()) {
+        let over = group is .Some(g) && g == s.song.parts[j].id
+        if over && s.part_mute[j] { return false }
+        if s.part_solo[j] {
+            any = true
+            let under = s.song.parts[j].group is .Some(h) && h == s.song.parts[i].id
+            if over || under { mine = true }
+        }
+    }
+    !s.part_mute[i] && (!any || mine)
+}

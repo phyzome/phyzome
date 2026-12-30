@@ -1,0 +1,196 @@
+namespace app_ui
+
+// A hand on a knob that moves: what the engine is told meanwhile, and what is put back when it lets go.
+
+priv fn home_index(s: StudioState, part: u64, key: str) -> Option<u64> {
+    for i in 0..s.homes.len() {
+        if same_knob(s.homes[i].key, key) && s.homes[i].part_id == s.song.parts[part].id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn drop_homes_of_changed_parts(mut s: StudioState, changed: [bool; 32]) {
+    let prev = move s.homes
+    let kept: Vec<KnobHome> = Vec.with_capacity(prev.len())
+    for h in prev {
+        let gone = false
+        for i in 0..std.num.min(s.song.parts.len(), 32u64) { if changed[i] && s.song.parts[i].id == h.part_id { gone = true } }
+        if gone { continue }
+        kept.push(KnobHome {
+            part_id: h.part_id.clone(),
+            key: h.key.clone(),
+            val: h.val,
+            points: clone_f64s(h.points[0..h.points.len()]),
+            ways: clone_f64s(h.ways[..])
+        })
+    }
+    s.homes = move kept
+}
+
+priv fn clone_f64s(xs: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(x) }
+    out
+}
+
+/// Puts a knob or small value back to what the song had before it was first touched here.
+priv fn put_back(mut s: StudioState, part: u64, param_key: str) {
+    let .Some(h) = home_index(s, part, param_key) else { return }
+    let val = s.homes[h].val
+    // A number nobody turned stands where it stood: nothing to write.
+    if is_fixed(sound_param_name(param_key)) && own_value(s, part, param_key) == val { return }
+    apply_static_inst_param(mut s, part, param_key, val.to_f32())
+    commit_static_inst_param(mut s, part, param_key)
+}
+
+/// Whether `put_back` has something to do: it was turned, and stands elsewhere than before.
+fn is_turned(s: StudioState, part: u64, param_key: str) -> bool {
+    let .Some(h) = home_index(s, part, param_key) else { return false }
+    is_other(own_value(s, part, param_key), s.homes[h].val)
+}
+// A value on its way through the sound has fewer places than in the song.
+priv fn is_other(a: f64, b: f64) -> bool { (a - b).abs() > 0.00001 * std.f64.max(1.0, std.f64.max(a.abs(), b.abs())) }
+
+/// The settings a hand is pulling right now.
+priv fn held_keys(s: StudioState) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return out }
+    let cs = active_controls_for_part(s, s.song.parts[part])
+    if s.inst_drag_on && s.inst_drag_slot < cs.knobs.len() { out.push(cs.knobs[s.inst_drag_slot].param_key.clone()) }
+    if s.small_drag_on && s.small_drag_idx < cs.small_vals.len() { out.push(cs.small_vals[s.small_drag_idx].param_key.clone()) }
+    out
+}
+
+priv fn resend_from_song(mut s: StudioState, id: str, key: str) {
+    for i in 0..s.song.parts.len() {
+        if s.song.parts[i].id != id { continue }
+        let val = own_value(s, i, key)
+        apply_static_inst_param(mut s, i, key, val.to_f32())
+        return
+    }
+}
+
+/// A new version of the song may lack the stage that is open: then Main is shown.
+priv fn keep_known_stages(mut s: StudioState) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return }
+    let has_first = s.active_stage == "" || s.active_stage == "Main"
+    let has_second = s.second_stage == ""
+    for card in own_cards(s.song.parts[part], 0u64) {
+        if card.flat { continue }
+        if card.title == s.active_stage { has_first = true }
+        if card.title == s.second_stage { has_second = true }
+    }
+    if !has_second { s.second_stage = "" }
+    if !has_first {
+        s.active_stage = "Main"
+        s.second_stage = ""
+        s.picked_knob = 0u64
+    }
+}
+
+priv fn apply_static_inst_param(mut s: StudioState, part: u64, param_key: str, real: f32) {
+    remember_own(mut s, part, param_key)
+    turn_own_key(mut s, part, param_key, real)
+}
+
+// As it stands now: the middle of the pan holds, and a knob ends where the sound says.
+priv fn commit_static_inst_param(mut s: StudioState, part: u64, param_key: str) { push_num_commit(mut s, part, param_key, own_value(s, part, param_key)) }
+
+priv fn remember_lane(mut s: StudioState, part: u64, wp: str, points: [f64]) {
+    if home_index(s, part, wp) is .Some(_) { return }
+    let ways: Vec<f64> = []
+    for l in s.song.parts[part].lanes { if l.param == wp && l.line is .Some(way) { ways = clone_f64s(way.ways[..]) } }
+    s.homes.push(KnobHome { part_id: s.song.parts[part].id.clone(), key: wp.clone(), val: 0.0, points: clone_f64s(points), ways })
+}
+
+priv fn clone_lane_points_vals(pts: [live.LanePointInfo]) -> Vec<f64> {
+    let orig: Vec<f64> = Vec.with_capacity(pts.len())
+    for pt in pts { orig.push(pt.value) }
+    orig
+}
+
+pub fn handle_inst_peak_pointer(mut s: StudioState, phase: u8, x: f32, y: f32, w: f32, h: f32) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return }
+    let g = big_picture_geom(w, h)
+    if phase == 4u8 {
+        // A double click puts one peak back to where it was before it was first pulled here; one that was not pulled stays.
+        if refuse_locked(mut s, part) { return }
+        let .Some(li) = bent_line(s, part) else { return }
+        let wp = s.song.parts[part].lanes[li].param.clone()
+        let .Some(pi) = find_peak_at_pos(s, s.song.parts[part].lanes[li], big_picture_window_start(s, s.song.parts[part].lanes[li]), g, x, y) else { return }
+        let .Some(hi) = home_index(s, part, wp) else { return }
+        if pi >= s.homes[hi].points.len() { return }
+        let val = s.homes[hi].points[pi]
+        // The knob may stand elsewhere now, and the line went along: so does the place of this peak.
+        if s.song.parts[part].lanes[li].line is .Some(way) {
+            if pi >= way.ways.len() || pi >= s.homes[hi].ways.len() || (way.ways[pi] - s.homes[hi].ways[pi]).abs() < 0.000001 { return }
+            val = s.song.parts[part].line_value(li, s.homes[hi].ways[pi], own_now_all(s, part)[..])
+        }
+        s.song.parts[part].lanes[li].points[pi].value = val
+        recompute_lane_minmax(mut s.song.parts[part].lanes[li])
+        s.pending_commits.push(PendingFileEdit {
+            part_idx: part, part_id: s.song.parts[part].id.clone(), param_key: "__lane_point__", is_word: true,
+            num_val: val, word_val: "${wp}|${pi}", off_mask: 0u32,
+        })
+        return
+    }
+    if phase == 0u8 {
+        if refuse_locked(mut s, part) {
+            s.peak_drag_on = false
+            return
+        }
+        let .Some(li) = bent_line(s, part) else { return }
+        let lane = s.song.parts[part].lanes[li]
+        let win_start = big_picture_window_start(s, lane)
+        if find_peak_at_pos(s, lane, win_start, g, x, y) is .Some(pi) {
+            s.peak_drag_on = true
+            s.peak_drag_moved = false
+            s.peak_drag_lane_idx = li
+            s.peak_drag_point_idx = pi
+            s.peak_drag_orig_val = lane.points[pi].value
+            let before: Vec<f64> = clone_lane_points_vals(lane.points[0..lane.points.len()])
+            remember_lane(mut s, part, s.song.parts[part].lanes[li].param.clone(), before[0..before.len()])
+            let (axis_lo, axis_hi) = lane_axis(s, lane)
+            s.peak_drag_y_lo = axis_lo
+            s.peak_drag_y_hi = axis_hi
+        }
+    } else if phase == 1u8 {
+        if !s.peak_drag_on { return }
+        let li = s.peak_drag_lane_idx
+        let pi = s.peak_drag_point_idx
+        if li >= s.song.parts[part].lanes.len() || pi >= s.song.parts[part].lanes[li].points.len() { return }
+        let wp = s.song.parts[part].lanes[li].param.clone()
+        let is_log = lane_goes_log(s.song.parts[part].lanes[li])
+        let Some(k) = s.song.parts[part].knob_slot(wp) else { return }
+        let bounds = (s.song.parts[part].knobs[k].low, s.song.parts[part].knobs[k].high)
+        let new_val = big_picture_y_to_val(y, s.peak_drag_y_lo, s.peak_drag_y_hi, is_log, bounds, g)
+        s.song.parts[part].lanes[li].points[pi].value = new_val
+        recompute_lane_minmax(mut s.song.parts[part].lanes[li])
+        s.peak_drag_moved = true
+    } else if phase == 2u8 {
+        if !s.peak_drag_on { return }
+        let moved = s.peak_drag_moved
+        let li = s.peak_drag_lane_idx
+        let pi = s.peak_drag_point_idx
+        s.peak_drag_on = false
+        s.peak_drag_moved = false
+        if moved && li < s.song.parts[part].lanes.len() && pi < s.song.parts[part].lanes[li].points.len() {
+            let new_val = s.song.parts[part].lanes[li].points[pi].value
+            let wp = s.song.parts[part].lanes[li].param.clone()
+            s.pending_commits.push(PendingFileEdit {
+                part_idx: part,
+                part_id: s.song.parts[part].id.clone(),
+                param_key: "__lane_point__",
+                is_word: true,
+                num_val: new_val,
+                word_val: "${wp}|${pi}",
+                off_mask: 0u32,
+            })
+        }
+    } else {
+        cancel_peak_drag(mut s)
+    }
+}

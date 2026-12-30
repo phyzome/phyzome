@@ -1,0 +1,2735 @@
+namespace record
+
+// Everything is made up here: the card, what comes from it, the disk and the time.
+const SONG: str = "/music/song.json"
+const DIR: str = "/music/song audio"
+
+/// "/low" on the made-up disk: it is nearly full.
+layer MadeDrive: Drive needs { std.sys.Fs } {
+    fn free(_folder: str) -> u64 { if folder.is_there("/low") { 1000 } else { 1000000000000 } }
+    fn forget(_fd: std.os.Fd, _size: u64) {}
+    // While it waits, whoever holds the paper may let it go: "/held" and "/unread" say after how many times, 200 for never.
+    fn waits(ms: u32) {
+        puts("/waited", std.bytes.of_str("${std.sys.Fs.read_text("/waited") catch { _ => "" }}$ms "))
+        for f in ["/held", "/unread"] { let n = std.sys.Fs.read(f) catch { std.sys.IoError { .. } => continue }; if n[0] == 1 { gone(f) } else if n[0] < 200 { puts(f, [n[0] - 1]) } }
+    }
+}
+
+// What goes out to the card: neighbours far apart, and exact in 24 bits.
+fn jag(f: u64) -> f32 { ((f * 7919 + f / 4096 * 31) % 4096).to_f32() / 8192.0 }
+fn a_song(more: str) -> str { "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":64,\"sounds\":{\"near\":{\"title\":\"Near\",\"knobs\":{}}},\"lines\":{\"words\":[]},\"parts\":{\"lead\":{\"sound\":\"near\",\"line\":\"words\"$more}}}" }
+fn begins(text: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/music")?
+    let v = versions.Versions.of(SONG)
+    let _ = v.save(.None, text, versions.Edit { who: "test", what: "new", changes: [], hand: 0 })?
+}
+fn wanted(start: f64, clicks: u64, bpm: f64, late: f64) -> (Want, u64) {
+    let (count, beat) = count_in(start, clicks, bpm, 48000)
+    (Want { name: "Hook", part: "lead", line: "words", start, beat, bpm, session: "eve", title: "", late_ms: late, late_from: "card" }, count)
+}
+fn song_now() -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } { std.json.Value.parse(std.sys.Fs.read_text(SONG)?)? }
+
+// While a take runs, somebody else does something. What it did, or "" if it failed.
+fn puts(path: str, b: Vec<u8>) needs { std.sys.Fs } { let _ = try { std.sys.Fs.write(path, b)? } catch { std.sys.IoError { .. } => {} } }
+fn agent(change: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let was = std.sys.Fs.read_text(SONG)?
+        let (next, _, _) = one.changed(song_now()?, std.json.Value.parse(change)?)?
+        let v = versions.Versions.open(SONG)?
+        if v.save(.Some(was), next.encode(), versions.Edit { who: "agent", what: "a change", changes: [change.clone()], hand: 0 })? is .Done { song, .. } { song } else { "" }
+    } catch { _ => "" }
+}
+fn brings(path: str) -> str needs { std.sys.Fs } { try { folder.bring(SONG, path, [])?.id } catch { _ => "" } }
+
+/// So many blocks from the card, whose writing thread comes round after every `every` of them. The time is that of the card.
+fn sings(q: Queue, mut r: Run, mut c: MadeCard, blocks: u64, block: u64, every: u64) needs { std.sys.Fs, Drive } {
+    let (heard, out): (Vec<f32>, Vec<f32>) = (Vec.filled(block, 0.0f32), Vec.filled(block, 0.0f32))
+    for k in 0..blocks {
+        if c.gives(mut heard[..]) { let _ = q.hears(heard[..], heard[..], c.frame) }
+        for i in 0..block { out[i] = jag(c.frame + i) }
+        c.takes(out[..])
+        if k % every == every - 1 { let _ = r.turn(q, (c.frame * 1000000000 / q.rate).to_i64()) }
+    }
+}
+fn ends(q: Queue, move r: Run) -> Result<Done, str> needs { std.sys.Fs, Drive } {
+    q.stop()
+    let run = move r
+    while run.turn(q, run.came_at) {}
+    match run.finish() { .Ok(d) => .Ok(move d), .Err(u) => .Err(u.lies()) }
+}
+fn kept(q: Queue, move r: Run) -> Kept needs { std.sys.Fs, std.sys.Clock, Drive } {
+    match ends(q, move r) { .Ok(d) => d.into_song(SONG), .Err(why) => Kept { id: "", saved: false, heard: false, note: why } }
+}
+// How many samples of the song, from this frame on, are not what went out then; `count` frames went out before it.
+fn wrong_samples(at: u64, count: u64, many: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, one.Wrong, folder.TooMuch } {
+    let p = one.plan_of(song_now()?)?
+    let (library, notes, w) = (takes.Library.new(), Vec<folder.Note>.new(), takes.Watch.new())
+    let made: Result<takes.Shelf, folder.TooMuch> = try { let s = folder.shelf(mut library, p.recordings, SONG, mut notes, w)?; .Ok(move s) } catch { err => .Err(err) }
+    library.unmake(w)
+    let shelf = match move made { .Ok(s) => move s, .Err(err) => fail err.clone() }
+    let song = one.Song.new(move p, move shelf, false)
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(at + many, 0.0f32), Vec.filled(at + many, 0.0f32))
+    song.fill(mut l[..], mut r[..])
+    song.unmake(w)
+    let wrong = notes.len()
+    // The piece comes in within 3 ms.
+    for f in 144..many { if l[at + f] != jag(count + f) { wrong = wrong + 1 } }
+    wrong
+}
+
+test "a card that gives back what it got, 777 frames late: the take lies on its frame" {
+    for (start, clicks, bpm) in [(0.0f64, 4u64, 120u64), (3.0, 4, 120), (8.0, 0, 97), (2.5, 3, 143)] { for block in [64u64, 256, 777] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+            begins(a_song("").replace("\"bpm\":120", "\"bpm\":$bpm"))?
+            let (w, count) = wanted(start, clicks, bpm.to_f64(), 777.0 / 48.0)
+            may_take(song_now()?, w)?
+            let (q, c) = (Queue.new(48000, 1), MadeCard.new(777))
+            let r = begin(SONG, w, 48000, 1, [])?
+            r.n = q.start()
+            sings(q, mut r, mut c, (count + 40000) / block, block, 7)
+            let k = kept(q, move r)
+            std.test.assert_eq("$start $clicks $bpm $block: ${k.note}", k.saved && k.heard && k.id == "hook", true)
+            let at = (start * 2880000.0 / bpm.to_f64()).round().to_u64()
+            std.test.assert_eq("$start $clicks $bpm $block: wrong samples", wrong_samples(at, count, 38000)?, 0u64)
+            assert left(SONG).is_empty()
+            // It ends where the sound does; the engine would cut one that is too long, so the text is asked.
+            let (frames, text) = (one.plan_of(song_now()?)?.recordings[0].frames, std.sys.Fs.read_text(SONG)?)
+            let to = match song_now()?.get("lines")?.get("words")? { .List { items } => number(items[0], "to"), _ => 0.0 }
+            std.test.assert_eq("to $to of $frames: $text", (to * 48000.0 + 777.0 - frames.to_f64()).abs() < 0.01, true)
+            // Nothing but the file is in the folder.
+            std.test.assert_eq("files", std.sys.Fs.list(DIR)?.len(), 1u64)
+        }
+    } }
+}
+
+test "a card with another rate and two inputs: what was sung to a frame lies there, within one" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        // At 44100 it comes 500 frames late. A click a second, to the beats of 60 a minute.
+        let (w, _) = wanted(2.0, 2, 120.0, 500.0 / 44.1)
+        let q = Queue.new(44100, 2)
+        let r = begin(SONG, w, 44100, 2, [])?
+        r.n = q.start()
+        let (l, x): (Vec<f32>, Vec<f32>) = (Vec.filled(441, 0.0f32), Vec.filled(441, 0.0f32))
+        for k in 0..500u64 {
+            for i in 0..441u64 { let f = 441 * k + i; l[i] = if f >= 500 && (f - 500) % 44100 == 0 { 0.9 } else { 0.0 }; x[i] = 0.0 - l[i] }
+            let _ = q.hears(l[..], x[..], 441 * k)
+            if k % 10 == 9 { let _ = r.turn(q, (k * 10000000).to_i64()) }
+        }
+        let k = kept(q, move r)
+        assert k.saved && k.heard
+        let p = one.plan_of(song_now()?)?
+        let (library, notes, watch) = (takes.Library.new(), Vec<folder.Note>.new(), takes.Watch.new())
+        let made: Result<takes.Shelf, folder.TooMuch> = try { let s = folder.shelf(mut library, p.recordings, SONG, mut notes, watch)?; .Ok(move s) } catch { err => .Err(err) }
+        library.unmake(watch)
+        let shelf = match move made { .Ok(s) => move s, .Err(err) => fail err.clone() }
+        let song = one.Song.new(move p, move shelf, false)
+        let (a, b): (Vec<f32>, Vec<f32>) = (Vec.filled(200000, 0.0f32), Vec.filled(200000, 0.0f32))
+        song.fill(mut a[..], mut b[..])
+        song.unmake(watch)
+        // The singing began at 48000, a second after the file did; so the clicks lie on whole seconds.
+        for s in 2..4u64 {
+            let (top, at) = (0.0f32, 0u64)
+            for f in 48000 * s - 2000..48000 * s + 2000 { if a[f] > top { top = a[f]; at = f } }
+            std.test.assert_eq("second $s at $at, $top", at + 1 >= 48000 * s && at <= 48000 * s + 1 && top > 0.5 && b[at] < -0.5, true)
+        }
+    }
+}
+
+// ---- stopped anywhere
+
+// At 1000 frames a second the files are small, and there is much to stop at.
+priv fn long_take() needs { std.sys.Fs, std.sys.Clock, Drive } fails { std.sys.IoError } {
+    let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+    let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+    let r = begin(SONG, w, 1000, 1, []) catch { Trouble { .. } => return, _ => ? }
+    r.n = q.start()
+    sings(q, mut r, mut c, 1000, 16, 16)
+    let _ = kept(q, move r)
+}
+// What a take holds is what came, from the first frame on, and nothing else.
+priv fn true_sound(b: [u8]) -> bool { true_until(b, 18446744073709551615) }
+priv fn true_until(b: [u8], sure: u64) -> bool {
+    let s = takes.wav(b) catch { takes.Bad { .. } => return false }
+    for f in 0..std.num.min(s.frames, sure) { if s.l[f] != (if f < 20 { 0.0f32 } else { jag(f - 20) }) { return false } }
+    true
+}
+priv fn all_there() -> bool needs { std.sys.Fs } fails { std.sys.IoError } { there_until(18446744073709551615)? }
+priv fn there_until(sure: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The song names only what is there, to the last byte.
+    let text = std.sys.Fs.read_text(SONG) catch { std.Malformed { .. } => return false, _ => ? }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return false }
+    let p = one.plan_of(v) catch { one.Wrong { .. } => return false }
+    for r in p.recordings { if folder.sum_of(std.sys.Fs.read("$DIR/${r.file}")?[..]) != r.sum { return false } }
+    if !folder.is_there(DIR) { return true }
+    // What was growing may stay once the take was made of it, with a head that knows less.
+    let brought = false
+    for e in std.sys.Fs.list(DIR)? { if e.name.contains(".put_away") { brought = true } }
+    for e in std.sys.Fs.list(DIR)? { if e.name.ends_with(".wav") && !e.name.starts_with(".") && !(brought && e.name.ends_with(".part.wav")) && !true_until(std.sys.Fs.read("$DIR/${e.name}")?[..], sure) { return false } }
+    true
+}
+priv layer Sung: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, Drive } {
+    fn setup() fails { std.sys.IoError } { begins(a_song(""))? }
+    // A take says in words what went wrong. The sweep wants to be told as an error that the disk was cut off, or it
+    // stops there; the last step does that.
+    fn run() fails { std.sys.IoError } { long_take()?; std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/music"))? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if !all_there()? { return false }
+        // Whatever has a sound is offered or is in the song, and can be kept.
+        let there = left(SONG)
+        if there.len() > 1 { return false }
+        let sure = 18446744073709551615u64
+        for l in there {
+            // Nothing of it was on the disk; that is told once.
+            if l.seconds == 0.0 { if !forget(SONG, l.id) { return false }; continue }
+            // What the disk had not confirmed may be anything, and it is said how much that is.
+            if l.note.contains("not yet confirmed by the disk") { sure = number_at(std.sys.Fs.read("$DIR/hook.part.wav")?[..], 40, 4) / 3 }
+            let seconds = l.seconds
+            let k = match take_up(SONG, l.id) { .Ok(d) => d.into_song(SONG), .Err(_) => return false }
+            if !k.saved || (seconds > 1.2 && !k.heard) { return false }
+        }
+        if !there_until(sure)? || !left(SONG).is_empty() { return false }
+        // Then only what was put away is there beside the takes.
+        let _ = tidy(SONG)
+        let (parts, papers, away) = (0u64, 0u64, 0u64)
+        if folder.is_there(DIR) { for e in std.sys.Fs.list(DIR)? {
+            // What was stopped before it had its name is short.
+            if e.name.starts_with(".") { if std.sys.Fs.read("$DIR/${e.name}")?.len() > 300 { return false }; continue }
+            if e.name.contains(".put_away") { away = away + 1; continue }
+            // One that was torn, of which nobody can tell whose it is.
+            if e.name.ends_with(".take.json") { papers = papers + 1; continue }
+            if !e.name.ends_with(".wav") { return false }
+            if e.name.ends_with(".part.wav") { parts = parts + 1 }
+        } }
+        parts <= 1 && papers <= 1 && (away == 1) == (parts + papers > 0)
+    }
+}
+test "stopped at any moment: always a file that can be read, never a song that names a missing one" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive, Sung } {
+        let s = std.sim.sim_fs_cut_sweep()?
+        let (at, before) = s.first_bad()
+        std.test.assert_eq("${s.edges()} moments: ${s.baseline()} ${s.passed()} at $at $before", s.baseline() && s.passed() && s.edges() >= 50, true)
+    }
+}
+// The disk keeps all that was written; only the program is gone, after this many blocks.
+test "the program goes at 50 moments: only what lay in the queue is lost, whatever the head says" {
+    for k in 0..50u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        let blocks = 3 + 7 * k
+        sings(q, mut r, mut c, blocks, 16, 4)
+        // While it is held, it is not offered.
+        assert left(SONG).is_empty()
+        r.vanishes()
+        assert all_there()?
+        let there = left(SONG)
+        let sung = blocks * 16
+        std.test.assert_eq("$k: offered", there.len(), 1u64)
+        for l in there {
+            std.test.assert_eq("$k: ${l.seconds} of $sung", (l.part == "lead" || sung < 64) && l.seconds * 1000.0 >= sung.to_f64() - 64.0, true)
+            if l.seconds == 0.0 { assert forget(SONG, l.id); continue }
+            match take_up(SONG, l.id) { .Ok(d) => { assert d.into_song(SONG).saved }, .Err(why) => std.test.assert_eq("take up", why, "") }
+        }
+        assert all_there()? && left(SONG).is_empty()
+    } }
+}
+fn Run.vanishes(move r: Run) needs { std.sys.Fs } { let Run { fd, paper, .. } = move r; std.sys.Fs.close_quiet(move fd); std.sys.Fs.close_quiet(move paper) }
+
+// ---- a bad disk and a bad card
+
+test "a full disk: the take ends there and is kept, or lies in the folder and is offered" {
+    let (whole, short, none) = (0u64, 0u64, 0u64)
+    for space in 0..60u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        std.sys.Fs.make_dir_all(DIR)?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 500 + 1200 * space })
+        let _ = try { long_take()?; true } catch { std.sys.IoError { .. } => false }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        std.test.assert_eq("$space", all_there()?, true)
+        let there = left(SONG)
+        for l in there { match take_up(SONG, l.id) { .Ok(d) => { assert d.into_song(SONG).saved }, .Err(why) => std.test.assert_eq("take up", why, "") } }
+        let p = one.plan_of(song_now()?)?
+        if p.recordings.is_empty() { none = none + 1 } else if p.recordings[0].frames == 16000 { whole = whole + 1 } else { short = short + 1 }
+    } }
+    std.test.assert_eq("$whole whole, $short shorter, $none not", whole > 0 && short > 5 && none < 5, true)
+}
+test "a disk that is nearly full: no take begins, and one that runs ends and is kept" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        sings(q, mut r, mut c, 200, 16, 4)
+        puts("/low", [1u8])
+        sings(q, mut r, mut c, 200, 16, 4)
+        std.test.assert_eq("why", why_of(q.end_of(r.n)), "the disk was nearly full")
+        let k = kept(q, move r)
+        let long = one.plan_of(song_now()?)?.recordings[0].frames
+        std.test.assert_eq("$long ${k.note}", k.saved && k.heard && long >= 3200 && long < 4600 && all_there()?, true)
+        let said = try { let x = begin(SONG, w, 1000, 1, [])?; x.vanishes(); "" } catch { Trouble { why } => why.clone(), _ => "other" }
+        std.test.assert_eq("said", said, "The disk has 0 MB left. A take needs 500 MB.")
+    }
+}
+test "the card is pulled out: the take ends and is kept, and nothing is chosen in its place" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        c.gone = 5008
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        sings(q, mut r, mut c, 400, 16, 4)
+        assert q.end_of(r.n) == 0
+        sings(q, mut r, mut c, 100, 16, 4)
+        std.test.assert_eq("why", why_of(q.end_of(r.n)), "the card gave nothing any more")
+        let pulled = kept(q, move r)
+        std.test.assert_eq("told", pulled.note, "It ended by itself after 4 s: the card gave nothing any more.")
+        assert pulled.heard && one.plan_of(song_now()?)?.recordings[0].frames == 5008 && all_there()?
+        // One that gives nothing at all.
+        let s = begin(SONG, w, 1000, 1, ["hook"])?
+        s.n = q.start()
+        sings(q, mut s, mut c, 200, 16, 4)
+        assert q.end_of(s.n) == GONE
+        std.test.assert_eq("nothing", kept(q, move s).note, "Nothing was recorded: nothing came from the card.")
+        assert std.sys.Fs.list(DIR)?.len() == 1
+    }
+}
+test "the card leaves something out: the take ends right before it" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        sings(q, mut r, mut c, 200, 16, 4)
+        c.frame = c.frame + 16
+        sings(q, mut r, mut c, 200, 16, 4)
+        std.test.assert_eq("why", why_of(q.end_of(r.n)), "the card left something out")
+        assert kept(q, move r).heard && one.plan_of(song_now()?)?.recordings[0].frames == 3200 && all_there()?
+    }
+}
+test "the disk stands still: for 8 s nothing is lost, for 12 s the take ends after ten and is kept" {
+    for (still, whole) in [(8u64, true), (12, false)] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        sings(q, mut r, mut c, 250, 16, 5)
+        // So long the writing thread does not come round.
+        sings(q, mut r, mut c, still * 1000 / 16, 16, 1000000)
+        sings(q, mut r, mut c, 250, 16, 5)
+        std.test.assert_eq("$still s", why_of(q.end_of(r.n)), if whole { "it did not end" } else { "the program or the disk stood still for more than ten seconds" })
+        assert kept(q, move r).heard && all_there()?
+        std.test.assert_eq("$still s: frames", one.plan_of(song_now()?)?.recordings[0].frames, if whole { 16000u64 } else { 14000 })
+    } }
+}
+
+// Writes the sound wrong as long as "/spoils" is there; once if it has one byte; if it holds a 2, as often as it has bytes.
+priv layer Spoils: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if at > 0 && bytes.len > 1000 && std.sys.Fs.exists("/spoils")? {
+            let n = std.sys.Fs.read("/spoils")?
+            if n.len() == 1 || (n.len() == 2 && n[0] == 2) { std.sys.Fs.remove("/spoils")? } else if n[0] == 2 { std.sys.Fs.write("/spoils", Vec.filled(n.len() - 1, 2u8))? }
+            return std.sys.Fs.write_at(fd, at, spoilt(bytes)[..])?
+        }
+        // The one byte that makes the size even, once.
+        if bytes.len == 1 && std.sys.Fs.exists("/spoils1")? { std.sys.Fs.remove("/spoils1")?; return std.sys.Fs.write_at(fd, at, [9u8])? }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len > 700 && std.sys.Fs.exists("/spoils")? {
+            std.sys.Fs.write_all(fd, spoilt(bytes)[..])?
+            if std.sys.Fs.read("/spoils")?.len() == 1 { std.sys.Fs.remove("/spoils")? }
+            return
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+priv fn spoilt(b: [u8]) -> Vec<u8> { let x = b.to_vec(); x[x.len() / 2] = x[x.len() / 2] ^ 64; x }
+test "what the disk has wrong is written again; if it stays wrong, that is said, and the song does not name it" {
+    for always in [false, true] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        std.sys.Fs.write("/spoils", if always { [1u8, 1] } else { [1u8] })?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        let k = provide { Spoils } { sings(q, mut r, mut c, 400, 16, 25); kept(q, move r) }
+        if always {
+            std.test.assert_eq("note", k.note, "The disk does not give back what was written to it. The file hook.part.wav is damaged. The whole take is still in memory: make room or mend the disk, and try again.")
+            assert !k.saved && one.plan_of(song_now()?)?.recordings.is_empty()
+            // The next start. The disk is well, but the file is not, and that is told now, with the take, and for good.
+            std.sys.Fs.remove("/spoils")?
+            let there = left(SONG)
+            std.test.assert_eq("offered", there.len() == 1 && there[0].seconds == 6.4 && there[0].note.contains("damaged"), true)
+            let m = match take_up(SONG, "hook") { .Ok(d) => d.into_song(SONG), .Err(why) => Kept { id: "", saved: false, heard: false, note: why } }
+            std.test.assert_eq("again: ${m.note}", m.saved && m.note.contains("damaged") && text(song_now()?.get("takes")?.get("hook")?, "note").contains("damaged"), true)
+        } else { std.test.assert_eq(k.note, k.saved && k.heard && all_there()? && !folder.is_there("/spoils"), true) }
+    } }
+}
+test "the file is damaged and there is no room for another one: both are said" {
+    // 1: no other file gets a name; 5: it cannot be written.
+    for how in [1u8, 5] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { provide { Full } { provide { Spoils } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        puts("/spoils", [1u8, 1])
+        puts("/full", [how])
+        sings(q, mut r, mut c, 400, 16, 25)
+        let why = match ends(q, move r) { .Ok(d) => { d.not_saved(); "finished" }, .Err(why) => why }
+        same(why, "The disk does not give back what was written to it. The file hook.part.wav is damaged. The disk is full: there is no room for another file. The whole take is still in memory: make room or mend the disk, and try again.")
+        same(names_there(), "hook.part.wav hook.take.json ")
+    } } } }
+}
+
+// ---- the song meanwhile
+
+test "an agent changes the tempo in the middle: its change is in the song, and the take is right" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, count) = wanted(3.0, 4, 120.0, 777.0 / 48.0)
+        let (q, c) = (Queue.new(48000, 1), MadeCard.new(777))
+        let r = begin(SONG, w, 48000, 1, [])?
+        r.n = q.start()
+        sings(q, mut r, mut c, 400, 256, 7)
+        let agents = agent("{\"set\":\"bpm\",\"to\":100}")
+        sings(q, mut r, mut c, 200, 256, 7)
+        let k = kept(q, move r)
+        assert k.saved && k.heard
+        let now = song_now()?
+        assert now.get("bpm")?.as_f64() == Option<f64>.Some(100.0)
+        // The take keeps the tempo it was sung to, and begins on its beat at the new one.
+        assert now.get("takes")?.get("hook")?.get("bpm")?.as_f64() == Option<f64>.Some(120.0)
+        std.test.assert_eq("wrong samples", wrong_samples(3 * 28800, count, 50000)?, 0u64)
+        // One step back is the agent's song, and the file stays.
+        let u = versions.Versions.open(SONG)?
+        let _ = u.undo("person")?
+        assert std.sys.Fs.read_text(SONG)? == agents && folder.is_there("$DIR/hook.wav")
+        let _ = u.redo("person")?
+        assert wrong_samples(3 * 28800, count, 50000)? == 0
+    }
+}
+test "the part is locked or gone meanwhile: the take is in the song, not heard, and that is said" {
+    for (change, said) in [("{\"set\":\"lead.locked\",\"to\":true}", "It is in the song but not heard: "), ("{\"drop\":\"parts.lead\"}", "It is in the song but not heard: the part lead is no longer there.")] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song("").replace("\"parts\":{", "\"parts\":{\"b\":{\"sound\":\"near\"},"))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        sings(q, mut r, mut c, 300, 16, 5)
+        let did = agent(change)
+        let k = kept(q, move r)
+        std.test.assert_eq("$change: ${k.note}", did != "" && k.saved && k.note.starts_with(said) && !k.heard && all_there()?, true)
+        assert one.plan_of(song_now()?)?.recordings.len() == 1
+    } }
+}
+fn piece(id: str, at: u64, who: str) -> str { "{\"as\":\"$id\",\"at\":$at,\"of\":\"old\",\"from\":1,\"to\":3$who}" }
+test "what a person has chosen stays, and any other piece gives way" {
+    let text = a_song("").replace("\"lines\":{\"words\":[]}", "\"recordings\":{\"old\":{\"file\":\"old.wav\",\"sha256\":\"${"0".repeat(64)}\",\"rate\":48000,\"channels\":1,\"frames\":480000,\"peak\":0}},\"lines\":{\"words\":[${piece("a", 0, "")},${piece("b", 6, ",\"who\":\"person\"")},${piece("c", 12, "")},${piece("d", 20, "")}]}")
+    let song = std.json.Value.parse(text)?
+    // From beat 2 to 14: 6 s.
+    let (w, _) = wanted(2.0, 4, 120.0, 0.0)
+    let r = takes.Recording { id: "hook", file: "hook.wav", sum: "1".repeat(64), rate: 48000, channels: 1, frames: 8 * 48000, peak: 0.0, used: true }
+    let (all, _) = changes_for(song, r, w, "")
+    let (next, p) = one.changed_all(song, all[..])?
+    let t = ""
+    for c in p.parts[0].pieces { t.push("${c.start / 24000}+${c.count / 24000} from ${c.from / 24000} of ${c.of}; ") }
+    std.test.assert_eq("line", t, "0+2 from 2 of 0; 2+4 from 4 of 1; 6+4 from 2 of 0; 10+4 from 12 of 1; 14+2 from 4 of 0; 20+4 from 2 of 0; ")
+    assert next.encode().contains("\"who\":\"person\"")
+    // A second one gets another name in the song.
+    r.file = "other.wav"
+    r.sum = "2".repeat(64)
+    let (more, _) = changes_for(next, r, w, "")
+    assert one.changed_all(next, more[..])?.1.recordings.len() == 3
+}
+
+// ---- before and between
+
+fn chosen(cards: Vec<Card>, name: str, input: str) -> str { try { choose(cards[..], name, input)?.name.clone() } catch { Trouble { why } => why.clone() } }
+test "no input is chosen by itself, and what is missing is said" {
+    let a = Card { name: "Desk", inputs: ["1", "2"], rate: 48000, channels: 1, late: .Some(12.0), allowed: true }
+    let b = Card { name: "Built in", inputs: ["Microphone"], rate: 48000, channels: 1, late: .None, allowed: false }
+    std.test.assert_eq("named", chosen([a.clone(), b.clone()], "Desk", "2"), "Desk")
+    std.test.assert_eq("none named", chosen([a.clone(), b.clone()], "", ""), "No input is chosen. There are: Desk: 1, Desk: 2, Built in: Microphone.")
+    std.test.assert_eq("only one, and not named", chosen([a.clone()], "", ""), "No input is chosen. There are: Desk: 1, Desk: 2.")
+    std.test.assert_eq("gone", chosen([b.clone()], "Desk", "1"), "Desk is not connected any more. There are: Built in: Microphone.")
+    std.test.assert_eq("not allowed", chosen([a.clone(), b.clone()], "Built in", "Microphone"), "${brand.NAME} may not listen to Built in. Allow it in the system's settings, under Privacy, Microphone.")
+    std.test.assert_eq("nothing", chosen([], "Desk", "1"), "No microphone and no card with an input is connected.")
+}
+test "the clock of a new run begins at 0 and never shows the one before, and no name is given twice" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        assert q.frames() == 0 && q.runs() == 0
+        for k in 1..4u64 {
+            let r = begin(SONG, w, 1000, 1, [])?
+            r.n = q.start()
+            // The call has not come round yet.
+            assert q.frames() == 0
+            sings(q, mut r, mut c, 100 * k, 16, 5)
+            std.test.assert_eq("run $k", q.frames(), 1600 * k)
+            // A file that comes in meanwhile does not get the name of the take.
+            puts("/music/hook.wav", head_of(48000, 1, 0))
+            let other = brings("/music/hook.wav")
+            std.test.assert_eq("run $k: $other beside ${r.id}", other != "" && other != r.id, true)
+            let d = kept(q, move r)
+            std.test.assert_eq("run $k: ${d.id} ${d.note}", d.saved, true)
+            // A call that comes late belongs to no run.
+            assert !q.hears([0.5f32], [0.5f32], c.frame) && q.runs() == 0
+        }
+        assert one.plan_of(song_now()?)?.recordings.len() == 3 && left(SONG).is_empty()
+    }
+}
+test "a part with a voice, or one that is locked, is refused before anybody sings" {
+    let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+    let locked = std.json.Value.parse(a_song(",\"locked\":true"))?
+    let said = try { may_take(locked, w)?; "" } catch { Trouble { why, .. } => why }
+    std.test.assert_eq(said, said.contains("locked"), true)
+    let voice = std.json.Value.parse(a_song("").replace("\"knobs\":{}", "\"knobs\":{},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\"}],\"out\":\"amp\",\"ends\":\"amp\""))?
+    said = try { may_take(voice, w)?; "" } catch { Trouble { why, .. } => why }
+    std.test.assert_eq(said, said.contains("has a voice"), true)
+}
+
+// ---- nothing sung goes without a word
+
+priv fn gone_away(move d: Done) needs { std.sys.Fs } { d.not_saved() }
+// A take of so many blocks of 16 at 1000 Hz, whose program is gone: before its end, or right before the song.
+priv fn lost_take(blocks: u64, named: bool) needs { std.sys.Fs, std.sys.Clock, Drive, std.test.Asserts } {
+    let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+    let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+    let begun: Option<Run> = try { let x = begin(SONG, w, 1000, 1, [])?; .Some(move x) } catch { _ => .None }
+    match move begun {
+        .None => std.test.assert_eq("begun", false, true),
+        .Some(x) => {
+            let r = move x
+            r.n = q.start()
+            sings(q, mut r, mut c, blocks, 16, 4)
+            if named { match ends(q, move r) { .Ok(d) => gone_away(move d), .Err(why) => std.test.assert_eq("end", why, "") } } else { r.vanishes() }
+        },
+    }
+}
+priv fn up(id: str) -> Kept needs { std.sys.Fs, std.sys.Clock, Drive } { match take_up(SONG, id) { .Ok(d) => d.into_song(SONG), .Err(why) => Kept { id: "", saved: false, heard: false, note: why } } }
+
+test "a file of the same name put in while somebody sings is never taken for the take" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        std.sys.Fs.make_dir_all(DIR)?
+        let foreign = head_of(1000, 1, 1)
+        for x in [1u8, 2, 3, 0] { foreign.push(x) }
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        sings(q, mut r, mut c, 200, 16, 4)
+        puts("$DIR/hook.wav", foreign.clone())
+        match ends(q, move r) { .Ok(d) => gone_away(move d), .Err(why) => std.test.assert_eq("end", why, "") }
+        let there = left(SONG)
+        std.test.assert_eq("offered", there.len() == 1 && there[0].id == "hook" && there[0].seconds == 3.2 && there[0].note == "", true)
+        let k = up("hook")
+        let p = one.plan_of(song_now()?)?
+        std.test.assert_eq("${k.note} ${p.recordings[0].file}", k.saved && k.heard && p.recordings[0].file == "hook_2.wav" && true_sound(std.sys.Fs.read("$DIR/hook_2.wav")?[..]), true)
+        assert std.sys.Fs.read("$DIR/hook.wav")? == foreign && left(SONG).is_empty()
+        // Somebody writes over the take itself: that is said, and nothing else is taken for it.
+        lost_take(100, true)
+        puts("$DIR/hook_3.wav", foreign.clone())
+        let other = left(SONG)
+        std.test.assert_eq("over: ${other.len()}", other.len(), 1u64)
+        std.test.assert_eq("over: ${other[0].id} ${other[0].note}", other[0].seconds == 0.0 && other[0].note.contains("is gone, or is another one now") && !up(other[0].id).saved, true)
+        assert forget(SONG, other[0].id) && left(SONG).is_empty()
+    }
+}
+test "what is in the file counts and not its head: 1.9 s behind it are kept" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        for (blocks, head) in [(60u64, 0u64), (120, 1024)] {
+            lost_take(blocks, false)
+            std.test.assert_eq("head", number_at(std.sys.Fs.read("$DIR/hook.part.wav")?[..], 40, 4), 3 * head)
+            // Two bytes of a sample that was torn.
+            let fd = std.sys.Fs.open("$DIR/hook.part.wav", .ReadWrite)?
+            let _ = try { writes_at(fd, 44 + 48 * blocks, [7u8, 7])? } catch { std.sys.IoError { .. } => {} }
+            std.sys.Fs.close_quiet(move fd)
+            let there = left(SONG)
+            std.test.assert_eq("$blocks", there.len() == 1 && there[0].seconds == (blocks * 16).to_f64() / 1000.0 && there[0].note.contains("may be damaged"), true)
+            let k = up("hook")
+            let p = one.plan_of(song_now()?)?
+            std.test.assert_eq("$blocks ${k.note}", k.saved && k.note.contains("may be missing") && p.recordings[p.recordings.len() - 1].frames == 16 * blocks && all_there()?, true)
+            std.sys.Fs.remove("/music/song.json")?
+            std.sys.Fs.remove_tree(DIR)?
+            std.sys.Fs.write(SONG, std.bytes.of_str(a_song("")))?
+        }
+    }
+}
+test "a file that stays wrong: another one is written, or the take waits in memory until the disk is well" {
+    for again in [false, true] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        // 16 pieces are written wrong three times over; or as often as they are asked for.
+        std.sys.Fs.write("/spoils", Vec.filled(if again { 1000u64 } else { 48 }, 2u8))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        let k = provide { Spoils } {
+            sings(q, mut r, mut c, 400, 16, 25)
+            q.stop()
+            while r.turn(q, 0) {}
+            match r.finish() {
+                .Ok(d) => { std.test.assert_eq("another", again, false); d.into_song(SONG) },
+                .Err(u) => {
+                    std.test.assert_eq("again", again, true)
+                    gone("/spoils")
+                    match u.again() { .Ok(d) => d.into_song(SONG), .Err(v) => Kept { id: "", saved: false, heard: false, note: v.lies() } }
+                },
+            }
+        }
+        std.test.assert_eq("$again: ${k.note}", k.saved && k.heard && k.note == "" && all_there()? && std.sys.Fs.list(DIR)?.len() == 1 && one.plan_of(song_now()?)?.recordings[0].frames == 6400, true)
+    } }
+}
+test "the byte that makes an odd size even is read back too" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        std.sys.Fs.write("/spoils1", [1u8])?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        let k = provide { Spoils } { sings(q, mut r, mut c, 401, 5, 25); kept(q, move r) }
+        let b = std.sys.Fs.read("$DIR/hook.wav")?
+        std.test.assert_eq("${k.note} ${b.len()} ${b[b.len() - 1]}", k.saved && all_there()? && !folder.is_there("/spoils1") && b.len() == 44 + 3 * 2005 + 1 && b[b.len() - 1] == 0, true)
+    }
+}
+// Refuses to write as long as "/refuses" is there; with a 2 in it only the sound, and the paper gets through.
+priv layer Refuses: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/refuses")? && (bytes.len == 240 || std.sys.Fs.read("/refuses")?[0] == 1) { fail std.sys.IoError { kind: .Other { code: 5 }, path: "" } }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+test "the disk refuses for a while: nothing is lost; if it stays so, what is missing is said" {
+    for (still, well, how) in [(1u64, true, 1u8), (8, true, 1), (12, true, 1), (12, false, 1), (12, false, 2)] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        let k = provide { Refuses } {
+            sings(q, mut r, mut c, 250, 16, 5)
+            puts("/refuses", [how])
+            sings(q, mut r, mut c, still * 1000 / 16, 16, 5)
+            if well { gone("/refuses") }
+            if still < 10 { sings(q, mut r, mut c, 250, 16, 5) }
+            kept(q, move r)
+        }
+        let p = one.plan_of(song_now()?)?
+        if !well {
+            std.test.assert_eq("note ${k.note}", k.note, "The disk does not write: 10.2 s of 14.2 s, from 4 s on, are not in the file hook.part.wav. The whole take is still in memory: make room or mend the disk, and try again.")
+            std.sys.Fs.remove("/refuses")?
+            let there = left(SONG)
+            std.test.assert_eq("offered", there.len() == 1 && there[0].seconds == 4.0, true)
+            let later = up("hook").note
+            std.test.assert_eq("later $later", later, if how == 2 { "10.2 s at its end are missing: the disk did not take them. hook.part.wav stays in the folder, for it cannot be told whether something else is in it." } else { "The program stopped before this take was finished: some of its end may be missing. The last 0.9 s were not yet confirmed by the disk and may be damaged. hook.part.wav stays in the folder, for it cannot be told whether something else is in it." })
+        } else {
+            let long = if still < 10 { 8000 + still * 1000 / 16 * 16 } else { 14160 }
+            std.test.assert_eq("$still: ${p.recordings[0].frames} ${k.note}", k.saved && k.heard && all_there()? && p.recordings[0].frames == long && k.note == (if still < 10 { "" } else { "It ended by itself after 13.1 s: the disk could not write." }), true)
+        }
+    } }
+}
+test "the part has another name by now: the take is heard there, and no word says otherwise" {
+    for (muted, more, heard, said) in [
+        ("", "", true, ""), (",\"mute\":true", "", false, "It is in the song but not heard: the part sung is muted."),
+        // Another part has got the old name; or a second one plays the line, and only the first is muted.
+        ("", "{\"set\":\"parts.lead\",\"to\":{\"sound\":\"near\"}}", true, ""),
+        (",\"mute\":true", "{\"set\":\"parts.too\",\"to\":{\"sound\":\"near\",\"line\":\"words\"}}", true, ""),
+        // The old name plays it too, but is muted, and the other one is heard.
+        ("", "{\"set\":\"parts.lead\",\"to\":{\"sound\":\"near\",\"line\":\"words\",\"mute\":true}}", true, ""),
+    ] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        sings(q, mut r, mut c, 300, 16, 5)
+        assert agent("{\"set\":\"parts.sung\",\"to\":{\"sound\":\"near\",\"line\":\"words\"$muted}}") != "" && agent("{\"drop\":\"parts.lead\"}") != "" && (more == "" || agent(more) != "")
+        let k = kept(q, move r)
+        std.test.assert_eq("$muted $more: ${k.heard} ${k.note}", k.saved && k.heard == heard && k.note == said, true)
+    } }
+}
+test "in the song but not heard, or not all of it: each reason is said" {
+    let old = "\"recordings\":{\"old\":{\"file\":\"old.wav\",\"sha256\":\"${"0".repeat(64)}\",\"rate\":48000,\"channels\":1,\"frames\":4800000,\"peak\":0}},"
+    let none = "It is in the song but not heard: "
+    for (more, start, heard, said) in [
+        ("{\"set\":\"lines.other\",\"to\":[]}|{\"set\":\"lead.line\",\"to\":\"other\"}", 2.0f64, false, "${none}the part lead plays another line now."),
+        ("{\"set\":\"lines.words\",\"to\":[{\"as\":\"a\",\"at\":0,\"of\":\"old\",\"from\":0,\"to\":31,\"who\":\"person\"}]}", 2.0, false, "${none}a piece that a person has chosen lies there."),
+        ("{\"set\":\"lines.words\",\"to\":[{\"as\":\"a\",\"at\":4,\"of\":\"old\",\"from\":0,\"to\":1,\"who\":\"person\"}]}", 2.0, true, "1 s of it are not heard: a piece that a person has chosen lies there."),
+        ("{\"set\":\"lead.mute\",\"to\":true}", 2.0, false, "${none}the part lead is muted."),
+        ("{\"set\":\"lines.words\",\"to\":[{\"as\":\"a\",\"at\":40,\"of\":\"old\",\"from\":0,\"to\":1}]}|{\"set\":\"parts.lead.into\",\"to\":\"g\"}|{\"set\":\"g.mute\",\"to\":true}", 2.0, false, "${none}lead goes into g, and that is muted."),
+        ("{\"set\":\"lines.words\",\"to\":[{\"as\":\"a\",\"at\":40,\"of\":\"old\",\"from\":0,\"to\":1}]}|{\"set\":\"parts.lead.into\",\"to\":\"g\"}", 2.0, true, ""),
+        ("", 62.0, true, "The last 2.8 s of it lie after the end of the song."),
+        // 3.78 s are sung, and the song ends at 32 s: 0.07 and 0.09 s behind it are the rest of a block and no news, 0.11 s are.
+        ("", 56.58, true, ""), ("", 56.62, true, ""), ("", 56.66, true, "The last 0.1 s of it lie after the end of the song."),
+        ("", 64.0, false, "${none}"),
+    ] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song("").replace("\"lines\":", "${old}\"lines\":").replace("\"parts\":{", "\"parts\":{\"g\":{\"sound\":\"near\"},"))?
+        let (w, _) = wanted(start, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        sings(q, mut r, mut c, 300, 16, 5)
+        for change in more.split("|") { if change != "" { std.test.assert_eq("done $change", agent(change) != "", true) } }
+        let k = kept(q, move r)
+        std.test.assert_eq("$more: ${k.heard} ${k.note}", k.saved && k.heard == heard && (if said == none { k.note.starts_with(said) } else { k.note == said }) && all_there_but_old()?, true)
+    } }
+}
+priv fn all_there_but_old() -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, one.Wrong } {
+    for r in one.plan_of(song_now()?)?.recordings { if r.id != "old" { if folder.sum_of(std.sys.Fs.read("$DIR/${r.file}")?[..]) != r.sum { return false } } }
+    true
+}
+test "a session with another delay keeps it, and that is said; the piece fits to it" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        for (late, said) in [(12.0f64, ""), (12.0, "In the line it covers hook."), (292.0, "In the line it covers hook_2. The session eve has a delay of 12 ms, but the card says 292 ms now. The take was placed with that of the session, so it may lie 280 ms off.")] {
+            let (w, _) = wanted(2.0, 2, 120.0, late)
+            let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+            let r = begin(SONG, w, 1000, 1, [])?
+            r.n = q.start()
+            sings(q, mut r, mut c, 300, 16, 5)
+            let k = kept(q, move r)
+            std.test.assert_eq("$late ${k.note}", k.saved && k.heard && k.note == said, true)
+        }
+        assert number(song_now()?.get("sessions")?.get("eve")?, "late_ms") == 12.0
+        // The last piece ends where the sound does, by the delay that the song counts with.
+        let to = 0.0
+        if song_now()?.get("lines")?.get("words")? is .List { items } { for i in 0..items.len() { if text(items[i], "of") == "hook_3" { to = number(items[i], "to") } } }
+        std.test.assert_eq("to $to", (to - 4.788).abs() < 0.0001, true)
+    }
+}
+test "a damaged paper, a damaged head and no paper: each sound is offered, and it is said what is not known" {
+    for (paper, head, seconds, known, said) in [
+        ("xx", false, 3.2f64, false, "A sound I know nothing of: hook.part.wav."), ("", false, 3.2, false, "A sound I know nothing of: hook.part.wav."),
+        ("same", true, 3.2, true, "hook.part.wav does not begin like a take: its head was damaged, or it is another file."), ("", true, 0.0, false, "A sound I know nothing of: hook.part.wav. Its head is damaged"),
+    ] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        lost_take(200, false)
+        if paper == "" { std.sys.Fs.remove("$DIR/hook.take.json")? } else if paper != "same" { std.sys.Fs.write("$DIR/hook.take.json", std.bytes.of_str(paper))? }
+        let was = std.sys.Fs.read("$DIR/hook.part.wav")?
+        if head { for i in 0..44u64 { was[i] = 0 }; std.sys.Fs.write("$DIR/hook.part.wav", was.clone())? }
+        let there = left(SONG)
+        std.test.assert_eq("'$paper' $head: ${there.len()}", there.len(), 1u64)
+        // Two clicks at 120: that second is no singing, and whoever offers the take can leave it out.
+        std.test.assert_eq("clicks ${there[0].clicks}", (there[0].clicks - (if known { 1.0 } else { 0.0 })).abs() < 0.0001, true)
+        std.test.assert_eq("'$paper' $head: ${there[0].seconds} ${there[0].note}", there[0].seconds == seconds && there[0].known == known && there[0].note.starts_with(said), true)
+        // Asked twice, it is told twice.
+        assert left(SONG).len() == 1
+        let k = up(there[0].id)
+        if seconds == 0.0 { assert !k.saved && std.sys.Fs.read("$DIR/hook.part.wav")? == was && left(SONG).len() == 1; assert forget(SONG, "hook") && std.sys.Fs.read("$DIR/hook.part.wav")? == was && left(SONG).is_empty(); continue }
+        std.test.assert_eq("'$paper' $head: ${k.note}", k.saved && k.heard == known && k.note != "" && all_there()? && one.plan_of(song_now()?)?.recordings[0].frames == 3200 && left(SONG).is_empty(), true)
+    } }
+}
+priv fn full_song(frames: u64) -> str {
+    let old = "\"recordings\":{\"old\":{\"file\":\"old.wav\",\"sha256\":\"${"0".repeat(64)}\",\"rate\":44100,\"channels\":2,\"frames\":$frames,\"peak\":0}},"
+    a_song("").replace("\"lines\":{\"words\":[]}", "${old}\"lines\":{\"words\":[{\"as\":\"a\",\"at\":0,\"of\":\"old\",\"from\":0,\"to\":1}]}")
+}
+test "the longest take ends by itself, and with the others of the song it still fits into memory" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(full_song(40000000))?
+        for (rate, channels) in [(44100u64, 1u64), (48000, 2), (88200, 1), (96000, 2), (1000, 1)] {
+            let most = room_for(SONG, rate, channels)
+            // At the most a song can be longer than the file: with two devices that is known only while somebody sings.
+            let all = 8 * takes.frames_48k(40000000, 44100) + 4 * channels * takes.frames_as_long(most, rate, 0.99)
+            std.test.assert_eq("$rate $channels alike", takes.frames_48k(most, rate) <= takes.frames_as_long(most, rate, 0.99), true)
+            std.test.assert_eq("$rate $channels: $most", all <= folder.MOST && all + 4 * channels * (48000 / rate + 2) > folder.MOST, true)
+        }
+        // It ends on that frame, and is kept.
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.most = 2001
+        r.n = q.start()
+        sings(q, mut r, mut c, 400, 16, 5)
+        let k = kept(q, move r)
+        let p = one.plan_of(song_now()?)?
+        // An odd size gets a byte more, as a WAV has it.
+        let b = std.sys.Fs.read("$DIR/hook.wav")?
+        std.test.assert_eq("${k.note} ${b.len()}", k.saved && k.heard && k.note == "It ended by itself after 1 s: it was as long as a take in this song can be." && p.recordings[1].frames == 2001 && b.len() == 6048 && b[6047] == 0 && number_at(b[..], 4, 4) == 6040, true)
+        // No room at all: said before anybody sings.
+        std.sys.Fs.write(SONG, std.bytes.of_str(full_song(61500000)))?
+        let said = try { let x = begin(SONG, w, 48000, 1, [])?; x.vanishes(); "" } catch { Trouble { why, .. } => why, _ => "other" }
+        std.test.assert_eq("said $said", said, "The recordings of this song fill all the memory there is for them. There is no room for a take.")
+    }
+}
+// Does not say of a song with the take that its folder is on the disk for good, as long as "/unsure" is there. And somebody else
+// changes the song each time it is read, as often as "/meddles" has bytes.
+priv layer Doubts: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/unsure")? && std.sys.Fs.stat_fd(fd)?.kind == .Dir && std.text.contains(std.sys.Fs.read_text(SONG) catch { std.Malformed { .. } => "", _ => ? }, "hook.wav") { fail std.sys.IoError { kind: .Other { code: 5 }, path: "" } }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let t = std.sys.Fs.read_text(path)?
+        if path == SONG && std.sys.Fs.exists("/meddles")? {
+            let n = std.sys.Fs.read("/meddles")?.len()
+            if n > 0 { std.sys.Fs.write("/meddles", Vec.filled(n - 1, 1u8))?; std.sys.Fs.write(SONG, std.bytes.of_str("$t "))? }
+        }
+        t
+    }
+    ..
+}
+test "a song that the disk does not confirm: that is said, and the paper stays until it does" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        sings(q, mut r, mut c, 300, 16, 5)
+        provide { Doubts } {
+            match ends(q, move r) {
+                .Err(why) => std.test.assert_eq("end", why, ""),
+                .Ok(d) => {
+                    puts("/unsure", [1u8])
+                    let k = d.into_song(SONG)
+                    std.test.assert_eq("${k.note}", k.saved && k.heard && k.note.contains("did not confirm"), true)
+                },
+            }
+            assert left(SONG).is_empty() && tidy(SONG).len() == 1 && folder.is_there("$DIR/hook.take.json")
+            std.sys.Fs.remove("/unsure")?
+            assert left(SONG).is_empty() && tidy(SONG).is_empty() && !folder.is_there("$DIR/hook.take.json") && all_there()?
+        }
+    }
+}
+test "the host says its save is there, but the disk does not confirm it: the paper stays until it does" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        match sung_to_end("Hook", 300) {
+            .Err(why) => std.test.assert_eq("end", why, ""),
+            .Ok(d) => { provide { Doubts } { assert hosts(step_now(d), false); puts("/unsure", [1u8]); std.test.assert_eq("unsure", d.saved(SONG), false) } },
+        }
+        provide { Doubts } {
+            assert left(SONG).is_empty() && tidy(SONG).len() == 1 && papers() == 1
+            std.sys.Fs.remove("/unsure")?
+            assert left(SONG).is_empty() && tidy(SONG).is_empty() && papers() == 0 && all_there()?
+        }
+    }
+}
+test "somebody else saves the song just then, again and again: the take still comes into it" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        lost_take(200, true)
+        std.sys.Fs.write("/meddles", Vec.filled(9u64, 1u8))?
+        let k = provide { Doubts } { up("hook") }
+        std.test.assert_eq(k.note, k.saved && k.heard && std.sys.Fs.read("/meddles")?.is_empty(), true)
+    }
+}
+test "the ring: a run that was not fetched leaves its room to the next, and what is no sound or too loud stays in its bounds" {
+    let q = Queue.new(1000, 1)
+    let l: Vec<f32> = Vec.filled(1000, 0.25f32)
+    let first = q.start()
+    for k in 0..8u64 { assert q.hears(l[..], l[..], 1000 * k) }
+    q.stop()
+    assert !q.hears(l[..], l[..], 8000)
+    let second = q.start()
+    for k in 0..8u64 { std.test.assert_eq("second $k", q.hears(l[..], l[..], 9000 + 1000 * k), true) }
+    let (b, peak): (Vec<u8>, u64) = ([], 0)
+    assert q.fetch(first, 10, mut b, mut peak) == 0 && q.fetch(second, 8000, mut b, mut peak) == 8000
+    let zero = 0.0f32
+    assert q.hears([2.0f32, -2.0, zero / zero, 1.0 / zero, -1.0, 0.5], [], 17000)
+    b = []
+    assert q.fetch(second, 6, mut b, mut peak) == 6
+    let t = ""
+    for i in 0..6u64 { t.push("${number_at(b[..], 3 * i, 3)} ") }
+    std.test.assert_eq("samples", t, "8388607 8388608 0 0 8388608 4194304 ")
+}
+test "stopped before the card's call has come round: nothing was recorded, and nothing stays behind" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        q.stop()
+        assert q.runs() == 0
+        sings(q, mut r, mut c, 50, 16, 5)
+        std.test.assert_eq("note", kept(q, move r).note, "Nothing was recorded: it was stopped before the song began.")
+        assert std.sys.Fs.list(DIR)?.is_empty() && left(SONG).is_empty()
+        // The next one is not stopped by that.
+        let s = begin(SONG, w, 1000, 1, [])?
+        s.n = q.start()
+        sings(q, mut s, mut c, 300, 16, 5)
+        assert kept(q, move s).heard && one.plan_of(song_now()?)?.recordings[0].frames == 4800
+    }
+}
+test "the disk refuses twice for six seconds: that is not twelve" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        let k = provide { Refuses } {
+            for _ in 0..2u64 {
+                puts("/refuses", [1u8])
+                sings(q, mut r, mut c, 375, 16, 5)
+                gone("/refuses")
+                sings(q, mut r, mut c, 50, 16, 5)
+            }
+            kept(q, move r)
+        }
+        std.test.assert_eq(k.note, k.saved && k.heard && k.note == "" && all_there()? && one.plan_of(song_now()?)?.recordings[0].frames == 13600, true)
+    }
+}
+
+// ---- a host that saves the song itself
+
+// Such a host: it has the song in memory, and saves the step as one of its own. Whether that worked. `log`: it keeps
+// versions; without, it only writes the song, and nobody else is to begin a list of versions beside it.
+priv fn hosts(s: Step, log: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let was = std.sys.Fs.read_text(SONG)?
+        let (next, _) = one.changed_all(std.json.Value.parse(was)?, s.changes[..])?
+        if !log { std.sys.Fs.write(SONG, std.bytes.of_str(next.encode()))?; return true }
+        let v = versions.Versions.open(SONG)?
+        v.save(.Some(was), next.encode(), versions.Edit { who: "person", what: s.what.clone(), changes: s.changes.clone(), hand: 0 })? is .Done { .. }
+    } catch { _ => false }
+}
+priv fn sung_to_end(name: str, blocks: u64) -> Result<Done, str> needs { std.sys.Fs, Drive } {
+    let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+    w.name = name.clone()
+    let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+    let begun: Option<Run> = try { let x = begin(SONG, w, 1000, 1, [])?; .Some(move x) } catch { _ => .None }
+    match move begun {
+        .None => .Err("not begun"),
+        .Some(x) => { let r = move x; r.n = q.start(); sings(q, mut r, mut c, blocks, 16, 4); ends(q, move r) },
+    }
+}
+// The step for the song on the disk.
+priv fn step_now(d: Done) -> Step needs { std.sys.Fs } {
+    let none = Step { what: "", id: "", changes: [], heard: false, note: "no step" }
+    match (try { d.step(song_now()?) } catch { _ => Result<Step, str>.Err("no song") }) { .Ok(s) => s.clone(), .Err(why) => { none.note = why.clone(); none } }
+}
+// The song, and what lies beside it and in the list of versions.
+priv fn around() -> str needs { std.sys.Fs } {
+    try {
+        let t = std.sys.Fs.read_text(SONG)?
+        for d in ["/music", "/music/song versions"] { if folder.is_there(d) { for e in std.sys.Fs.list(d)? { t.push("|${e.name}"); if e.kind == .File { t.push(" ${std.sys.Fs.lstat("$d/${e.name}")?.len}") } } } }
+        t
+    } catch { _ => "?" }
+}
+priv fn papers() -> u64 needs { std.sys.Fs } { let n = 0u64; for e in std.sys.Fs.list(DIR) catch { _ => return 99 } { if e.name.ends_with(".take.json") { n = n + 1 } }; n }
+priv fn line_now() -> str needs { std.sys.Fs } {
+    try {
+        let t = ""
+        if song_now()?.get("lines")?.get("words")? is .List { items } { for i in 0..items.len() { t.push("${text(items[i], "as")} at ${number(items[i], "at")} of ${text(items[i], "of")}${if items[i].get_view("who").is_some() { " chosen" } else { "" }}; ") } }
+        t
+    } catch { _ => "?" }
+}
+
+test "a host that saves itself gets one step, nothing is written meanwhile, and the paper goes only on its word" {
+    for log in [true, false] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        if log { begins(a_song(""))? } else { std.sys.Fs.make_dir_all("/music")?; std.sys.Fs.write(SONG, std.bytes.of_str(a_song("")))? }
+        let before = around().replace("|song audio", "")
+        assert before != "?"
+        match sung_to_end("Hook", 300) {
+            .Err(why) => std.test.assert_eq("end", why, ""),
+            .Ok(d) => {
+                let s = step_now(d)
+                std.test.assert_eq("${s.what} ${s.id} ${s.note}", s.what == "Take recorded" && s.id == "hook" && s.heard && s.note == "" && s.changes.len() == 4, true)
+                std.test.assert_eq("nothing written", around().replace("|song audio", "") == before && papers() == 1, true)
+                assert hosts(s, log)
+                let saved = around()
+                std.test.assert_eq("the paper waits", papers(), 1u64)
+                std.test.assert_eq("its word", d.saved(SONG), true)
+                std.test.assert_eq("nor on its word", around() == saved && papers() == 0, true)
+            },
+        }
+        assert left(SONG).is_empty() && all_there()? && line_now() == "hook at 2.0 of hook; "
+    } }
+}
+test "the host's save failed, or its word came without a save: the take is offered again" {
+    for word in [false, true] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        match sung_to_end("Hook", 300) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => { if word { std.test.assert_eq("untrue", d.saved(SONG), false) } else { d.not_saved() } } }
+        let there = left(SONG)
+        std.test.assert_eq("offered", there.len() == 1 && there[0].id == "hook" && there[0].note == "" && there[0].seconds == 4.8, true)
+        match take_up(SONG, "hook") { .Err(why) => std.test.assert_eq("up", why, ""), .Ok(d) => { assert hosts(step_now(d), true); assert d.saved(SONG) } }
+        assert left(SONG).is_empty() && papers() == 0 && all_there()?
+    } }
+}
+test "saved, and the program gone before the word: at the next start it is not offered, and never lands twice" {
+    for asked in [false, true] { for log in [true, false] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        if log { begins(a_song(""))? } else { std.sys.Fs.make_dir_all("/music")?; std.sys.Fs.write(SONG, std.bytes.of_str(a_song("")))? }
+        match sung_to_end("Hook", 300) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => { assert hosts(step_now(d), log); d.not_saved() } }
+        let saved = around()
+        if asked {
+            // Taken up before anybody asked what is left.
+            match take_up(SONG, "hook") { .Err(why) => std.test.assert_eq("up", why, ""), .Ok(d) => {
+                let s = step_now(d)
+                std.test.assert_eq("${s.id} ${s.note} ${s.changes.len()}", s.changes.is_empty() && s.id == "hook" && s.heard && s.note == "This take is in the song already.", true)
+                assert d.saved(SONG)
+            } }
+        }
+        assert left(SONG).is_empty() && tidy(SONG).is_empty() && papers() == 0
+        std.test.assert_eq("the song", around() == saved && one.plan_of(song_now()?)?.recordings.len() == 1, true)
+        // The way that saves here does not put it in twice either.
+        match sung_to_end("Hook", 200) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => { assert hosts(step_now(d), log); let k = d.into_song(SONG); std.test.assert_eq("${k.id} ${k.note}", k.saved && k.heard && k.id == "hook_2", true) } }
+        assert one.plan_of(song_now()?)?.recordings.len() == 2 && papers() == 0
+    } } }
+}
+test "two takes of nothing but silence are two takes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        for n in 1..3u64 {
+            let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+            let q = Queue.new(1000, 1)
+            let r = begin(SONG, w, 1000, 1, [])?
+            r.n = q.start()
+            for k in 0..200u64 { let _ = q.hears([0.0f32; 16][..], [], 16 * k); let _ = r.turn(q, (k * 16000000).to_i64()) }
+            // The second one is lost before the song has it.
+            if n == 1 { assert kept(q, move r).heard } else { match ends(q, move r) { .Ok(d) => gone_away(move d), .Err(why) => std.test.assert_eq("end", why, "") } }
+        }
+        std.test.assert_eq("offered", left(SONG).len() == 1 && papers() == 1, true)
+        assert up("hook_2").saved && one.plan_of(song_now()?)?.recordings.len() == 2
+    }
+}
+test "a piece that somebody only moved or cut gives way when it is sung again; its file and entry stay, and Undo brings it back" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        match sung_to_end("Hook", 300) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => { assert hosts(step_now(d), true); assert d.saved(SONG) } }
+        // From 1 s to 4.78 of the file, on beat 2; cut by half a second at both ends, and then a beat later.
+        let own = [trimmed(song_now()?, "words", "hook", 1.5, 4.28), moved("words", "hook", 4.0)]
+        for all in own { assert hosts(Step { what: "By hand", id: "", changes: all.clone(), heard: true, note: "" }, true); std.test.assert_eq("on its frame: ${line_now()}", line_now() == "hook at 3.0 of hook; " || line_now() == "hook at 4.0 of hook; ", true) }
+        std.test.assert_eq("cut", number(match song_now()?.get("lines")?.get("words")? { .List { items } => items[0].clone(), _ => .Null }, "from"), 1.5)
+        let before = std.sys.Fs.read_text(SONG)?
+        // Longer than what lies there.
+        match sung_to_end("Hook", 400) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => {
+            let s = step_now(d)
+            std.test.assert_eq("again ${s.note}", s.heard && s.note == "In the line it covers hook.", true)
+            assert hosts(s, true)
+            assert d.saved(SONG)
+        } }
+        std.test.assert_eq("the line", line_now(), "hook_2 at 2.0 of hook_2; ")
+        assert folder.is_there("$DIR/hook.wav") && has(song_now()?, "recordings", "hook") && has(song_now()?, "takes", "hook") && all_there()?
+        let v = versions.Versions.open(SONG)?
+        let _ = v.undo("person")?
+        assert std.sys.Fs.read_text(SONG)? == before && folder.is_there("$DIR/hook_2.wav")
+    }
+}
+test "what a session and a piece say that is not known here stays as it is" {
+    let text = a_song("").replace("\"lines\":{\"words\":[]}", "\"sessions\":{\"eve\":{\"late_ms\":20,\"late_from\":\"card\",\"level\":-9,\"level_from\":\"six\",\"more\":1}},\"lines\":{\"words\":[{\"as\":\"a\",\"at\":0,\"of\":\"old\",\"from\":0,\"to\":30,\"gain\":2,\"new\":7}]}")
+    let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+    let r = takes.Recording { id: "hook", file: "hook.wav", sum: "1".repeat(64), rate: 1000, channels: 1, frames: 4800, peak: 0.0, used: true }
+    let (all, _) = changes_for(std.json.Value.parse(text)?, r, w, "")
+    let t = ""
+    for c in all { t.push(c) }
+    std.test.assert_eq(t, !t.contains("sessions.") && t.split("\"new\":7").len() == 3 && t.split("\"gain\":2").len() == 3, true)
+}
+test "a piece that is drawn out again ends at the beginning of its recording and of the song, and stays on its beat" {
+    // The piece, the beat it lies on and the second it begins with; where it is drawn to; beat and second after that.
+    for x in [(4.0f64, 1.5f64, 1.0f64, 3.0f64, 1.0f64), (4.0, 1.5, -1.0, 1.0, 0.0), (1.0, 1.5, 0.0, 0.0, 1.0)] {
+        let song = std.json.Value.parse(a_song("").replace("\"words\":[]", "\"words\":[{\"as\":\"a\",\"at\":${x.0},\"of\":\"hook\",\"from\":${x.1},\"to\":4}]"))?
+        let all = trimmed(song, "words", "a", x.2, 3.0)
+        let (beat, second) = (number(std.json.Value.parse(all[2])?, "to"), number(std.json.Value.parse(all[0])?, "to"))
+        std.test.assert_eq("${x.0} ${x.2}: $beat $second", beat == x.3 && second == x.4 && all.len() == 3, true)
+    }
+}
+
+// ---- the level of the session
+
+// Whether the engine this is built with knows `level_from` (it does from the strip on); without, a song may not say it.
+priv fn knows_from() -> bool { try { let _ = one.plan_of(std.json.Value.parse(a_song("").replace("\"lines\":", "\"sessions\":{\"eve\":{\"late_ms\":0,\"late_from\":\"card\",\"level_from\":\"old\"}},\"recordings\":{\"old\":{\"file\":\"old.wav\",\"sha256\":\"${"1".repeat(64)}\",\"rate\":1000,\"channels\":1,\"frames\":6000,\"peak\":-9}},\"lines\":"))?)?; true } catch { _ => false } }
+test "a take picked up after a stop has its level and where it is from: a recording of the song, itself, or one that is gone" {
+    for (from, gone, says) in [("", false, ""), ("old", false, ""), ("Hook", false, ""), ("old", true, "The recording old, from which the level was taken, is no longer in the song. The session eve does not name it.")] {
+        if from != "" && !gone && !knows_from() { continue }
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+            let old = "\"recordings\":{\"old\":{\"file\":\"old.wav\",\"sha256\":\"${"1".repeat(64)}\",\"rate\":1000,\"channels\":1,\"frames\":6000,\"peak\":-9}},\"lines\":"
+            begins(if gone { a_song("") } else { a_song("").replace("\"lines\":", old) })?
+            // Something else has the name already, so the take is hook_2.
+            std.sys.Fs.make_dir_all(DIR)?
+            std.sys.Fs.write("$DIR/hook.wav", [1u8])?
+            let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+            w.level = .Some(-9.5)
+            w.level_from = from.clone()
+            let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+            let r = begin(SONG, w, 1000, 1, ["old"])?
+            r.n = q.start()
+            sings(q, mut r, mut c, 200, 16, 4)
+            r.vanishes()
+            let k = up("hook_2")
+            std.test.assert_eq("'$from' ${k.note}", k.saved && k.heard && k.note.contains(if says == "" { "damaged." } else { says }) || k.note == says, true)
+            let s = song_now()?.get("sessions")?.get("eve")?
+            let named = if gone || from == "" { "" } else if from == "Hook" { "hook_2" } else { "old" }
+            std.test.assert_eq("'$from' ${s.encode()}", number(s, "level") == -9.5 && text(s, "level_from") == named && s.get_view("level_from").is_some() == (named != ""), true)
+        }
+    }
+}
+test "the level as a new session says it, and what is said when it does not fit" {
+    let r = takes.Recording { id: "hook", file: "hook.wav", sum: "1".repeat(64), rate: 1000, channels: 1, frames: 4800, peak: 0.0, used: true }
+    let eve = "\"sessions\":{\"eve\":{\"late_ms\":20,\"late_from\":\"card\"@}},\"lines\":"
+    let both = "\"recordings\":{\"six\":{},\"hook\":{}},\"lines\":"
+    for (song, level, from, writes, says) in [
+        ("", Option<f64>.None, "", "", ""),
+        ("", .Some(-30.0), "", ",\"level\":-30.0", ""),
+        ("", .Some(3.0), "", "", "not between -30 and 0"),
+        ("", .Some(-9.0), "six", ",\"level\":-9.0", "six, from which the level was taken, is no longer"),
+        (both.clone(), .Some(-9.0), "six", ",\"level\":-9.0,\"level_from\":\"six\"", ""),
+        (both, .Some(-9.0), "hook", ",\"level\":-9.0,\"level_from\":\"hook_2\"", ""),
+        (eve.replace("@", ""), .Some(-9.0), "", "-", "has no level, but the take was played with -9"),
+        (eve.replace("@", ",\"level\":-12"), .Some(-9.0), "", "-", "has a level of -12"),
+        (eve.replace("@", ",\"level\":-9"), .Some(-9.0), "gone", "-", ""),
+    ] {
+        let now = std.json.Value.parse(if song == "" { a_song("") } else { a_song("").replace("\"lines\":", song) })?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        w.level = level
+        w.level_from = from.clone()
+        let (all, _) = changes_for(now, r, w, "")
+        let t = ""
+        for c in all { if c.contains("sessions.eve") { t.push(c) } }
+        std.test.assert_eq("'$from' $t", if writes == "-" { t == "" } else { t.ends_with("\"late_from\":\"card\"$writes}}") }, true)
+        let n = level_note(now, r.id, w)
+        std.test.assert_eq("'$from' $n", if says == "" { n == "" } else { n.contains(says) }, true)
+    }
+}
+
+// ---- cases that once went wrong
+
+priv fn same(got: str, right: str) needs { std.test.Asserts } { std.test.assert_eq(got, got, right) }
+priv fn moves(a: str, b: str) needs { std.sys.Fs } { let _ = try { std.sys.Fs.rename(a, b)? } catch { std.sys.IoError { .. } => {} } }
+priv fn told() -> str needs { std.sys.Fs } { let t = ""; for l in left(SONG) { t.push("${l.id} ${l.known} ${l.seconds} ${l.note}|") }; t }
+priv const STRANGE: str = "hook.take.json is not a paper as it is written here."
+test "a finished take whose paper is too old, damaged or gone is offered as it lies there, and its paper stays" {
+    for how in 0..5u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        lost_take(300, true)
+        let paper = "$DIR/hook.take.json"
+        let first = std.sys.Fs.read_text(paper)?
+        first = first[0..std.text.find(first, "\n")? + 1].clone()
+        let was = std.sys.Fs.read("$DIR/hook.wav")?
+        match how {
+            // Only its first line; that and half a line more; nothing that can be read; empty.
+            0 => std.sys.Fs.write(paper, std.bytes.of_str(first))?,
+            1 => std.sys.Fs.write(paper, std.bytes.of_str("$first{\"file\":\"hook.w"))?,
+            2 => std.sys.Fs.write(paper, [7u8, 200, 1])?,
+            3 => std.sys.Fs.write(paper, [])?,
+            _ => std.sys.Fs.remove(paper)?,
+        }
+        let says = if how < 2 { "hook true 4.8 Its paper does not say that it was finished. hook.wav lies in the folder and in no song, so it may be this take.${if how == 1 { " $STRANGE" } else { "" }}|" } else if how < 4 { "hook false 4.8 A sound I know nothing of: hook.wav. $STRANGE|" } else { "" }
+        for _ in 0..2u64 { same(told(), says) }
+        std.test.assert_eq("$how", folder.is_there(paper) == (how < 4) && !forget(SONG, "hook"), true)
+        // Without a paper nobody is asked, but it is not hidden either.
+        let names = lying(SONG)
+        std.test.assert_eq("$how ${names.len()}", if how == 4 { names.len() == 1 && names[0] == "hook.wav" } else { names.is_empty() }, true)
+        let k = up("hook")
+        std.test.assert_eq("$how ${k.note}", k.saved && k.id == "hook" && k.heard == (how < 2), true)
+        // One that is not as it is written here may be somebody else's: it stays, and is not asked about any more.
+        same(told(), "")
+        assert papers() == (if how == 0 || how == 4 { 0 } else { 1 })
+        gone(paper)
+        assert std.sys.Fs.read("$DIR/hook.wav")? == was && !folder.is_there("$DIR/hook_2.wav") && papers() == 0 && lying(SONG).is_empty() && all_there()?
+        // An old paper beside one the song has: nobody knows whether that is it. It is said until the folder is tidied.
+        std.sys.Fs.write(paper, std.bytes.of_str(first))?
+        for _ in 0..2u64 { same(told(), "hook true 0.0 There is no sound of the take hook in the folder: nothing of it was written, or its file was taken away. The song has hook.wav, which may be it.|") }
+        assert tidy(SONG).is_empty() && papers() == 0
+    } }
+}
+test "beside a paper without a word: what else lies there is named, another's file is not, and what cannot be read is said" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        lost_take(300, true)
+        lost_take(200, true)
+        std.sys.Fs.write("$DIR/hook.take.json", [])?
+        same(told(), "hook false 4.8 A sound I know nothing of: hook.wav. $STRANGE|hook_2 true 3.2 |")
+        std.sys.Fs.write("$DIR/hook_7.wav", [1u8, 2, 3])?
+        same(told(), "hook false 4.8 A sound I know nothing of: hook.wav. There is also hook_7.wav, in no song. $STRANGE|hook_2 true 3.2 |")
+        std.sys.Fs.remove("$DIR/hook.wav")?
+        same(told(), "hook false 0.0 Its paper does not say that it was finished. In the folder and in no song: hook_7.wav. Which of them is this take, if any, cannot be told. $STRANGE|hook_2 true 3.2 |")
+        std.sys.Fs.remove("$DIR/hook_7.wav")?
+        same(told(), "hook false 0.0 There is no sound of the take hook in the folder: nothing of it was written, or its file was taken away. $STRANGE|hook_2 true 3.2 |")
+        assert forget(SONG, "hook")
+        same(told(), "hook_2 true 3.2 |")
+    }
+}
+test "the song renamed between the save and the word: only true if the file lies where that song looks" {
+    // 0: the song alone; 1: with its folder.
+    for how in 0..2u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        match sung_to_end("Hook", 300) {
+            .Err(why) => std.test.assert_eq("end", why, ""),
+            .Ok(d) => {
+                assert hosts(step_now(d), false)
+                let _ = try { std.sys.Fs.rename(SONG, "/music/new.json")?; if how == 1 { std.sys.Fs.rename(DIR, "/music/new audio")? } } catch { std.sys.IoError { .. } => {} }
+                std.test.assert_eq("$how", d.saved("/music/new.json"), how == 1)
+            },
+        }
+        assert folder.is_there("$DIR/hook.take.json") == (how == 0) && !folder.is_there("/music/new audio/hook.take.json")
+        if how == 0 {
+            // Back under its name, or where the sound is: nothing is lost.
+            std.sys.Fs.rename("/music/new.json", SONG)?
+            assert left(SONG).is_empty() && tidy(SONG).is_empty() && papers() == 0 && all_there()?
+        }
+    } }
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        std.sys.Fs.write("/music/new.json", std.bytes.of_str(a_song("")))?
+        match sung_to_end("Hook", 300) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => { let k = d.into_song("/music/new.json"); same("${k.saved} ${k.note}", "false The song was renamed or moved: hook.wav does not lie where it looks for its recordings.") } }
+        assert papers() == 1 && std.sys.Fs.read_text("/music/new.json")? == a_song("")
+    }
+}
+test "two steps from the same song: the one that is not in the line is told so, offered again, and comes in" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (a, b): (Result<Done, str>, Result<Done, str>) = (sung_to_end("Hook", 300), sung_to_end("Verse", 200))
+        match move a { .Err(why) => { std.test.assert_eq("end", why, ""); match move b { .Ok(d) => d.not_saved(), .Err(_) => {} } }, .Ok(d) => { match move b { .Err(why) => { d.not_saved(); std.test.assert_eq("end", why, "") }, .Ok(e) => {
+            let (first, second) = (step_now(d), step_now(e))
+            // Each is saved, the second as it was asked before the first.
+            assert hosts(first, true) && hosts(second, true)
+            std.test.assert_eq("the first", d.saved(SONG), false)
+            std.test.assert_eq("the second", e.saved(SONG), true)
+        } } } }
+        std.test.assert_eq("the line", line_now(), "verse at 2.0 of verse; ")
+        same(told(), "hook true 4.8 It is in the song, but in no line. In the line it covers verse.|")
+        match take_up(SONG, "hook") { .Err(why) => std.test.assert_eq("up", why, ""), .Ok(d) => {
+            let s = step_now(d)
+            // Only what is missing.
+            std.test.assert_eq("${s.id} ${s.note} ${s.changes.len()}", s.id == "hook" && s.heard && s.note == "In the line it covers verse." && s.changes.len() == 1 && s.changes[0].contains("lines.words"), true)
+            assert hosts(s, true)
+            assert d.saved(SONG)
+        } }
+        std.test.assert_eq("the line", line_now(), "hook at 2.0 of hook; ")
+        assert papers() == 0 && one.plan_of(song_now()?)?.recordings.len() == 2
+    }
+}
+test "a take the line does not take is saved all the same, and not offered for ever" {
+    for later in [false, true] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        // A chosen piece lies over all of it.
+        let full = changed_text("{\"set\":\"recordings.old\",\"to\":{\"file\":\"old.wav\",\"sha256\":\"${"0".repeat(64)}\",\"rate\":48000,\"channels\":1,\"frames\":4800000,\"peak\":0}}", "{\"set\":\"lines.words\",\"to\":[{\"as\":\"a\",\"at\":0,\"of\":\"old\",\"from\":0,\"to\":31,\"who\":\"person\"}]}")
+        std.sys.Fs.write(SONG, std.bytes.of_str(full))?
+        match sung_to_end("Hook", 300) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => { let s = step_now(d); assert !s.heard && hosts(s, true); if later { d.not_saved() } else { std.test.assert_eq("saved", d.saved(SONG), true) } } }
+        same(told(), "")
+        assert tidy(SONG).is_empty() && papers() == 0
+    } }
+}
+priv fn changed_text(a: str, b: str) -> str { try { let (n, _) = one.changed_all(std.json.Value.parse(a_song(""))?, [a.clone(), b.clone()])?; n.encode() } catch { _ => "" } }
+
+// Says of a folder that it is not on the disk for good, as long as "/unnamed" is there and the take has its name.
+priv layer Unnamed: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/unnamed")? && std.sys.Fs.exists("$DIR/hook.wav")? { fail std.sys.IoError { kind: .Other { code: 5 }, path: "" } }
+        std.sys.Fs.sync_dir_os(path)?
+    }
+    // A disk without second names.
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/plain")? { fail std.sys.IoError { kind: .Other { code: 45 }, path: "" } }
+        std.sys.Fs.link_os(from, to)?
+    }
+    ..
+}
+test "the name is not confirmed: the file that is said is there, and another try leaves no second one" {
+    for plain in [false, true] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        if plain { std.sys.Fs.write("/plain", [1u8])? }
+        std.sys.Fs.write("/unnamed", [1u8])?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        sings(q, mut r, mut c, 300, 16, 4)
+        q.stop()
+        while r.turn(q, 0) {}
+        provide { Unnamed } {
+            match r.finish() {
+                .Ok(d) => { d.not_saved(); std.test.assert_eq("finished", false, true) },
+                .Err(u) => {
+                    let name = if plain { "hook.wav" } else { "hook.part.wav" }
+                    std.test.assert_eq("$plain ${u.why}", u.why == "The take could not get its name. It lies in the song's folder as $name. Try again." && folder.is_there("$DIR/$name"), true)
+                    gone("/unnamed")
+                    match u.again() { .Ok(d) => { assert hosts(step_now(d), true); std.test.assert_eq("saved", d.saved(SONG), true) }, .Err(v) => std.test.assert_eq("again", v.lies(), "") }
+                },
+            }
+        }
+        let names = ""
+        for e in std.sys.Fs.list(DIR)? { names.push("${e.name} ") }
+        std.test.assert_eq("$plain", names, "hook.wav ")
+        assert all_there()?
+    } }
+}
+test "the folder renamed while somebody sings: no word of damage, and it is whole where it lies now" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        sings(q, mut r, mut c, 200, 16, 4)
+        moves(DIR, "/music/new audio")
+        sings(q, mut r, mut c, 100, 16, 4)
+        q.stop()
+        while r.turn(q, 0) {}
+        let why = match r.finish() { .Ok(d) => { d.not_saved(); "finished" }, .Err(u) => u.lies() }
+        same(why, "The folder song audio is not there any more: the disk is gone, or the song or its folder has a new name. What is on the disk is offered when it is back. The whole take is still in memory as long as the program runs: put the disk back or give the folder its old name, and try again.")
+        std.sys.Fs.rename(SONG, "/music/new.json")?
+        let there = left("/music/new.json")
+        std.test.assert_eq("${there.len()}", there.len() == 1 && there[0].seconds == 4.8 && there[0].note == "", true)
+        match take_up("/music/new.json", "hook") { .Err(e) => std.test.assert_eq("up", e, ""), .Ok(d) => { let k = d.into_song("/music/new.json"); std.test.assert_eq(k.note, k.saved && k.heard && k.note == "", true) } }
+    }
+}
+test "the level is from this take itself, whatever it is called in the end" {
+    if !knows_from() { return }
+    for stops in [false, true] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        w.level = .Some(-9.0)
+        w.level_from = "Hook"
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        sings(q, mut r, mut c, 300, 16, 4)
+        // Somebody puts a file of that name there.
+        puts("$DIR/hook.wav", [1u8, 2, 3])
+        let k = if stops { match ends(q, move r) { .Ok(d) => d.not_saved(), .Err(why) => std.test.assert_eq("end", why, "") }; up("hook") } else { kept(q, move r) }
+        let eve = song_now()?.get("sessions")?.get("eve")?
+        std.test.assert_eq("$stops ${k.id} ${k.note} ${eve.encode()}", k.saved && k.heard && k.note == "" && k.id == "hook_2" && text(eve, "level_from") == "hook_2", true)
+    } }
+}
+test "the program ends after a take that could not be finished, before anybody lets it lie: its paper knows what is wrong" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        puts("/spoils", [1u8, 1])
+        let paper: Vec<u8> = []
+        provide { Spoils } {
+            sings(q, mut r, mut c, 300, 16, 25)
+            q.stop()
+            while r.turn(q, 0) {}
+            match r.finish() {
+                .Ok(d) => { d.not_saved(); std.test.assert_eq("finished", false, true) },
+                .Err(u) => { paper = std.sys.Fs.read("$DIR/hook.take.json") catch { _ => [] }; let _ = u.lies() },
+            }
+        }
+        // As it was when the program ended.
+        std.sys.Fs.write("$DIR/hook.take.json", paper)?
+        std.sys.Fs.remove("/spoils")?
+        same(told(), "hook true 4.8 The disk did not give back what was written to it: something in it is damaged.|")
+    }
+}
+
+// ---- three rare cases
+
+test "a piece moved to another line before the word: the take is settled, and never goes in twice" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        match sung_to_end("Hook", 300) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => {
+            assert hosts(step_now(d), true)
+            assert hosts(Step { what: "By hand", id: "", changes: ["{\"set\":\"lines.other\",\"to\":[{\"as\":\"x\",\"at\":8,\"of\":\"hook\",\"from\":1,\"to\":3}]}", "{\"set\":\"lines.words\",\"to\":[]}"], heard: true, note: "" }, true)
+            std.test.assert_eq("no changes", step_now(d).changes.len(), 0u64)
+            std.test.assert_eq("settled", d.saved(SONG), true)
+        } }
+        same(told(), "")
+        assert papers() == 0
+    }
+}
+test "sung over before the word of the first: the first is offered, and says whose place it would take" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        match sung_to_end("Hook", 200) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => {
+            assert hosts(step_now(d), true)
+            match sung_to_end("Verse", 300) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(e) => { assert hosts(step_now(e), true); assert e.saved(SONG) } }
+            std.test.assert_eq("the first", d.saved(SONG), false)
+        } }
+        same(told(), "hook true 3.2 It is in the song, but in no line. In the line it covers part of verse.|")
+        same(line_now(), "verse at 2.0 of verse; ")
+        // The person lets it lie: the newer one stays, and so does the file.
+        match take_up(SONG, "hook") { .Err(why) => std.test.assert_eq("up", why, ""), .Ok(d) => d.let_lie() }
+        same(line_now(), "verse at 2.0 of verse; ")
+        same(told(), "")
+        assert all_there()?
+    }
+}
+test "the folder renamed while somebody sings, and another one under its name: nothing foreign is deleted or changed" {
+    // 0: the take is finished; 1: nothing had come yet.
+    for how in 0..2u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        if how == 0 { sings(q, mut r, mut c, 200, 16, 4) }
+        moves(DIR, "/music/new audio")
+        let _ = try { std.sys.Fs.make_dir_all(DIR)? } catch { std.sys.IoError { .. } => {} }
+        puts("$DIR/hook.part.wav", [1u8, 2, 3])
+        puts("$DIR/hook.take.json", [4u8, 5])
+        if how == 0 { sings(q, mut r, mut c, 100, 16, 4) }
+        q.stop()
+        while r.turn(q, 0) {}
+        match r.finish() {
+            .Err(u) => { let why = u.lies(); std.test.assert_eq("$how $why", how == 1 && why.starts_with("Nothing was recorded"), true) },
+            .Ok(d) => { std.test.assert_eq("finished", how, 0u64); assert hosts(step_now(d), true); std.test.assert_eq("saved", d.saved(SONG), true) },
+        }
+        assert std.sys.Fs.read("$DIR/hook.part.wav")? == [1u8, 2, 3] && std.sys.Fs.read("$DIR/hook.take.json")? == [4u8, 5]
+        if how == 0 { assert all_there_but_old()? }
+        // Nor by whoever looks what was left, nor when it is taken up.
+        for _ in 0..2u64 { let t = told(); std.test.assert_eq(t, t.contains(STRANGE), true) }
+        assert std.sys.Fs.read("$DIR/hook.part.wav")? == [1u8, 2, 3] && std.sys.Fs.read("$DIR/hook.take.json")? == [4u8, 5]
+    } }
+}
+test "an old paper beside a foreign file of its name: the true one is offered, and if that cannot be told both are named" {
+    // The foreign one: no sound; of another rate; just like a take. `sung`: the song has the true one.
+    for (what, sung) in [(0u64, false), (1, false), (2, false), (0, true), (1, true), (2, true)] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        sings(q, mut r, mut c, 300, 16, 4)
+        let other: Vec<u8> = if what == 0 { [1u8, 2, 3] } else { let b = head_of(if what == 1 { 2000 } else { 1000 }, 1, 100); for i in 0..300u64 { b.push((i % 200).to_u8()) }; b }
+        puts("$DIR/hook.wav", other.clone())
+        let first = std.sys.Fs.read_text("$DIR/hook.take.json") catch { _ => "" }
+        match ends(q, move r) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => if sung { assert hosts(step_now(d), true); assert d.saved(SONG) } else { d.not_saved() } }
+        std.sys.Fs.write("$DIR/hook.take.json", std.bytes.of_str(first))?
+        let maybe = "Its paper does not say that it was finished."
+        same(told(), match (what, sung) {
+            (2, false) => "hook true 0.0 $maybe In the folder and in no song: hook.wav, hook_2.wav. Which of them is this take, if any, cannot be told.|",
+            (_, false) => "hook true 4.8 $maybe hook_2.wav lies in the folder and in no song, so it may be this take. There is also hook.wav, in no song.|",
+            (2, true) => "hook true 0.0 $maybe In the folder and in no song: hook.wav. In the song: hook_2.wav. Which of them is this take, if any, cannot be told.|",
+            _ => "hook true 0.0 There is no sound of the take hook in the folder: nothing of it was written, or its file was taken away. The song has hook_2.wav, which may be it.|",
+        })
+        assert std.sys.Fs.read("$DIR/hook.wav")? == other
+        if !sung {
+            let k = up("hook")
+            std.test.assert_eq("$what ${k.id} ${k.note}", if what == 2 { !k.saved } else { k.saved && k.heard && k.id == "hook_2" }, true)
+        }
+    } }
+}
+test "a foreign file under the name of a part whose take never came: it stays, and its name is said" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        lost_take(0, false)
+        std.sys.Fs.remove("$DIR/hook.part.wav")?
+        puts("$DIR/hook.part.wav", [1u8, 2, 3])
+        let t = told()
+        std.test.assert_eq(t, t.contains("hook.part.wav is not a take."), true)
+        let _ = tidy(SONG)
+        assert std.sys.Fs.read("$DIR/hook.part.wav")? == [1u8, 2, 3] && papers() == 0
+        same(told(), "")
+    }
+}
+
+// Full: with a 1 in it no file gets a name, with a 2 nothing can be written, with a 3 no new file.
+priv layer Full: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/full")? && std.sys.Fs.read("/full")?[0] == 3 { fail std.sys.IoError { kind: .Other { code: 28 }, path: "" } }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        // With a 5 only another try cannot be written.
+        if std.sys.Fs.exists("/full")? && (std.sys.Fs.read("/full")?[0] == 2 || (std.sys.Fs.read("/full")?[0] == 5 && at > 0 && std.sys.Fs.stat_fd(fd)?.inode != std.sys.Fs.lstat("$DIR/hook.part.wav")?.inode)) { fail std.sys.IoError { kind: .Other { code: 28 }, path: "" } }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        // With a 4 in it only a finished take gets no name.
+        if std.sys.Fs.exists("/full")? && (std.sys.Fs.read("/full")?[0] < 4 || to == std.path.OsPath.from_str("$DIR/hook.wav")) { fail std.sys.IoError { kind: .Other { code: 28 }, path: "" } }
+        std.sys.Fs.link_os(from, to)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/full")? && (std.sys.Fs.read("/full")?[0] < 4 || to == "$DIR/hook.wav") { fail std.sys.IoError { kind: .Other { code: 28 }, path: "" } }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+// 300 blocks are sung and in the file; the end is still to come.
+priv fn sung_so_far() -> Run needs { std.sys.Fs, std.sys.Clock, Drive } fails { std.sys.IoError, Trouble } {
+    let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+    let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+    let r = begin(SONG, w, 1000, 1, [])?
+    r.n = q.start()
+    sings(q, mut r, mut c, 300, 16, 4)
+    q.stop()
+    while r.turn(q, 0) {}
+    move r
+}
+test "not a byte left at the end of a take: that is said, and under which name it is kept; with room it comes in" {
+    for how in [1u8, 2] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { provide { Full } {
+        begins(a_song(""))?
+        let r = sung_so_far()?
+        puts("/full", [how])
+        let good = "The disk is full. The take is kept in the song's folder as hook.part.wav. Make room, then it can be brought in."
+        let why = match r.finish() { .Ok(d) => { d.not_saved(); "finished" }, .Err(u) => u.lies() }
+        same(why, if how == 1 { good } else { "$good The whole take is still in memory: make room or mend the disk, and try again." })
+        // Still full after a new start.
+        same(up("hook").note, good)
+        puts("/low", [1u8])
+        same(up("hook").note, good)
+        gone("/low")
+        same(names_there(), "hook.part.wav hook.take.json ")
+        gone("/full")
+        let k = up("hook")
+        std.test.assert_eq("${k.note}", k.saved && k.heard, true)
+        same(told(), "")
+        assert all_there()?
+    } } }
+}
+test "the folder is gone and comes back: another try brings the take in; only its file is gone: that is said" {
+    for whole in [true, false] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { provide { Refuses } {
+        begins(a_song(""))?
+        let r = sung_so_far()?
+        let (from, to) = if whole { (DIR, "/music/away") } else { ("$DIR/hook.part.wav", "/music/away.wav") }
+        moves(from, to)
+        puts("/refuses", [1u8])
+        match r.finish() {
+            .Ok(d) => { d.not_saved(); std.test.assert_eq("finished", false, true) },
+            .Err(u) => {
+                same(u.why, if whole { "The folder song audio is not there any more: the disk is gone, or the song or its folder has a new name. What is on the disk is offered when it is back. The whole take is still in memory as long as the program runs: put the disk back or give the folder its old name, and try again." } else { "The file hook.part.wav is no longer in song audio: the song or its folder was renamed or moved while you sang. Nobody knows of any damage, but it could not be read back. The whole take is still in memory: give the folder its old name, and try again." })
+                moves(to, from)
+                gone("/refuses")
+                match u.again() { .Ok(d) => { assert hosts(step_now(d), true); std.test.assert_eq("saved", d.saved(SONG), true) }, .Err(v) => std.test.assert_eq("again", v.lies(), "") }
+            },
+        }
+        same(told(), "")
+        assert all_there()?
+    } } }
+}
+// The files that were open when the disk was pulled out, by their numbers in "/dead": they stay dead, also when it is back.
+priv fn dead(fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("/dead")? { let t = std.sys.Fs.read_text("/dead") catch { _ => "" }; if t.contains(" ${std.sys.Fs.stat_fd(fd)?.inode} ") { fail std.sys.IoError { kind: .Other { code: 6 }, path: "" } } }
+}
+priv layer Pulled: std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { dead(fd)?; std.sys.Fs.stat_fd(fd)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { dead(fd)?; std.sys.Fs.size(fd)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { dead(fd)?; std.sys.Fs.write_all(fd, bytes)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { dead(fd)?; std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { dead(fd)?; std.sys.Fs.truncate(fd, len)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { dead(fd)?; std.sys.Fs.sync(fd, how)? }
+    // With "/held" another program has the lock of the paper, with "/unread" it cannot be opened.
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/held")? && std.sys.Fs.stat_fd(fd)?.inode == std.sys.Fs.lstat("$DIR/hook.take.json")?.inode { fail std.sys.IoError { kind: .Other { code: 35 }, path: "" } }
+        std.sys.Fs.lock(fd, how)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == "$DIR/hook.take.json" && std.sys.Fs.exists("/unread")? { fail std.sys.IoError { kind: .Denied, path: "" } }
+        std.sys.Fs.open(path, how)?
+    }
+    // With "/one_name" the disk knows no second names, and goes when the take has just got its own.
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/one_name")? { fail std.sys.IoError { kind: .Other { code: 45 }, path: "" } }
+        std.sys.Fs.link_os(from, to)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(from, to)?
+        if std.sys.Fs.exists("/one_name")? && to == "$DIR/hook.wav" { std.sys.Fs.remove("/one_name")?; let _ = pulls() }
+    }
+    ..
+}
+const BACK: str = "/music/back"
+// The disk goes. What was on it by then lies in BACK, in files that nobody has open.
+priv fn pulls() -> bool needs { std.sys.Fs } {
+    let t = " "
+    let good = try {
+        std.sys.Fs.make_dir_all(BACK)?
+        for e in std.sys.Fs.list(DIR)? {
+            t.push("${std.sys.Fs.lstat("$DIR/${e.name}")?.inode} ")
+            std.sys.Fs.write("$BACK/${e.name}", std.sys.Fs.read("$DIR/${e.name}")?)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    moves(DIR, "/music/away")
+    puts("/dead", std.bytes.of_str(t))
+    good
+}
+test "the disk is pulled out while somebody sings, also before anything was written: with the disk back another try brings all of it in" {
+    // How the disk comes back. 0: as it was; 1: with a few bytes of the first piece; 2: with room for it, but empty; 3: without
+    // the sound file; 4: a foreign file under its name; 5: other sound; 6: a foreign paper; 7: without both; 8: without both, and
+    // another take has the name; 9: a line of the paper is torn; 10: somebody else wrote into it; 11: without the paper;
+    // 12: the first piece, and then other sound; 13: only another try of it, without a paper; 14: the song has a recording of
+    // this name, whose file is missing.
+    for before in [0u64, 200] { for what in 0..15u64 { for tries in [false, true] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { provide { Pulled } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        if knows_from() { w.level = .Some(-9.0); w.level_from = "Hook" }
+        let (q, c) = (Queue.new(1000, 1), MadeCard.new(20))
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        if before > 0 { sings(q, mut r, mut c, before, 16, 4) }
+        std.test.assert_eq("pulled out", pulls(), true)
+        sings(q, mut r, mut c, 300 - before, 16, 4)
+        q.stop()
+        while r.turn(q, 0) {}
+        let at = "$before $what $tries"
+        std.test.assert_eq("$at: written", r.written == 0 && !r.bytes.is_empty(), before == 0)
+        let (b, sung): (Vec<u8>, Vec<u8>) = (head_of(1000, 1, 0), [])
+        for x in r.bytes { for i in 0..x.len() { sung.push(x[i]) } }
+        match what {
+            1 => { for i in 0..5u64 { b.push(r.bytes[0][i]) }; puts("$BACK/hook.part.wav", b.clone()) },
+            2 => { for _ in 0..600u64 { b.push(0) }; puts("$BACK/hook.part.wav", b.clone()) },
+            4 => { b = foreign(2); puts("$BACK/hook.part.wav", b.clone()) },
+            5 => { for _ in 0..600u64 { b.push(77) }; puts("$BACK/hook.part.wav", b.clone()) },
+            6 => puts("$BACK/hook.take.json", [4u8, 5]),
+            8 => puts("$BACK/hook.wav", foreign(2)),
+            9 | 10 => { let x = std.bytes.of_str(paper_text(r.want, 1000, 1)); for c in std.bytes.of_str(if what == 9 { "\n{\"sum\":\"0a1" } else { "\nmine" }) { x.push(c) }; puts("$BACK/hook.take.json", x) },
+            12 => { for i in 0..r.bytes[0].len() { b.push(r.bytes[0][i]) }; for _ in 0..600u64 { b.push(77) }; puts("$BACK/hook.part.wav", b.clone()) },
+            13 => { for _ in 0..600u64 { b.push(77) }; puts("$BACK/hook.again_1.part.wav", b.clone()) },
+            14 => std.test.assert_eq("$at: the song has it", agent("{\"set\":\"recordings.hook\",\"to\":{\"file\":\"hook.wav\",\"sha256\":\"${"1".repeat(64)}\",\"rate\":1000,\"channels\":1,\"frames\":100,\"peak\":-3}}") != "", true),
+            _ => {},
+        }
+        if what == 3 || what == 7 || what == 8 || what >= 13 { gone("$BACK/hook.part.wav") }
+        if what == 7 || what == 8 || what == 11 || what >= 13 { gone("$BACK/hook.take.json") }
+        // What is not of this take, or cannot be told to be, and the name the take gets.
+        let (stays, id): (Vec<str>, str) = match what {
+            4 | 5 | 12 => (["hook.part.wav"], "hook"),
+            6 | 10 => (["hook.part.wav", "hook.take.json"], "hook_2"),
+            8 => (["hook.wav"], "hook_2"),
+            11 => (["hook.part.wav"], "hook_2"),
+            13 => (["hook.again_1.part.wav"], "hook_2"),
+            14 => ([], "hook_2"),
+            _ => ([], "hook"),
+        }
+        let was: Vec<Vec<u8>> = []
+        for n in stays { was.push(std.sys.Fs.read("$BACK/$n") catch { std.sys.IoError { .. } => [] }) }
+        let end: Result<Done, Unfinished> = if tries {
+            // Asked twice while it is out.
+            match r.finish() { .Ok(d) => .Ok(move d), .Err(u) => match u.again() { .Ok(d) => .Ok(move d), .Err(v) => {
+                std.test.assert_eq("$at: ${v.why}", v.why.starts_with("The folder song audio is not there any more: the disk is gone") && !v.why.contains("no longer in"), true)
+                moves(BACK, DIR)
+                v.again()
+            } } }
+        } else { moves(BACK, DIR); r.finish() }
+        match move end {
+            .Ok(d) => {
+                std.test.assert_eq("$at: its name", d.rec.file, "$id.wav")
+                if what == 9 && tries {
+                    // The program stops before the song has it: the paper without its torn line is still one of ours.
+                    d.not_saved()
+                    let k = up("hook")
+                    std.test.assert_eq("$at: ${k.note}", k.saved && k.note == "", true)
+                } else {
+                    assert hosts(step_now(d), true)
+                    std.test.assert_eq("$at: saved", d.saved(SONG), true)
+                }
+                let there = std.sys.Fs.read("$DIR/$id.wav")?
+                std.test.assert_eq("$at: all of it", there.len() >= HEAD + sung.len() && there[HEAD..HEAD + sung.len()] == sung[..], true)
+                if knows_from() { std.test.assert_eq("$at: its level", text(song_now()?.get("sessions")?.get("eve")?, "level_from"), id) }
+                // What was not sung here is as it was; else nothing is left over.
+                for i in 0..stays.len() { std.test.assert_eq("$at: ${stays[i]} is as it was", std.sys.Fs.read("$DIR/${stays[i]}")? == was[i], true) }
+                std.test.assert_eq("$at: ${names_there()}", std.sys.Fs.list(DIR)?.len(), stays.len() + 1)
+                if stays.is_empty() { same(told(), "") }
+                // The older file is a part of the same singing, and that is said; other sound is not that.
+                if before > 0 && (what == 10 || what == 11) { std.test.assert_eq("$at: ${told()}", told().contains("The song has all of it already: it is the beginning of hook_2.wav."), true) }
+                if what == 12 || what == 13 { std.test.assert_eq("$at: ${told()}", told() != "" && !told().contains("beginning"), true) }
+            },
+            .Err(u) => std.test.assert_eq("$at: finished", u.lies(), ""),
+        }
+    } } } } }
+}
+test "the disk is back, but full, and files of the take are missing: that is said, and what is lost if the program closes" {
+    // Without the sound file; without the paper too.
+    for papered in [true, false] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { provide { Full } { provide { Pulled } {
+        begins(a_song(""))?
+        let r = sung_so_far()?
+        std.test.assert_eq("pulled out", pulls(), true)
+        moves(BACK, DIR)
+        moves("$DIR/hook.part.wav", "/music/kept.wav")
+        if !papered { moves("$DIR/hook.take.json", "/music/kept.json") }
+        puts("/full", [2u8])
+        match r.finish() {
+            .Ok(d) => { d.not_saved(); std.test.assert_eq("finished", false, true) },
+            .Err(u) => {
+                std.test.assert_eq(u.why, u.why.starts_with("The disk is gone or was gone for a while, and the take could not be written to it again: it is full.") && u.why.contains("is lost if the program closes"), true)
+                gone("/full")
+                // With room, and the files there again, nothing is left over.
+                moves("/music/kept.wav", "$DIR/hook.part.wav")
+                if !papered { moves("/music/kept.json", "$DIR/hook.take.json") }
+                match u.again() { .Ok(d) => { assert hosts(step_now(d), true); std.test.assert_eq("saved", d.saved(SONG), true) }, .Err(v) => std.test.assert_eq("again", v.lies(), "") }
+            },
+        }
+        same(names_there(), "hook.wav ")
+        same(told(), "")
+        assert all_there()?
+    } } } }
+}
+test "the paper is held or cannot be read for a moment when the disk is back: it is asked again before the take gets another name" {
+    for f in ["/held", "/unread"] { for times in [1u8, 2, 200] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { provide { Pulled } {
+        begins(a_song(""))?
+        let r = sung_so_far()?
+        std.test.assert_eq("pulled out", pulls(), true)
+        moves(BACK, DIR)
+        puts(f, [times])
+        let end = r.finish()
+        gone(f)
+        let at = "$f $times"
+        match move end {
+            .Ok(d) => { std.test.assert_eq("$at: its name", d.rec.file, if times < 200 { "hook.wav" } else { "hook_2.wav" }); assert hosts(step_now(d), true); std.test.assert_eq("$at: saved", d.saved(SONG), true) },
+            .Err(u) => std.test.assert_eq("$at: finished", u.lies(), ""),
+        }
+        same(std.sys.Fs.read_text("/waited")?, if times == 1 { "200 " } else { "200 200 " })
+        // Held for good, the older file and its paper stay as they are, and are asked about.
+        std.test.assert_eq("$at: ${names_there()}", names_there(), if times < 200 { "hook.wav " } else { "hook.part.wav hook.take.json hook_2.wav " })
+        std.test.assert_eq("$at: ${told()}", told().is_empty(), times < 200)
+        assert all_there()?
+    } } } }
+}
+test "another program has brought the take in while the disk was out: another try says that, and it is in the song once" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { provide { Pulled } {
+        begins(a_song(""))?
+        let r = sung_so_far()?
+        std.test.assert_eq("pulled out", pulls(), true)
+        moves(BACK, DIR)
+        std.test.assert_eq("the other one", up("hook").saved, true)
+        let there = names_there()
+        match r.finish() {
+            .Ok(d) => {
+                let s = step_now(d)
+                std.test.assert_eq("${d.rec.file} ${s.note}", d.rec.file == "hook.wav" && s.changes.is_empty() && s.note == "This take is in the song already.", true)
+                std.test.assert_eq("saved", d.saved(SONG), true)
+            },
+            .Err(u) => std.test.assert_eq("finished", u.lies(), ""),
+        }
+        std.test.assert_eq("once", many(), 1u64)
+        same(names_there(), there)
+        same(told(), "")
+        assert all_there()?
+    } }
+}
+test "a new take gets no name of which something lies in the folder, whatever its end is" {
+    for n in ["hook.again_1.part.wav", "hook.put_away.json", "hook.wav"] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        std.sys.Fs.make_dir_all(DIR)?
+        puts("$DIR/$n", foreign(2))
+        let r = sung_so_far()?
+        let id = r.id.clone()
+        match r.finish() { .Ok(d) => d.not_saved(), .Err(u) => std.test.assert_eq("finished", u.lies(), "") }
+        std.test.assert_eq("$n $id", id, "hook_2")
+        assert std.sys.Fs.read("$DIR/$n")? == foreign(2)
+    } }
+}
+test "a longer piece of another try lies beside a paper that does not name it: whatever is done with the first, it is offered then" {
+    for way in 0..3u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        lost_take(200, false)
+        let b = head_of(1000, 1, 0)
+        for _ in 0..12000u64 { b.push(77) }
+        puts("$DIR/hook.again_1.part.wav", b.clone())
+        let first = told()
+        std.test.assert_eq(first, first.contains("hook true 3.2") && first.contains("There is also hook.again_1.part.wav."), true)
+        match way {
+            0 => { let _ = up("hook") },
+            1 => match take_up(SONG, "hook") { .Ok(d) => d.let_lie(), .Err(why) => std.test.assert_eq("up", why, "") },
+            // Its paper is damaged, and nobody wants to be asked again.
+            _ => { gone("$DIR/hook.part.wav"); let _ = forget(SONG, "hook") },
+        }
+        let _ = tidy(SONG)
+        std.test.assert_eq("$way: $first then ${told()} with ${names_there()}", told().contains("hook.again_1 false 4.0 "), true)
+        assert std.sys.Fs.read("$DIR/hook.again_1.part.wav")? == b
+        std.test.assert_eq("$way: it comes in", up("hook.again_1").saved, true)
+    } }
+}
+test "a disk without second names goes when the take has just got its name: another try finds it, whichever name it has then" {
+    // It comes back with the new name, with the old one, or with both.
+    for back in 0..3u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { provide { Pulled } {
+        begins(a_song(""))?
+        let r = sung_so_far()?
+        puts("/one_name", [1u8])
+        match r.finish() {
+            .Ok(d) => { d.not_saved(); std.test.assert_eq("finished", false, true) },
+            .Err(u) => {
+                std.test.assert_eq("$back: ${u.why}", folder.is_there("$BACK/hook.wav") && !folder.is_there("$BACK/hook.part.wav"), true)
+                if back > 0 { puts("$BACK/hook.part.wav", std.sys.Fs.read("$BACK/hook.wav") catch { std.sys.IoError { .. } => [] }) }
+                if back == 1 { gone("$BACK/hook.wav") }
+                moves(BACK, DIR)
+                match u.again() { .Ok(d) => { assert hosts(step_now(d), true); std.test.assert_eq("saved", d.saved(SONG), true) }, .Err(v) => std.test.assert_eq("$back: again", v.lies(), "") }
+            },
+        }
+        std.test.assert_eq("$back: ${names_there()}", names_there(), "hook.wav ")
+        same(told(), "")
+        assert all_there()?
+    } } }
+}
+
+// ---- found files are only read
+
+priv fn names_there() -> str needs { std.sys.Fs } { let names: Vec<str> = []; for e in std.sys.Fs.list(DIR) catch { std.sys.IoError { .. } => return "" } { names.push(e.name.clone()) }; names.sort(); let t = ""; for n in names { t.push("$n ") }; t }
+// Everything there is under this folder: name, kind, size, times and sum.
+priv fn all_of(dir: str) -> str needs { std.sys.Fs } {
+    let t = ""
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return "" } { names.push(e.name.clone()) }
+    names.sort()
+    for n in names {
+        let s = try { std.sys.Fs.lstat("$dir/$n")? } catch { std.sys.IoError { .. } => { t.push("$n ?; "); continue } }
+        t.push("$dir/$n ${s.len} ${s.modified.ns} ${s.changed.ns} ${s.inode}")
+        if s.kind == .Dir { t.push(" {${all_of("$dir/$n")}}; ") } else { t.push(" ${folder.sum_of((std.sys.Fs.read("$dir/$n") catch { std.sys.IoError { .. } => [] })[..])}; ") }
+    }
+    t
+}
+// A folder one may only read. Whoever tries more leaves a word in "/tried".
+priv fn denied(what: str) needs { std.sys.Fs } fails { std.sys.IoError } { puts("/tried", std.bytes.of_str(what)); fail std.sys.IoError { kind: .Denied, path: "" } }
+priv layer Denies: std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, _bytes: Vec<u8>) fails { std.sys.IoError } { denied("write $path")? }
+    fn remove(path: str) fails { std.sys.IoError } { denied("remove $path")? }
+    fn rename(from: str, _to: str) fails { std.sys.IoError } { denied("rename $from")? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { denied("folder $path")? }
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { denied("link")? }
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { denied("write_all")? }
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } { denied("write_at")?; 0 }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } { denied("truncate")? }
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } { denied("sync")? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !(how is .Read) && !(how is .ReadNonBlockNoFollow) && !(how is .ReadNonBlock) { denied("open $path")? }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+// `left`, twice, in a folder one may only read: what it says, and that nothing at all is different.
+priv fn looks(at: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let was = all_of("/music")
+    let (a, b) = provide { Denies } { (told(), told()) }
+    std.test.assert_eq("$at: the same twice", b, a)
+    std.test.assert_eq("$at: tried", try { std.sys.Fs.read_text("/tried")? } catch { _ => "" }, "")
+    std.test.assert_eq("$at: as it was", all_of("/music"), was)
+    // It holds no lock afterwards, and with every right it does the same.
+    same(told(), a)
+    std.test.assert_eq("$at: as it was, with every right", all_of("/music"), was)
+    a
+}
+priv const TEXT: str = "a letter of somebody"
+priv fn own_paper() -> str { let (w, _) = wanted(2.0, 2, 120.0, 20.0); paper_text(w, 1000, 1) }
+// Files of somebody else. 4 is a WAV as it is written here, with something behind its sound; 5 is one without.
+priv fn foreign(kind: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    match kind {
+        1 => b = std.bytes.of_str(TEXT),
+        2 => for i in 0..101u64 { b.push((32 + i * 7 % 90).to_u8()) },
+        // Almost a paper.
+        3 => b = std.bytes.of_str(own_paper().replace("\"line\":", "\"mine\":true,\"line\":")),
+        6 => b = std.bytes.of_str(own_paper().replace("\"rate\":1000", "\"rate\":-5e30")),
+        7 => b = std.bytes.of_str("${own_paper()}{\"grows\":\"hook.part.wav\",\"by\":\"me\"}\n"),
+        _ => { b = head_of(1000, 1, 100); for i in 0..300u64 { b.push((i % 200).to_u8()) }; if kind == 4 { for x in std.bytes.of_str("LIST\u{4}\u{0}\u{0}\u{0}mine") { b.push(x) } } },
+    }
+    b
+}
+priv struct Theirs { path: str, bytes: Vec<u8> }
+priv fn lays(mut all: Vec<Theirs>, path: str, kind: u64) needs { std.sys.Fs } { gone(path); if kind != 0 { let b = foreign(kind); puts(path, b.clone()); all.push(Theirs { path: path.clone(), bytes: move b }) } }
+priv fn untouched(at: str, all: Vec<Theirs>) needs { std.sys.Fs, std.test.Asserts } {
+    for x in all { std.test.assert_eq("$at: ${x.path}, there is ${names_there()}", (std.sys.Fs.read(x.path) catch { std.sys.IoError { .. } => [] }) == x.bytes, true) }
+}
+// Every question has a way out: nothing is asked any more, and it stays so.
+priv fn answers_all(at: str) needs { std.sys.Fs, std.sys.Clock, Drive, std.test.Asserts } {
+    // What was behind another one may be asked about after it.
+    for _ in 0..3u64 { for l in left(SONG) { if !forget(SONG, l.id) { match take_up(SONG, l.id) { .Ok(d) => d.let_lie(), .Err(why) => std.test.assert_eq("$at: no way out of ${l.id}: ${l.note}", why, "") } } } }
+    std.test.assert_eq("$at: all answered", told(), "")
+    let _ = tidy(SONG)
+    std.test.assert_eq("$at: and after tidying", told(), "")
+}
+test "with foreign files under every name, whatever is done: each of them stays the same to the byte" {
+    // Paper: as it was, foreign, or gone (9). Part and file likewise.
+    for paper in [0u64, 1, 3, 6, 7, 9] { for part in [0u64, 1, 2, 4, 9] { for file in [0u64, 1, 4, 5] { for way in 0..6u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+            let at = "$paper $part $file $way"
+            begins(a_song(""))?
+            lost_take(200, false)
+            let theirs: Vec<Theirs> = []
+            if paper == 9 { gone("$DIR/hook.take.json") } else if paper != 0 { lays(mut theirs, "$DIR/hook.take.json", paper) }
+            if part == 9 { gone("$DIR/hook.part.wav") } else if part != 0 { lays(mut theirs, "$DIR/hook.part.wav", part) }
+            lays(mut theirs, "$DIR/hook.wav", file)
+            for _ in 0..2u64 {
+                for l in left(SONG) {
+                    if way == 0 { let _ = up(l.id) }
+                    if way == 1 { match take_up(SONG, l.id) { .Ok(d) => d.let_lie(), .Err(_) => {} } }
+                    if way == 2 { match take_up(SONG, l.id) { .Ok(d) => d.not_saved(), .Err(_) => {} } }
+                    if way == 3 { let _ = forget(SONG, l.id) }
+                    if way == 4 { let _ = tidy(SONG) }
+                    if way == 5 { match take_up(SONG, l.id) { .Ok(d) => { let _ = hosts(step_now(d), true); let _ = d.saved(SONG) }, .Err(_) => {} } }
+                }
+                untouched(at, theirs)
+            }
+            // What was sung is there, whoever did what.
+            if part == 0 { let sung = false; for e in std.sys.Fs.list(DIR)? { if e.name.ends_with(".wav") && std.sys.Fs.read("$DIR/${e.name}")?.len() >= 44 + 3 * 3200 { sung = true } }; std.test.assert_eq("$at: the sound", sung, true) }
+            answers_all(at)
+            untouched(at, theirs)
+        }
+    } } } }
+}
+test "all names taken by foreign files, and a take stopped at several moments: none of them is touched" {
+    for blocks in [0u64, 3, 50, 200, 201, 202] { for way in 0..4u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+            let at = "$blocks $way"
+            begins(a_song(""))?
+            std.sys.Fs.make_dir_all(DIR)?
+            let theirs: Vec<Theirs> = []
+            for id in ["hook", "hook_2", "hook_3", "hook_4_2", "hook_5"] {
+                lays(mut theirs, "$DIR/$id.take.json", if id == "hook_2" { 3 } else { 1 })
+                if id != "hook_5" { lays(mut theirs, "$DIR/$id.part.wav", if id == "hook_2" { 4 } else { 2 }) }
+                lays(mut theirs, "$DIR/$id.wav", 5)
+            }
+            for n in ["hook.put_away.json", "._hook_4.wav", ".hook_4.part.wav"] { lays(mut theirs, "$DIR/$n", 1) }
+            lost_take(std.num.min(blocks, 200), blocks > 200)
+            // These come only now: with them there the take would have got another name.
+            lays(mut theirs, "$DIR/hook_4.again_1.take.json", 1)
+            lays(mut theirs, "$DIR/hook_4.again_1.part.wav", 2)
+            lays(mut theirs, "$DIR/hook_4.again_1.wav", 5)
+            for n in ["hook_4.put_away.json", "hook_4.put_away_2.json"] { lays(mut theirs, "$DIR/$n", 1) }
+            if blocks == 202 { match take_up(SONG, "hook_4") { .Ok(d) => { assert hosts(step_now(d), true); d.not_saved() }, .Err(why) => std.test.assert_eq(at, why, "") } }
+            untouched("$at: sung", theirs)
+            let _ = looks(at)
+            for l in left(SONG) { match way {
+                0 => { let _ = up(l.id) },
+                1 => { let _ = forget(SONG, l.id) },
+                2 => match take_up(SONG, l.id) { .Ok(d) => d.let_lie(), .Err(_) => {} },
+                _ => { let _ = tidy(SONG); let _ = tidy(SONG) },
+            } }
+            untouched(at, theirs)
+            let _ = looks(at)
+            answers_all(at)
+            untouched("$at: at the end", theirs)
+        }
+    } }
+}
+test "left only looks: in every state nothing is made, written, renamed, removed or kept locked" {
+    let says = [
+        "",
+        "hook true 3.2 The program stopped before this take was finished: some of its end may be missing. The last 0.1 s were not yet confirmed by the disk and may be damaged.|",
+        "hook true 0.0 There is no sound of the take hook in the folder: nothing of it reached the disk before the program stopped.|",
+        "hook true 3.2 |",
+        "",
+        "hook true 0.0 Its file hook.wav is gone, or is another one now.|",
+        "hook false 3.2 A sound I know nothing of: hook.part.wav. The program stopped before this take was finished: some of its end may be missing. The last 0.1 s were not yet confirmed by the disk and may be damaged. hook.take.json is not a paper as it is written here.|",
+        "hook false 3.2 A sound I know nothing of: hook.part.wav. The program stopped before this take was finished: some of its end may be missing. The last 0.1 s were not yet confirmed by the disk and may be damaged.|",
+        "hook true 0.0 There is no sound of the take hook in the folder: nothing of it reached the disk before the program stopped. hook.part.wav is not a take.|",
+        "hook true 3.2 The program stopped before this take was finished: some of its end may be missing. The last 0.1 s were not yet confirmed by the disk and may be damaged.|",
+        "",
+        "",
+        "hook true 0.0 There is no sound of the take hook in the folder: nothing of it was written, or its file was taken away.|",
+    ]
+    for state in 0..says.len {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+            begins(a_song(""))?
+            if state != 0 { lost_take(if state == 2 || state == 8 { 0 } else { 200 }, state == 3 || state == 4 || state == 5) }
+            if state == 4 { match take_up(SONG, "hook") { .Ok(d) => { assert hosts(step_now(d), true); d.not_saved() }, .Err(why) => std.test.assert_eq("up", why, "") } }
+            if state == 5 { gone("$DIR/hook.wav") }
+            if state == 6 { puts("$DIR/hook.take.json", std.bytes.of_str(TEXT)) }
+            if state == 7 { gone("$DIR/hook.take.json") }
+            if state == 8 { gone("$DIR/hook.part.wav"); puts("$DIR/hook.part.wav", foreign(1)) }
+            // Brought in and not saved; saved, and gone before the word; put away.
+            if state == 9 || state == 10 { match take_up(SONG, "hook") { .Ok(d) => { if state == 10 { assert hosts(step_now(d), true) }; d.not_saved() }, .Err(why) => std.test.assert_eq("up", why, "") } }
+            if state == 11 { match take_up(SONG, "hook") { .Ok(d) => d.let_lie(), .Err(why) => std.test.assert_eq("up", why, "") } }
+            if state == 12 { gone("$DIR/hook.part.wav") }
+            std.test.assert_eq("state $state", looks("state $state"), says[state])
+            let _ = tidy(SONG)
+            std.test.assert_eq("state $state, tidied", looks("state $state, tidied"), if state == 2 || state == 8 || state == 12 { "" } else { says[state] })
+        }
+    }
+}
+test "tidying takes only what is ours and has no sound; a few samples stay, and so does what looks almost like ours" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        // Four samples, of which the head knows nothing.
+        lost_take(0, false)
+        let few = head_of(1000, 1, 0)
+        for i in 0..12u64 { few.push(i.to_u8()) }
+        std.sys.Fs.write("$DIR/hook.part.wav", few.clone())?
+        for _ in 0..2u64 { let stays = tidy(SONG); std.test.assert_eq("stays", stays.len(), 2u64) }
+        assert std.sys.Fs.read("$DIR/hook.part.wav")? == few
+        std.test.assert_eq(told(), left(SONG).len() == 1 && left(SONG)[0].seconds == 0.004, true)
+        // Never a sound: both go.
+        std.sys.Fs.write("$DIR/hook.part.wav", head_of(1000, 1, 0))?
+        std.test.assert_eq("nothing stays", tidy(SONG).len(), 0u64)
+        same(names_there(), "")
+        // One word more in the paper, and it is somebody else's.
+        for kind in [3u64, 6, 7] {
+            puts("$DIR/hook.part.wav", head_of(1000, 1, 0))
+            puts("$DIR/hook.take.json", foreign(kind))
+            let _ = tidy(SONG)
+            assert std.sys.Fs.read("$DIR/hook.take.json")? == foreign(kind)
+            std.test.assert_eq("$kind ${told()}", told().contains("hook.take.json is not a paper as it is written here."), true)
+            assert forget(SONG, "hook") && std.sys.Fs.read("$DIR/hook.take.json")? == foreign(kind)
+            same(told(), "")
+            for e in std.sys.Fs.list(DIR)? { gone("$DIR/${e.name}") }
+        }
+    }
+}
+test "a name in a paper is only a hint: nothing outside the folder is read, and nothing it names is deleted for that" {
+    let away = "/music/other.part.wav"
+    let rows = ["{\"grows\":\"../other.part.wav\"}", "{\"grows\":\"/music/other.part.wav\"}", "{\"grows\":\"..part.wav\"}", "{\"grows\":\"letter.part.wav\"}", "{\"grows\":\"hook.letter.part.wav\"}", "{\"file\":\"../other.part.wav\",\"sum\":\"SUM\",\"sung\":100,\"note\":\"\"}", "{\"file\":\"link.wav\",\"sum\":\"SUM\",\"sung\":100,\"note\":\"\"}", "LINK"]
+    for i in 0..rows.len { for way in 0..4u64 { for kind in [1u64, 5] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        lost_take(0, false)
+        let theirs: Vec<Theirs> = []
+        lays(mut theirs, away, kind)
+        if i < 5 { for n in ["letter.part.wav", "hook.letter.part.wav"] { lays(mut theirs, "$DIR/$n", 1) } }
+        if i >= 6 { std.sys.Fs.symlink(away, if i == 6 { "$DIR/link.wav" } else { gone("$DIR/hook.part.wav"); "$DIR/hook.part.wav" })? }
+        let sum = folder.sum_of(foreign(kind)[..])
+        if i < 7 { puts("$DIR/hook.take.json", std.bytes.of_str("${own_paper()}\n${rows[i].replace("SUM", sum)}\n")) }
+        let at = "${rows[i]} $way $kind"
+        for l in left(SONG) { std.test.assert_eq("$at: ${l.note}", l.seconds, 0.0) }
+        for _ in 0..2u64 {
+            if way == 0 { let _ = tidy(SONG) }
+            if way == 1 { let k = up("hook"); std.test.assert_eq("$at: ${k.id}", k.saved, false) }
+            if way == 2 { let _ = forget(SONG, "hook") }
+            if way == 3 { match take_up(SONG, "../other") { .Ok(d) => { d.let_lie(); std.test.assert_eq(at, false, true) }, .Err(_) => {} }; let _ = forget(SONG, "../other") }
+            untouched(at, theirs)
+        }
+        if i >= 6 { std.test.assert_eq("$at: the link", folder.is_there(if i == 6 { "$DIR/link.wav" } else { "$DIR/hook.part.wav" }), true) }
+        answers_all(at)
+        untouched(at, theirs)
+    } } } }
+}
+test "what take_up found goes only if all of it is in the take and the disk has confirmed the song; or it stays and is not asked about" {
+    // 0: whole, the song saved; 1: with an end the head does not know; 2: the disk does not confirm the song; 3: not wanted.
+    for how in 0..4u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        lost_take(200, false)
+        let was = std.sys.Fs.read("$DIR/hook.part.wav")?
+        if how != 1 { let b = head_of(1000, 1, 3200); for i in 44..was.len() { b.push(was[i]) }; std.sys.Fs.write("$DIR/hook.part.wav", b.clone())?; was = move b }
+        if how == 1 { let b = head_of(1000, 1, 1000); for i in 44..was.len() { b.push(was[i]) }; std.sys.Fs.write("$DIR/hook.part.wav", b.clone())?; was = move b }
+        if how == 2 { puts("/unsure", [1u8]) }
+        if how == 3 { match take_up(SONG, "hook") { .Ok(d) => d.let_lie(), .Err(why) => std.test.assert_eq("up", why, "") } }
+        else {
+            let k = provide { Doubts } { up("hook") }
+            std.test.assert_eq("$how ${k.note}", k.saved && k.heard && (k.note.contains("hook.part.wav stays in the folder") == (how == 1)), true)
+        }
+        same(names_there(), match how {
+            0 => "hook.wav ",
+            1 => "hook.part.wav hook.put_away.json hook.wav ",
+            2 => "hook.again_1.take.json hook.part.wav hook.take.json hook.wav ",
+            _ => "hook.part.wav hook.put_away.json hook.wav ",
+        })
+        if how != 0 { assert std.sys.Fs.read("$DIR/hook.part.wav")? == was }
+        same(told(), "")
+        // Tidying never takes a sound.
+        gone("/unsure")
+        let _ = tidy(SONG)
+        std.test.assert_eq("$how, tidied: ${names_there()} ${told()}", names_there(), if how == 0 { "hook.wav " } else { "hook.part.wav hook.put_away.json hook.wav " })
+        same(told(), "")
+        // The part is taken away by hand: the word about it goes too.
+        gone("$DIR/hook.part.wav")
+        let _ = tidy(SONG)
+        same(names_there(), "hook.wav ")
+    } }
+}
+test "its sound is gone and the song has another of its name: that is said, and it does not vanish" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        lost_take(200, false)
+        lost_take(300, true)
+        assert up("hook_2").saved
+        gone("$DIR/hook.part.wav")
+        let says = "hook true 0.0 There is no sound of the take hook in the folder: nothing of it was written, or its file was taken away. The song has hook_2.wav, which may be it.|"
+        for _ in 0..2u64 { same(told(), says) }
+        assert forget(SONG, "hook")
+        same(told(), "")
+    }
+}
+test "two entries of the song name one file: the take is settled if either has a piece" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        match sung_to_end("Hook", 300) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => {
+            let (a, b) = (step_now(d), step_now(d))
+            // The same recording under a name before it, without a piece.
+            let twin = b.changes[0].replace("recordings.hook", "recordings.a")
+            std.test.assert_eq(twin, twin != b.changes[0], true)
+            a.changes.push(twin)
+            // Which entry comes first is up to the song.
+            let turned: Vec<str> = [a.changes[a.changes.len() - 1].clone()]
+            for i in 0..a.changes.len() - 1 { turned.push(a.changes[i].clone()) }
+            a.changes = move turned
+            assert hosts(a, true)
+            std.test.assert_eq("settled", d.saved(SONG), true)
+        } }
+        same(told(), "")
+    }
+}
+
+// Bringing in what was left is stopped too: afterwards the take is whole, is in the song or offered, and never twice.
+priv fn lies_there(told: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    begins(a_song(""))?
+    std.sys.Fs.make_dir_all(DIR)?
+    std.sys.Fs.write("$DIR/hook.take.json", std.bytes.of_str(own_paper()))?
+    let b = head_of(1000, 1, told)
+    for f in 0..320u64 { number_in(mut b, if f < 20 { 0 } else { ((jag(f - 20) * 8388608.0).to_u64()) }, 3) }
+    std.sys.Fs.write("$DIR/hook.part.wav", b)?
+    for n in ["$DIR/hook.take.json", "$DIR/hook.part.wav", DIR, "/music"] { reaches(n)? }
+}
+priv fn comes_in() needs { std.sys.Fs, std.sys.Clock, Drive } fails { std.sys.IoError } { let _ = up("hook"); let _ = tidy(SONG); std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/music"))? }
+priv fn is_in_once() -> bool needs { std.sys.Fs, std.sys.Clock, Drive } fails { std.sys.IoError } {
+    let there = left(SONG)
+    if there.len() > 1 { return false }
+    for l in there { if l.seconds != 0.32 || !up(l.id).saved { return false } }
+    let _ = tidy(SONG)
+    let p = one.plan_of(song_now() catch { _ => return false }) catch { _ => return false }
+    left(SONG).is_empty() && p.recordings.len() == 1 && p.recordings[0].frames == 320 && tidy(SONG).len() <= 3 && left(SONG).is_empty() && all_there()?
+}
+priv layer Rescued: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, Drive } {
+    fn setup() fails { std.sys.IoError } { lies_there(100)? }
+    fn run() fails { std.sys.IoError } { comes_in()? }
+    fn verify() -> bool fails { std.sys.IoError } { is_in_once()? }
+}
+// The head knows every byte: then the old file goes too.
+priv layer RescuedWhole: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, Drive } {
+    fn setup() fails { std.sys.IoError } { lies_there(320)? }
+    fn run() fails { std.sys.IoError } { comes_in()? }
+    fn verify() -> bool fails { std.sys.IoError } { is_in_once()? }
+}
+test "bringing in what was left, stopped at any moment: it is in the song or offered, whole, and never twice" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive, Rescued } {
+        let s = std.sim.sim_fs_cut_sweep()?
+        let (at, before) = s.first_bad()
+        std.test.assert_eq("${s.edges()} moments: ${s.baseline()} ${s.passed()} at $at $before", s.baseline() && s.passed() && s.edges() >= 40, true)
+    }
+}
+test "the same where the head knows every byte: a sound that is in the song is never said to be gone" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive, RescuedWhole } {
+        let s = std.sim.sim_fs_cut_sweep()?
+        let (at, before) = s.first_bad()
+        std.test.assert_eq("${s.edges()} moments: ${s.baseline()} ${s.passed()} at $at $before", s.baseline() && s.passed() && s.edges() >= 40, true)
+    }
+}
+
+// One look at the disk fails, the one whose number is in "/fails"; all others are answered.
+priv fn trips() needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("/fails")? { return }
+    let n = number_at(std.sys.Fs.read("/fails")?[..], 0, 4)
+    if n == 0 { return }
+    let b: Vec<u8> = []
+    number_in(mut b, n - 1, 4)
+    std.sys.Fs.write("/fails", b)?
+    if n == 1 { fail std.sys.IoError { kind: .Other { code: 5 }, path: "" } }
+}
+priv layer Fails: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { trips()?; std.sys.Fs.open(path, how)? }
+    fn read_at(fd: std.os.Fd, at: u64, n: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { trips()?; std.sys.Fs.read_at(fd, at, n, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { trips()?; std.sys.Fs.read_text(path)? }
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { trips()?; std.sys.Fs.list(path)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { trips()?; std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { trips()?; std.sys.Fs.stat_fd(fd)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { trips()?; std.sys.Fs.size(fd)? }
+    ..
+}
+// 0: still growing; 1: the same, and its head knows every byte; 2: finished, not in the song; 3: in the song, its paper still
+// there; 4: brought in and saved, nothing cleared; 5: not wanted; 6: without a paper.
+priv fn lays_state(state: u64) needs { std.sys.Fs, std.sys.Clock, Drive, std.test.Asserts } fails { std.sys.IoError } {
+    begins(a_song(""))?
+    lost_take(200, state == 2 || state == 3)
+    if state == 1 { let was = std.sys.Fs.read("$DIR/hook.part.wav")?; let b = head_of(1000, 1, 3200); for i in 44..was.len() { b.push(was[i]) }; std.sys.Fs.write("$DIR/hook.part.wav", b)? }
+    if state == 3 || state == 4 { match take_up(SONG, "hook") { .Ok(d) => { assert hosts(step_now(d), true); d.not_saved() }, .Err(why) => std.test.assert_eq("up", why, "") } }
+    if state == 5 { match take_up(SONG, "hook") { .Ok(d) => d.let_lie(), .Err(why) => std.test.assert_eq("up", why, "") } }
+    if state == 6 { gone("$DIR/hook.take.json") }
+}
+test "one look at the disk fails, whichever it is: no paper of a take that is not in the song is gone, and none is in it twice" {
+    let points = 0u64
+    for state in 0..7u64 { for way in 0..7u64 { for n in 1..2000u64 {
+        let more = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+            lays_state(state)?
+            let (at, was, paper) = ("$state $way $n", told(), folder.is_there("$DIR/hook.take.json"))
+            let b: Vec<u8> = []
+            number_in(mut b, n, 4)
+            puts("/fails", b)
+            provide { Fails } { match way {
+                0 => { let now = told(); std.test.assert_eq("$at: $now", now == was || now.contains("could not be read"), true) },
+                1 => { let _ = tidy(SONG) },
+                2 => { let _ = up("hook") },
+                3 => { let _ = forget(SONG, "hook") },
+                4 => match take_up(SONG, "hook") { .Ok(d) => { let _ = hosts(step_now(d), true); let _ = d.saved(SONG) }, .Err(_) => {} },
+                5 => match take_up(SONG, "hook") { .Ok(d) => if state != 0 && state != 1 { d.not_saved() } else { d.let_lie() }, .Err(_) => {} },
+                // As a program does at its start.
+                _ => { for l in left(SONG) { let _ = up(l.id) }; let _ = tidy(SONG) },
+            } }
+            let tripped = number_at(std.sys.Fs.read("/fails")?[..], 0, 4) == 0
+            gone("/fails")
+            let many = one.plan_of(song_now()?)?.recordings.len()
+            let put_off = state == 5 || (way == 5 && state <= 1 && left(SONG).is_empty())
+            // Not in the song: it is offered as before, with all that its paper knows.
+            if many == 0 && !put_off {
+                let l = left(SONG)
+                std.test.assert_eq("$at: offered ${told()}", l.len() == 1 && l[0].seconds == 3.2 && l[0].known == paper, true)
+            }
+            for l in left(SONG) { let _ = up(l.id) }
+            let _ = tidy(SONG)
+            let p = one.plan_of(song_now()?)?
+            std.test.assert_eq("$at: in the song, ${names_there()}", p.recordings.len(), if put_off { 0u64 } else { 1 })
+            std.test.assert_eq("$at: asked again ${told()}", left(SONG).is_empty() && all_there()?, true)
+            tripped
+        }
+        if !more { break }
+        points = points + 1
+    } } }
+    std.test.assert_eq("$points looks", points > 1000, true)
+}
+test "what cannot be read is said, taken up only when it can be, and forgotten only for as long" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        lost_take(200, false)
+        let was = told()
+        provide { Shut } {
+            puts("/shut", std.bytes.of_str("hook.part.wav"))
+            let says = "hook.part.wav could not be read, so nobody can say what became of this take. Everything stays where it is; ask again."
+            same(told(), "hook true 0.0 $says|")
+            std.test.assert_eq("tidied", tidy(SONG).len(), 2u64)
+            same(up("hook").note, says)
+            assert forget(SONG, "hook")
+            same(told(), "")
+            puts("/shut", std.bytes.of_str("hook.take.json"))
+            assert !told().is_empty() && forget(SONG, "hook")
+            same(told(), "")
+            puts("/shut", std.bytes.of_str("song audio"))
+            same(told(), " false 0.0 song audio could not be read, so nobody can say whether a take was left behind. Ask again.|")
+        }
+        gone("/shut")
+        same(told(), was)
+        assert up("hook").saved && all_there()?
+    }
+}
+// What ends with the name in "/shut" cannot be read.
+priv fn shut(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { if std.sys.Fs.exists("/shut")? { let t = std.sys.Fs.read_text("/shut") catch { _ => "" }; if t != "" && path.ends_with(t) { fail std.sys.IoError { kind: .Denied, path: "" } } } }
+priv layer Shut: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { shut(path)?; std.sys.Fs.open(path, how)? }
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { shut(path)?; std.sys.Fs.list(path)? }
+    ..
+}
+// What was sung is there. `whole`: its head knows every byte; `copied`: it was brought in, and the song was not saved.
+priv fn lies_beside(whole: bool, copied: bool, saved: bool) needs { std.sys.Fs, std.sys.Clock, Drive, std.test.Asserts } fails { std.sys.IoError } {
+    lays_state(if whole { 1 } else { 0 })?
+    if copied { match take_up(SONG, "hook") { .Ok(d) => { if saved { assert hosts(step_now(d), true) }; d.not_saved() }, .Err(why) => std.test.assert_eq("up", why, "") } }
+}
+priv fn many() -> u64 needs { std.sys.Fs } { try { one.plan_of(song_now()?)?.recordings.len() } catch { _ => 99 } }
+priv fn all_answered(at: str, right: u64) needs { std.sys.Fs, std.sys.Clock, Drive, std.test.Asserts } {
+    for _ in 0..3u64 { for l in left(SONG) { if !up(l.id).saved { let _ = forget(SONG, l.id) } }; let _ = tidy(SONG) }
+    std.test.assert_eq("$at: in the song, ${names_there()}", many(), right)
+    std.test.assert_eq("$at: ${told()}", left(SONG).is_empty(), true)
+}
+test "a neighbour cannot be read: a take that is surely new comes in, and the neighbour stays and is named" {
+    let names = ["hook.again_1.part.wav", "hook.put_away.json", "hook.again_1.take.json"]
+    // 0: still growing; 1: its head knows every byte; 2: finished.
+    for state in 0..3u64 { for i in 0..names.len { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { provide { Shut } {
+        lays_state(state)?
+        let at = "$state ${names[i]}"
+        puts("$DIR/${names[i]}", std.bytes.of_str(TEXT))
+        puts("/shut", std.bytes.of_str("/${names[i]}"))
+        let says = "${names[i]} could not be read"
+        if state == 0 && i != 0 {
+            // That might be the word that it is in the song already.
+            std.test.assert_eq("$at: ${told()}", told().contains("$says, so nobody can say") && told().contains("3.2 s of sound can be read in hook.part.wav.") && !up("hook").saved && forget(SONG, "hook"), true)
+            // The paper that cannot be read is asked about by itself.
+            for l in left(SONG) { std.test.assert_eq("$at: ${l.id}", l.id == "hook.again_1" && forget(SONG, l.id), true) }
+            same(told(), "")
+            // Nobody asks any more, but it is not kept quiet that there is sound.
+            std.test.assert_eq("$at: a bare name", tidy(SONG).contains("hook.part.wav"), true)
+            let sound = unclear(SONG)
+            std.test.assert_eq("$at: how much", sound.len() == 1 && sound[0].file == "hook.part.wav" && sound[0].seconds == 3.2, true)
+            same(told(), "")
+            gone("/shut")
+            std.test.assert_eq("$at: asked for again", told().contains("hook true 3.2"), true)
+            all_answered(at, 1)
+        } else {
+            std.test.assert_eq("$at: nothing unclear", unclear(SONG).is_empty(), true)
+            let l: Vec<Left> = []
+            for x in left(SONG) { if x.id == "hook" { l.push(x.clone()) } else { std.test.assert_eq("$at: ${x.id}", x.id == "hook.again_1" && x.note.contains(says), true) } }
+            std.test.assert_eq("$at: ${told()}", l.len() == 1 && l[0].known && l[0].seconds == 3.2 && l[0].note.contains("$says and stays where it is."), true)
+            assert !forget(SONG, "hook")
+            let k = up("hook")
+            std.test.assert_eq("$at: ${k.note}", k.saved && k.heard && k.note.contains(says), true)
+            gone("/shut")
+            all_answered(at, 1)
+        }
+        std.test.assert_eq("$at: it stays", (std.sys.Fs.read_text("$DIR/${names[i]}") catch { _ => "" }), TEXT)
+    } } } }
+}
+test "the paper of a copy, or what it is a copy of, cannot be read for a while: never twice in the song, and there is a way out" {
+    // Which cannot be read: the paper of the copy, the finished copy, the file it was made of.
+    for whole in [false, true] { for saved in [false, true] { for name in ["/hook.again_1.take.json", "/hook.wav", "/hook.part.wav"] { for way in 0..3u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { provide { Shut } {
+            let at = "$whole $saved $name $way"
+            lies_beside(whole, true, saved)?
+            puts("/shut", std.bytes.of_str(name))
+            for _ in 0..2u64 { for l in left(SONG) {
+                if way == 0 { let _ = up(l.id) }
+                if way == 1 { assert forget(SONG, l.id) || up(l.id).saved }
+                if way == 2 { let _ = up(l.id); let _ = forget(SONG, l.id) }
+            }; let _ = tidy(SONG) }
+            // Whatever cannot be brought in can be forgotten.
+            for l in left(SONG) { if !forget(SONG, l.id) { std.test.assert_eq("$at: ${l.id} ${l.note}", up(l.id).saved, true) } }
+            std.test.assert_eq("$at: no way out of ${told()}", left(SONG).is_empty(), true)
+            gone("/shut")
+            all_answered(at, 1)
+            assert all_there()?
+        } }
+    } } } }
+}
+test "the second try is whole and the program stopped before the first was gone: it comes in although the first cannot be read" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { provide { Shut } {
+        lays_state(1)?
+        moves("$DIR/hook.part.wav", "$DIR/hook.again_1.part.wav")
+        puts("$DIR/hook.part.wav", foreign(2))
+        puts("$DIR/hook.take.json", std.bytes.of_str("${std.sys.Fs.read_text("$DIR/hook.take.json")?}{\"grows\":\"hook.again_1.part.wav\"}\n"))
+        puts("/shut", std.bytes.of_str("/hook.part.wav"))
+        let k = up("hook")
+        std.test.assert_eq(k.note, k.saved && k.heard && k.note.contains("hook.part.wav could not be read and stays where it is."), true)
+        // The other way round nobody knows which one it is.
+        gone("/shut")
+        assert std.sys.Fs.read("$DIR/hook.part.wav")? == foreign(2) && many() == 1
+    } }
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { provide { Shut } {
+        lays_state(1)?
+        puts("$DIR/hook.again_1.part.wav", foreign(2))
+        puts("$DIR/hook.take.json", std.bytes.of_str("${std.sys.Fs.read_text("$DIR/hook.take.json")?}{\"grows\":\"hook.again_1.part.wav\"}\n"))
+        puts("/shut", std.bytes.of_str("/hook.again_1.part.wav"))
+        std.test.assert_eq(told(), told().contains("hook.again_1.part.wav could not be read, so nobody") && !up("hook").saved && forget(SONG, "hook"), true)
+        gone("/shut")
+        assert up("hook").saved && many() == 1
+    } }
+}
+test "the word that something was put away is not tidied while somebody is still making it" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        std.sys.Fs.make_dir_all(DIR)?
+        for n in [".7-9-hook.put_away.json", "hook.put_away.json"] {
+            puts("$DIR/$n", std.bytes.of_str(away_text("hook", "a", "b")))
+            let fd = std.sys.Fs.open("$DIR/$n", .Read)?
+            let good = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = tidy(SONG)
+            let there = names_there()
+            std.sys.Fs.close_quiet(move fd)
+            std.test.assert_eq("$good $there", good && there == "$n ", true)
+            let _ = tidy(SONG)
+            same(names_there(), "")
+        }
+        // And whoever makes one does hold it.
+        provide { Looks } { assert puts_away(DIR, "hook", "a", "b") }
+        same(std.sys.Fs.read_text("/looked")?, "held")
+    }
+}
+// While a file is given its name: whether somebody holds it.
+priv layer Looks: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        for e in std.sys.Fs.list(DIR)? { if e.name.starts_with(".") {
+            let fd = std.sys.Fs.open("$DIR/${e.name}", .Read)?
+            let held = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; false } catch { std.sys.IoError { .. } => true }
+            std.sys.Fs.close_quiet(move fd)
+            puts("/looked", std.bytes.of_str(if held { "held" } else { "free" }))
+        } }
+        std.sys.Fs.link_os(from, to)?
+    }
+    ..
+}
+test "the paper names another growing file, and what lies there is somebody else's: the sound is found, and that file stays" {
+    for kind in [1u64, 2, 9] { for way in 0..4u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        lost_take(200, false)
+        puts("$DIR/hook.take.json", std.bytes.of_str("${std.sys.Fs.read_text("$DIR/hook.take.json")?}{\"grows\":\"hook.again_1.part.wav\"}\n"))
+        let theirs: Vec<Theirs> = []
+        if kind != 9 { lays(mut theirs, "$DIR/hook.again_1.part.wav", kind) }
+        let was = names_there()
+        if way == 0 { let _ = tidy(SONG); same(names_there(), was) }
+        if way == 1 { assert !forget(SONG, "hook"); same(names_there(), was) }
+        std.test.assert_eq("$kind $way ${told()}", left(SONG).len() == 1 && left(SONG)[0].known && left(SONG)[0].seconds == 3.2 && told().contains("There is also hook.again_1.part.wav.") == (kind != 9), true)
+        if way != 2 { assert up("hook").heard && all_but(theirs)? } else { match take_up(SONG, "hook") { .Ok(d) => d.let_lie(), .Err(why) => std.test.assert_eq("up", why, "") } }
+        untouched("$kind $way", theirs)
+        answers_all("$kind $way")
+        untouched("$kind $way", theirs)
+    } } }
+}
+priv fn all_but(all: Vec<Theirs>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b: Vec<Vec<u8>> = []
+    for x in all { b.push(std.sys.Fs.read(x.path)?); gone(x.path) }
+    let good = all_there()?
+    for i in 0..all.len() { puts(all[i].path, b[i].clone()) }
+    good
+}
+test "the disk is pulled out after the take has its name: that is said, and later it comes in" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        match sung_to_end("Hook", 300) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => {
+            moves("/music", "/away")
+            let k = d.into_song(SONG)
+            same("${k.saved} ${k.note}", "false The disk is not there any more, or the folder of the song has a new name. The take lies beside the song as hook.wav and is offered when the disk is back.")
+            moves("/away", "/music")
+        } }
+        same(told(), "hook true 4.8 |")
+        assert up("hook").heard && all_there()?
+    }
+}
+test "no take grows longer than can be read back in" {
+    for (rate, channels) in [(192000u64, 2u64), (192000, 1), (48000, 2)] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+        let r = begin(SONG, w, rate, channels, [])?
+        let size = HEAD + 3 * channels * r.most
+        std.test.assert_eq("$rate $channels: ${r.most} frames, $size bytes", size + size % 2 <= takes.FILE_MOST && r.most >= 60 * rate, true)
+        r.vanishes()
+    } }
+}
+test "the word that something was put away, left without its name by a stop: tidied if it is surely ours" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        std.sys.Fs.make_dir_all(DIR)?
+        puts("$DIR/.7-9-hook.put_away.json", std.bytes.of_str(away_text("hook", "a", "b")))
+        puts("$DIR/.7-8-hook.put_away.json", std.bytes.of_str("{\"one_put_away\":\"ho"))
+        puts("$DIR/.7-9-hook.take.json", std.bytes.of_str(own_paper()))
+        // Also while what it speaks of is there: the one that has its name says it.
+        puts("$DIR/letter.take.json", foreign(1))
+        for n in [".7-9-letter", "letter"] { puts("$DIR/$n.put_away.json", std.bytes.of_str(away_text("letter", folder.sum_of(foreign(1)[..]), ""))) }
+        let _ = tidy(SONG)
+        same(names_there(), ".7-8-hook.put_away.json .7-9-hook.take.json letter.put_away.json letter.take.json ")
+    }
+}
+
+test "one that is being brought in is not offered, nor brought in a second time" {
+    for papered in [true, false] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        lost_take(200, false)
+        if !papered { gone("$DIR/hook.take.json") }
+        match take_up(SONG, "hook") { .Err(why) => std.test.assert_eq("up", why, ""), .Ok(d) => {
+            same(told(), "")
+            std.test.assert_eq("twice: ${up("hook").note}", up("hook").saved, false)
+            assert !forget(SONG, "hook")
+            d.not_saved()
+        } }
+        // Not saved: offered again, and the copy that is there already is taken.
+        std.test.assert_eq("offered: ${told()}", left(SONG).len(), 1u64)
+        assert up("hook").saved
+        assert folder.is_there("$DIR/hook.wav") && !folder.is_there("$DIR/hook_2.wav")
+        same(told(), "")
+    } }
+}
+
+test "the take has its name, and there is no room for the song: that is said, and it comes in later" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { provide { Full } {
+        begins(a_song(""))?
+        let r = sung_so_far()?
+        match r.finish() { .Err(u) => std.test.assert_eq("end", u.lies(), ""), .Ok(d) => {
+            puts("/full", [3u8])
+            let k = d.into_song(SONG)
+            std.test.assert_eq("saved", k.saved, false)
+            same(k.note, "The disk is full, so the song could not be saved. The take is kept in its folder as hook.wav. Make room, then it can be brought in.")
+        } }
+        gone("/full")
+        same(told(), "hook true 4.8 |")
+        let k = up("hook")
+        std.test.assert_eq("${k.note}", k.saved && k.heard && k.note == "", true)
+        same(told(), "")
+    } }
+}
+
+// A growing copy that nobody can take away.
+priv layer Sticks: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } { if path.ends_with("/hook.again_1.part.wav") && std.sys.Fs.exists("/full")? { fail std.sys.IoError { kind: .Denied, path: "" } }; std.sys.Fs.remove(path)? }
+    ..
+}
+test "a copy that did not get its name and cannot be taken away: it is no take of its own" {
+    for kept in [true, false] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { provide { Full } { provide { Sticks } {
+        begins(a_song(""))?
+        lost_take(200, false)
+        // Once the copy is there and whole, the disk is full.
+        puts("/full", [4u8])
+        std.test.assert_eq("up", up("hook").saved, false)
+        gone("/full")
+        assert folder.is_there("$DIR/hook.again_1.part.wav")
+        std.test.assert_eq(told(), left(SONG).len(), 1u64)
+        if kept { assert up("hook").saved } else { match take_up(SONG, "hook") { .Ok(d) => d.let_lie(), .Err(why) => std.test.assert_eq("up", why, "") } }
+        same(told(), "")
+        let _ = tidy(SONG)
+        same(told(), "")
+        assert one.plan_of(song_now()?)?.recordings.len() == (if kept { 1u64 } else { 0 }) && all_there()?
+    } } } }
+}
+
+// ---- on two threads, with real files
+
+priv fn sung_at(song: str, q: Queue, blocks: u64) -> Run needs { std.sys.Fs, Drive } fails { std.sys.IoError, Trouble } {
+    let (w, _) = wanted(2.0, 2, 120.0, 20.0)
+    let c = MadeCard.new(700)
+    let r = begin(song, w, q.rate, 1, [])?
+    r.n = q.start()
+    sings(q, mut r, mut c, blocks, 512, 4)
+    q.stop()
+    while r.turn(q, r.came_at) {}
+    move r
+}
+// The host's own save, of the song as it lies there.
+priv fn host_saves(song: str, d: Done) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let was = std.sys.Fs.read_text(song)?
+        match d.step(std.json.Value.parse(was)?) { .Err(_) => false, .Ok(s) => {
+            let (next, _) = one.changed_all(std.json.Value.parse(was)?, s.changes[..])?
+            let v = versions.Versions.open(song)?
+            v.save(.Some(was), next.encode(), versions.Edit { who: "person", what: s.what.clone(), changes: s.changes.clone(), hand: 0 })? is .Done { .. }
+        } }
+    } catch { _ => false }
+}
+priv fn waits(us: u64) needs { std.sys.Clock } { let from = std.sys.Clock.now(); while std.sys.Clock.now() - from < us * 1000 {} }
+priv fn left_words(song: str) -> str needs { std.sys.Fs } { let t = ""; for l in left(song) { t.push("${l.id} ${l.note}|") }; t }
+
+test "a paper is held between two threads too, and whoever only looked does not take the lock away" {
+    provide { std.sys.Host, std.tasks.PoolTasks, RealDrive } {
+        let d = std.test.TempDir.new()?.keep()
+        let song = "$d/song.json"
+        let v = versions.Versions.of(song)
+        let _ = v.save(.None, a_song(""), versions.Edit { who: "test", what: "new", changes: [], hand: 0 })?
+        let r = sung_at(song, Queue.new(48000, 1), 40)?
+        for _ in 0..3u64 {
+            let (said, again) = scope { let t = fork { (left_words(song), tidy(song).len(), take_up_says(song, "hook")) }; let (a, n, b) = std.tasks.Task.join_ok(move t); ("$a$n $b", left_words(song)) }
+            std.test.assert_eq(said, said, "2 hook is still being sung.")
+            std.test.assert_eq(again, again, "")
+        }
+        r.vanishes()
+        std.test.assert_eq("let go", left(song).len(), 1u64)
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+priv fn take_up_says(song: str, id: str) -> str needs { std.sys.Fs, Drive } { match take_up(song, id) { .Ok(d) => { d.not_saved(); "taken" }, .Err(why) => why.clone() } }
+
+test "a take is finished on another thread, then said to be saved there, while the window sings, finishes and tidies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, RealDrive } {
+        for round in 0..24u64 {
+            let d = std.test.TempDir.new()?.keep()
+            let song = "$d/song.json"
+            let v = versions.Versions.of(song)
+            let _ = v.save(.None, a_song(""), versions.Edit { who: "test", what: "new", changes: [], hand: 0 })?
+            let r = sung_at(song, Queue.new(48000, 1), 400)?
+            std.test.assert_eq("$round", on_two(song, move r, round % 24 * 900), "")
+            let _ = tidy(song)
+            let dir = folder.folder_of(song)
+            let p = one.plan_of(std.json.Value.parse(std.sys.Fs.read_text(song)?)?)?
+            let (names, sound): (str, Vec<u64>) = ("", [])
+            for e in std.sys.Fs.list(dir)? { names.push("${e.name} ") }
+            for x in p.recordings {
+                sound.push(x.frames)
+                let bytes = std.sys.Fs.read("$dir/${x.file}")?
+                std.test.assert_eq("$round: ${x.file}", folder.sum_of(bytes[..]) == x.sum && true_48k(bytes[..]), true)
+            }
+            sound.sort()
+            std.test.assert_eq("$round: $names", names, "hook.wav hook_2.wav hook_3.wav ")
+            std.test.assert_eq("$round: three takes", sound == [60u64 * 512, 100 * 512, 400 * 512], true)
+            std.sys.Fs.remove_tree(d)?
+        }
+    }
+}
+// What went wrong, "" for nothing.
+priv fn on_two(song: str, move r: Run, later: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Drive } {
+    let seen = ""
+    // The way to the other thread: a channel takes what may be there only once.
+    let (runs, dones): (std.sync.Channel<Run>, std.sync.Channel<Done>) = (std.sync.Channel.new(1), std.sync.Channel.new(1))
+    match runs.try_send(move r) { .Ok(_) => {}, .Err(.Full { item }) => item.vanishes(), .Err(.Closed { item }) => item.vanishes() }
+    let (a, b) = scope {
+        let t = fork { finishes(runs) }
+        waits(later)
+        seen.push(left_words(song))
+        let b = finished_at(song, 100)
+        seen.push(left_words(song))
+        let _ = tidy(song)
+        (std.tasks.Task.join_ok(move t), move b)
+    }
+    match move a { .Err(why) => seen.push("first: $why"), .Ok(first) => {
+        if !host_saves(song, first) { seen.push("first: the host did not save") }
+        match dones.try_send(move first) { .Ok(_) => {}, .Err(.Full { item }) => item.not_saved(), .Err(.Closed { item }) => item.not_saved() }
+        let (good, c) = scope {
+            let t = fork { is_saved(dones, song) }
+            waits(later / 4)
+            seen.push(left_words(song))
+            let _ = tidy(song)
+            let c = finished_at(song, 60)
+            seen.push(left_words(song))
+            let _ = tidy(song)
+            (std.tasks.Task.join_ok(move t), move c)
+        }
+        if !good { seen.push("first: not saved") }
+        match move c { .Err(why) => seen.push("third: $why"), .Ok(third) => { if !host_saves(song, third) { seen.push("third: the host did not save") }; if !third.saved(song) { seen.push("third: not saved") } } }
+    } }
+    match move b { .Err(why) => seen.push("second: $why"), .Ok(second) => { if !host_saves(song, second) { seen.push("second: the host did not save") }; if !second.saved(song) { seen.push("second: not saved") } } }
+    std.sync.Channel.close_drain(move runs) { move x => x.vanishes() }
+    std.sync.Channel.close_drain(move dones) { move x => x.not_saved() }
+    seen.push(left_words(song))
+    seen
+}
+priv fn finishes(runs: std.sync.Channel<Run>) -> Result<Done, str> needs { std.sys.Fs, Drive } {
+    match runs.try_recv() { .Ok(r) => match r.finish() { .Ok(d) => .Ok(move d), .Err(u) => .Err(u.lies()) }, .Err(_) => .Err("no run came") }
+}
+priv fn is_saved(dones: std.sync.Channel<Done>, song: str) -> bool needs { std.sys.Fs } { match dones.try_recv() { .Ok(d) => d.saved(song), .Err(_) => false } }
+priv fn finished_at(song: str, blocks: u64) -> Result<Done, str> needs { std.sys.Fs, Drive } {
+    let begun: Option<Run> = try { let r = sung_at(song, Queue.new(48000, 1), blocks)?; .Some(move r) } catch { _ => .None }
+    let .Some(r) = move begun else { return .Err("not begun") }
+    match r.finish() { .Ok(d) => .Ok(move d), .Err(u) => .Err(u.lies()) }
+}
+priv fn true_48k(b: [u8]) -> bool {
+    let s = takes.wav(b) catch { takes.Bad { .. } => return false }
+    for f in 0..s.frames { if s.l[f] != (if f < 700 { 0.0f32 } else { jag(f - 700) }) { return false } }
+    true
+}
+
+// A take of twelve seconds, sung on a crystal that runs `longer` times as fast as that of the headphones.
+fn drifts(q: Queue, longer: f64) -> (Run, MadeCard) needs { std.sys.Fs, std.sys.Clock, Drive } fails { std.sys.IoError, Trouble } {
+    let (w, _) = wanted(0.0, 4, 120.0, 0.0)
+    let r = begin(SONG, w, 48000, 1, [])?
+    r.n = q.start()
+    let c = MadeCard.new(777)
+    for _ in 0..12u64 { sings(q, mut r, mut c, 100, 480, 10); r.runs(longer) }
+    (move r, move c)
+}
+
+test "two devices: the song knows how much longer the take is, its piece fits, and the file stays as it was sung" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let q = Queue.new(48000, 1)
+        let (r, _) = drifts(q, 1.0001)?
+        let k = kept(q, move r)
+        std.test.assert_eq("kept", k.saved && k.heard, true)
+        let v = song_now()?
+        let p = one.plan_of(v)?
+        std.test.assert_eq("longer", p.recordings[0].longer, 1.0001)
+        let frames = p.recordings[0].frames.to_f64()
+        std.test.assert_eq("all of it", frames >= 570000.0, true)
+        let ends = p.recordings[0].seconds()
+        std.test.assert_eq("seconds", (ends - frames / 48000.0 / 1.0001).abs() < 0.0000001, true)
+        let end = if v.get_view("lines") is .Some(l) { room_of(l, "words", k.id) } else { 0.0 }
+        std.test.assert_eq("its piece: $end of $ends", (end - (ends - 2.0)).abs() < 0.00001, true)
+        std.test.assert_eq("not offered again", left(SONG).len(), 0u64)
+    }
+}
+
+test "two devices, and the program gone in the middle: the take that is offered is as much longer" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let q = Queue.new(48000, 1)
+        let (r, _) = drifts(q, 0.99993)?
+        let Run { fd, paper, .. } = move r
+        std.sys.Fs.close_quiet(move fd); std.sys.Fs.close_quiet(move paper)
+        let all = left(SONG)
+        std.test.assert_eq("offered", all.len(), 1u64)
+        std.test.assert_eq("no word of a strange paper: ${all[0].note}", all[0].note.contains("not a paper"), false)
+        match take_up(SONG, all[0].id) { .Ok(d) => { let k = d.into_song(SONG); std.test.assert_eq("in: ${k.note}", k.saved && k.heard, true) }, .Err(why) => std.test.assert_eq("taken up", why, "") }
+        std.test.assert_eq("longer", one.plan_of(song_now()?)?.recordings[0].longer, 0.99993)
+    }
+}
+
+test "how much longer: from both clocks, and 1 where that is not known" {
+    let x = longer_of(44100.0, 44100.0 * 60.0 * 1.00005, 60.0, 48000.0, 48000.0 * 60.0 * 0.99995, 60.0)
+    std.test.assert_eq("both clocks", ((x ?? 0.0) - 1.0001).abs() < 0.00000001, true)
+    std.test.assert_eq("short", longer_of(48000.0, 480100.0, 9.0, 48000.0, 480000.0, 9.0).is_none(), true)
+    std.test.assert_eq("cannot be", longer_of(48000.0, 1000000.0, 60.0, 48000.0, 2880000.0, 60.0).is_none(), true)
+    std.test.assert_eq("nothing", longer_of(0.0, 0.0, 0.0, 0.0, 0.0, 0.0).is_none(), true)
+}
+
+test "a take from before a song could say how much longer it is: put right, each piece plays what it played, and Undo brings it back" {
+    let sum = "1".repeat(64)
+    let v = std.json.Value.parse("{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":1024,\"sounds\":{\"near\":{\"title\":\"Near\",\"knobs\":{}}},\"recordings\":{\"hook\":{\"file\":\"hook.wav\",\"sha256\":\"$sum\",\"rate\":48000,\"channels\":1,\"frames\":14400000,\"peak\":-3}},\"sessions\":{\"s\":{\"late_ms\":0,\"late_from\":\"card\"}},\"takes\":{\"hook\":{\"session\":\"s\",\"beat\":-4,\"bpm\":120}},\"lines\":{\"words\":[{\"as\":\"a\",\"at\":0,\"of\":\"hook\",\"from\":2,\"to\":100},{\"as\":\"b\",\"at\":196,\"of\":\"hook\",\"from\":100,\"to\":300},{\"as\":\"c\",\"at\":700,\"of\":\"hook\",\"from\":200,\"to\":210}]},\"parts\":{\"lead\":{\"sound\":\"near\",\"line\":\"words\"}}}")?
+    let all = put_right(v, "hook", 1.0001)
+    let (next, back, p) = one.changed_back(v, all[..])?
+    std.test.assert_eq("longer", p.recordings[0].longer, 1.0001)
+    let c = p.parts[0].pieces
+    std.test.assert_eq("pieces", c.len(), 3u64)
+    // What was sung after 100 s of the file belongs 10 ms earlier.
+    std.test.assert_eq("b begins: ${c[1].start}", c[1].start, (98.0f64 * 48000.0 - (100.0f64 - 100.0 / 1.0001) * 48000.0).round().to_u64())
+    std.test.assert_eq("no gap: ${c[0].start + c[0].count}", (c[0].start + c[0].count).to_i64() - c[1].start.to_i64() <= 1 && c[1].start.to_i64() - (c[0].start + c[0].count).to_i64() <= 1, true)
+    std.test.assert_eq("moved by hand stays", c[2].beat, 700.0)
+    std.test.assert_eq("and plays the same", c[2].from, (200.0f64 / 1.0001 * 48000.0).round().to_u64())
+    std.test.assert_eq("twice is nothing", put_right(next, "hook", 1.0001).len(), 0u64)
+    let (was, _, _) = one.changed_back(next, back[..])?
+    std.test.assert_eq("undone", was.encode(), v.encode())
+}
+
+fn nearly_full(left: u64) -> str {
+    let frames = 134217728 - left
+    a_song("").replace("\"lines\":{\"words\":[]}", "\"recordings\":{\"old\":{\"file\":\"old.wav\",\"sha256\":\"${"2".repeat(64)}\",\"rate\":48000,\"channels\":1,\"frames\":$frames,\"peak\":-3}},\"lines\":{\"words\":[],\"other\":[{\"as\":\"o\",\"at\":0,\"of\":\"old\",\"from\":0,\"to\":1}]}").replace("\"parts\":{", "\"parts\":{\"back\":{\"sound\":\"near\",\"line\":\"other\"},")
+}
+fn to_the_limit(longer: f64) -> (str, u64) needs { std.sys.Fs, std.sys.Clock, Drive } fails { std.sys.IoError, Trouble } {
+    begins(nearly_full(528000))?
+    let q = Queue.new(48000, 1)
+    let (r, _) = drifts(q, longer)?
+    let (why, frames) = (r.why, r.frames)
+    let k = kept(q, move r)
+    ("why $why frames $frames saved ${k.saved} heard ${k.heard}: ${k.note}", frames)
+}
+test "a take at the limit of the memory: it is heard" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { let (t, _) = to_the_limit(1.0)?; std.test.assert_eq(t, t.contains("need more memory"), false) } }
+test "two devices, a take at the limit of the memory and the song a little longer than the file: it is heard" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } { let (t, _) = to_the_limit(0.9999)?; std.test.assert_eq(t, t.contains("need more memory"), false) } }
+test "two devices whose count began anew: what is known of how much longer the take is stays" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let q = Queue.new(48000, 1)
+        let (r, _) = drifts(q, 1.0001)?
+        if longer_of(48000.0, 96000.0, 2.0, 48000.0, 11520000.0, 240.0) is .Some(x) { r.runs(x) }
+        let k = kept(q, move r)
+        std.test.assert_eq("heard ${k.heard}", one.plan_of(song_now()?)?.recordings[0].longer, 1.0001)
+    }
+}
+test "two devices, the line of how much longer torn at any place: the take comes in" { for cut in 1..19u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+    begins(a_song(""))?
+    let q = Queue.new(48000, 1)
+    let (r, _) = drifts(q, 1.0001)?
+    let Run { fd, paper, id, .. } = move r
+    std.sys.Fs.close_quiet(move fd); std.sys.Fs.close_quiet(move paper)
+    let row = std.bytes.of_str("\n{\"longer\":1.000123}\n")
+    let path = "$DIR/$id.take.json"
+    let b = std.sys.Fs.read(path)?
+    for x in row[0..cut] { b.push(x) }
+    std.sys.Fs.write(path, b)?
+    let all = left(SONG)
+    std.test.assert_eq("$cut offered", all.len(), 1u64)
+    match take_up(SONG, all[0].id) { .Ok(d) => { let k = d.into_song(SONG); std.test.assert_eq("$cut ${k.note}", k.saved && k.heard, true) }, .Err(why) => std.test.assert_eq("$cut", why, "") }
+    let x = one.plan_of(song_now()?)?.recordings[0].longer
+    std.test.assert_eq("$cut: $x", x == 1.0001 || x == 1.000123 || x == 1.00012, true)
+    std.test.assert_eq("$cut again", left(SONG).len(), 0u64)
+} } }
+
+test "while the window does not come round nobody takes the card for gone; when it has come round and nothing came, it is" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(4.0, 0, 120.0, 0.0)
+        for gone in [false, true] {
+            let q = Queue.new(48000, 1)
+            let r = begin(SONG, w, 48000, 1, [])?
+            r.n = q.start()
+            let x: Vec<f32> = Vec.filled(4800, 0.25f32)
+            for k in 0..5u64 { let _ = q.hears(x[..], x[0..0], k * 4800) }
+            q.plays(1000000000)
+            for _ in 0..50u64 { assert(r.turn_beside(q)) }
+            assert(q.runs() == 1)
+            if gone { q.plays(9000000000); let _ = r.turn_beside(q); assert(q.end_of(1) == GONE) } else {
+                for k in 5..10u64 { let _ = q.hears(x[..], x[0..0], k * 4800) }
+                q.plays(9000000000)
+                assert(r.turn_beside(q) && q.runs() == 1)
+                q.stop()
+            }
+            r.writes_beside(q)
+            match r.finish() { .Ok(d) => { std.test.assert_eq("frames", d.rec.frames, if gone { 24000u64 } else { 48000u64 }); d.not_saved() }, .Err(u) => { std.test.assert_eq("finish", u.lies(), "") } }
+        }
+    }
+}
+
+// One byte more in "/asks" for each time a file has to be on the disk for good.
+priv layer Counts: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let n = if std.sys.Fs.exists("/asks")? { std.sys.Fs.read("/asks")?.len() } else { 0u64 }
+        std.sys.Fs.write("/asks", Vec.filled(n + 1, 1u8))?
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+priv fn asks_so_far() -> u64 needs { std.sys.Fs } { try { std.sys.Fs.read("/asks")?.len() } catch { std.sys.IoError { .. } => 0u64 } }
+test "a take that waited for the disk asks it once for all that came meanwhile, and once a second when it keeps up" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        let (w, _) = wanted(4.0, 0, 120.0, 0.0)
+        let q = Queue.new(1000, 1)
+        let r = begin(SONG, w, 1000, 1, [])?
+        r.n = q.start()
+        let x: Vec<f32> = Vec.filled(1000, 0.25f32)
+        provide { Counts } {
+            for k in 0..8u64 { let _ = q.hears(x[..], x[0..0], k * 1000) }
+            for t in 0..8i64 { assert r.turn(q, t) }
+            std.test.assert_eq("behind", asks_so_far(), 2u64)
+            for k in 8..11u64 { let _ = q.hears(x[..], x[0..0], k * 1000); assert r.turn(q, k.to_i64()) }
+            std.test.assert_eq("keeps up", asks_so_far(), 8u64)
+        }
+        q.stop()
+        while r.turn(q, 20i64) {}
+        match r.finish() { .Ok(d) => { std.test.assert_eq("frames", d.rec.frames, 11000u64); d.not_saved() }, .Err(u) => { std.test.assert_eq("finish", u.lies(), "") } }
+    }
+}

@@ -1,0 +1,319 @@
+namespace app_ui
+
+// The strip at the top: the whole song from above. Columns as high as the song is loud, the names of its sections in a room of
+// their own over them, the loop as a bracket, a frame round what the rows show, and the line of the song. Everything about how
+// it looks and what the hand does in it is in this file, so that another strip can take its place.
+
+/// How loud the song is along its way: the weighed energy of every tenth of a second, and the loudness of all of it in LUFS.
+/// `of`: the revision it was worked out for; `fresh`: that is the song as it stands now.
+pub struct SongOver { pub steps: Vec<f64> = [], pub all: Option<f64> = .None, pub of: str = "", pub fresh: bool = false }
+
+// One column every three points, two wide. The names have the upper part for themselves.
+const OVER_EVERY: f32 = 3.0
+const OVER_HIGH: f32 = 24.0
+/// Loud and soft stand further apart than they are.
+const OVER_POWER: f32 = 1.9
+const OVER_NAMES: f32 = 16.0
+// Two strokes a column, and a canvas takes 256.
+const OVER_IN_ONE: u64 = 128
+// So near to an edge of the frame or an end of the loop the hand has it.
+const OVER_NEAR: f32 = 5.0
+
+@derive(Copy)
+priv struct OverInks { ground: u32, past: u32, past_top: u32, next: u32, next_top: u32, circle: u32, dim: u32, dims: f32, line: u32 }
+priv const OVER_DAY: OverInks = OverInks { ground: 0xfcfaf3, past: 0x454039, past_top: 0x8f877b, next: 0x9a917f, next_top: 0xc6beaf, circle: 0xb87a24, dim: 0xbeb092, dims: 0.26, line: 0x3c2d14 }
+priv const OVER_NIGHT: OverInks = OverInks { ground: 0x0f0f11, past: 0xd4cfc5, past_top: 0x7a7770, next: 0x82828e, next_top: 0x5a5a64, circle: 0xdfa045, dim: 0x000000, dims: 0.3, line: 0xfaf6ea }
+priv fn over_inks(th: ui.tokens.Theme) -> OverInks { if th is .Light { OVER_DAY } else { OVER_NIGHT } }
+
+/// One column: how high its body stands, and the loudest hit over it, each from 0 to 1.
+@derive(Copy)
+pub struct OverColumn { pub body: f32, pub top: f32 }
+
+// So many decibels at least lie between the foot and the top: a song that is even stays even.
+priv const OVER_SPREAD: f64 = 6.0
+priv const OVER_SILENT: f64 = -70.0
+
+/// The columns of a strip `w` wide. The body is how loud it is over about a beat, so that a single hit does not make it; between
+/// the quietest and the loudest tenth of this song lies nearly all of the height. Where nothing is known, how many tracks
+/// play stands in for it: then the strip is paler.
+pub fn over_columns(s: StudioState, w: f32) -> Vec<OverColumn> {
+    let n = std.f32.max(0.0, (w / OVER_EVERY).floor()).to_u64()
+    let out: Vec<OverColumn> = Vec.with_capacity(n)
+    let steps = s.over.steps.len()
+    if steps == 0u64 {
+        let most = 0.0f32
+        for k in 0..n { most = std.f32.max(most, s.density[std.num.min(DENSITY_BINS - 1u64, k * DENSITY_BINS / n)]) }
+        for k in 0..n { let d = if most > 0.0 { std.f32.pow(s.density[std.num.min(DENSITY_BINS - 1u64, k * DENSITY_BINS / n)] / most, OVER_POWER) } else { 0.0 }; out.push(OverColumn { body: d, top: d }) }
+        return out
+    }
+    let total = StudioState.total_beats(s)
+    let found: Vec<(f64, f64)> = Vec.with_capacity(n)
+    let half = std.f64.max(0.5, total / std.num.max(1u64, n).to_f64() * 0.5)
+    for k in 0..n {
+        let mid = total * (k.to_f64() + 0.5) / n.to_f64()
+        let from = live.song_frame_at_beat(s.song, std.f64.max(0.0, mid - half)) / one_step()
+        let to = std.num.min(steps, std.num.max(from + 1u64, live.song_frame_at_beat(s.song, std.f64.min(total, mid + half)) / one_step()))
+        let (sum, top) = (0.0f64, 0.0f64)
+        for i in from..std.num.max(from, to) { sum = sum + s.over.steps[i]; top = std.f64.max(top, s.over.steps[i]) }
+        found.push((over_level(if to > from { sum / (to - from).to_f64() } else { 0.0 }), over_level(top)))
+    }
+    let r = over_reach(found)
+    for (body, top) in found { let (b, t) = (over_place(body, r), over_place(top, r)); out.push(OverColumn { body: b, top: std.f32.min(t, b + 0.1) }) }
+    out
+}
+/// A fifth by how loud it is, the rest by how much of the song is quieter: so a chorus that is one decibel over the verse is seen,
+/// and what is louder never stands lower. In an even song the rest counts less.
+priv fn over_place(x: f64, r: OverReach) -> f32 {
+    if x <= OVER_SILENT { return 0.0 }
+    let line = ((x - r.low) / (r.high - r.low)).clamp(0.0, 1.0)
+    let rank = r.under[over_bin(x)]
+    let part = OVER_RANK * ((r.high - r.low - OVER_EVEN) / OVER_SPREAD).clamp(0.0, 1.0)
+    (0.1 + 0.8 * (line * (1.0 - part) + rank * part)).to_f32()
+}
+priv const OVER_RANK: f64 = 0.8
+priv const OVER_EVEN: f64 = 1.5
+priv const OVER_BINS: u64 = 800
+priv fn over_bin(x: f64) -> u64 { ((x - OVER_SILENT) * 10.0).clamp(0.0, (OVER_BINS - 1u64).to_f64()).to_u64() }
+
+/// Between which levels the song lies, and for each level how much of the song is quieter, from 0 to 1.
+priv struct OverReach { low: f64, high: f64, under: Vec<f64> }
+
+priv fn over_level(energy: f64) -> f64 { if energy > 1.0e-7 { 10.0 * std.f64.log10(energy) } else { OVER_SILENT } }
+
+/// `low` and `high`: a tenth of the song lies under and over them. Silence does not count. In tenths of a decibel.
+priv fn over_reach(found: Vec<(f64, f64)>) -> OverReach {
+    let (bins, all): (Vec<u64>, u64) = (Vec.filled(OVER_BINS, 0u64), 0u64)
+    for (x, _) in found { if x > OVER_SILENT { let i = over_bin(x); bins[i] = bins[i] + 1u64; all = all + 1u64 } }
+    let (low, high, seen) = (0u64, 0u64, 0u64)
+    let under: Vec<f64> = Vec.with_capacity(OVER_BINS)
+    for i in 0..OVER_BINS {
+        under.push((seen.to_f64() + bins[i].to_f64() * 0.5) / std.num.max(1u64, all).to_f64())
+        if bins[i] == 0u64 { continue }
+        if seen * 10u64 <= all { low = i }
+        if seen * 10u64 < all * 9u64 { high = i }
+        seen = seen + bins[i]
+    }
+    let top = OVER_SILENT + high.to_f64() * 0.1 + 0.1
+    let foot = OVER_SILENT + low.to_f64() * 0.1
+    // The spread is told as it is; drawn is at least a little.
+    OverReach { low: std.f64.min(foot, top - OVER_EVEN), high: top, under }
+}
+fn one_step() -> u64 { 4800u64 }
+
+/// How loud it is at the line, over four tenths of a second as the standard has it.
+pub fn over_now(s: StudioState) -> Option<f64> {
+    if !s.over.fresh || s.over.steps.is_empty() { return .None }
+    let at = live.song_frame_at_beat(s.song, s.head_beat) / one_step()
+    let (sum, n) = (0.0f64, 0u64)
+    for i in if at < 3u64 { 0u64 } else { at - 3u64 }..std.num.min(s.over.steps.len(), at + 1u64) { sum = sum + s.over.steps[i]; n = n + 1u64 }
+    if n == 0u64 || sum <= 0.0 { return .None }
+    let lufs = -0.691 + 10.0 * std.f64.log10(sum / n.to_f64())
+    if lufs < -70.0 { .None } else { .Some(lufs) }
+}
+
+priv fn over_x(s: StudioState, w: f32, beat: f64) -> f32 { ((beat / StudioState.total_beats(s)).to_f32() * w).clamp(0.0, w) }
+
+priv fn draw_over_ground(s: StudioState, mut c: ui.canvas.Ctx) {
+    let (w, h, q) = (c.bounds.w, c.bounds.h, over_inks(s.theme))
+    fill_rect_seamless(mut c, 0.0, 0.0, w, h, panel_band(s.theme))
+    draw_block(mut c, 0.0, w, 2.0, h - 2.0, ui.Color.from_rgb(q.ground, 1.0), 5.0)
+    if s.has_loop() && s.loop_enabled { fill_rect_seamless(mut c, over_x(s, w, s.loop_start_beat), 2.0, over_x(s, w, s.loop_end_beat), h - 2.0, ui.Color.from_rgb(q.circle, 0.13)) }
+    let st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(q.line, 0.2) }
+    for i in 1..std.num.min(100u64, s.song.sections.len()) { let x = over_x(s, w, s.song.sections[i].start_beat).round() + 0.5; c.line(ui.canvas.Pt.new(x, 2.0), ui.canvas.Pt.new(x, h - 2.0), st) }
+}
+
+priv fn draw_over_columns(s: StudioState, cols: Vec<OverColumn>, group: u64, mut c: ui.canvas.Ctx) {
+    let (w, foot, q) = (c.bounds.w, c.bounds.h - 2.0, over_inks(s.theme))
+    // What is not known of this song as it stands is not said as strongly.
+    let pale: f32 = if s.over.fresh { 1.0 } else { 0.45 }
+    let head = over_x(s, w, s.head_beat)
+    for k in group * OVER_IN_ONE..std.num.min(cols.len(), (group + 1u64) * OVER_IN_ONE) {
+        let x = k.to_f32() * OVER_EVERY + 1.5
+        if x < 3.0 || x > w - 3.0 { continue }
+        let past = x < head
+        let body = std.f32.max(1.5, cols[k].body * (OVER_HIGH - 1.0))
+        let top = std.f32.min(OVER_HIGH, std.f32.max(body + 1.5, cols[k].top * OVER_HIGH))
+        c.line(ui.canvas.Pt.new(x, foot), ui.canvas.Pt.new(x, foot - top), ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(if past { q.past_top } else { q.next_top }, pale) })
+        c.line(ui.canvas.Pt.new(x, foot), ui.canvas.Pt.new(x, foot - body), ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(if past { q.past } else { q.next }, pale) })
+    }
+}
+
+// A frame with round corners.
+priv fn over_frame(mut c: ui.canvas.Ctx, a: f32, z: f32, t: f32, b: f32, ink: ui.Color) {
+    let (r, st): (f32, ui.canvas.StrokeStyle) = (std.f32.min(4.0, (z - a) * 0.3), ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND })
+    c.line(ui.canvas.Pt.new(a + r, t), ui.canvas.Pt.new(z - r, t), st)
+    c.line(ui.canvas.Pt.new(a + r, b), ui.canvas.Pt.new(z - r, b), st)
+    c.line(ui.canvas.Pt.new(a, t + r), ui.canvas.Pt.new(a, b - r), st)
+    c.line(ui.canvas.Pt.new(z, t + r), ui.canvas.Pt.new(z, b - r), st)
+    for (x, y, dx, dy) in [(a, t, 1.0f32, 1.0f32), (z, t, -1.0, 1.0), (a, b, 1.0, -1.0), (z, b, -1.0, -1.0)] {
+        let m = ui.canvas.Pt.new(x + dx * r * 0.3, y + dy * r * 0.3)
+        c.line(ui.canvas.Pt.new(x, y + dy * r), m, st)
+        c.line(m, ui.canvas.Pt.new(x + dx * r, y), st)
+    }
+}
+
+// Over the columns and the names: what lies outside the frame a little darker, the frame, the bracket of the loop, the line.
+priv fn draw_over_marks(s: StudioState, mut c: ui.canvas.Ctx) {
+    let (w, h, q) = (c.bounds.w, c.bounds.h, over_inks(s.theme))
+    // A frame round everything would say nothing.
+    if !s.view.shows_all() {
+        let (a, z) = (over_x(s, w, s.view.from_beat), over_x(s, w, s.view.from_beat + s.view.span_beats))
+        let dim = ui.Color.from_rgb(q.dim, q.dims)
+        fill_rect_seamless(mut c, 0.0, 2.0, a, h - 2.0, dim)
+        fill_rect_seamless(mut c, z, 2.0, w, h - 2.0, dim)
+        over_frame(mut c, std.f32.max(a, 1.0), std.f32.min(z, w - 1.0), 2.0, h - 2.0, track_ink(s.theme))
+    }
+    if s.has_loop() {
+        let (a, z) = (over_x(s, w, s.loop_start_beat), over_x(s, w, s.loop_end_beat))
+        let ink = ui.Color.from_rgb(q.circle, if s.loop_enabled { 1.0 } else { 0.4 })
+        c.line(ui.canvas.Pt.new(a, 3.5), ui.canvas.Pt.new(z, 3.5), ui.canvas.StrokeStyle { width: 3.0, ink })
+        for x in [std.f32.max(1.0, a), std.f32.min(w - 1.0, z)] { c.line(ui.canvas.Pt.new(x, 2.0), ui.canvas.Pt.new(x, 10.0), ui.canvas.StrokeStyle { width: 2.0, ink }) }
+    }
+    // Where the song was too loud first.
+    if s.master.over is .Some(beat) { let x = over_x(s, w, beat); c.line(ui.canvas.Pt.new(x, h - 8.0), ui.canvas.Pt.new(x, h - 2.0), ui.canvas.StrokeStyle { width: 4.0, ink: ui.Color.from_rgb(ACCENT, 1.0) }) }
+    let (x, red) = (over_x(s, w, s.head_beat).clamp(1.0, w - 1.0), ui.Color.from_rgb(now_red(s.theme), 1.0))
+    c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), ui.canvas.StrokeStyle { width: 2.0, ink: red })
+    fill_rect_seamless(mut c, x - 5.0, 0.0, x + 5.0, 2.5, red)
+    c.tri_solid(ui.canvas.Pt.new(x - 5.0, 2.5), ui.canvas.Pt.new(x + 5.0, 2.5), ui.canvas.Pt.new(x, 7.5), red, 0u32)
+}
+
+/// The names, each where its section begins; one that has no room is left out.
+priv fn draw_over_names(s: StudioState, mut v: ui.View<StudioMsg>, w: f32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(track_ink(s.theme)), pad: ui.Insets { left: 0.0, top: 3.0, right: 0.0, bottom: 0.0 } })
+    v.row("names", ui.Box { w: .Fixed(w), h: .Fixed(OVER_NAMES + 3.0), align: .Center }) { mut v =>
+        let at: f32 = 0.0
+        for i in 0..s.song.sections.len() {
+            let q = s.song.sections[i]
+            let x = over_x(s, w, q.start_beat) + 5.0
+            let room = over_x(s, w, q.end_beat) - x - 2.0
+            if x < at || room < 18.0 { continue }
+            v.rect("g$i", ui.Box { w: .Fixed(x - at), h: .Fixed(1.0) })
+            v.text_box("n$i", live.song_section_at_beat(s.song, q.start_beat), .Fixed(room), .Fixed(17.0), st)
+            at = x + room
+        }
+    }
+}
+
+fn draw_song_strip(s: StudioState, mut v: ui.View<StudioMsg>, w: f32) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("ovbox", ui.Box { style: clip, w: .Fixed(w), h: .Fixed(STRIP_H) }) { mut v =>
+        let size = ui.Size { w, h: STRIP_H }
+        v.canvas("ground", size) { mut c, _t => draw_over_ground(s, mut c) }
+        let cols = over_columns(s, w)
+        for g in 0..(cols.len() + OVER_IN_ONE - 1u64) / OVER_IN_ONE { v.canvas("columns$g", size) { mut c, _t => draw_over_columns(s, cols, g, mut c) } }
+        draw_over_names(s, mut v, w)
+        v.canvas("overview", size) { mut c, _t => draw_over_marks(s, mut c) }
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+            let (x, y, w) = (ev.x, ev.y, ev.rect.w)
+            match ev.kind {
+                .Down { button: .Left, clicks } => ui.Reply.Send(StudioMsg.Overview { phase: 0u8, x, y, w, twice: clicks >= 2u32 }),
+                .Move => ui.Reply.Send(StudioMsg.Overview { phase: 1u8, x, y, w, twice: false }),
+                .Up { button: _ } => ui.Reply.Send(StudioMsg.Overview { phase: 2u8, x, y, w, twice: false }),
+                .Cancel => ui.Reply.Send(StudioMsg.Overview { phase: 3u8, x, y, w, twice: false }),
+                _ => ui.Reply.Pass,
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------- the hand
+
+@derive(Copy)
+pub enum OverHold { Nothing, Place, Frame, Left, Right, LoopStart, LoopEnd }
+/// The hand in the strip, and the view and the loop as they were when it was pressed.
+@derive(Copy)
+pub struct OverHand { hold: OverHold = .Nothing, x: f32 = 0.0, pulled: bool = false, from: f64 = 0.0, span: f64 = 0.0, a: f64 = 0.0, z: f64 = 0.0, on: bool = false, follow: bool = false }
+
+/// What is under the hand: an end of the loop at the top, an edge of the frame, the frame, or a place in the song.
+pub fn over_hold_at(s: StudioState, x: f32, y: f32, w: f32) -> OverHold {
+    if s.has_loop() && y <= 11.0 {
+        let (a, z) = (over_x(s, w, s.loop_start_beat), over_x(s, w, s.loop_end_beat))
+        // Of a narrow loop each end has its half.
+        if (x - z).abs() <= OVER_NEAR && x > (a + z) * 0.5 { return .LoopEnd }
+        if (x - a).abs() <= OVER_NEAR { return .LoopStart }
+    }
+    if s.view.shows_all() { return .Place }
+    let (a, z) = (over_x(s, w, s.view.from_beat), over_x(s, w, s.view.from_beat + s.view.span_beats))
+    // A narrow frame keeps its middle for moving it.
+    let inside = std.f32.min(OVER_NEAR, (z - a) / 4.0)
+    if x < a - OVER_NEAR || x > z + OVER_NEAR { .Place } else if x < a + inside { .Left } else if x > z - inside { .Right } else { .Frame }
+}
+
+/// A click goes there. Pulled inside the frame it moves what the rows show, at an edge it makes it longer or shorter, at an
+/// end of the bracket the loop. Beside the frame, or where all of the song is seen, a pull takes the place in the song along.
+/// Twice on a name loops that section. Phases: 0 pressed, 1 moved, 2 let go, 3 taken away.
+pub fn strip_hand(mut s: StudioState, phase: u8, x: f32, y: f32, w: f32, twice: bool) {
+    let total = StudioState.total_beats(s)
+    let beat = (x / std.f32.max(1.0, w)).clamp(0.0, 1.0).to_f64() * total
+    if phase == 0u8 {
+        if twice && y < OVER_NAMES && section_bars(s, beat) is .Some((from, to)) {
+            s.over_hand = OverHand {}
+            put_loop(mut s, from, to)
+            s.loop_enabled = true
+            s.loop_changed()
+            return
+        }
+        s.over_hand = OverHand { hold: over_hold_at(s, x, y, w), x, from: s.view.from_beat, span: s.view.span_beats, a: s.loop_start_beat, z: s.loop_end_beat, on: s.loop_enabled, follow: s.view.follow }
+        return
+    }
+    let h = s.over_hand
+    if h.hold is .Nothing { return }
+    if phase == 3u8 {
+        s.over_hand = OverHand {}
+        match h.hold {
+            .LoopStart | .LoopEnd => { s.loop_start_beat = h.a; s.loop_end_beat = h.z; s.loop_enabled = h.on },
+            .Frame | .Left | .Right => { s.view.from_beat = h.from; s.view.span_beats = h.span; s.view.follow = h.follow },
+            _ => {},
+        }
+        return
+    }
+    if (x - h.x).abs() > SLIP { s.over_hand.pulled = true }
+    let pulled = s.over_hand.pulled
+    if pulled {
+        let by = ((x - h.x) / std.f32.max(1.0, w)).to_f64() * total
+        let least = std.f64.min(BAR_BEATS, total)
+        match h.hold {
+            .Place => { if phase == 1u8 { StudioState.seek_to(mut s, near_bar(s, beat)) } },
+            .Frame => { s.view.follow = false; s.view.from_beat = (h.from + by).clamp(0.0, std.f64.max(0.0, total - h.span)) },
+            .Left => { s.view.follow = false; let end = h.from + h.span; let from = (h.from + by).clamp(0.0, std.f64.max(0.0, end - least)); s.view.from_beat = from; s.view.span_beats = end - from },
+            .Right => { s.view.follow = false; s.view.span_beats = (h.span + by).clamp(std.f64.min(least, total - h.from), total - h.from) },
+            // The other end stays where it is.
+            .LoopStart => { put_loop(mut s, std.f64.min(((h.a + by) / BAR_BEATS).round() * BAR_BEATS, bar_up(h.z) - BAR_BEATS), h.z); s.loop_enabled = true },
+            .LoopEnd => { put_loop(mut s, h.a, std.f64.max(((h.z + by) / BAR_BEATS).round() * BAR_BEATS, h.a + BAR_BEATS)); s.loop_enabled = true },
+            .Nothing => {},
+        }
+    }
+    if phase != 2u8 { return }
+    s.over_hand = OverHand {}
+    if !pulled { StudioState.seek_to(mut s, near_bar(s, beat)) }
+    else if h.hold is .LoopStart || h.hold is .LoopEnd { s.loop_changed() }
+}
+
+/// Esc while the hand holds something there: all is as before the pull.
+fn strip_gives_up(mut s: StudioState) -> bool {
+    if s.ends.on { ends_hand(mut s, s.ends.down, 3u8, 0.0, 1.0); return true }
+    if s.over_hand.hold is .Nothing { return false }
+    let place = s.over_hand.hold is .Place
+    strip_hand(mut s, 3u8, 0.0, 0.0, 1.0, false)
+    !place
+}
+
+/// For checks: where the strip and its names are, whether its loudness is that of the song as it stands, and what is held.
+pub fn strip_lines(s: StudioState, w: ui.Scene<StudioMsg>) -> Vec<str> {
+    let box = ui.key("window").child("root").child("chassis").child("strip").child("ovbox")
+    let out: Vec<str> = []
+    out.push("strip\t${if s.over.fresh { "known" } else if s.over.steps.is_empty() { "unknown" } else { "old" }}\t${s.over.steps.len()}\t${if s.over.all is .Some(q) { fmt_f64_6(q) } else { "-" }}\t${box_of(w, box)}\tfrom ${fmt_f64_6(s.view.from_beat)}\tspan ${fmt_f64_6(s.view.span_beats)}")
+    // How high the body stands on average in each section, in hundredths.
+    if w.rect_of(box) is .Some(r) {
+        let (cols, all) = (over_columns(s, r.w), StudioState.total_beats(s))
+        for i in 0..s.song.sections.len() {
+            let from = s.song.sections[i].start_beat
+            let to = if i + 1u64 < s.song.sections.len() { s.song.sections[i + 1u64].start_beat } else { all }
+            let (sum, n) = (0.0f64, 0u64)
+            for k in 0..cols.len() { let at = all * (k.to_f64() + 0.5) / cols.len().to_f64(); if at >= from && at < to { sum = sum + cols[k].body.to_f64(); n = n + 1u64 } }
+            out.push("strip height\t$i\t${if n > 0u64 { (sum / n.to_f64() * 100.0).round().to_u64() } else { 0u64 }}")
+        }
+    }
+    for i in 0..s.song.sections.len() { let id = box.child("names").child("n$i"); if w.rect_of(id).is_some() { out.push("song name\t$i\t${live.song_section_at_beat(s.song, s.song.sections[i].start_beat)}\t${box_of(w, id)}") } }
+    out
+}

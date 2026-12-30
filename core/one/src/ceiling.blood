@@ -1,0 +1,281 @@
+namespace one
+
+// The ceiling: the last thing on the Master, behind its volume. Nothing goes over it, not between the samples either.
+//
+// It has to know what comes. So the song is worked out 2.3 ms before it is given out, all of it: what waits stands
+// here, and with every frame where in the song it is from. No part and no effect knows of it. `place`, `arrived` and
+// the lamp go by what was given out, and before the first frame it runs ahead once, so nothing comes late.
+
+/// So many frames before it is heard is a song with a ceiling worked out.
+pub const CEILING_AHEAD: u64 = 112
+priv const WAITS: u64 = 256
+// A point between two samples hears so many to each side. With fewer, noise and hard edges come out over the top:
+// by 1.9 dB with 12, by 0.4 with 24.
+priv const REACHES: u64 = 32
+// It turns down in two goes of so many frames, one behind the other: a soft curve that has arrived in time. A frame
+// is told REACHES frames later how loud it is, and stays in the window for the rest of the way.
+priv const TURNS: u64 = 41
+priv const STAYS: u64 = 2 * TURNS - 1
+
+pub struct Front { on: bool,
+    /// So many frames wait. `at` counts all that came in, `told` the places that were written down for them.
+    queued: u64, at: u64, told: u64,
+    /// What came in, twice, so that any stretch of it stands in one piece; and where it is from.
+    l: Vec<f32>, r: Vec<f32>, places: Vec<u64>, cames: Vec<u64>, came: u64,
+    taps: Vec<f32>, before_l: f32, before_r: f32, between: f32,
+    /// How far each frame has to be turned down, the least of the window, and for how long that stays in it.
+    need: Vec<f32>, low: f32, hold: u64, slow: f32,
+    one: Vec<f32>, two: Vec<f32>, sum_one: f64, sum_two: f64, turn: u64,
+    top: f32, release: f32, by: f32,
+    /// What the last frame was turned by; and while it is put in or taken out, 4 ms from there.
+    gain: f32, from: f32, comes: u64, leaves: u64,
+    /// Put in while the song plays, it does not know what came before: so many frames go by their samples alone.
+    blind: u64 }
+
+fn front_new(on: bool) -> Front {
+    let many = if on { 2 * WAITS } else { 0 }
+    let taps: Vec<f32> = []
+    if on { for phase in 1..4u64 { for i in 0..2 * REACHES {
+        let x = i.to_f64() + 1.0 - REACHES.to_f64() - phase.to_f64() / 4.0
+        let u = x / REACHES.to_f64()
+        taps.push((std.f64.sin(std.f64.PI * x) / (std.f64.PI * x) * front_bell(5.0 * std.f64.max(1.0 - u * u, 0.0).sqrt()) / front_bell(5.0)).to_f32())
+    } } }
+    let goes = if on { TURNS } else { 0 }
+    Front { on: on, queued: 0, at: WAITS, told: WAITS, l: lanes.zeros(many), r: lanes.zeros(many), places: Vec.filled(many / 2, 0u64), cames: Vec.filled(many / 2, 0u64), came: 0,
+        taps: move taps, before_l: 0.0, before_r: 0.0, between: 0.0, need: Vec.filled(many, 1.0f32), low: 1.0, hold: STAYS, slow: 1.0,
+        one: Vec.filled(goes, 1.0f32), two: Vec.filled(goes, 1.0f32), sum_one: TURNS.to_f64(), sum_two: TURNS.to_f64(), turn: 0,
+        top: 0.8709636, release: 0.0, by: 0.0, gain: 1.0, from: 1.0, comes: 0, leaves: 0, blind: 0 }
+}
+// Kaiser's window needs the Bessel function of order 0.
+priv fn front_bell(x: f64) -> f64 {
+    let (sum, term) = (1.0f64, 1.0f64)
+    for k in 1..30u64 { let y = x / (2.0 * k.to_f64()); term = term * y * y; sum = sum + term }
+    sum
+}
+// As if nothing had ever gone through. Takes no memory.
+fn front_fresh(mut f: Front) {
+    if !f.on { return }
+    for n in 0..f.l.len() { f.l[n] = 0.0; f.r[n] = 0.0; f.need[n] = 1.0 }
+    for n in 0..TURNS { f.one[n] = 1.0; f.two[n] = 1.0 }
+    f.sum_one = TURNS.to_f64()
+    f.sum_two = TURNS.to_f64()
+    f.queued = 0
+    f.told = f.at
+    f.before_l = 0.0
+    f.before_r = 0.0
+    f.between = 0.0
+    f.low = 1.0
+    f.hold = STAYS
+    f.slow = 1.0
+    f.gain = 1.0
+    f.comes = 0
+    f.blind = 0
+}
+/// Whether all that waits is silence.
+fn front_silent(f: Front) -> bool {
+    for n in 0..f.queued { let i = (f.at - 1 - n) % WAITS; if f.l[i] != 0.0 || f.r[i] != 0.0 { return false } }
+    true
+}
+
+/// Which of the effects of the Master is the ceiling: it is the last, or there is none.
+fn ceiling_of(p: Plan) -> Option<u64> {
+    let after = p.sounds[p.parts[p.sum].sound].after[..]
+    if after.len > 0 && after[after.len - 1].kind == .Ceiling { .Some(after.len - 1) } else { .None }
+}
+/// Only for the Master, only one, and only as the last.
+fn ceiling_stands(s: Sound, sum: bool, name: str) fails { Wrong } {
+    for i in 0..s.after.len() {
+        if s.after[i].kind != .Ceiling { continue }
+        let at = "sounds.$name.after.${s.after[i].id}"
+        if !sum { fail Wrong { at: at, why: "is a ceiling for the whole song; only the Master can have one. For a part, `press` or `squeeze` hold it down" } }
+        if i + 1 < s.after.len() { fail Wrong { at: at, why: "is the ceiling, and that comes last: ${s.after[i + 1].id} behind it could go over it" } }
+    }
+}
+
+// The song has given out `count` frames from `frame` on: they come in next.
+@inline(never)
+fn front_told(mut player: Player, count: u64, frame: u64, moves: bool) {
+    let told = player.front.told
+    for n in 0..count { player.front.places[(told + n) % WAITS] = if moves { frame + n } else { frame }; player.front.cames[(told + n) % WAITS] = player.came }
+    player.front.told = told + count
+}
+
+// The three points between two samples, a quarter apart, for both sides at once.
+@inline(always)
+priv fn front_points(l: [f32], r: [f32], from: u64, taps: [f32]) -> ([f32; 3], [f32; 3]) {
+    let none = lanes.k4(0.0)
+    let (a, b, c, d, e, f) = (none, none, none, none, none, none)
+    let n = 0u64
+    while n < 2 * REACHES {
+        let (x, y) = (std.simd.f32x4.load_slice(l, from + n), std.simd.f32x4.load_slice(r, from + n))
+        let (one, two, three) = (std.simd.f32x4.load_slice(taps, n), std.simd.f32x4.load_slice(taps, 2 * REACHES + n), std.simd.f32x4.load_slice(taps, 4 * REACHES + n))
+        a = lanes.fma4(x, one, a)
+        b = lanes.fma4(x, two, b)
+        c = lanes.fma4(x, three, c)
+        d = lanes.fma4(y, one, d)
+        e = lanes.fma4(y, two, e)
+        f = lanes.fma4(y, three, f)
+        n = n + 4
+    }
+    ([std.simd.f32x4.reduce_add(a), std.simd.f32x4.reduce_add(b), std.simd.f32x4.reduce_add(c)], [std.simd.f32x4.reduce_add(d), std.simd.f32x4.reduce_add(e), std.simd.f32x4.reduce_add(f)])
+}
+// The highest point at the frame `a`, and between it and the next, `e`. One between two of the quarters lies at most
+// an eighth of the bend over them; with that a tone is never told too low, and up to 0.6 dB too high right below 24 kHz.
+@inline(always)
+priv fn front_peaks(a: f32, p: [f32; 3], e: f32, before: f32) -> (f32, f32) {
+    let (b, c, d) = (p[0], p[1], p[2])
+    let here = a.abs() + (before - 2.0 * a + b).abs() * 0.125
+    let one = b.abs() + (a - 2.0 * b + c).abs() * 0.125
+    let two = c.abs() + (b - 2.0 * c + d).abs() * 0.125
+    let three = d.abs() + (c - 2.0 * d + e).abs() * 0.125;
+    (here, std.f32.max(one, std.f32.max(two, three)))
+}
+
+// One frame comes in. Afterwards `gain` is what the one CEILING_AHEAD before it is turned by.
+@inline(always)
+priv fn front_in(mut f: Front, x: f32, y: f32) {
+    let i = f.at % WAITS
+    let (l, r) = (bounded(x, -1000.0, 1000.0), bounded(y, -1000.0, 1000.0))
+    f.l[i] = l
+    f.l[i + WAITS] = l
+    f.r[i] = r
+    f.r[i + WAITS] = r
+    f.at = f.at + 1
+    f.queued = f.queued + 1
+    let from = (f.at - 2 * REACHES) % WAITS
+    let (p, q) = front_points(f.l[..], f.r[..], from, f.taps[..])
+    let here = from + REACHES - 1
+    let (here_l, next_l) = front_peaks(f.l[here], p, f.l[here + 1], f.before_l)
+    let (here_r, next_r) = front_peaks(f.r[here], q, f.r[here + 1], f.before_r)
+    f.before_l = p[2]
+    f.before_r = q[2]
+    let next = std.f32.max(next_l, next_r)
+    let most = std.f32.max(f.between, std.f32.max(next, std.f32.max(here_l, here_r)))
+    f.between = next
+    if f.blind > 0 { f.blind = f.blind - 1; most = std.f32.max(f.l[here].abs(), f.r[here].abs()); f.between = 0.0 }
+    let need = if most > f.top { f.top / most } else { 1.0 }
+    f.need[i] = need
+    f.need[i + WAITS] = need
+    if need <= f.low { f.low = need; f.hold = STAYS } else {
+        f.hold = f.hold - 1
+        if f.hold == 0 {
+            // The least has left the window: which is it now?
+            let start = (f.at - STAYS) % WAITS
+            let (low, where_) = (f.need[start], 0u64)
+            for n in 1..STAYS { if f.need[start + n] <= low { low = f.need[start + n]; where_ = n } }
+            f.low = low
+            f.hold = where_ + 1
+        }
+    }
+    // Down at once, up slowly.
+    let up = f.slow + (1.0 - f.slow) * f.by
+    if up > 0.999999 { up = 1.0 }
+    f.slow = std.f32.min(f.low, up)
+    let k = f.turn
+    f.sum_one = f.sum_one + (f.slow.to_f64() - f.one[k].to_f64())
+    f.one[k] = f.slow
+    let mean = (f.sum_one / TURNS.to_f64()).to_f32()
+    f.sum_two = f.sum_two + (mean.to_f64() - f.two[k].to_f64())
+    f.two[k] = mean
+    f.turn = if k + 1 == TURNS { 0 } else { k + 1 }
+    f.gain = (f.sum_two / TURNS.to_f64()).to_f32()
+}
+// The frame that has waited longest goes out.
+@inline(always)
+priv fn front_out(mut f: Front, gain: f32) -> (f32, f32) {
+    let i = (f.at - f.queued) % WAITS
+    f.queued = f.queued - 1
+    f.came = f.cames[i];
+    (f.l[i] * gain, f.r[i] * gain)
+}
+
+/// The next frames of the mix, through the ceiling or while one leaves.
+@inline(never)
+fn front_fill(mut player: Player, p: Plan, shelf: takes.Shelf, mut left: [f32], mut right: [f32]) {
+    let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+    let done = 0u64
+    while done < left.len {
+        let count = std.num.min(ROW, left.len - done)
+        if !player.front.on {
+            // It was taken out: what waits goes out, then the song as it comes, and in 4 ms nothing turns it any more.
+            if player.front.leaves == 0 { let end = left.len; song_fill(mut player, p, shelf, mut left[done..end], mut right[done..end]); return }
+            count = std.num.min(count, player.front.leaves)
+            if player.front.queued > 0 { count = std.num.min(count, player.front.queued) }
+            let (frame, waits) = (place(player), player.front.queued > 0)
+            if !waits { song_fill(mut player, p, shelf, mut l[0..count], mut r[0..count]) }
+            for n in 0..count {
+                player.front.leaves = player.front.leaves - 1
+                let gain = 1.0 + (player.front.from - 1.0) * player.front.leaves.to_f32() / EASE.to_f32()
+                player.front.gain = gain
+                if waits { let (x, y) = front_out(mut player.front, gain); l[n] = x; r[n] = y } else { l[n] = l[n] * gain; r[n] = r[n] * gain }
+            }
+            heeds(mut player, l[0..count], r[0..count], frame, !player.stands)
+        } else {
+            // It runs ahead once; nobody hears that.
+            while player.front.queued < CEILING_AHEAD {
+                let some = std.num.min(ROW, CEILING_AHEAD - player.front.queued)
+                song_fill(mut player, p, shelf, mut l[0..some], mut r[0..some])
+                front_knobs(mut player, p)
+                for n in 0..some { front_in(mut player.front, l[n], r[n]) }
+            }
+            let frame = player.front.places[(player.front.at - player.front.queued) % WAITS]
+            song_fill(mut player, p, shelf, mut l[0..count], mut r[0..count])
+            front_knobs(mut player, p)
+            for n in 0..count {
+                front_in(mut player.front, l[n], r[n])
+                if player.front.comes > 0 {
+                    player.front.comes = player.front.comes - 1
+                    player.front.gain = player.front.gain + (player.front.from - player.front.gain) * player.front.comes.to_f32() / EASE.to_f32()
+                }
+                let gain = player.front.gain
+                let (x, y) = front_out(mut player.front, gain)
+                l[n] = x
+                r[n] = y
+            }
+            heeds(mut player, l[0..count], r[0..count], frame, !player.stands)
+            let eyes = player.parts[p.sum].eyes
+            if eyes != 0 { if ceiling_of(p) is .Some(i) { player.desk.left = l; player.desk.right = r; sheets_out(eyes, i, count, mut player.desk) } }
+        }
+        for n in 0..count { left[done + n] = l[n]; right[done + n] = r[n] }
+        done = done + count
+    }
+}
+// As its two knobs stand at the end of the row that was worked out last.
+priv fn front_knobs(mut player: Player, p: Plan) {
+    let .Some(i) = ceiling_of(p) else { return }
+    let which = p.sounds[p.parts[p.sum].sound].after[i].which
+    let at = player.parts[p.sum].shapes[which].at
+    // It has not played yet.
+    if at[2] != 1.0 { return }
+    player.front.top = at[0]
+    if at[1] != player.front.release { player.front.release = at[1]; player.front.by = (1.0 - std.f64.exp(-1000.0 / (at[1].to_f64() * 48000.0))).to_f32() }
+}
+/// What the ceiling is told by its row: the top as a factor, and the release in ms.
+fn ceiling_row(mut q: Shape, k: [[f32; 16]], count: u64) {
+    let n = count.to_f32()
+    let db = k[0][0] + (k[0][1] - k[0][0]) * n
+    if q.at[2] != 1.0 || q.at[3] != db { q.at[3] = db; q.at[0] = std.f64.exp2(db.to_f64() / 6.020599913279624).to_f32() }
+    q.at[1] = k[1][0] + (k[1][1] - k[1][0]) * n
+    q.at[2] = 1.0
+}
+/// How many dB it takes away from what is heard now.
+fn front_takes(f: Front) -> f32 { std.f32.max(-20.0 * std.f64.log10(std.f64.max(f.gain.to_f64(), 0.00001)).to_f32(), 0.0) }
+
+// A changed song goes on: what waits goes along.
+fn front_over(mut fresh: Player, new: Plan, mut old: Player, before: Plan) {
+    let on = fresh.front.on
+    let was = old.front.on
+    if !was && old.front.leaves == 0 {
+        // It is put in while the song plays. Before the first frame there is nothing to go over from.
+        if on && old.clock > 0 { fresh.front.blind = 2 * REACHES; fresh.front.comes = EASE; fresh.front.from = 1.0 }
+        fresh.front.came = old.front.came
+        return
+    }
+    std.mem.swap(mut fresh.front, mut old.front)
+    fresh.front.on = on
+    if before.bpm != new.bpm { for n in 0..WAITS { fresh.front.places[n] = same_beat(fresh.front.places[n], before.bpm, new.bpm) } }
+    if on == was { return }
+    fresh.front.from = fresh.front.gain
+    fresh.front.comes = if on { EASE } else { 0 }
+    fresh.front.leaves = if on { 0 } else { EASE }
+}

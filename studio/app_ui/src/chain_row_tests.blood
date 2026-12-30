@@ -1,0 +1,189 @@
+namespace app_ui
+
+fn ct_effect(id: str, title: str, side: str) -> live.EffectInfo {
+    let knobs: Vec<str> = []
+    if side != "" { knobs.push("${id}_k") }
+    live.EffectInfo { id: id.clone(), tab: "Space", title: title.clone(), short: title.clone(), value: "20 %", side: side.clone(), knobs: move knobs, look: live.no_look() }
+}
+fn ct_knob(id: str, group: str) -> live.KnobInfo { live.KnobInfo { id: id.clone(), name: id.clone(), unit: "", low: 0.0, high: 1.0, log: false, start: 0.2, now: 0.2, main: 0u64, group: group.clone(), ends: ("less", "more"), hand: true } }
+
+// A song whose picked part has a described sound with four effects, one of them with a knob.
+fn ct_desk() -> StudioState needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError, std.Malformed } {
+    let s = new_window(.Light)?
+    s.selected_part = iv_find_part(s.song, "growl")
+    let p = s.selected_part
+    s.song.parts[p].knobs = [ct_knob("cutoff", "Filter"), ct_knob("wide_k", "Space"), ct_knob("mix.gain", "Level")]
+    s.song.parts[p].effects = [ct_effect("a", "Chorus", ""), ct_effect("wide", "Room", "Space"), ct_effect("c", "Echo", ""), ct_effect("d", "Clip", "")]
+    s.song.parts[p].effects[2].hears = "dry"
+    s.part_off[p] = 0u32
+    s
+}
+fn ct_look(s: StudioState, mut w: ui.Scene<StudioMsg>, mut sh: ui.Window) { w.invalidate(); let _ = w.step(s, mut sh, ui.OutlineText { advance: 6.6 }) }
+fn ct_at(s: StudioState, w: ui.Scene<StudioMsg>, name: str) -> (f32, f32) { let r = w.rect_of(cards_id().child("row").child(name)) ?? ui.Rect.zero(); (r.x + r.w * 0.5, r.y + 12.0) }
+fn ct_asked(mut s: StudioState) -> str { let out = ""; for e in s.pending_commits { out.push("${e.word_val};") }; s.pending_commits.clear(); out }
+
+test "an effect is pulled to another place: the others make room, Esc and a drop outside change nothing, a small tremble is none" {
+    provide { std.sys.Host } {
+        for (vw, vh, notes) in [(1440.0f32, 900.0f32, false), (900.0, 600.0, false), (1440.0, 900.0, true)] {
+            let s = ct_desk()?
+            s.notes.open = notes
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+            w.prefer(.Instant)
+            ct_look(s, mut w, mut sh)
+            let (x0, y0) = ct_at(s, w, "effect0")
+            let (x2, _) = ct_at(s, w, "effect2")
+            assert x0 > 100.0 && x2 > x0 && y0 > vh * 0.8
+            // To the third place, and there is a gap there while it is in the hand.
+            w.input(mut s, ui.Input.Down { x: x0, y: y0 })
+            w.input(mut s, ui.Input.Move { x: x0 + 2.0, y: y0 + 1.0 })
+            assert !s.chain.moved
+            w.input(mut s, ui.Input.Move { x: x2, y: y0 - 3.0 })
+            assert s.chain.moved && s.chain.to == 2u64 && s.hand_holds()
+            ct_look(s, mut w, mut sh)
+            let (now, _) = ct_at(s, w, "effect0")
+            assert (now - x2).abs() < 1.0 && s.pending_commits.is_empty()
+            w.input(mut s, ui.Input.Up { x: x2, y: y0 - 3.0 })
+            assert ct_asked(mut s) == "move|a|2;" && !s.chain.on
+            // Esc, a drop above the row, back at its place, and no more than a click.
+            ct_look(s, mut w, mut sh)
+            for how in 0..4u64 {
+                w.input(mut s, ui.Input.Down { x: x0, y: y0 })
+                if how < 3u64 { w.input(mut s, ui.Input.Move { x: x2, y: y0 }) }
+                if how == 0u64 { ui.App.on(mut s, StudioMsg.HandleEscape, mut ui.Cmds.new<StudioMsg>()); assert !s.chain.on }
+                let (x, y) = if how == 1u64 { (x2, y0 - 200.0) } else if how == 2u64 { (x0 + 6.0, y0) } else if how == 0u64 { (x2, y0) } else { (x0 + 2.0, y0) }
+                w.input(mut s, ui.Input.Move { x, y })
+                w.input(mut s, ui.Input.Up { x, y })
+                std.test.assert_eq("$how", ct_asked(mut s), "")
+                ct_look(s, mut w, mut sh)
+            }
+            // The sides of the sound stay where they are.
+            assert !(s.instrument_open)
+        }
+    }
+}
+
+fn ct_hand(k: u64, phase: u8, twice: bool, own: f32, down: f32) -> StudioMsg { StudioMsg.Chain { step: ChainStep.Hand { k, phase, x: 500.0, y: 850.0, own, down, twice, room: .Some(row_room(1424.0, false, 2, 4, CARDS_H)) } } }
+
+test "a press on the small switch switches one effect, Delete takes the picked one away, and a double click opens its knobs" {
+    provide { std.sys.Host } {
+        let s = ct_desk()?
+        let part = s.selected_part
+        let cmds = ui.Cmds.new<StudioMsg>()
+        ui.App.on(mut s, ct_hand(1, 0u8, false, 12.0, 36.0), mut cmds)
+        assert s.pending_commits[0].word_val == "!|wide"
+        assert s.part_off[part] == 2u32 && s.pending_commits.len() == 1 && s.pending_commits[0].param_key == "__off_mask__" && !s.chain.on
+        ui.App.on(mut s, ct_hand(1, 0u8, false, 12.0, 36.0), mut cmds)
+        assert s.part_off[part] == 0u32
+        s.pending_commits.clear()
+        // One with nothing to turn says so; one with knobs opens its page.
+        ui.App.on(mut s, ct_hand(2, 0u8, true, 60.0, 10.0), mut cmds)
+        assert !s.instrument_open && s.notice_text == "Echo has nothing to turn. It hears the dry sound"
+        ui.App.on(mut s, ct_hand(1, 0u8, true, 60.0, 10.0), mut cmds)
+        assert s.instrument_open && s.active_stage == "Space" && s.pending_commits.is_empty()
+        ui.App.on(mut s, ct_hand(3, 0u8, false, 60.0, 10.0), mut cmds)
+        ui.App.on(mut s, ct_hand(3, 2u8, false, 60.0, 10.0), mut cmds)
+        assert s.picked_card() == .Some(3u64) && s.clip_from() is .Nothing
+        ui.App.on(mut s, StudioMsg.NotesDeleteSelected, mut cmds)
+        assert ct_asked(mut s) == "away|d;"
+        // Once: the next press is about nothing, not even about picked notes.
+        s.notes.open = true
+        ui.App.on(mut s, StudioMsg.NotesPickAll, mut cmds)
+        s.last_pick = .Card
+        ui.App.on(mut s, StudioMsg.NotesDeleteSelected, mut cmds)
+        assert ct_asked(mut s) == ""
+        s.notes.open = false
+        // Another click means something else than the card.
+        ui.App.on(mut s, ct_hand(0, 0u8, false, 60.0, 10.0), mut cmds)
+        ui.App.on(mut s, ct_hand(0, 2u8, false, 60.0, 10.0), mut cmds)
+        ui.App.on(mut s, StudioMsg.SelectPart { index: part }, mut cmds)
+        ui.App.on(mut s, StudioMsg.NotesDeleteSelected, mut cmds)
+        assert ct_asked(mut s) == "delete;"
+    }
+}
+
+test "the plus asks for the menu of effects and puts in at its own place, and a locked part has none" {
+    provide { std.sys.Host } {
+        let s = ct_desk()?
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        for place in [0u64, 2, 4] {
+            ct_look(s, mut w, mut sh)
+            let (x, y) = ct_at(s, w, "plus$place")
+            w.input(mut s, ui.Input.Down { x, y: y + 12.0 })
+            w.input(mut s, ui.Input.Up { x, y: y + 12.0 })
+            assert s.pop is .Effects && s.pop_place == place && s.side_asked
+            let thing = s.side_click(w)
+            let held = s.side_held(thing)
+            assert thing is .Effects && s.pop is .Nothing
+            let row = menu_find(side_rows(s, thing, menu_rows(s, "", "")), "Room")
+            assert row is .Some(r) && r.on && r.flat
+            // The menu lies at the plus, not at the pointer.
+            s.pop_place = 0
+            if row is .Some(r) { if s.held_step(held, r.id) is .Some(m) { ui.App.on(mut s, m, mut cmds) } }
+            assert ct_asked(mut s) == "add|room|$place;"
+        }
+        // From the bar it goes behind the others.
+        if menu_find(menu_rows(s, "", ""), "Track/Add Effect/Room") is .Some(r) { if menu_step(s, r.id) is .Some(m) { ui.App.on(mut s, m, mut cmds) } }
+        std.test.assert_eq("from the bar", ct_asked(mut s), "add|room|${s.song.parts[s.selected_part].effects.len()};")
+        s.song.parts[s.selected_part].locked = true
+        ui.App.on(mut s, StudioMsg.Chain { step: ChainStep.Plus { place: 1 } }, mut cmds)
+        assert s.pop is .Nothing && !s.side_asked
+    }
+}
+
+test "the cards of a row share the width, none is cut, and the plus goes where there is no room for one more" {
+    for front in 1..9u64 { for n in 0..12u64 { for w in [884.0f32, 1084.0, 1264.0, 1424.0, 1904.0, 2544.0] {
+        let r = row_room(w, false, front, n, CARDS_H)
+        assert r.left(n) + r.card <= w + 0.5
+        if front + n <= 12u64 && w >= 1264.0 || front + n <= 8u64 { assert r.card >= CHAIN_LEAST }
+    } } }
+    assert row_room(1424.0, false, 5, 1, CARDS_H).pictured && !row_room(1424.0, false, 6, 6, CARDS_H).pictured && !row_room(1904.0, false, 3, 1, CARDS_THIN).pictured
+    assert chain_order(4, 1, 2) == [0, 2, 1, 3] && chain_order(4, 3, 0) == [3, 0, 1, 2] && chain_order(0, 0, 0).is_empty()
+    assert !chain_has_room(884.0, false, 7, 6, CARDS_H) && chain_has_room(1424.0, false, 6, 6, CARDS_H)
+}
+
+test "Delete on the keyboard reaches the picked card with the notes closed, and what is off stays with its card" {
+    provide { std.sys.Host } {
+        let s = ct_desk()?
+        let part = s.selected_part
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        ct_look(s, mut w, mut sh)
+        let (x, y) = ct_at(s, w, "effect3")
+        w.input(mut s, ui.Input.Down { x, y })
+        w.input(mut s, ui.Input.Up { x, y })
+        ct_look(s, mut w, mut sh)
+        w.input(mut s, ui.Input.Key { key: .Backspace, mods: ui.Mods {} })
+        std.test.assert_eq("asked", ct_asked(mut s), "away|d;")
+        // The song comes back with its order changed: off is what the song says.
+        s.part_off[part] = 4u32
+        s.song.parts[part].off_mask = 1u32
+        s.song_saved()
+        assert s.part_off[part] == 1u32
+        // Another part lets go of the card.
+        w.input(mut s, ui.Input.Down { x, y })
+        w.input(mut s, ui.Input.Move { x: x - 60.0, y })
+        ui.App.on(mut s, StudioMsg.SelectNext, mut ui.Cmds.new<StudioMsg>())
+        assert !s.chain.on && !s.hand_holds()
+    }
+}
+
+test "a side stays in front when an effect opens another one, or when only the sound has its knob" {
+    provide { std.sys.Host } {
+        let s = ct_desk()?
+        let part = s.selected_part
+        assert !ct_front(s, "Space") && ct_front(s, "Filter")
+        s.song.parts[part].effects[1].side = "Filter"
+        assert ct_front(s, "Space")
+        s.song.parts[part].effects[1].side = "Space"
+    }
+}
+fn ct_front(s: StudioState, side: str) -> bool {
+    let p = s.song.parts[s.selected_part]
+    for c in own_cards(p, 0u64) { if c.title == side { return stays_in_front(p, c) } }
+    false
+}

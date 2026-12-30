@@ -1,0 +1,227 @@
+namespace app_ui
+
+// The ranges a knob goes over, and how its value is written.
+
+pub const RAIL_OFF_AMP: f64 = 1.0e-4
+
+priv const KNOB_PI: f32 = 3.14159265
+priv const KNOB_A0: f32 = -3.9269908 // -225 deg (7:30 clock)
+priv const KNOB_A1: f32 = 0.7853982  // +45 deg (4:30 clock)
+
+@derive(Copy, Eq)
+pub enum RailScale {
+    Linear { min: f64, max: f64 }
+    Log { min: f64, max: f64 }
+    /// Times: fine near the bottom, where a few milliseconds are heard, and wide at the top.
+    Time { min: f64, max: f64 }
+    Gain { max: f64 }
+}
+
+@derive(Copy, Eq)
+pub enum RailUnit {
+    Percent
+    Cents
+    Hertz
+    HertzOrOff
+    Millis
+    Seconds
+    Beats
+    Decibel
+    Gain
+    Pan
+    Ratio
+    Times
+    Octaves
+    Q
+    Louder
+    Vowel
+    Semitones
+    Radians
+}
+
+pub fn scale_real(s: RailScale, turn: f64) -> f64 {
+    let v = if !std.f64.is_finite(turn) { 0.0 } else { turn.clamp(0.0, 1.0) }
+    match s {
+        .Linear { min, max } => min + (max - min) * v,
+        .Log { min, max } => {
+            if min <= 0.0 || max <= 0.0 {
+                min
+            } else {
+                min * std.f64.pow(max / min, v)
+            }
+        },
+        .Time { min, max } => {
+            let knee = (max - min) / 800.0
+            min + knee * (std.f64.pow(801.0, v) - 1.0)
+        },
+        .Gain { max } => {
+            if v <= 0.0 {
+                RAIL_OFF_AMP
+            } else {
+                let m = if max > RAIL_OFF_AMP { max } else { 1.0 }
+                m * std.f64.pow(10.0, (v - 1.0) * (48.0 + 20.0 * std.f64.log10(m)) / 20.0)
+            }
+        },
+    }
+}
+
+/// Where a knob's arc starts: zero for a knob that goes both ways, else the left end.
+pub fn scale_origin(s: RailScale) -> f64 {
+    match s {
+        .Linear { min, max } => if min < 0.0 && max > 0.0 { scale_turn(s, 0.0) } else { 0.0 },
+        _ => 0.0,
+    }
+}
+
+pub fn scale_turn(s: RailScale, real: f64) -> f64 {
+    if !std.f64.is_finite(real) {
+        return 0.0
+    }
+    let v = match s {
+        .Linear { min, max } => {
+            let span = max - min
+            if span == 0.0 { 0.0 } else { (real - min) / span }
+        },
+        .Log { min, max } => {
+            if min <= 0.0 || max <= 0.0 || real <= 0.0 {
+                0.0
+            } else {
+                let denom = std.f64.ln(max / min)
+                if denom == 0.0 { 0.0 } else { std.f64.ln(real / min) / denom }
+            }
+        },
+        .Time { min, max } => {
+            let knee = (max - min) / 800.0
+            if knee == 0.0 || real <= min { 0.0 } else { std.f64.ln(1.0 + (real - min) / knee) / std.f64.ln(801.0) }
+        },
+        .Gain { max } => {
+            let m = if max > RAIL_OFF_AMP { max } else { 1.0 }
+            if real <= 0.0 {
+                0.0
+            } else {
+                let denom = 48.0 + 20.0 * std.f64.log10(m)
+                if denom == 0.0 { 0.0 } else { 1.0 + 20.0 * std.f64.log10(real / m) / denom }
+            }
+        },
+    }
+    if !std.f64.is_finite(v) { 0.0 } else { v.clamp(0.0, 1.0) }
+}
+
+priv fn fmt_fixed(val: f64, decimals: u64, signed: bool, least: f64) -> str {
+    if !std.f64.is_finite(val) {
+        return "0"
+    }
+    let v = if val.abs() < least { 0.0 } else { val }
+    let mult = if decimals == 0u64 {
+        1.0
+    } else if decimals == 1u64 {
+        10.0
+    } else {
+        100.0
+    }
+    let scaled = std.f64.round(v * mult)
+    let neg = scaled < 0.0
+    let abs_s = if neg { -scaled } else { scaled }
+    let sign = if neg {
+        "−"
+    } else if signed && v > 0.0 {
+        "+"
+    } else if signed {
+        "+"
+    } else {
+        ""
+    }
+    if decimals == 0u64 {
+        let whole = abs_s.to_u64()
+        if neg { "−${whole}" } else if signed { "+${whole}" } else { "${whole}" }
+    } else if decimals == 1u64 {
+        let whole = (abs_s / 10.0).floor().to_u64()
+        let frac = std.f64.round(abs_s - whole.to_f64() * 10.0).to_u64()
+        "${sign}${whole}.${frac}"
+    } else {
+        let whole = (abs_s / 100.0).floor().to_u64()
+        let frac = std.f64.round(abs_s - whole.to_f64() * 100.0).to_u64()
+        let frac_s = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+        "${sign}${whole}.${frac_s}"
+    }
+}
+
+pub fn format_knob_val(unit: RailUnit, real: f64) -> str {
+    if !std.f64.is_finite(real) {
+        return match unit {
+            .Gain => "−∞ dB",
+            .Pan => "C",
+            .Decibel => "−∞ dB",
+            _ => "0",
+        }
+    }
+    match unit {
+        .Percent => "${fmt_fixed(real * 100.0, 0u64, false, 0.5)}%",
+        .Cents => "${fmt_fixed(real, 0u64, false, 0.5)} cents",
+        .Hertz => {
+            if real < 9.995 {
+                "${fmt_fixed(real, 2u64, false, 0.005)} Hz"
+            } else if real < 999.5 {
+                "${fmt_fixed(real, 0u64, false, 0.5)} Hz"
+            } else {
+                "${fmt_fixed(real / 1000.0, 2u64, false, 0.005)} kHz"
+            }
+        },
+        .HertzOrOff => {
+            if real <= 40.5 {
+                "off"
+            } else if real < 999.5 {
+                "${fmt_fixed(real, 0u64, false, 0.5)} Hz"
+            } else {
+                "${fmt_fixed(real / 1000.0, 2u64, false, 0.005)} kHz"
+            }
+        },
+        .Millis => "${fmt_fixed(real, 0u64, false, 0.5)} ms",
+        .Seconds => "${fmt_fixed(real, 1u64, false, 0.05)} s",
+        .Beats => if real < 0.005 { "off" } else { "${fmt_fixed(real, 2u64, false, 0.005)} beats" },
+        .Decibel => {
+            if real <= -59.9 {
+                "−∞ dB"
+            } else {
+                "${fmt_fixed(real, 1u64, false, 0.05)} dB"
+            }
+        },
+        .Gain => "${format_decibels(real)} dB",
+        .Pan => format_pan(real),
+        .Ratio => "${fmt_fixed(real, 1u64, false, 0.05)}:1",
+        .Times => "${fmt_fixed(real, 2u64, false, 0.005)} ×",
+        .Octaves => "${fmt_fixed(real, 1u64, true, 0.05)} oct",
+        .Q => "${fmt_fixed(real, 2u64, false, 0.005)} Q",
+        .Louder => "${fmt_fixed(real, 1u64, true, 0.05)} dB",
+        .Semitones => "${fmt_fixed(real, 1u64, true, 0.05)} st",
+        .Radians => "${fmt_fixed(real, 2u64, false, 0.005)} rad",
+        .Vowel => {
+            let vi = std.f64.round(real.clamp(0.0, 1.0) * 4.0).to_u64()
+            if vi == 0u64 {
+                "A"
+            } else if vi == 1u64 {
+                "E"
+            } else if vi == 2u64 {
+                "I"
+            } else if vi == 3u64 {
+                "O"
+            } else {
+                "U"
+            }
+        },
+    }
+}
+
+priv fn clamp01_f32(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { 0.0 } else { v.clamp(0.0, 1.0) }
+}
+
+/// Two-triangle rectangle whose shared diagonal is exact (no AA seam, no double alpha).
+pub fn fill_rect_seamless(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, ink: ui.Color) {
+    let tl = ui.canvas.Pt.new(x0, y0)
+    let tr = ui.canvas.Pt.new(x1, y0)
+    let br = ui.canvas.Pt.new(x1, y1)
+    let bl = ui.canvas.Pt.new(x0, y1)
+    c.tri_solid(tl, tr, br, ink, ui.engine.TRI_SHARP_CA)
+    c.tri_solid(tl, br, bl, ink, ui.engine.TRI_SHARP_AB)
+}

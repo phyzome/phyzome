@@ -1,0 +1,118 @@
+namespace one
+
+priv const SW_HEAD: str = "\"title\":\"s\",\"rules\":2,\"knobs\":{\"echo\":{\"name\":\"Echo\",\"low\":0,\"high\":1,\"start\":0.5}},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\",\"attack\":2,\"release\":60},{\"as\":\"tone\",\"do\":\"sine\",\"pitch\":\"key\"}],\"out\":\"tone * amp * 0.3\",\"ends\":\"amp\""
+priv const SW_DIRT: str = "{\"as\":\"dirt\",\"do\":\"fold\",\"amount\":0.5}"
+priv const SW_BACK: str = "{\"as\":\"back\",\"do\":\"echo\",\"add\":\"echo\",\"beats\":0.25,\"again\":0.3}"
+priv const SW_HALL: str = "{\"as\":\"hall\",\"do\":\"room\",\"hears\":\"HEARS\",\"add\":0.4,\"time\":0.8}"
+priv const SW_LAST: str = "{\"as\":\"last\",\"do\":\"clip\",\"amount\":0.4}"
+
+priv fn read_as(text: str) -> std.json.Value { std.json.Value.parse(text) catch { _ => .Null } }
+// Two parts with one sound; `more` stands in the first.
+priv fn two(after: str, more: str) -> std.json.Value {
+    read_as("{\"one\":1,\"title\":\"x\",\"bpm\":120,\"beats\":8,\"sounds\":{\"s\":{$SW_HEAD,\"after\":[$after]}},\"lines\":{\"l\":[[0,1,50,100],[1.5,2,57,90],[4,1,45,120]],\"m\":[[0.5,3,62,80]]},\"parts\":{\"a\":{\"sound\":\"s\",\"line\":\"l\"$more},\"b\":{\"sound\":\"s\",\"line\":\"m\"}}}")
+}
+priv fn played_as(v: std.json.Value, block: u64) -> Vec<f32> fails { Wrong } {
+    let p = plan_of(v)?
+    let a = player_new(p, false)
+    play(mut a, p, 96000, block)
+}
+priv fn refused_for(song: std.json.Value, change: str) -> str {
+    try { let _ = changed(song, read_as(change))?; "" } catch { Wrong { at, why } => "$at $why" }
+}
+
+test "an effect that is switched off is as if it were not there, only in this part" {
+    let all = "$SW_DIRT,$SW_BACK,${SW_HALL.replace("HEARS", "back")},$SW_LAST"
+    // The hall heard the echo; with that off it hears what the echo heard.
+    for (off, left) in [("[\"back\"]", "$SW_DIRT,${SW_HALL.replace("HEARS", "dirt")},$SW_LAST"), ("[\"dirt\",\"back\"]", "${SW_HALL.replace("HEARS", "dry")},$SW_LAST"), ("[\"hall\",\"last\"]", "$SW_DIRT,$SW_BACK"), ("[]", all.clone())] {
+        let song = two(all, ",\"off\":$off")
+        // The other part has the whole sound: once more as a sound of its own.
+        let other = two(left, "").encode().replace("\"lines\":", "\"lines\":").replace("\"b\":{\"sound\":\"s\"", "\"b\":{\"sound\":\"whole\"").replace("\"sounds\":{", "\"sounds\":{\"whole\":{$SW_HEAD,\"after\":[$all]},")
+        let x = played_as(song, 256)?
+        std.test.assert_eq("off $off", x == played_as(read_as(other), 256)?, true)
+        std.test.assert_eq("blocks $off", x == played_as(song, 97)?, true)
+    }
+    assert(played_as(two(all, ",\"off\":[\"back\"]"), 256)? != played_as(two(all, ""), 256)?)
+}
+
+test "switching an effect off and on while it plays makes no click, takes no memory of the notes, and goes back to the byte" {
+    let all = "$SW_DIRT,$SW_BACK,${SW_HALL.replace("HEARS", "back")},$SW_LAST"
+    let song = two(all, "")
+    for name in ["back", "hall", "dirt", "last"] {
+        let (gone, back, p) = changed(song, read_as("{\"set\":\"a.off\",\"to\":[\"$name\"]}"))?
+        let (home, _, _) = changed(gone, back)?
+        assert(home.encode() == song.encode())
+        let q = plan_of(song)?
+        let a = player_new(q, false)
+        let before = play(mut a, q, 30000, 256)
+        let b = player_bare(p, false)
+        take_over(mut b, p, mut a, q)
+        let off = play(mut b, p, 12000, 256)
+        a = player_bare(q, false)
+        take_over(mut a, q, mut b, p)
+        let on = play(mut a, q, 12000, 256)
+        let (far, last) = (0.0f32, before[before.len() - 2])
+        for part in [off, on] { for i in 0..part.len() / 2 { far = std.f32.max(far, (part[2 * i] - last).abs()); last = part[2 * i] } }
+        let calm = 0.0f32
+        for i in 1..before.len() / 2 { calm = std.f32.max(calm, (before[2 * i] - before[2 * i - 2]).abs()) }
+        std.test.assert_eq("$name: $far beside $calm", far < 1.6 * calm, true)
+        assert(a.parts[0].missed == 0)
+    }
+}
+
+test "off is checked, and a preset takes it along" {
+    let song = two("$SW_DIRT,$SW_BACK", ",\"off\":[\"back\"]")
+    for (to, says) in [("[\"hall\"]", "parts.a.off.0 is no effect of s; there are dirt, back"), ("[\"dirt\",\"dirt\"]", "parts.a.off.1 dirt is there twice"), ("\"dirt\"", "parts.a.off must be a list"), ("[1]", "parts.a.off.0 is no effect")] {
+        let why = refused_for(song, "{\"set\":\"a.off\",\"to\":$to}")
+        std.test.assert_eq("$to: $why", why.starts_with(says), true)
+    }
+    let text = preset_of(song, "a")?
+    let more = read_as("{\"phrase\":{\"bpm\":120,\"beats\":8,\"notes\":[[0,1,50,100]]}}")
+    let small = phrase_song(read_as(preset_with(text, more)?))?
+    assert(text.contains("\"off\":[\"back\"]") && small.encode().contains("\"off\":[\"back\"]"))
+    let now = song.clone()
+    for c in taken(song, read_as(text), "c", "l")? { let (next, _, _) = changed(now, read_as(c))?; now = move next }
+    assert(preset_of(now, "c")? == text)
+    let bad = try { let _ = preset_with(text.replace("[\"back\"]", "[\"no\"]"), more)?; "" } catch { Wrong { at, why } => "$at $why" }
+    std.test.assert_eq(bad, bad.starts_with("off.0 is no effect"), true)
+}
+
+test "a locked part stays as it is, its sound and notes too, until it is unlocked" {
+    let song = two("$SW_DIRT,$SW_BACK", ",\"locked\":true")
+    for c in ["{\"set\":\"a.echo\",\"to\":0.1}", "{\"set\":\"a.mix.gain\",\"to\":0.1}", "{\"set\":\"a.off\",\"to\":[\"back\"]}", "{\"set\":\"l@0.key\",\"to\":40}", "{\"add\":\"l\",\"note\":[3,1,50,90]}",
+        "{\"set\":\"sounds.s.after.dirt.amount\",\"to\":0.1}", "{\"drop\":\"a\"}", "{\"set\":\"a.line\",\"to\":\"m\"}", "{\"set\":\"parts\",\"to\":{\"b\":{\"sound\":\"s\",\"line\":\"m\"}}}"] {
+        let why = refused_for(song, c)
+        std.test.assert_eq("$c: $why", why.contains("locked"), true)
+    }
+    for c in ["{\"set\":\"a.mute\",\"to\":true}", "{\"set\":\"b.echo\",\"to\":0.1}", "{\"set\":\"m@0.5.key\",\"to\":40}", "{\"set\":\"bpm\",\"to\":90}", "{\"drop\":\"a.locked\"}", "{\"set\":\"a.locked\",\"to\":false}"] {
+        let (next, back, _) = changed(song, read_as(c))?
+        let (home, _, _) = changed(next, back)?
+        std.test.assert_eq(c, home.encode() == song.encode(), true)
+    }
+    let (free, _) = changed_all(song, ["{\"drop\":\"a.locked\"}", "{\"set\":\"a.echo\",\"to\":0.1}"])?
+    assert(free.encode() == two("$SW_DIRT,$SW_BACK", ",\"set\":{\"echo\":0.1}").encode())
+    assert(played_as(song, 256)? == played_as(two("$SW_DIRT,$SW_BACK", ""), 256)?)
+    assert(refused_for(two(SW_DIRT, ""), "{\"set\":\"a.locked\",\"to\":1}") == "parts.a.locked must be true or false")
+}
+
+test "the first section by its name, and back" {
+    let song = two(SW_DIRT, "")
+    let (next, back, _) = changed(song, read_as("{\"set\":\"sections.intro\",\"to\":[1,2]}"))?
+    let (home, _, _) = changed(next, back)?
+    assert(sections_of(next, 8.0)?.len() == 1 && home.encode() == song.encode())
+}
+
+test "a key beside the song is heard without what the part and its group switch off" {
+    let song = two("$SW_DIRT,$SW_BACK", ",\"off\":[\"back\"],\"into\":\"g\"").encode()
+        .replace("\"parts\":{", "\"parts\":{\"g\":{\"sound\":\"bus\",\"off\":[\"last\"]},").replace("\"sounds\":{", "\"sounds\":{\"bus\":{\"title\":\"b\",\"rules\":2,\"knobs\":{},\"after\":[$SW_LAST]},")
+    let small = plan_of(read_as(one_note(read_as(song), "a", 0.0, 1.0, 50.0, 100.0)?))?
+    for q in small.parts { std.test.assert_eq(q.id, small.sounds[q.sound].after.len(), if q.group { 0u64 } else { 1 }) }
+}
+
+test "a locked part with a sound of older rules is brought over, and stays locked" {
+    let old = two("$SW_DIRT,$SW_BACK", ",\"locked\":true").encode().replace("\"rules\":2", "\"rules\":1")
+    let b = bringing(read_as(old))?
+    assert(!b.changes.is_empty())
+    let (next, _) = changed_all(read_as(old), b.changes[..])?
+    assert(next.encode() == two("$SW_DIRT,$SW_BACK", ",\"locked\":true").encode())
+    assert(refused_for(next, "{\"set\":\"a.echo\",\"to\":0.1}").contains("locked"))
+}

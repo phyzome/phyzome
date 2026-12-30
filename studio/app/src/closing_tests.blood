@@ -1,0 +1,216 @@
+namespace app
+
+// Every way to close, on every disk, with everything that can be owed. Two rules hold in all of them: nobody goes with something that is owed and did not
+// stand in the bar, and once it stood there nobody has to ask a third time.
+
+@derive(Copy, Eq)
+enum TestDisk { Good, Slow, Hangs, Refuses,
+    /// It refuses until the warning was read.
+    Heals,
+    /// Another program writes the song before each step, or holds the versions without end.
+    Others, Locked }
+@derive(Copy, Eq)
+enum TestTake { No, Runs, Finishes, Hangs, Beside }
+priv const TENTH: u64 = 100000000
+
+priv fn names_of(d: TestDisk) -> str { match d { .Good => "good", .Slow => "slow", .Hangs => "hanging", .Refuses => "refusing", .Heals => "healed", .Others => "others write", .Locked => "versions held" } }
+priv fn takes_of(t: TestTake) -> str { match t { .No => "none", .Runs => "running", .Finishes => "finishing", .Hangs => "hanging", .Beside => "beside" } }
+
+/// The window for half a minute, a round each tenth of a second. How it ended: "" or what is wrong, how many closes it took, and what stood in the bar.
+priv fn closes_at(mut m: Pretend, mut locked: Holds, owed: u64, take: TestTake, disk: TestDisk, closes: Vec<u64>, more: u64) -> (str, u64, str) needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, record.Drive, input.Input }
+    fails { std.sys.IoError, std.Malformed, live.LiveError }
+{
+    let s = opened(AT)?
+    let (app, k) = (window(s), nobody_yet())
+    s.begins_beside()
+    let _ = works(mut s, mut app, mut k, ALL)
+    let t0 = std.perf.now_ns()
+    let gone = t0 - HANGS_NS - 1u64
+    if disk == .Refuses || disk == .Heals { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 1u64 }) }
+    if disk == .Locked { let other = versions.Versions.open(AT)?; if std.mem.replace(mut locked.fd, .Some(other.keeps_out()?)) is .Some(q) { std.sys.Fs.close_quiet(move q) } }
+    let turns = 0u64
+    for i in 0..owed { assert(does_step(mut s, tempo(101.0 + i.to_f64()))) }
+    let (runs, more_at) = (take == .Runs, more)
+    let ends_at: Option<u64> = .None
+    if take == .Hangs { m.away = .Ends; m.away_at = gone }
+    if take == .Beside { let _ = m.misses("The take lies beside the song, not in it: why") }
+    if take == .Finishes { ends_at = .Some(0u64) }
+    let (c, came, before) = (Closing {}, false, "")
+    let (bar, since, read, after, made, last) = ("", 0u64, "", 0u64, 0u64, 0u64)
+    for r in 0..600u64 {
+        let now = t0 + (r + 1u64) * TENTH
+        if r == more_at { came = true; assert(does_step(mut s, tempo(150.0))) }
+        // The disk.
+        let works_now = disk != .Hangs && (disk != .Slow || r % 20u64 == 19u64)
+        let was = s.desk.since
+        let _ = s.from_outside(mut app, now)
+        if disk == .Others && !s.desk.out.is_empty() { let to = "\"title\":\"their ${turns + 1u64}\""; let _ = theirs(AT, if turns == 0u64 { "\"title\":\"x\"" } else { "\"title\":\"their $turns\"" }, to)?; turns = turns + 1u64 }
+        if works_now { let _ = works(mut s, mut app, mut k, if disk == .Slow { 1u64 } else { ALL }) }
+        if s.desk.since != was || r == more_at { s.desk.since = now }
+        // The take.
+        if ends_at is .Some(from) {
+            m.away = .Ends
+            m.away_at = std.num.min(m.away_at, t0)
+            if m.away_at == 0u64 { m.away_at = t0 }
+            if disk == .Hangs { if r > from + 100u64 { m.away_at = gone } }
+            else if r > from + 15u64 {
+                m.away = .Nothing
+                ends_at = .None
+                if disk == .Refuses || disk == .Heals { m.word = m.misses("The take lies beside the song, not in it: why") }
+            }
+        }
+        if runs { m.away = .Writes; m.away_at = t0 }
+        if m.word != "" { app.notice_text = std.mem.replace(mut m.word, "") }
+        // The hand.
+        for q in closes { if q == r {
+            made = made + 1u64
+            // What stood there so far was not about the step that came to it.
+            if r > more_at && since <= more_at { since = r; before = read.clone(); read = ""; after = 0u64; more_at = 9999u64 }
+            // A second one within the time of the last try is the same wish.
+            if read != "" && r > last + 12u64 { after = after + 1u64; last = r }
+            c.wants("Close", mut s, mut m, mut app, true, now, now)
+            if runs { runs = false; ends_at = .Some(r) }
+        } }
+        let goes = c.turn(mut s, mut m, mut app, false, true, now, now)
+        if goes == .Goes || goes == .Without || goes == .AtOnce {
+            let left = 0u64
+            if read_song_file(AT)? != s.history.current_json() { left = owed + (if came { 1u64 } else { 0u64 }) }
+            let taken = runs || m.stands(s) != .Rests
+            if left > 0u64 && !(read.contains(steps_word(left)) || left == 1u64 && read.contains("Not saved")) { return ("gone without $left steps, read: $read", made, read) }
+            if taken && !read.contains("take") && !before.contains("take") { return ("gone without the take, read: $read", made, read) }
+            if left == 0u64 && !taken && goes != .Goes { return ("nothing was owed, and it says so", made, read) }
+            return ("", made, read)
+        }
+        if after > 1u64 { return ("asked $after times after it was read: $read", made, read) }
+        // What the person reads: it counts after half a second.
+        if app.notice_text != bar { bar = app.notice_text.clone(); since = r }
+        if r >= since + 5u64 && bar.contains("to lose") || r >= since + 5u64 && bar.contains(" again to ") || r >= since + 5u64 && bar.contains("may be lost") || r >= since + 5u64 && take != .No && bar.contains("take lies beside") {
+            if read != bar { read = bar.clone(); after = 0u64 }
+            if disk == .Heals { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 }) }
+        }
+    }
+    ("never closed after $made, bar: $bar", made, read)
+}
+
+test "closing: whatever is owed, on whatever disk, however often it is asked" {
+    let (all, wrong, rows) = (0u64, "", "")
+    // Ten closes in every course, at once behind each other, far apart, and with a step between the warning and the next close.
+    let ways: Vec<(Vec<u64>, u64)> = [([10u64, 60u64, 160u64, 230u64, 300u64, 370u64], 9999u64), ([10u64, 11u64, 12u64, 13u64, 170u64, 171u64, 240u64, 310u64, 380u64], 9999u64), ([10u64, 170u64, 240u64, 310u64, 380u64, 450u64], 165u64)]
+    for owed in [0u64, 1u64, 2u64] { for take in [TestTake.No, .Runs, .Finishes, .Hangs, .Beside] { for disk in [TestDisk.Good, .Slow, .Hangs, .Refuses, .Heals] {
+        let line = ""
+        for w in 0..ways.len() {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, record.RealDrive, input.Input } {
+                let m = Pretend { on: true }
+                defer m.close()
+            let locked = Holds {}
+            defer locked.ends()
+                let locked = Holds {}
+                defer locked.ends()
+                let (bad, n, read) = closes_at(mut m, mut locked, owed, take, disk, ways[w].0, ways[w].1)?
+                all = all + 1u64
+                line.push(" $n")
+                if bad != "" { wrong.push("$owed steps, take ${takes_of(take)}, disk ${names_of(disk)}, way $w: $bad\n") }
+                if w == 0u64 && read != "" { line.push(" [$read]") }
+            }
+        }
+        rows.push("$owed steps, take ${takes_of(take)}, disk ${names_of(disk)}:$line\n")
+    } } }
+    provide { std.sys.Host } { std.sys.Stdio.write_err_bytes("closing, $all courses, how many closes each took and what was read:\n$rows$wrong")? }
+    assert(all == 225u64 && wrong == "")
+}
+
+test "what is said before going names all of it, fits, and stays in the bar" {
+    for steps in [0u64, 1u64, 2u64, 123u64] { for take in [TakeStands.Rests, .Works, .Stuck, .Hangs, .Beside] { for silent in [false, true] { for again in ["Close", "Open", "Rename"] {
+        if steps == 0u64 && take == .Rests { continue }
+        // Nothing has come to a halt yet: nothing is said.
+        if !silent && take == .Works { continue }
+        let l = Loss { steps, newest: steps, why: "save failed: the disk is full", take, silent, busy: silent, miss: NOT_SAFE.clone() }
+        let w = l.words(again)
+        std.test.assert_eq("too long: $w", if w.len() <= WARNING_MOST { "" } else { "bad" }, "")
+        std.test.assert_eq("goes away: $w", if app_ui.must_be_read(w) || w == NOT_SAFE { "" } else { "bad" }, "")
+        if again == "Close" {
+            if steps > 1u64 { std.test.assert_eq("how many: $w", if w.contains("$steps steps") { "" } else { "bad" }, "") }
+            if take != .Rests { std.test.assert_eq("no take: $w", if w.contains("take") { "" } else { "bad" }, "") }
+        }
+    } } } }
+}
+
+test "with many copies on the way it still fits: two lines before going, one line where this song just stays" {
+    for take in [TakeStands.Rests, .Works, .Stuck, .Hangs, .Beside] { for steps in [0u64, 123u64] { for silent in [false, true] { for again in ["Close", "Open", "Rename"] {
+        let w = Loss { steps, newest: steps, why: "save failed: the disk is full", take, silent, busy: silent, miss: NOT_SAFE.clone(), copy: "12 copies and 3 new songs", copies: 15u64 }.words(again)
+        let most = if again != "Close" && (silent || take == .Hangs) { NOTICE_MOST } else { WARNING_MOST }
+        std.test.assert_eq("too long: $w", if w.char_count() <= most { "" } else { "bad" }, "")
+    } } } }
+}
+
+test "a warning that did not stand in the bar does not count, and a new loss is said anew" {
+    let (c, bar) = (Closing {}, "")
+    let l = Loss { steps: 1u64, newest: 1u64, why: "save failed: the disk is full" }
+    c.asks(l, bar, true, 0u64, 0u64)
+    assert c.round(l, mut bar, [], true, 0u64, 0u64) == .Stays && bar == "1 step is not saved. Close again to go without it. The disk is full"
+    // Something else took its place: it comes back, and its time begins anew.
+    bar = "Take recorded"
+    assert c.round(l, mut bar, [], true, 400000000u64, 0u64) == .Stays && bar.starts_with("1 step is not saved")
+    c.asks(l, bar, true, 600000000u64, 0u64)
+    assert c.round(l, mut bar, [], true, 600000000u64, 0u64) == .Stays
+    c.asks(l, bar, true, 1200000000u64, 0u64)
+    assert c.lets_go
+    // Another step was lost since.
+    let more = Loss { steps: 2u64, newest: 2u64, why: "save failed: the disk is full" }
+    c.asks(more, bar, true, 1300000000u64, 0u64)
+    assert !c.lets_go && c.round(more, mut bar, [], true, 1300000000u64, 0u64) == .Stays && bar == "2 steps are not saved. Close again to go without them. The disk is full"
+    for t in [1400000000u64, 1900000000u64] { let _ = c.round(more, mut bar, [], true, t, 0u64) }
+    c.asks(more, bar, true, 2000000000u64, 0u64)
+    assert c.round(more, mut bar, [], true, 2000000000u64, 0u64) == .Without
+    // The same words of another step that gave way.
+    let (d, a, b) = (Closing {}, Loss { gone: "x", gone_n: 1u64 }, Loss { gone: "x", gone_n: 2u64 })
+    d.told = .Some(a.clone())
+    assert d.covers(a) && !d.covers(b)
+}
+
+test "another song: nobody leaves while the disk hangs, and what it refused is said once" {
+    let (c, bar) = (Closing { again: "Open" }, "")
+    let l = Loss { steps: 2u64, newest: 2u64, silent: true, busy: true }
+    for i in 1..4u64 {
+        c.asks(l, bar, true, i * 5000000000u64, i * 5000000000u64)
+        assert c.round(l, mut bar, [], true, i * 5000000000u64, i * 5000000000u64) == .Stays && bar == "The disk does not answer. This song stays open"
+    }
+    let no = Loss { steps: 2u64, newest: 2u64, why: "save failed: the disk is full" }
+    c.asks(no, bar, true, 0u64, 0u64)
+    assert c.round(no, mut bar, [], true, 0u64, 0u64) == .Stays && bar == "2 steps are not saved. Open again to go without them. The disk is full"
+    for t in [1u64, WARNED_NS + 1u64] { let _ = c.round(no, mut bar, [], true, t, 0u64) }
+    c.asks(no, bar, true, WARNED_NS + 2u64, 0u64)
+    assert c.round(no, mut bar, [], true, WARNED_NS + 2u64, 0u64) == .Without
+}
+test "a step in the very round of the close, after a take that was warned about: it is saved, and then Studio goes" {
+    let (c, bar) = (Closing {}, "")
+    let take = Loss { take: .Beside, nth: 1u64, miss: "The take lies beside the song, not in it: why" }
+    let sec: u64 = 1000000000
+    c.asks(take, bar, true, 0u64, 0u64)
+    for i in 0..3u64 { assert c.round(take, mut bar, [], true, i * sec, i * sec) == .Stays }
+    std.test.assert_eq("warned", bar, take.miss)
+    let both = Loss { take: .Beside, nth: 1u64, miss: take.miss.clone(), steps: 1u64, newest: 7u64, busy: true }
+    c.asks(both, bar, true, 4u64 * sec, 4u64 * sec)
+    assert !c.lets_go && c.round(both, mut bar, [], true, 4u64 * sec, 4u64 * sec) == .Waits
+    assert c.round(take, mut bar, [], true, 5u64 * sec, 5u64 * sec) == .Without
+    // What was first read while this close waited holds it: nobody has answered that yet.
+    let (d, line) = (Closing {}, "")
+    let hangs = Loss { steps: 1u64, newest: 1u64, busy: true, silent: true }
+    d.asks(hangs, line, true, 0u64, 0u64)
+    for i in 0..9u64 { assert d.round(hangs, mut line, [], true, i * sec, i * sec) == .Waits }
+    assert d.told.is_some()
+}
+
+test "closing while another program writes the song all the time, or holds its versions: it is said, and the second close goes" {
+    for disk in [TestDisk.Others, .Locked] { for owed in [1u64, 2u64] { for take in [TestTake.No, .Beside] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, record.RealDrive, input.Input } {
+            let m = Pretend { on: true }
+            defer m.close()
+            let locked = Holds {}
+            defer locked.ends()
+            let (bad, n, read) = closes_at(mut m, mut locked, owed, take, disk, [10u64, 60u64, 160u64, 230u64, 300u64, 370u64], 9999u64)?
+            std.test.assert_eq("${names_of(disk)}, $owed steps, take ${takes_of(take)}, after $n: $read", bad, "")
+            assert n <= 3u64
+        }
+    } } }
+}

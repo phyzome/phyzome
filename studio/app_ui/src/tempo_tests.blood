@@ -1,0 +1,146 @@
+namespace app_ui
+
+priv fn tempo_app() -> StudioState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError } { new_window(.Light)? }
+
+test "the tempo is pulled on its number: whole steps, tenths with Shift, limits, one edit, and Esc puts it back" {
+    provide { std.sys.Host } {
+        let app = tempo_app()?
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        let text = ui.OutlineText { advance: 7.5 }
+        app.head_beat = 90.0
+        let _ = w.step(app, mut sh, text)
+        let .Some(r) = w.rect_of(tempo_place()) else { assert false; return }
+        // Big enough to hit, and the window is told that it is a control.
+        assert r.w > 44.0 && r.h > 24.0
+        let at: [f32; 192] = [0.0; 192]
+        let n = bar_places(mut w, HEAD_H, mut at)
+        let told = false
+        for i in 0..n { if at[4u64 * i] == r.x && at[4u64 * i + 1u64] == r.y { told = true } }
+        assert told
+        let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+        w.input(mut app, ui.Input.Move { x, y })
+        assert app.pulls_tempo(w)
+        // A click alone changes nothing.
+        w.input(mut app, ui.Input.Down { x, y })
+        w.input(mut app, ui.Input.Up { x, y })
+        assert app.song.bpm == 140.0 && app.pending_commits.is_empty() && app.tempo_asked is .None
+        // Up by 30 points: ten beats a minute more, heard before the hand lets go, not yet written.
+        w.input(mut app, ui.Input.Down { x, y })
+        w.input(mut app, ui.Input.Move { x, y: y - 30.0 })
+        assert app.song.bpm == 150.0 && (app.tempo_asked ?? 0.0) == 150.0 && app.pending_commits.is_empty() && app.tempo.held
+        assert live.song_beat_at_frame(app.song, app.head_frame) > 89.99 && live.song_beat_at_frame(app.song, app.head_frame) < 90.01
+        ui.App.on(mut app, StudioMsg.PullTempo { phase: 1u8, y: app.tempo.y - 15.0, fine: true }, mut ui.Cmds.new<StudioMsg>())
+        assert app.song.bpm == 150.5
+        // Far beyond, it stops at the end and comes back at once.
+        w.input(mut app, ui.Input.Move { x, y: y - 900.0 })
+        assert app.song.bpm == 240.0
+        w.input(mut app, ui.Input.Move { x, y: y - 870.0 })
+        assert app.song.bpm == 230.0
+        w.input(mut app, ui.Input.Move { x, y: y + 900.0 })
+        assert app.song.bpm == 40.0
+        w.input(mut app, ui.Input.Key { key: .Escape })
+        assert app.song.bpm == 140.0 && !app.tempo.held && (app.tempo_asked ?? 0.0) == 140.0
+        w.input(mut app, ui.Input.Up { x, y: y + 900.0 })
+        assert app.pending_commits.is_empty()
+        // Many steps, one edit.
+        w.input(mut app, ui.Input.Down { x, y })
+        for i in 1..20u64 { w.input(mut app, ui.Input.Move { x, y: y - i.to_f32() * 3.0 }) }
+        w.input(mut app, ui.Input.Up { x, y: y - 57.0 })
+        assert app.song.bpm == 159.0 && app.pending_commits.len() == 1u64 && app.pending_commits[0].num_val == 159.0 && app.pending_commits[0].param_key == TEMPO_KEY
+        // Less than a step from the end it still gets there.
+        app.pending_commits.clear()
+        live.put_song_tempo(mut app.song, 239.9)
+        let cm = ui.Cmds.new<StudioMsg>()
+        ui.App.on(mut app, StudioMsg.PullTempo { phase: 0u8, y: 26.0, fine: false }, mut cm)
+        ui.App.on(mut app, StudioMsg.PullTempo { phase: 1u8, y: 0.0, fine: false }, mut cm)
+        assert app.song.bpm == 240.0
+        // Another edit saved under the hand brings the file's tempo: the hand's stays, for the sound too.
+        live.put_song_tempo(mut app.song, 239.9)
+        app.tempo_asked = .None
+        app.keep_tempo(240.0)
+        assert app.song.bpm == 240.0 && (app.tempo_asked ?? 0.0) == 240.0
+    }
+}
+
+test "a new tempo in a song with takes says that these keep their own" {
+    provide { std.sys.Host } {
+        let app = tempo_app()?
+        for takes in [false, true] {
+            if takes { app.song.parts[0].pieces = [live.PieceInfo { id: "one", of: "voice", at: 16.0, beats: 8.0, from: 2.0, to: 6.0 }] }
+            app.pending_commits.clear()
+            let cm = ui.Cmds.new<StudioMsg>()
+            ui.App.on(mut app, StudioMsg.PullTempo { phase: 0u8, y: 26.0, fine: false }, mut cm)
+            ui.App.on(mut app, StudioMsg.PullTempo { phase: 1u8, y: -34.0, fine: false }, mut cm)
+            ui.App.on(mut app, StudioMsg.PullTempo { phase: 2u8, y: -34.0, fine: false }, mut cm)
+            assert app.pending_commits.len() == 1u64
+            let says = app.pending_commits[0].tells.clone()
+            std.test.assert_eq(says, if takes { says.contains("keep their own speed") && says.contains("Undo") } else { says == "" }, true)
+        }
+    }
+}
+
+test "another part comes into the open notes: they show where its notes lie, by a click and by the keys" {
+    provide { std.sys.Host } {
+        let app = tempo_app()?
+        app.notes.open = true
+        for step in 0..app.song.parts.len() + 3 {
+            if step < app.song.parts.len() { ui.App.on(mut app, StudioMsg.SelectPart { index: step }, mut ui.Cmds.new<StudioMsg>()) } else { ui.App.on(mut app, StudioMsg.SelectPrev, mut ui.Cmds.new<StudioMsg>()) }
+            let i = selected_index(app)
+            if app.song.parts[i].notes.is_empty() { continue }
+            let seen = 0u64
+            for n in app.song.parts[i].notes { if n.key.to_f64() >= app.notes.low_key && n.key.to_f64() < app.notes.low_key + app.notes.key_span { seen = seen + 1 } }
+            std.test.assert_eq("${app.song.parts[i].id}: $seen", seen > 0 && app.notes.keys_of_part == i.to_i64(), true)
+        }
+    }
+}
+
+test "the tempo is typed after a double click or by the menu: Return takes it as one step, Escape and nonsense leave it" {
+    provide { std.sys.Host } {
+        let app = tempo_app()?
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        rows_come(mut app, mut w, mut sh)
+        let r = w.rect_of(tempo_place()) ?? ui.Rect.zero()
+        let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+        let tries: [(str, bool, ui.KeyIn, f64); 8] = [("128", false, ui.KeyIn.Enter, 128.0), ("97,5 bpm", true, .Enter, 97.5), ("120", true, .Escape, 140.0), ("fast", true, .Enter, 140.0), ("1000", true, .Enter, 140.0), ("-90", true, .Enter, 140.0), ("", true, .Enter, 140.0), ("140", true, .Enter, 140.0)]
+        for (text, menu, key, want) in tries {
+            live.put_song_tempo(mut app.song, 140.0)
+            app.pending_commits.clear()
+            app.notice_text = ""
+            if menu { ui.App.on(mut app, menu_step(app, MENU_TEMPO) ?? .Quit, mut ui.Cmds.new<StudioMsg>()) }
+            else { w.input(mut app, ui.Input.Move { x, y }); for _ in 0..2u64 { w.input(mut app, ui.Input.Down { x, y }); w.input(mut app, ui.Input.Up { x, y }) } }
+            assert app.types_tempo()
+            rows_come(mut app, mut w, mut sh)
+            assert w.focused() == tempo_field_at() && w.rect_of(name_field_at(app.selected_part)).is_none()
+            for r in menu_rows(app, "", "") { assert !r.on || r.id >= 20 && r.id <= 27 }
+            ui.App.on(mut app, StudioMsg.PartTyped { text: text.clone() }, mut ui.Cmds.new<StudioMsg>())
+            w.input(mut app, ui.Input.Key { key })
+            let good = app.naming.is_none() && app.song.bpm == want && app.pending_commits.len() == (if want == 140.0 { 0u64 } else { 1u64 }) && app.notice_text.contains("from 40 to 240") == (text == "fast" || text == "1000" || text == "-90")
+            std.test.assert_eq("$text: ${app.song.bpm} ${app.pending_commits.len()} ${app.notice_text}", good, true)
+        }
+    }
+}
+
+test "a tempo that comes from outside while the field is open stays, unless another one was typed" {
+    provide { std.sys.Host } {
+        let ways: [(str, f64, u64); 3] = [("", 100.0, 0), ("120", 100.0, 0), ("90", 90.0, 1)]
+        for (typed, want, writes) in ways {
+            let app = tempo_app()?
+            live.put_song_tempo(mut app.song, 120.0)
+            ui.App.on(mut app, StudioMsg.TypeTempo, mut ui.Cmds.new<StudioMsg>())
+            live.put_song_tempo(mut app.song, 100.0)
+            if typed != "" { ui.App.on(mut app, StudioMsg.PartTyped { text: typed.clone() }, mut ui.Cmds.new<StudioMsg>()) }
+            ui.App.on(mut app, StudioMsg.PartNamed { keep: true }, mut ui.Cmds.new<StudioMsg>())
+            assert app.naming.is_none() && app.song.bpm == want && app.pending_commits.len() == writes && app.notice_text == ""
+        }
+        // In a song without a track the field stays open too.
+        let bare = StudioState.new(no_parts(), .Light, false)
+        ui.App.on(mut bare, StudioMsg.TypeTempo, mut ui.Cmds.new<StudioMsg>())
+        ui.App.on(mut bare, StudioMsg.PartTyped { text: "90" }, mut ui.Cmds.new<StudioMsg>())
+        bare.song_saved()
+        assert bare.types_tempo()
+    }
+}

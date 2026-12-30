@@ -1,0 +1,325 @@
+namespace app
+
+// Sound files of every common kind come into a song. All of them are calculated: here, or once for the two in tests/studio/sound-files.
+
+priv fn bs_n(mut b: Vec<u8>, x: u64, bytes: u64, big: bool) { for k in 0..bytes { b.push(((x >> (8u64 * (if big { bytes - 1u64 - k } else { k }))) & 255u64).to_u8()) } }
+priv fn bs_t(mut b: Vec<u8>, t: str) { for c in std.bytes.of_str(t) { b.push(c) } }
+// Tones of 500 Hz on the left and 1500 on the right, half as loud, one second.
+priv fn bs_at(i: u64, right: bool, rate: u64) -> f64 { (if right { 0.125 } else { 0.25 }) * std.f64.sin(2.0 * std.f64.PI * (if right { 1500.0 } else { 500.0 }) * i.to_f64() / rate.to_f64()) }
+priv fn bs_wav(rate: u64, channels: u64, bits: u64, times: f64) -> Vec<u8> {
+    let (b, size): (Vec<u8>, u64) = ([], rate * channels * bits / 8u64)
+    bs_t(mut b, "RIFF"); bs_n(mut b, 36u64 + size, 4u64, false); bs_t(mut b, "WAVEfmt "); bs_n(mut b, 16u64, 4u64, false)
+    bs_n(mut b, if bits == 32u64 { 3u64 } else { 1u64 }, 2u64, false); bs_n(mut b, channels, 2u64, false); bs_n(mut b, rate, 4u64, false); bs_n(mut b, rate * channels * bits / 8u64, 4u64, false)
+    bs_n(mut b, channels * bits / 8u64, 2u64, false); bs_n(mut b, bits, 2u64, false); bs_t(mut b, "data"); bs_n(mut b, size, 4u64, false)
+    for i in 0..rate { for c in 0..channels {
+        let x = bs_at(i, c == 1u64, rate) * times
+        if bits == 32u64 { bs_n(mut b, x.to_f32().to_bits().to_u64(), 4u64, false); continue }
+        let full = 1u64 << (bits - 1u64)
+        bs_n(mut b, ((x * full.to_f64()).round().to_i64() + (2u64 * full).to_i64()).to_u64() % (2u64 * full), bits / 8u64, false)
+    } }
+    move b
+}
+priv fn bs_aiff(channels: u64) -> Vec<u8> {
+    let (b, frames): (Vec<u8>, u64) = ([], 44100u64)
+    let size = frames * channels * 2u64
+    bs_t(mut b, "FORM"); bs_n(mut b, 46u64 + size, 4u64, true); bs_t(mut b, "AIFFCOMM"); bs_n(mut b, 18u64, 4u64, true)
+    bs_n(mut b, channels, 2u64, true); bs_n(mut b, frames, 4u64, true); bs_n(mut b, 16u64, 2u64, true)
+    // 44100 as a number of 80 bits.
+    bs_n(mut b, 16398u64, 2u64, true); bs_n(mut b, 44100u64 << 48u64, 8u64, true)
+    bs_t(mut b, "SSND"); bs_n(mut b, size + 8u64, 4u64, true); bs_n(mut b, 0u64, 8u64, true)
+    for i in 0..frames { for c in 0..channels { bs_n(mut b, ((bs_at(i, c == 1u64, 44100u64) * 32768.0).round().to_i64() + 65536).to_u64() % 65536u64, 2u64, true) } }
+    move b
+}
+// How loud this tone is in the middle half second, and how loud all the rest there is.
+priv fn bs_tone(x: Vec<f32>, hz: f64) -> (f64, f64) {
+    let (s, c, all): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 12000..36000u64 { let a = 2.0 * std.f64.PI * hz * i.to_f64() / 48000.0; let v = x[i].to_f64(); s = s + v * a.sin(); c = c + v * a.cos(); all = all + v * v }
+    let much = (s * s + c * c).sqrt() / 12000.0
+    (much, std.f64.max(0.0, all / 24000.0 - much * much * 0.5).sqrt())
+}
+priv fn bs_dir(name: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError, live.LiveError } {
+    let path = saved_as(name, new_song("X"))?
+    let from = "${path[0..path.len() - 10]}/from elsewhere"
+    std.sys.Fs.make_dir_all(from)?
+    (path, from)
+}
+priv fn bs_why(q: Result<SoundIn, str>) -> str { match q { .Ok(s) => "came as ${s.rec.id}", .Err(why) => why.clone() } }
+
+test "WAV, AIFF, MP3 and M4A, 22, 44.1, 48 and 96 kHz, one and two channels: 48 kHz, the same tones, the original as it was" {
+    provide { std.sys.Host, Coder } {
+        let (path, from) = bs_dir("bring-kinds")?
+        defer away(path)
+        let text = read_song_file(path)?
+        std.sys.Fs.write("$from/a.wav", bs_wav(44100u64, 1u64, 16u64, 1.0))?
+        std.sys.Fs.write("$from/b.wav", bs_wav(48000u64, 2u64, 24u64, 1.0))?
+        std.sys.Fs.write("$from/c.wav", bs_wav(96000u64, 2u64, 32u64, 1.0))?
+        std.sys.Fs.write("$from/d.aiff", bs_aiff(2u64))?
+        std.sys.Fs.write("$from/e.aif", bs_aiff(1u64))?
+        for (name, to) in [("two-tones.mp3", "f.mp3"), ("one-tone.mp3", "g.mp3")] { std.sys.Fs.write_atomic("$from/$to", std.sys.Fs.read(ss_resolve_path(["studio/tests/studio/sound-files/$name"])?)?.view_of())? }
+        let h = Coder.new(std.bytes.of_str("$from/h.m4a"), SMALL_BITS)
+        assert h != 0u64
+        let x: Vec<f32> = []
+        for i in 0..48000u64 { x.push(bs_at(i, false, 48000u64).to_f32()); x.push(bs_at(i, true, 48000u64).to_f32()) }
+        assert Coder.write(h, x[..]) == 1u32 && Coder.end(h) == 1u32
+        let all: Vec<(str, u64, f64)> = [("a.wav", 1u64, 0.0001), ("b.wav", 2u64, 0.000001), ("c.wav", 2u64, 0.00001), ("d.aiff", 2u64, 0.0001), ("e.aif", 1u64, 0.0001), ("f.mp3", 2u64, 0.001), ("g.mp3", 1u64, 0.001), ("h.m4a", 2u64, 0.001)]
+        for (name, channels, near) in all {
+            let (before, stat) = (std.sys.Fs.read("$from/$name")?, std.sys.Fs.lstat("$from/$name")?)
+            match sound_in(path, text, "$from/$name") {
+                .Err(why) => { std.test.assert_eq("$name", why, "") },
+                .Ok(s) => {
+                    assert s.rec.rate == 48000u64 && s.rec.channels == channels && s.rec.file == "${s.rec.id}.wav" && s.name == name
+                    let mine = std.sys.Fs.read("${folder.folder_of(path)}/${s.rec.file}")?
+                    let w = takes.wav(mine.view_of())?
+                    let (l, rest) = bs_tone(w.l, 500.0)
+                    let (r, rest_r): (f64, f64) = if channels == 2u64 { bs_tone(w.r, 1500.0) } else { (0.125, 0.0) }
+                    std.sys.Stdio.eprintln("$name: ${w.frames} frames, left $l rest $rest, right $r rest $rest_r")
+                    assert w.rate == 48000u64 && (w.frames == 48000u64 || name.ends_with(".mp3") && w.frames > 47900u64 && w.frames < 52000u64)
+                    // The program that made the two MP3 took 5 percent off (another decoder says the same).
+                    let made = if name.ends_with(".mp3") { 0.95 } else { 1.0 }
+                    assert (l - 0.25 * made).abs() < near && (r - (if channels == 2u64 { 0.125 * made } else { 0.125 })).abs() < near && rest < near && rest_r < near
+                },
+            }
+            let now = std.sys.Fs.lstat("$from/$name")?
+            assert std.sys.Fs.read("$from/$name")?.view_of() == before.view_of() && now.modified.ns == stat.modified.ns && now.inode == stat.inode
+        }
+        assert read_song_file(path)? == text
+    }
+}
+
+test "24 bits at 48 kHz come in bit for bit; one louder than full level keeps its tops" {
+    provide { std.sys.Host, Coder } {
+        let (path, from) = bs_dir("bring-exact")?
+        defer away(path)
+        let text = read_song_file(path)?
+        let all: Vec<(u64, f64)> = [(24u64, 1.0), (16u64, 1.0), (32u64, 6.0)]
+        for (bits, times) in all {
+            let b = bs_wav(48000u64, 2u64, bits, times)
+            std.sys.Fs.write("$from/x$bits.wav", b)?
+            assert bs_why(sound_in(path, text, "$from/x$bits.wav")) == "came as x$bits"
+            let (mine, was) = (takes.wav(std.sys.Fs.read("${folder.folder_of(path)}/x$bits.wav")?.view_of())?, takes.wav(b[..])?)
+            assert mine.l == was.l && mine.r == was.r
+        }
+    }
+}
+
+test "on a new track, on the picked one, behind what lies there; one Undo each; opened again it is there and it sounds" {
+    provide { std.sys.Host, Coder } {
+        let (path, from) = bs_dir("bring-song")?
+        defer away(path)
+        std.sys.Fs.write("$from/My Drum Loop.wav", bs_wav(44100u64, 2u64, 16u64, 1.0))?
+        let sess = SongSession.open(path, .None)?
+        let first = read_song_file(path)?
+        let d = new_desk(sess.current_info)
+        let .Ok(s) = sound_in(path, first, "$from/My Drum Loop.wav") else { assert false; return }
+        // An empty song: the silent part makes way.
+        d.app.pending_commits.push(sound_step(first, sess.current_info, s, "", 4.0)?)
+        assert tc_goes(mut sess, mut d)
+        std.test.assert_eq("${d.app.notice_text}", d.app.notice_text == "Brought in My Drum Loop.wav, 2 beats" && d.app.song.parts.len() == 1u64, true)
+        let p = d.app.song.parts[0].id.clone()
+        assert p == "my_drum_loop" && d.app.song.parts[0].records && d.app.song.parts[0].pieces.len() == 1u64 && d.app.song.parts[0].pieces[0].at == 4.0 && d.app.song.parts[0].pieces[0].beats == 2.0
+        let second = read_song_file(path)?
+        // The same file once more, on that track, at the same place: no second copy, and it goes behind the first.
+        let .Ok(s) = sound_in(path, second, "$from/My Drum Loop.wav") else { assert false; return }
+        d.app.pending_commits.push(sound_step(second, sess.current_info, s, p, 4.5)?)
+        assert tc_goes(mut sess, mut d) && d.app.notice_text == "Brought in My Drum Loop.wav, 2 beats, behind the take that lies there"
+        assert d.app.song.parts.len() == 1u64 && d.app.song.parts[0].pieces.len() == 2u64 && d.app.song.parts[0].pieces[1].at == 6.0
+        assert keys_at(std.json.Value.parse(read_song_file(path)?)?, "recordings").len() == 1u64
+        let files = 0u64
+        for e in std.sys.Fs.list(folder.folder_of(path))? { if e.name.ends_with(".wav") { files = files + 1u64 } }
+        assert files == 1u64
+        let third = read_song_file(path)?
+        assert SongSession.open(path, .None)?.history.current_json() == third
+        // Heard where it lies, as loud as it was, and the song says nothing is missing.
+        assert not_in_audio(third, path) == ""
+        let way = audio_way()
+        assert sa_why(save_audio(AudioJob { number: 1u64, text: third, song: path.clone(), to: "$from/out.wav", told: "", keeps: true }, way)) == "whole"
+        let w = takes.wav(std.sys.Fs.read("$from/out.wav")?.view_of())?
+        let heard: Vec<f32> = []
+        for i in 96000..144000u64 { heard.push(w.l[i]) }
+        assert (bs_tone(heard, 500.0).0 - 0.25).abs() < 0.001
+        for i in 0..96000u64 { assert w.l[i] == 0.0 }
+        assert sess.undo().is_some() && read_song_file(path)? == second && sess.undo().is_some() && read_song_file(path)? == first && !sess.can_undo()
+        // Undo keeps the sound on the disk, and Redo finds it.
+        assert folder.is_there("${folder.folder_of(path)}/${s.rec.file}") && sess.redo().is_some() && not_in_audio(read_song_file(path)?, path) == ""
+    }
+}
+
+test "a track that plays notes gets a new one below it; a locked one, a place behind the end and a full song say no" {
+    provide { std.sys.Host, Coder } {
+        let path = tc_song("bring-beside")?
+        defer away(path)
+        let dir = path[0..path.len() - 10].clone()
+        std.sys.Fs.write("$dir/kick.wav", bs_wav(48000u64, 1u64, 24u64, 1.0))?
+        let text = read_song_file(path)?
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        let .Ok(s) = sound_in(path, text, "$dir/kick.wav") else { assert false; return }
+        let picked = 0u64
+        for i in 0..sess.current_info.parts.len() { if sess.current_info.parts[i].id == "kick" { picked = i } }
+        d.app.pending_commits.push(sound_step(text, sess.current_info, s, "kick", 0.0)?)
+        assert tc_goes(mut sess, mut d)
+        assert d.app.song.parts[picked + 1u64].id == "kick2" && d.app.song.parts[picked + 1u64].records && d.app.song.parts[picked].id == "kick"
+        assert sess.undo().is_some() && read_song_file(path)? == text
+        let info = clone_song_info(sess.current_info)
+        for i in 0..info.parts.len() { if info.parts[i].id == "sings" { info.parts[i].locked = true } }
+        let says = (try { let _ = sound_step(text, info, s, "sings", 0.0)?; "" } catch { live.LiveError { why } => why.clone() })
+        assert says == "sings is locked"
+        let says = (try { let _ = sound_step(text, info, s, "", info.beats)?; "" } catch { live.LiveError { why } => why.clone() })
+        assert says == "the song ends there"
+        // Sticking out over the end is said.
+        assert sound_step(text, info, s, "", info.beats - 1.0)?.tells == "Brought in kick.wav, 2.3 beats, the song ends before it does"
+    }
+}
+
+test "what is no sound, is damaged, protected against reading, missing or a folder is refused in plain words and leaves nothing" {
+    provide { std.sys.Host, Coder } {
+        let (path, from) = bs_dir("bring-no")?
+        defer away(path)
+        let text = read_song_file(path)?
+        std.sys.Fs.write_atomic("$from/letter.wav", std.bytes.of_str("Dear reader, this is a letter and no sound at all, although its name says so."))?
+        std.sys.Fs.write("$from/empty.mp3", [])?
+        let six = bs_wav(48000u64, 1u64, 16u64, 1.0)
+        six[22] = 6u8
+        std.sys.Fs.write("$from/six.wav", six)?
+        std.sys.Fs.write_atomic("$from/head.wav", bs_wav(48000u64, 1u64, 16u64, 1.0)[0..44])?
+        assert bs_why(sound_in(path, text, "$from/letter.wav")) == "is no sound file that this Mac can read"
+        assert bs_why(sound_in(path, text, "$from/empty.mp3")) == "is empty"
+        assert bs_why(sound_in(path, text, "$from/gone.wav")) == "is not there any more"
+        assert bs_why(sound_in(path, text, from)) == "is a folder"
+        std.test.assert_eq("six", bs_why(sound_in(path, text, "$from/six.wav")), "has more than two channels")
+        std.test.assert_eq("head", bs_why(sound_in(path, text, "$from/head.wav")), "holds no sound")
+        assert !folder.is_there(folder.folder_of(path)) && read_song_file(path)? == text
+    }
+}
+
+test "seventy files at once: the bar says behind the last one how many did not come in" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let d = new_desk(read_song(json)?)
+        let dir = "${ss_resolve_path(["../tmp", "../../tmp"])?}/seventy"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () } }
+        atomic_write_text("$dir/song.json", json)?
+        let sess = SongSession.open("$dir/song.json", .None)?
+        let w = ui.Scene.open<app_ui.StudioMsg>(4096u64, app_ui.STUDIO_W, app_ui.STUDIO_H)
+        let (b, jobs, news) = (BringDesk {}, std.sync.Channel.new<SoundJob>(BRING_MOST), std.sync.Channel.new<SoundNews>(BRING_MOST))
+        defer { std.sync.Channel.release(move jobs); std.sync.Channel.release(move news) }
+        for k in 0..70u64 { b.asks(jobs, mut d.app, w, sess, Picked { id: FROM_PANEL_BRING, text: "/x/$k.wav", about: sess.path.clone() }) }
+        assert b.going.len() == BRING_MOST
+        for k in 0..BRING_MOST { assert news.try_send(SoundNews { path: "/x/$k.wav", song: sess.path.clone(), came: .None, why: "$k.wav is empty" }) is .Ok(_) }
+        for _ in 0..BRING_MOST { b.look(news, mut d.app, sess) }
+        assert d.app.notice_text.starts_with("Not brought in: 63.wav")
+        b.look(news, mut d.app, sess)
+        std.test.assert_eq("the bar", d.app.notice_text, "None of 70 came in: 63.wav is empty")
+        std.test.assert_eq("locked", stays_open("save failed: the song or its folder is write-protected", "Close"), "The last step is not saved. Close again to go. The song or its folder is write-protected")
+        assert stays_open("Not saved: a reason that is a good deal longer than the bar has any room for at all", "Close")== "The last step is not saved. Close again to go. A reason that is a good deal longer than the bar has any room for at all"
+    }
+}
+
+test "files brought in together are one Undo; one that is refused is named, and the others go in, in their order" {
+    provide { std.sys.Host, Coder } {
+        let path = saved_as("bring-one-undo", new_song("x"))?
+        defer away(path)
+        let from = "${path[0..path.len() - 10]}/from"
+        std.sys.Fs.make_dir_all(from)?
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        let w = ui.Scene.open<app_ui.StudioMsg>(4096u64, app_ui.STUDIO_W, app_ui.STUDIO_H)
+        let (b, jobs, news) = (BringDesk {}, std.sync.Channel.new<SoundJob>(BRING_MOST), std.sync.Channel.new<SoundNews>(BRING_MOST))
+        defer { std.sync.Channel.release(move jobs); std.sync.Channel.release(move news) }
+        let was = sess.history.current_json()
+        // The first is refused by its reader, the first that could come in by the disk.
+        for k in 0..5u64 {
+            let file = "$from/Loop $k.wav"
+            std.sys.Fs.write(file, bs_wav(48000u64, 1u64, 16u64, 0.3 + k.to_f64() * 0.1))?
+            b.asks(jobs, mut d.app, w, sess, Picked { id: FROM_PANEL_BRING, text: file.clone(), about: sess.path.clone() })
+            if k == 0 { assert news.try_send(SoundNews { path: file.clone(), song: sess.path.clone(), came: .None, why: "Loop 0.wav holds only silence" }) is .Ok(_); continue }
+            let .Ok(s) = sound_in(path, was, file) else { assert false; return }
+            assert news.try_send(SoundNews { path: file.clone(), song: sess.path.clone(), came: .Some(s), why: "" }) is .Ok(_)
+        }
+        for _ in 0..12u64 { b.look(news, mut d.app, sess); let _ = drain_pending_commits(mut sess, mut d.app) }
+        std.test.assert_eq("the bar: ${d.app.notice_text}", d.app.notice_text, "4 came in, 1 did not: Loop 0.wav holds only silence")
+        let rows = ""
+        for p in sess.current_info.parts { rows = "$rows${live.said_name(p)}, " }
+        assert rows.contains("Loop 1, Loop 2, Loop 3, Loop 4, ")
+        std.test.assert_eq("what Undo takes back: ${sess.undo_label()}", sess.undo_label(), "Bring in 4 files")
+        let all = sess.history.current_json()
+        assert sess.undo() is .Some(_)
+        assert sess.history.current_json() == was
+        assert sess.redo() is .Some(_)
+        assert sess.history.current_json() == all
+        // The first of three is refused while it is written: the next goes where that one was to go, not to the top.
+        let last = "nobody"
+        for p in sess.current_info.parts { last = p.id.clone() }
+        for i in 0..d.app.song.parts.len() { if d.app.song.parts[i].id == last { ui.App.on(mut d.app, app_ui.StudioMsg.SelectPart { index: i }, mut ui.Cmds.new<app_ui.StudioMsg>()) } }
+        let at = BringPlace { path: "", song: path.clone(), part: last.clone(), fresh: true, beat: 0.0 }
+        for k in 5..8u64 {
+            let file = "$from/Loop $k.wav"
+            std.sys.Fs.write(file, bs_wav(48000u64, 1u64, 16u64, 0.2 + k.to_f64() * 0.05))?
+            let .Ok(s) = sound_in(path, all, file) else { assert false; return }
+            b.going.push(BringPlace { path: file.clone(), song: at.song.clone(), part: at.part.clone(), fresh: true, beat: 0.0 })
+            assert news.try_send(SoundNews { path: file.clone(), song: sess.path.clone(), came: .Some(s), why: "" }) is .Ok(_)
+        }
+        b.look(news, mut d.app, sess)
+        assert d.app.pending_commits.len() == 1u64
+        d.app.pending_commits = Vec.new()
+        d.app.notice_text = "Not saved: the disk is full"
+        for _ in 0..9u64 { b.look(news, mut d.app, sess); let _ = drain_pending_commits(mut sess, mut d.app) }
+        std.test.assert_eq("the bar: ${d.app.notice_text}", d.app.notice_text, "2 came in, Loop 5.wav did not: the disk is full")
+        rows = ""
+        for p in sess.current_info.parts { rows = "$rows${live.said_name(p)}, " }
+        std.test.assert_eq("their order: $rows", rows.contains("Loop 4, Loop 6, Loop 7, "), true)
+        // Another step in between is not taken back with them.
+        assert sess.undo() is .Some(_)
+        assert sess.history.current_json() == all
+    }
+}
+
+test "files come in while another program writes: each is counted by its own step, not by the other's" {
+    provide { std.sys.Host, Coder, std.tasks.PoolTasks } {
+        let path = saved_as("bring-both", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let from = "${path[0..path.len() - 10]}/from"
+        std.sys.Fs.make_dir_all(from)?
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        let w = ui.Scene.open<app_ui.StudioMsg>(4096u64, app_ui.STUDIO_W, app_ui.STUDIO_H)
+        let (b, jobs, news) = (BringDesk {}, std.sync.Channel.new<SoundJob>(BRING_MOST), std.sync.Channel.new<SoundNews>(BRING_MOST))
+        defer { std.sync.Channel.release(move jobs); std.sync.Channel.release(move news) }
+        for k in 0..3u64 {
+            std.sys.Fs.write("$from/s$k.wav", bs_wav(48000u64, 1u64, 16u64, 0.5 + k.to_f64() * 0.1))?
+            b.asks(jobs, mut d.app, w, sess, Picked { id: FROM_PANEL_BRING, text: "$from/s$k.wav", about: sess.path.clone() })
+            let .Ok(s) = sound_in(path, sess.history.current_json(), "$from/s$k.wav") else { assert false; return }
+            assert news.try_send(SoundNews { path: "$from/s$k.wav", song: sess.path.clone(), came: .Some(s), why: "" }) is .Ok(_)
+        }
+        // The first is refused, and the other's song is taken in: that is another song now, and the file is not in it.
+        b.look(news, mut d.app, sess)
+        assert d.app.pending_commits.len() == 1u64
+        d.app.pending_commits = Vec.new()
+        atomic_write_text(path, with_changes(read_song_file(path)?, ["{\"set\":\"bpm\",\"to\":101}"])?)?
+        assert sess.poll_external(std.perf.now_ns(), true) is .Some(_)
+        d.app.notice_text = LETS_NOT_GO.clone()
+        // The two others come in while it writes on.
+        let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let made = scope {
+            let other = fork { writes_without_rest(path, stop, 5i64, 400u64) }
+            for _ in 0..2000u64 {
+                b.look(news, mut d.app, sess)
+                if b.going.is_empty() && b.tried.is_none() { break }
+                let done = drain_pending_commits(mut sess, mut d.app)
+                still_asked(mut d.app, mut sess)
+                if d.app.pending_commits.is_empty() && !done.force_poll { continue }
+                let _ = sess.poll_external(std.perf.now_ns(), done.force_poll)
+                std.time.sleep(std.time.millis(2))
+            }
+            stop.store(1u64, .Release)
+            std.tasks.Task.join_ok(move other)
+        }
+        std.test.assert_eq("the bar", d.app.notice_text, "2 came in, s0.wav did not: another program holds this song")
+        let now = read_song(read_song_file(path)?)?
+        assert now.parts.len() == 31u64 && now.bpm == 101.0
+        let theirs = 0u64
+        for n in now.parts[ss_find_part(now, "pad")].notes { if n.key == 99 { theirs = theirs + 1u64 } }
+        std.test.assert_eq("the other's notes", theirs, made.len())
+    }
+}

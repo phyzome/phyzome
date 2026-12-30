@@ -1,0 +1,732 @@
+namespace app
+
+// An input that is made up, for trials with `--pretend`: none is opened and no card is known. The song plays, counts in and
+// stands still as for a real take, and what is "sung" is worked out here. Everything behind the card is real: the recorder
+// (record), its file in the song's folder, and the step into the song, which Studio saves itself.
+
+linear struct Pretend {
+    pub on: bool = false,
+    /// For pictures: "refused" by the Mac, "none" plugged in, "speaker".
+    pub case: str = "",
+    phase: MadePhase = .Rests,
+    part: str = "",
+    beat: f64 = 0.0,
+    clicks: u64 = 0u64,
+    /// The song's frame with which the take begins.
+    first: u64 = 0u64,
+    sung: Vec<f32> = [],
+    /// So many heights have gone to the window.
+    shown: u64 = 0u64,
+    device: Option<u64> = .None,
+    input: u64 = 0u64,
+    hush: u64 = 0u64,
+    /// The card behind which all of this is real; `None`: the voice is worked out here.
+    card: OpenInput = OpenInput {},
+    /// The folder of the early try; empty: there is none.
+    home: str = "",
+    /// Loudest since the last height that went to the window.
+    top: f32 = 0.0,
+    rounds: u64 = 0u64,
+    queue: std.sync.Shared<record.Queue> = std.sync.Shared.new(record.Queue.new(48000u64, 1u64)),
+    /// So much of what was sung is with the recorder.
+    fed: u64 = 0u64,
+    /// The end of a take of which not all is with whoever writes it yet.
+    hands: bool = false,
+    run: Option<record.Run> = .None,
+    /// In the song, and not yet told that the song is on the disk.
+    done: Option<record.Done> = .None,
+    /// What was said of the headphones while a take was being made.
+    kind_later: Option<(bool, str)> = .None,
+    /// The name of its recording, how often the song was asked, and when it is asked again.
+    id: str = "",
+    tried: u64 = 0u64,
+    again_at: u64 = 0u64,
+    /// The last take did not get into the song.
+    missed: bool = false,
+    /// Still to be said in the bar.
+    word: str = "",
+    /// Its file could not be brought to its end. All of it is still in memory, until it can, or until Studio is closed all the same.
+    stuck: Option<record.Unfinished> = .None,
+    /// Why, in the recorder's own words.
+    why: str = "",
+    /// Somebody beside the window does what waits for the disk: `job` is for them, and `away` is what they are at.
+    beside: bool = false,
+    job: Option<TakeJob> = .None,
+    away: Away = .Nothing,
+    /// Since when, by the Mac's clock.
+    away_at: u64 = 0u64,
+    /// Stopped by hand before the song began: that nothing came is no news.
+    early: bool = false,
+    /// Since when the count-in waits for two devices to run, and whether that was said.
+    waits_from: u64 = 0u64,
+    waits_said: bool = false,
+    /// Since when only the song that is played keeps the take from beginning. 0: it does not.
+    song_from: u64 = 0u64,
+    /// What the count-in waits for, as it was said: that goes from the bar when it begins.
+    waiting: str = "",
+    /// What the paper of the take was written for, the song it was asked of last, and how many papers there were. See `is_outdated`.
+    rests: str = "",
+    asked_of: str = "",
+    papers: u64 = 0u64,
+    /// The paper is taken away for another one.
+    anew: bool = false,
+    /// What was said when the last take did not get into the song, and which take it is.
+    miss: str = "",
+    nth: u64 = 0u64,
+    /// So much of the take was fetched when whoever writes it was looked at, since when that is so, and whether it was said.
+    got: u64 = 0u64,
+    still_at: u64 = 0u64,
+    still: bool = false,
+    /// Since when it is said that the disk answers again.
+    answered: u64 = 0u64,
+    /// Takes that are not to be asked about any more, one after the other.
+    let_lie: Vec<str> = [],
+    /// This one was put back, not recorded.
+    back: bool = false,
+    /// The takes of the part play instead of oneself, and that was said.
+    instead: bool = false,
+    /// The take could not begin: why.
+    not_begun: str = "",
+    /// Its input went away in the middle of it.
+    fell: bool = false,
+    /// The file of a take beside which it is still to be written how fast both devices ran, and that.
+    clocks_for: str = "",
+    clocks_text: str = "",
+}
+/// What the take in the hands of the helper waits for.
+@derive(Copy, Eq)
+enum Away { Nothing, Writes, Ends, Saves, Fetches, LetsLie }
+
+// What the disk may take long over: reading a take back, or looking whether the song on it has the take.
+linear enum TakeJob {
+    Finish { run: record.Run }
+    Again { it: record.Unfinished }
+    Saved { done: record.Done, song: str }
+    TakeUp { song: str, id: str }
+    /// Nobody is asked about this one any more. Its file stays.
+    LetLie { song: str, id: str }
+    /// What lies beside the song since an earlier time.
+    Look { song: str }
+    /// Takes away the papers of what the song has for good.
+    Tidy { song: str }
+    /// A take: made ready, written while it is sung, and brought to its end.
+    Take { song: str, want: record.Want, rate: u64, taken: Vec<str>, queue: std.sync.Shared<record.Queue> }
+    /// How fast both devices ran, beside the take.
+    Clocks { path: str, text: str }
+}
+linear enum TakeBack {
+    Ended { end: Result<record.Done, record.Unfinished> }
+    Saved { good: bool }
+    TakenUp { end: Result<record.Done, str> }
+    /// What is to be said.
+    LetLie { says: str }
+    Found { left: Vec<record.Left>, unclear: Vec<record.Unclear> }
+    Tidied
+    NotBegun { why: str }
+}
+fn does(move j: TakeJob) -> TakeBack needs { std.sys.Fs, record.Drive } {
+    match move j {
+        .Finish { run } => TakeBack.Ended { end: run.finish() },
+        .Again { it } => TakeBack.Ended { end: it.again() },
+        .Saved { done, song } => TakeBack.Saved { good: done.saved(song) },
+        .TakeUp { song, id } => TakeBack.TakenUp { end: record.take_up(song, id) },
+        .LetLie { song, id } => TakeBack.LetLie { says: lets_be(song, id) },
+        .Look { song } => TakeBack.Found { left: record.left(song), unclear: record.unclear(song) },
+        .Tidy { song } => { let _ = record.tidy(song); TakeBack.Tidied },
+        .Take { song, want, rate, taken, queue } => take_beside(song, want, rate, taken, move queue),
+        .Clocks { path, text } => { let _ = try { std.sys.Fs.write("$path.clocks.json", std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => {} }; TakeBack.Tidied },
+    }
+}
+// As the recorder does it: what was still growing is brought to its end first, so that a whole sound file lies there. Nothing with sound goes.
+fn lets_be(song: str, id: str) -> str needs { std.sys.Fs, record.Drive } {
+    match record.take_up(song, id) {
+        .Err(why) => "Not done: $why",
+        .Ok(d) => {
+            let file = d.rec.file.clone()
+            d.let_lie()
+            for x in record.left(song) { if x.id == id { return "Not done: the song's folder does not write" } }
+            "$file stays in the song's audio folder. You are not asked again"
+        },
+    }
+}
+// Nobody is there to do it, or to hear of it: everything stays in the folder with its paper.
+fn lets_lie(move j: TakeJob) needs { std.sys.Fs, record.Drive } {
+    match move j {
+        .Finish { run } => shut(move run),
+        .Again { it } => { let _ = it.lies() },
+        .Saved { done, .. } => done.not_saved(),
+        .TakeUp { .. } | .LetLie { .. } | .Look { .. } | .Tidy { .. } | .Clocks { .. } => {},
+        .Take { queue, .. } => std.sync.Shared.release(move queue),
+    }
+}
+fn let_lie_back(move b: TakeBack) needs { std.sys.Fs } {
+    match move b {
+        .Ended { end } => match move end { .Ok(d) => d.not_saved(), .Err(u) => { let _ = u.lies() } },
+        .TakenUp { end } => match move end { .Ok(d) => d.not_saved(), .Err(_) => {} },
+        .Saved { .. } | .LetLie { .. } | .Found { .. } | .Tidied | .NotBegun { .. } => {},
+    }
+}
+
+// Beside the window if somebody is there, else here and now; then the answer is what is to be said.
+fn Pretend.gives(mut m: Pretend, move j: TakeJob, what: Away, mut app: app_ui.StudioState, sess: SongSession) -> str needs { std.sys.Fs, record.Drive } {
+    if !m.beside { return m.comes_back(does(move j), mut app, sess) }
+    match std.mem.replace(mut m.job, .Some(move j)) { .Some(old) => lets_lie(move old), .None => {} }
+    m.goes_away(what)
+    ""
+}
+
+// For the helper when nothing else waits for it. Without one it is left out: the next start does it.
+fn Pretend.next(mut m: Pretend, move j: TakeJob) needs { std.sys.Fs, record.Drive } {
+    if !m.beside || m.job.is_some() { lets_lie(move j); return }
+    match std.mem.replace(mut m.job, .Some(move j)) { .Some(old) => lets_lie(move old), .None => {} }
+}
+
+/// While the helper looks whether the song on the disk has the take, nobody may write that song.
+fn Pretend.saves(m: Pretend) -> bool { m.away == .Saves }
+
+/// What the helper did. "" or what is to be said.
+fn Pretend.comes_back(mut m: Pretend, move b: TakeBack, mut app: app_ui.StudioState, sess: SongSession) -> str needs { std.sys.Fs, record.Drive } {
+    match move b {
+        .Ended { end } => { m.away = .Nothing; m.lands(move end, mut app, sess) },
+        .TakenUp { end } => {
+            m.away = .Nothing
+            match move end {
+                .Err(why) => { m.next(TakeJob.Look { song: sess.path.clone() }); m.misses("Not put back: $why") },
+                .Ok(d) => { m.back = true; m.part = d.want.part.clone(); m.lands(.Ok(move d), mut app, sess) },
+            }
+        },
+        .LetLie { says } => {
+            m.away = .Nothing
+            // What could not be done is offered once more.
+            if says.starts_with("Not done") { m.next(TakeJob.Look { song: sess.path.clone() }) }
+            fits(says, NOTICE_MOST)
+        },
+        .Saved { good } => {
+            m.away = .Nothing
+            if good { return "" }
+            // It is offered again at once, and not only when the song is opened the next time.
+            m.misses(if m.in_song(sess) { NOT_SAFE.clone() } else { m.next(TakeJob.Look { song: sess.path.clone() }); "The take is not in the song. Its file lies in the folder beside it" })
+        },
+        .Found { left, unclear } => {
+            let (kept, says): (Vec<app_ui.KeptTake>, str) = ([], "")
+            for x in left {
+                // Nothing that could be put back: only said.
+                if x.id == "" || x.seconds <= 0.0 { says = if says == "" { x.note.clone() } else { "$says ${x.note}" }; continue }
+                kept.push(app_ui.KeptTake { id: x.id.clone(), part: if x.known { x.part.clone() } else { "" }, beat: x.beat, seconds: std.f64.max(0.0, x.seconds - x.clicks), note: x.note.clone() })
+            }
+            // Sound of which nobody can say what became of it: named, and nothing else.
+            for x in unclear { kept.push(app_ui.KeptTake { id: "", part: x.file.clone(), beat: 0.0, seconds: x.seconds, note: "" }) }
+            app.takes_kept(move kept)
+            // It was said: papers of what is safe, and of what never had a sound, can go.
+            m.next(TakeJob.Tidy { song: sess.path.clone() })
+            fits(says, NOTICE_MOST)
+        },
+        .Tidied => "",
+        .NotBegun { why } => { m.away = .Nothing; m.not_begun = why.clone(); "" },
+    }
+}
+
+/// Once, when the song is open.
+fn Pretend.looks_round(mut m: Pretend, mut app: app_ui.StudioState, sess: SongSession) needs { std.sys.Fs, record.Drive } {
+    if !m.on { return }
+    let says = m.gives(TakeJob.Look { song: sess.path.clone() }, .Nothing, mut app, sess)
+    if says != "" { m.word = says }
+}
+@derive(Copy)
+enum MadePhase { Rests, Goes, Begins, Counts, Runs }
+
+fn made_devices() -> Vec<app_ui.RecDevice> {
+    [app_ui.RecDevice { name: "Made-up interface", inputs: 2u64, why: "" }, app_ui.RecDevice { name: "Made-up loudspeaker", inputs: 1u64, why: "has a loudspeaker: use headphones" }]
+}
+
+/// One round, before the sound is asked for anything else.
+fn Pretend.turn(mut m: Pretend, mut app: app_ui.StudioState, mut p: player.Player, mut side: UiSide, sess: SongSession, silent: bool, now: u64) needs { player.Desk, std.sys.Fs, record.Drive, input.Input, Mic } {
+    if !m.on { return }
+    let cards = !(m.card.kind is .None)
+    let real = std.perf.now_ns()
+    let says = m.after_the_save(mut app, sess, now)
+    // One was put back that lay beside the song.
+    if std.mem.replace(mut app.rec.put_back, .None) is .Some(id) {
+        if m.at_work() { says = "The take is still being kept" }
+        else { m.missed = false; m.miss = ""; m.nth = m.nth + 1u64; m.tried = 0u64; let s = m.gives(TakeJob.TakeUp { song: sess.path.clone(), id: id.clone() }, .Fetches, mut app, sess); if s != "" { says = s } }
+    }
+    let clocks = std.mem.replace(mut m.clocks_for, "")
+    if clocks != "" && !m.beside { let _ = try { input.keeps_clocks(m.card.h, clocks)? } catch { std.sys.IoError { .. } => false } }
+    else if clocks != "" { if m.clocks_text == "" { m.clocks_text = input.clocks_text(m.card.h) }; if m.clocks_text != "" { m.clocks_go(clocks) } }
+    if m.hands { m.hands_over() }
+    if says == "" { says = m.word.clone() }
+    m.word = ""
+    if cards {
+        let more = m.card.turn(mut p, silent, m.phase is .Rests && m.stuck.is_none() && !(m.away is .Ends || m.away is .Writes), real)
+        if says == "" { says = more }
+        // The card went away: the song stands. The Mac's own sound comes back with Play, and not by itself: it is usually the loudspeaker.
+        if m.card.falls { m.card.falls = false; app.playing = false; side.playing = false; p.play(false) }
+        else if m.card.waits && app.playing && m.card.at is .Stopped && m.card.want is .None { m.card.waits = false }
+        if m.card.runs() && (m.phase is .Rests || m.phase is .Goes || m.phase is .Begins) { let q = m.queue.share(); q.with({ q => m.card.heard.turn(q) }); std.sync.Shared.release(move q) }
+        if m.phase is .Rests { m.tells_song(app) }
+        let now_instead = m.phase is .Rests && app.playing && app.rec.way is .Through && m.card.runs() && m.card.instead
+        if now_instead && !m.instead && says == "" && !app.has_external_changes { says = INSTEAD }
+        m.instead = now_instead
+    }
+    let ends = false
+    for a in app.take_rec_asks() {
+        let shut_card = cards && !m.card.runs()
+        let elsewhere = a is .Begin { .. } && m.home != "" && !lies_in(m.home, sess.path)
+        match a {
+            .Choose { device: _, input, id } if cards => { m.card.choose(card_place(m.card.list, id), input) },
+            .Ears { device: _, pair, id } if cards => { m.card.phones_kept(card_place(m.card.outs, id), pair) },
+            // While a take is made the device stays as it is.
+            .Kind { loud, id } if cards => { m.kind_later = .Some((loud, id.clone())) },
+            .Last if cards => { m.card.as_last() },
+            .Set { ears, nth, id } if cards => { m.card.sets(ears, card_place(if ears { m.card.outs } else { m.card.list }, id), nth) },
+            .Hear { on } if cards => { m.card.hears(on) },
+            .Loud { db } if cards => { m.card.loud(db) },
+            .Hush { .. } if cards => { m.card.hush() },
+            .Begin { .. } if elsewhere => { says = NOT_HERE; app.input_open = false },
+            .Begin { .. } if cards && m.card.changes() => { says = "The input is not open yet. Press Record when it is" },
+            .Begin { .. } if shut_card => { says = "The input is not open. Choose it again" },
+            .Choose { device, input, .. } => { m.device = .Some(device); m.input = input },
+            .Begin { part, beat, clicks } => { m.phase = .Goes; m.part = part.clone(); m.beat = beat; m.clicks = clicks; m.sung = []; m.fed = 0u64; m.shown = 0u64; m.top = 0.0; m.missed = false; m.miss = ""; m.nth = m.nth + 1u64; m.early = false; m.fell = false },
+            .End => { ends = true },
+            .LetLie { id } => { m.let_lie.push(id.clone()); if id == m.id { m.miss = "" } },
+            .Hush { ms } => { m.hush = now + ms * 1000000u64 },
+            _ => {},
+        }
+    }
+    if cards && !m.at_work() { m.says_later() }
+    if m.job.is_none() && !m.at_work() { if m.let_lie.try_pop() is .Some(id) { let s = m.gives(TakeJob.LetLie { song: sess.path.clone(), id }, .LetsLie, mut app, sess); if s != "" { says = s } } }
+    // While a take is on, the song that is heard is the one it was begun in: a new one waits.
+    let per = if p.takes_now() { p.per_beat } else { per_beat(app) }
+    match m.phase {
+        // Pressed once more: the end of the file is tried again.
+        .Rests => { if ends && m.stuck.is_some() { says = m.again(mut app, sess) } },
+        .Goes => {
+            // First to the beat, and only then the count-in.
+            app.playing = false
+            // Begun and ended in the same round, or the card went away meanwhile.
+            if ends || (cards && !m.card.runs()) { m.phase = .Rests } else { app.seek_to(m.beat); m.phase = .Begins; m.waits_from = real; m.waits_said = false; m.song_from = 0u64; m.not_begun = ""; m.papers = 0u64; m.anew = false; m.waiting = "" }
+        },
+        .Begins => {
+            let late = if cards && !m.card.heard.ready() { real - m.waits_from } else { 0u64 }
+            let (long, place) = (app.song.score_frames, live.song_frame_at_beat(app.song, m.beat))
+            let stands = p.at_its_place() && !p.playing && (!cards || m.card.heard.ready())
+            let there = stands && p.stands_in(per, long, place)
+            // The song got longer, or its tempo another one, since it was sent there.
+            if stands && !there && p.has_newest() && p.is_as_long(per, long) && app.seek_requested.is_none() { app.seek_to(m.beat) }
+            // Another program may change the song all the time: then the newest is not waited for.
+            p.take_waits(real - m.waits_from > READY_SAID && p.stands_in(per, long, place))
+            if ends || (cards && !m.card.runs()) { p.take_waits(false); m.phase = .Rests; m.anew = false; if m.away is .Writes { m.early = true; m.queue.with({ q => q.stop() }); m.goes_away(.Ends) } }
+            else if m.not_begun != "" { m.over(mut app, mut p); says = m.not_begun.clone() }
+            else if m.beat >= app.song.beats { m.gives_up(mut app, mut p); says = NO_SONG.clone(); m.not_begun = says.clone() }
+            else if m.away is .Ends || m.away is .Writes && !m.queue.with({ q => q.is_ready() }) {
+                // The disk's time is not the song's.
+                m.song_from = 0u64
+                if real - m.away_at > WAITS_SAID && m.waiting == "" { says = "$NO_ANSWER The take waits for it"; m.waiting = says.clone() }
+            }
+            else if m.waiting.starts_with(NO_ANSWER) { m.unsays(mut app); m.waits_said = false }
+            else if late > READY_MOST { m.gives_up(mut app, mut p); says = "No sound came from the two devices. Choose input and headphones again"; m.not_begun = says.clone() }
+            else if late > READY_SAID && !m.waits_said { m.waits_said = true; says = "Waiting for the two devices"; m.waiting = says.clone() }
+            else if there && m.away is .Writes && m.is_outdated(app, sess) {
+                if m.papers < PAPERS_MOST { m.takes_back() } else { m.gives_up(mut app, mut p); says = NO_SONG.clone(); m.not_begun = says.clone() }
+            }
+            else if there && m.beside && !(m.away is .Writes) { says = m.paper(mut app, sess); if says != "" { m.over(mut app, mut p) } }
+            else if there && p.take_begins(m.part) {
+                if !m.beside { says = m.paper(mut app, sess) }
+                if says != "" { m.over(mut app, mut p); app.playing = false }
+                else {
+                    m.first = if cards { p.step().frame } else { p.counted(live.song_frame_at_beat(app.song, m.beat), per) }
+                    if cards { let (count, _) = counts_to(m.beat, m.clicks, app.song.bpm, m.card.rate); m.card.heard.begins(count) }
+                    p.count_onto(m.clicks, if m.clicks == 0u64 { 0.0 } else { short_of(m.beat) })
+                    m.phase = .Counts
+                    m.unsays(mut app)
+                }
+            }
+            else if cards && !m.card.heard.ready() {}
+            else if m.song_from == 0u64 { m.song_from = real }
+            // Whoever sings to a count that stands has to know it soon.
+            else if real - m.song_from > WAITS_SAID && !m.waits_said { m.waits_said = true; says = COUNT_WAITS; m.waiting = says.clone() }
+            else if real - m.song_from > READY_MOST { m.gives_up(mut app, mut p); says = NO_REST; m.not_begun = says.clone() }
+        },
+        .Counts if cards => {
+            let on = m.sings(p, real)
+            if p.counting() == 0u64 && p.playing && !ends { m.phase = .Runs; m.card.song_does(2u32, true, false); app.playing = true; side.playing = true }
+            // It began and came to its end while the window did not come round.
+            let past = p.counting() == 0u64 && !p.playing && m.card.ended(p, m.first).is_some()
+            if ends || !on || past || m.card.gone { m.early = ends && !past; says = m.card_ends(mut app, mut p, sess) }
+        },
+        .Runs if cards => {
+            let on = m.sings(p, real)
+            if ends || !on || m.card.gone || !p.playing || !app.playing { says = m.card_ends(mut app, mut p, sess) }
+        },
+        .Counts => {
+            if ends { m.over(mut app, mut p); m.early = true; says = m.keep(mut app, sess) }
+            else if p.counting() == 0u64 && p.playing { m.phase = .Runs; app.playing = true; side.playing = true }
+        },
+        .Runs => {
+            let to = if p.frame > m.first { p.frame - m.first } else { 0u64 }
+            while m.sung.len() < to { m.sung.push(made_voice(m.sung.len())) }
+            let goes_on = m.gives_sung(now)
+            // Stop, the end of the song, or whatever else stopped it.
+            if ends || !goes_on || !p.playing || !app.playing {
+                app.playing = false
+                m.over(mut app, mut p)
+                says = m.keep(mut app, sess)
+            }
+        },
+    }
+    let slow = m.writes_slowly(mut app, real)
+    if says == "" { says = slow }
+    m.rounds = m.rounds + 1u64
+    let heights: Vec<f32> = []
+    let each = (per * app_ui.WAVE_STEP).round().to_u64()
+    let sung = if cards { if m.phase is .Runs && p.frame > m.first { p.frame - m.first } else { 0u64 } } else { m.sung.len() }
+    if cards {
+        m.top = std.f32.max(m.top, m.card.heard.top)
+        // What comes in now was sung a little earlier.
+        let late = ((m.card.heard.late_ms() ?? 0.0) * 48.0).round().to_u64()
+        while (m.shown + 1u64) * each + late <= sung { heights.push(m.top); m.top = 0.0; m.shown = m.shown + 1u64 }
+    } else if m.phase is .Runs { while (m.shown + 1u64) * each <= m.sung.len() {
+        let top: f32 = 0.0
+        for i in m.shown * each..(m.shown + 1u64) * each { top = std.f32.max(top, m.sung[i].abs()) }
+        heights.push(top)
+        m.shown = m.shown + 1u64
+    } }
+    let gone = cards && m.card.howled && app.rec.way is .Through
+    if gone && says == "" { says = "It began to howl, so you no longer hear yourself" }
+    // This can wait: what stands there may be needed more. That one does not hear oneself cannot: Play has just been pressed.
+    let soft = says.ends_with(" is open")
+    app.rec_news(app_ui.RecNews {
+        devices: if cards { m.card.shown() } else if m.case == "refused" || m.case == "none" { [] } else { made_devices() },
+        refused: if cards { m.card.refused() } else { m.case == "refused" },
+        howls: gone,
+        hears: hears_through(m.card.chain.state()),
+        hears_not: m.card.chain.why(),
+        leaves_out: m.card.chain.without(),
+        too_loud: cards && m.card.level >= 0.99,
+        speaker: m.case == "speaker" || cards && m.card.over_loud(),
+        outs: if cards { m.card.shown_outs() } else { [] },
+        two: cards && m.card.two(),
+        last: if cards { m.card.last_says() } else { "" },
+        set: if cards { m.card.set_now() } else { app_ui.SetDevices {} },
+        unsaid: cards && m.card.unsaid.is_some(),
+        input: if cards { m.card.called() } else if m.device.is_some() { "Input ${m.input + 1u64}" } else { "" },
+        level: if cards { m.card.level } else if m.device.is_some() { 0.28 + 0.12 * std.f32.sin(m.rounds.to_f32() * 0.21) } else { 0.0 },
+        phase: match m.phase { // Until the song has it, or will not have it, the take is still being kept: no other one begins, and nothing is undone.
+        .Rests => if m.done.is_some() || m.stuck.is_some() || m.away != .Nothing { app_ui.RecPhase.Ends } else { app_ui.RecPhase.Rests }, .Runs => app_ui.RecPhase.Runs, _ => app_ui.RecPhase.Counts },
+        clicks: match m.phase { .Counts => p.counting(), .Goes | .Begins => m.clicks, _ => 0u64 },
+        seconds: sung.to_f64() / 48000.0,
+        beat: m.beat + sung.to_f64() / per,
+        wave: move heights,
+        hushed: if cards { m.card.hushed } else { now < m.hush },
+        stuck: m.stuck.is_some(),
+        why: if m.stuck.is_some() { m.why.clone() } else { "" },
+        says,
+        soft,
+        now: real,
+    })
+    // The list may have moved under the choice.
+    if cards && !app.rec.busy() { app.rec.chosen = m.card.chosen() }
+    if cards && !app.rec.busy() { app.rec.phones = m.card.phones_now() }
+}
+
+fn OpenInput.shown(c: OpenInput) -> Vec<app_ui.RecDevice> {
+    let out: Vec<app_ui.RecDevice> = []
+    if !c.refused() { for q in c.list { out.push(app_ui.RecDevice { name: q.name.clone(), inputs: q.inputs, why: q.why.clone(), outputs: q.outputs, air: q.air, id: q.uid.clone() }) } }
+    out
+}
+fn OpenInput.shown_outs(c: OpenInput) -> Vec<app_ui.RecDevice> {
+    let out: Vec<app_ui.RecDevice> = []
+    if !c.refused() { for q in c.outs { out.push(app_ui.RecDevice { name: q.name.clone(), inputs: q.inputs, why: q.why.clone(), outputs: q.outputs, air: q.air, kind: c.kind_of(q), id: q.uid.clone() }) } }
+    out
+}
+/// Where this device stands now; beyond the list if it is gone.
+fn card_place(all: Vec<InputCard>, uid: str) -> u64 { for i in 0..all.len() { if all[i].uid == uid { return i } }; all.len() }
+fn OpenInput.kind_of(c: OpenInput, q: InputCard) -> app_ui.EarKind {
+    if !q.unsure { return if q.loud { .Speaker } else { .Phones } }
+    match c.is_loud(q.uid) { .None => .Unsaid, .Some(loud) => if loud { .SaidSpeaker } else { .SaidPhones } }
+}
+fn OpenInput.two(c: OpenInput) -> bool { match c.now() { .Some(o) => o.two(), .None => false } }
+/// Out of a loudspeaker: the microphone hears the song too, and nobody hears oneself.
+fn OpenInput.over_loud(c: OpenInput) -> bool {
+    // Also while another device is chosen and still asked about.
+    if c.runs() && c.open is .Some(q) && c.is_loud(q.ears.uid) == Option<bool>.Some(true) { return true }
+    let .Some(o) = c.now() else { return false }
+    c.is_loud(o.ears.uid) ?? false
+}
+fn OpenInput.called(c: OpenInput) -> str { if !c.runs() { return "" }; match c.open { .Some(o) => "Input ${o.input + 1u64}", .None => "" } }
+fn OpenInput.pair(c: OpenInput) -> u64 { match c.now() { .Some(o) => o.ears.pair, .None => 0u64 } }
+
+// What the live part has to know of the song while nobody records: where the row has something of its own, one is silent.
+fn Pretend.tells_song(mut m: Pretend, app: app_ui.StudioState) needs { input.Input } {
+    let i = app.selected_part
+    if i >= app.song.parts.len() || i >= 32 || !app.song.parts[i].records { m.card.song_does(if app.playing { 3u32 } else { 0u32 }, false, false); return }
+    m.card.song_does(if app.playing { 3u32 } else { 0u32 }, !app.song.parts[i].pieces.is_empty(), app.part_mute[i])
+}
+
+const READY_SAID: u64 = 1200000000
+const READY_MOST: u64 = 10000000000
+const WAITS_SAID: u64 = 2000000000
+const COUNT_WAITS: str = "The count-in waits until the song is ready"
+const NO_REST: str = "Recording did not begin: the song was not ready. Press Record again"
+const INSTEAD: str = "Your takes play now: you do not hear yourself until Stop"
+// One round of a take on an open input. False: it has ended by itself.
+fn Pretend.sings(mut m: Pretend, p: player.Player, now: u64) -> bool needs { std.sys.Fs, record.Drive, input.Input } {
+    let began = m.card.began(p, m.first)
+    if m.card.heard.waits() && began is .Some(n) { m.card.note("began $n") }
+    if m.away is .Writes {
+        let q = m.queue.share()
+        let on = q.with({ q => input.says_clocks(m.card.h, q); m.card.heard.goes_beside(q, began) })
+        std.sync.Shared.release(move q)
+        return on
+    }
+    let .Some(r) = std.mem.replace(mut m.run, .None) else { return false }
+    let q = m.queue.share()
+    let on = q.with({ q => m.card.heard.goes(q, mut r, now.to_i64(), began) })
+    std.sync.Shared.release(move q)
+    input.tells_clocks(m.card.h, mut r)
+    m.holds(move r)
+    on
+}
+// The end of one, by hand or not: all that came goes to the recorder first, and then the song stops.
+fn Pretend.card_ends(mut m: Pretend, mut app: app_ui.StudioState, mut p: player.Player, sess: SongSession) -> str needs { player.Desk, std.sys.Fs, record.Drive, input.Input } {
+    let _ = p.look()
+    if std.mem.replace(mut m.run, .None) is .Some(r) { let (from, to) = (m.card.began(p, m.first), m.card.ended(p, m.first)); let q = m.queue.share(); q.with({ q => m.card.heard.stops(q, mut r, from, to) }); std.sync.Shared.release(move q); input.tells_clocks(m.card.h, mut r); m.holds(move r) }
+    else if m.away is .Writes { m.card.heard.last(m.card.began(p, m.first), m.card.ended(p, m.first)) }
+    app.playing = false
+    p.play(false)
+    m.over(mut app, mut p)
+    m.card.song_does(0u32, true, false)
+    m.card.said = m.card.gone
+    m.fell = m.card.gone
+    m.keep(mut app, sess)
+}
+
+fn Pretend.over(mut m: Pretend, mut app: app_ui.StudioState, mut p: player.Player) needs { player.Desk } {
+    m.phase = .Rests
+    let muted = false
+    for i in 0..std.num.min(32u64, app.song.parts.len()) { if app.song.parts[i].id == m.part { muted = app.part_mute[i] } }
+    p.take_ends(muted)
+    app.loop_dirty = true
+    // Back to where it began, however it ended: Play plays it, and the next one begins there. This is the only place.
+    app.seek_to(m.beat)
+}
+
+// A voice that nobody has: a tone with syllables, for its look and for tests.
+priv fn made_voice(i: u64) -> f32 {
+    let t = i.to_f64() / 48000.0
+    let word = std.f64.max(0.0, std.f64.sin(t * 9.1)) * (0.55 + 0.45 * std.f64.sin(t * 1.7))
+    let tone = std.f64.sin(t * 1382.0) * 0.6 + std.f64.sin(t * 2764.0) * 0.25 + std.f64.sin(t * 4146.0) * 0.1
+    (0.5 * word * tone).to_f32()
+}
+
+// How much of a beat is missing to the song's next one; 0 on a beat, or as near as makes no difference.
+fn short_of(beat: f64) -> f64 { let s = beat.ceil() - beat; if s < 0.001 || s > 0.999 { 0.0 } else { s } }
+// The clicks lie on the song's beats, so the count-in is shorter by what is missing to the next one. Frames of the card, and
+// the beat with which it begins: the take keeps its place, for the file begins with the count-in.
+fn counts_to(beat: f64, clicks: u64, bpm: f64, rate: u64) -> (u64, f64) {
+    if clicks == 0u64 { return (0u64, beat) }
+    let per = 60.0 * rate.to_f64() / bpm
+    let frames = ((clicks.to_f64() - short_of(beat)) * per).round().to_u64()
+    (frames, beat - frames.to_f64() / per)
+}
+
+// The recorder makes ready: its paper and an empty file lie in the song's folder before anybody sings. "" when it did.
+fn Pretend.paper(mut m: Pretend, mut app: app_ui.StudioState, sess: SongSession) -> str needs { std.sys.Fs, record.Drive, input.Input } {
+    // Its folder got another name, or it was moved: the take would begin a new folder under the old name.
+    if !m.beside && !song_is_there(sess.path) { return NOT_WHERE }
+    let json = sess.history.current_json()
+    try {
+        let song = std.json.Value.parse(json)?
+        let cards = m.card.runs()
+        let rate = if cards { m.card.rate } else { 48000u64 }
+        let (_, beat) = counts_to(m.beat, m.clicks, app.song.bpm, rate)
+        let late: Option<f64> = if cards { m.card.heard.late_ms() } else { .None }
+        let w = record.Want { name: m.part.clone(), part: m.part.clone(), line: name_at(song, ["parts", m.part.clone(), "line"]), start: m.beat, beat: if cards { beat } else { m.beat }, bpm: app.song.bpm, session: record.new_session(song), title: "", late_ms: late ?? 0.0, late_from: if late.is_some() { "card" } else { "unknown" } }
+        // Another program took the track away, or its line.
+        if w.line == "" { return NO_SONG.clone() }
+        record.may_take(song, w) catch { record.Trouble { .. } => return NOT_TAKEN.clone() }
+        m.rests = rests_on(app, song, m.part); m.asked_of = json.clone(); m.papers = m.papers + 1u64
+        if cards || m.beside { std.sync.Shared.release(std.mem.replace(mut m.queue, std.sync.Shared.new(record.Queue.new(rate, 1u64)))) }
+        if m.beside {
+            let _ = m.queue.with({ q => q.start() })
+            let _ = m.gives(TakeJob.Take { song: sess.path.clone(), want: move w, rate, taken: keys_at(song, "recordings"), queue: m.queue.share() }, .Writes, mut app, sess)
+            if cards { m.card.song_does(1u32, true, false) }
+            return ""
+        }
+        let r = record.begin(sess.path, w, rate, 1u64, keys_at(song, "recordings"))?
+        if cards { m.card.song_does(1u32, true, false) }
+        r.n = m.queue.with({ q => q.start() })
+        m.holds(move r)
+        ""
+    } catch {
+        record.Trouble { why, .. } => why,
+        std.sys.IoError { .. } => "The take could not be begun: the song's folder does not write",
+        _ => "The song could not be read",
+    }
+}
+
+// The end of the file, and the step into the song for the window to save.
+fn Pretend.keep(mut m: Pretend, mut app: app_ui.StudioState, sess: SongSession) -> str needs { std.sys.Fs, record.Drive } {
+    if m.away is .Writes { m.back = false; m.goes_away(.Ends); m.hands = true; return "" }
+    m.queue.with({ q => q.stop() })
+    let .Some(r) = std.mem.replace(mut m.run, .None) else { return "" }
+    // What is still in the queue.
+    while m.queue.with({ q => r.turn(q, 0i64) }) {}
+    m.back = false
+    m.gives(TakeJob.Finish { run: move r }, .Ends, mut app, sess)
+}
+fn Pretend.again(mut m: Pretend, mut app: app_ui.StudioState, sess: SongSession) -> str needs { std.sys.Fs, record.Drive } {
+    let .Some(u) = std.mem.replace(mut m.stuck, .None) else { return "" }
+    m.gives(TakeJob.Again { it: move u }, .Ends, mut app, sess)
+}
+fn Pretend.lands(mut m: Pretend, move end: Result<record.Done, record.Unfinished>, mut app: app_ui.StudioState, sess: SongSession) -> str needs { std.sys.Fs, record.Drive } {
+    match move end {
+        .Err(u) => {
+            // Nothing had come: there is nothing to keep.
+            if u.why.starts_with("Nothing was recorded") {
+                if m.fell { m.early = false; let _ = u.lies(); return "Nothing recorded: the input went away. Choose it again when it is back." }
+                if std.mem.replace(mut m.anew, false) { m.early = false; let _ = u.lies(); return "" }
+                if m.early { m.early = false; let _ = u.lies(); return if m.not_begun != "" { m.not_begun.clone() } else { "Stopped before it began: nothing is recorded" } }
+                return m.misses(u.lies())
+            }
+            m.early = false
+            m.why = u.why.clone()
+            match std.mem.replace(mut m.stuck, .Some(move u)) { .Some(old) => { let _ = old.lies() }, .None => {} }
+            if m.fell && !m.back { "$WENT The take is not safe yet. Read above, then Retry" } else { "The take is not safe yet. Read why above the song, then press Retry" }
+        },
+        .Ok(d) => {
+            // How fast both ran, beside the take, while they are still open: a take that was found again is of an earlier time.
+            if !m.back && m.card.runs() { m.clocks_for = "${folder.folder_of(real_song(sess.path))}/${d.rec.file}" }
+            match std.mem.replace(mut m.done, .Some(move d)) { .Some(old) => old.not_saved(), .None => {} }
+            m.tried = 0u64
+            m.early = false
+            m.asks_song(mut app, sess)
+        },
+    }
+}
+
+/// True whether the disk did not confirm the song, or another program wrote over it in the same moment.
+const NOT_SAFE: str = "The take is not safely in the song. Its file is kept beside it"
+const CLOSES_AFTER: str = "The take is still being kept. Studio closes after it"
+/// Studio was asked to close. Whatever else there is to say of the take goes before this.
+fn Pretend.closes_after(mut m: Pretend) { if m.at_work() && m.stuck.is_none() && m.word == "" { m.word = CLOSES_AFTER } }
+/// So often a take is offered to a song that another program changes at the same time, 200 ms apart.
+const TAKE_TRIES: u64 = 10
+const TAKE_AGAIN_NS: u64 = 200000000
+
+/// What was said of the headphones while a take was made counts from now on; also when another song is opened next.
+fn Pretend.says_later(mut m: Pretend) needs { Mic } { if std.mem.replace(mut m.kind_later, .None) is .Some((loud, id)) { m.card.answers_kind(id, loud) } }
+
+// The step holds only for the song as it is now. Whoever changed it meanwhile: it is asked again, never sent twice.
+fn Pretend.asks_song(mut m: Pretend, mut app: app_ui.StudioState, sess: SongSession) -> str needs { std.sys.Fs, record.Drive } {
+    let .Some(d) = std.mem.replace(mut m.done, .None) else { return "" }
+    m.tried = m.tried + 1u64
+    let (step, _) = try { steps_in(std.json.Value.parse(sess.history.current_json())?, sess.current_info, d) } catch { _ => (Result<record.Step, str>.Err("The song could not be read"), "") }
+    match step {
+        .Err(raw) => { let why = in_plain_words(raw); d.not_saved(); m.next(TakeJob.Look { song: sess.path.clone() }); m.misses(if m.fell && !m.back { fits("$WENT The take lies beside the song: $why", NOTICE_MOST) } else if why == PAST_END { PAST_END.clone() } else { "The take lies beside the song, not in it: $why" }) },
+        .Ok(s) => {
+            m.id = s.id.clone()
+            // Where the take went is the greater news: this is said if there is room behind it.
+            let note = s.note.clone()
+            if (d.want.bpm - app.song.bpm).abs() >= 0.001 {
+                let more = "$note${if note == "" { "" } else { " " }}You sang at another tempo than the song has now."
+                if !take_words(more, NOTICE_MOST - 10u64).ends_with("...") { note = more }
+            }
+            let text = ""
+            for c in s.changes { text = if text == "" { c.clone() } else { "$text\n$c" } }
+            // No changes: the song has it already.
+            if text != "" { app.take_recorded(m.part, text, if m.back { "Take put back" } else { "Take recorded" }, if m.fell && !m.back { went_words(note, NOTICE_MOST - 6u64) } else { take_words(note, NOTICE_MOST - 10u64) }) }
+            match std.mem.replace(mut m.done, .Some(move d)) { .Some(old) => old.not_saved(), .None => {} }
+            ""
+        },
+    }
+}
+
+// Whether the song on the disk names the recording of the take: what the window remembers may have been written over since.
+fn Pretend.in_song(m: Pretend, sess: SongSession) -> bool needs { std.sys.Fs } {
+    try { for r in keys_at(std.json.Value.parse(if sess.desk.beside { sess.desk.saved.clone() } else { read_song_file(sess.path)? })?, "recordings") { if r == m.id { return true } }; false } catch { _ => false }
+}
+
+// The step is saved, or it is not: only then the paper goes, or stays. A song that changed under it is asked once more.
+fn Pretend.after_the_save(mut m: Pretend, mut app: app_ui.StudioState, sess: SongSession, now: u64) -> str needs { std.sys.Fs, record.Drive } {
+    // Not before it is known whether the step is written.
+    if m.done.is_none() || !app.pending_commits.is_empty() || sess.writes_on() { return "" }
+    if !m.in_song(sess) && m.tried < TAKE_TRIES {
+        if m.again_at == 0u64 { m.again_at = now + TAKE_AGAIN_NS }
+        if now < m.again_at { return "" }
+        m.again_at = 0u64
+        return m.asks_song(mut app, sess)
+    }
+    m.again_at = 0u64
+    let .Some(d) = std.mem.replace(mut m.done, .None) else { return "" }
+    m.gives(TakeJob.Saved { done: move d, song: sess.path.clone() }, .Saves, mut app, sess)
+}
+
+/// Right after the save, before an Undo of the same round can take the step out again: from here on the take is the song's.
+fn Pretend.got_in(mut m: Pretend, mut app: app_ui.StudioState, sess: SongSession) needs { std.sys.Fs, record.Drive } {
+    if m.done.is_none() || !m.in_song(sess) { return }
+    let .Some(d) = std.mem.replace(mut m.done, .None) else { return }
+    m.again_at = 0u64
+    let says = m.gives(TakeJob.Saved { done: move d, song: sess.path.clone() }, .Saves, mut app, sess)
+    if says != "" { m.word = says }
+}
+
+/// A take is being made, or is on its way into the song: nobody leaves the song before it is there.
+fn Pretend.at_work(m: Pretend) -> bool { !(m.phase is .Rests) || m.run.is_some() || m.done.is_some() || m.stuck.is_some() || m.away != .Nothing }
+
+// The take did not get into the song. What is said of it.
+fn Pretend.misses(mut m: Pretend, move says: str) -> str { m.missed = true; m.miss = says.clone(); says }
+
+fn Pretend.keeps_awake(m: Pretend) -> bool { m.at_work() && m.stuck.is_none() }
+
+/// The window goes. A take that runs is ended here and put into the song, whatever that takes; "" or what the person has to know.
+fn Pretend.last_turn(mut m: Pretend, mut app: app_ui.StudioState, mut p: player.Player, mut sess: SongSession) -> str needs { player.Desk, std.sys.Fs, std.sys.Clock, record.Drive, input.Input } {
+    let says = m.last_take(mut app, mut p, mut sess)
+    // What was not wanted while something else was going on.
+    while m.let_lie.try_pop() is .Some(id) { let _ = lets_be(sess.path, id) }
+    says
+}
+priv const ROUNDS_MOST: u64 = 100
+priv fn Pretend.last_take(mut m: Pretend, mut app: app_ui.StudioState, mut p: player.Player, mut sess: SongSession) -> str needs { player.Desk, std.sys.Fs, std.sys.Clock, record.Drive, input.Input } {
+    // What the helper said last was not shown any more.
+    let ended = if m.missed { std.mem.replace(mut m.word, "") } else { "" }
+    if !m.at_work() { return ended }
+    if !(m.phase is .Rests) { if m.card.kind is .None { m.over(mut app, mut p) } else { ended = m.card_ends(mut app, mut p, sess) } }
+    m.queue.with({ q => q.stop() })
+    let says = if ended != "" { ended } else if m.stuck.is_some() { m.again(mut app, sess) } else { m.keep(mut app, sess) }
+    // Asked to go although it could not be ended: what is on the disk stays there with its paper.
+    if std.mem.replace(mut m.stuck, .None) is .Some(u) { let _ = u.lies(); says = "The end of the last take may be missing. Its file is beside its song" }
+    // The time of the next try was on the real clock; here it is counted by the tries.
+    m.again_at = 0u64
+    let (now, rounds) = (1u64, 0u64)
+    // Nobody looks a second time: a step that has to wait for another program is given up after a second, and the take stays beside the song.
+    sess.together.last_look = true
+    while m.done.is_some() {
+        rounds = rounds + 1u64
+        if rounds > ROUNDS_MOST { return "The take is not in the song. Its file lies in the folder beside it" }
+        let _ = drain_pending_commits(mut sess, mut app)
+        if !m.in_song(sess) { let _ = sess.poll_external(std.perf.now_ns(), true) }
+        now = now + TAKE_AGAIN_NS + 1u64
+        let more = m.after_the_save(mut app, sess, now)
+        if more != "" { says = more }
+        // The first look only sets the time of the next.
+        if m.done.is_some() && !m.in_song(sess) && app.pending_commits.is_empty() { std.time.sleep(std.time.millis(20)) }
+    }
+    says
+}
+
+// One run at a time; an older one would lie in the folder.
+fn Pretend.holds(mut m: Pretend, move r: record.Run) needs { std.sys.Fs, record.Drive } {
+    match std.mem.replace(mut m.run, .Some(move r)) { .Some(old) => shut(move old), .None => {} }
+}
+priv fn shut(move r: record.Run) needs { std.sys.Fs, record.Drive } { match r.finish() { .Ok(d) => d.not_saved(), .Err(u) => { let _ = u.lies() } } }
+/// Studio closes. A take that is not in the song yet stays in the folder, with its paper.
+fn Pretend.close(move m: Pretend) needs { std.sys.Fs, record.Drive } {
+    m.queue.with({ q => q.stop() })
+    let Pretend { run, done, stuck, job, queue, .. } = move m
+    std.sync.Shared.release(move queue)
+    match move job { .Some(j) => lets_lie(move j), .None => {} }
+    match move stuck { .Some(u) => { let _ = u.lies() }, .None => {} }
+    match move run { .Some(r) => shut(move r), .None => {} }
+    match move done { .Some(d) => d.not_saved(), .None => {} }
+}

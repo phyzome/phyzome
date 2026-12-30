@@ -1,0 +1,187 @@
+namespace app
+
+// Cut, copy and paste, from the key to the file.
+
+// What the hand asked for is written, as the window's loop does it. True: all of it.
+priv fn cl_goes(mut sess: SongSession, mut d: NewDesk) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { drain_pending_commits(mut sess, mut d.app).failed_parts.is_empty() }
+
+test "copy and paste of a part is the same as Duplicate Track, byte for byte, for every part" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("clip-new", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let first = read_song_file(path)?
+        let d = new_desk(sess.current_info)
+        let done = 0u64
+        for i in 0..sess.current_info.parts.len() {
+            let id = sess.current_info.parts[i].id.clone()
+            if sess.current_info.parts.len() >= live.PARTS_MOST { break }
+            d.does(app_ui.StudioMsg.SelectPart { index: i })
+            d.does(app_ui.StudioMsg.ClipCopy)
+            if sess.current_info.parts[i].is_group { assert d.app.pending_commits.is_empty() && d.app.notice_text == "A group cannot be copied"; continue }
+            assert cl_goes(mut sess, mut d) && d.app.notice_text == "Copied $id" && read_song_file(path)? == first && !sess.can_undo()
+            d.does(app_ui.StudioMsg.ClipPaste)
+            assert cl_goes(mut sess, mut d) && d.app.notice_text.starts_with("Paste track: ")
+            let pasted = read_song_file(path)?
+            assert d.app.song.parts[d.app.selected_part].id == sess.part_now && d.app.selected_part == i + 1
+            assert sess.undo().is_some() && read_song_file(path)? == first
+            assert put(mut sess, step(i, id, app_ui.PART_EDIT_KEY, 0.0, "copy")) == "" && read_song_file(path)? == pasted
+            assert sess.undo().is_some()
+            // The window as it was before.
+            d.app.song = clone_song_info(sess.current_info)
+            sess = SongSession.open(path, .None)?
+            atomic_write_text(path, first)?
+            done = done + 1
+        }
+        std.sys.Stdio.eprintln("$done parts")
+        assert done > 0
+    }
+}
+
+test "a part is cut and comes back with its sound and its notes, also as the only one; a locked one stays and can be copied" {
+    provide { std.sys.Host } {
+        let path = es_new("clip-cut")?
+        defer away(path)
+        let nothing = read_song_file(path)?
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        d.does(app_ui.StudioMsg.ClipCopy)
+        assert d.app.notice_text == app_ui.NO_PART_YET && d.app.pending_commits.is_empty()
+        d.does(app_ui.StudioMsg.PartNew { sound: 0u64 })
+        assert cl_goes(mut sess, mut d)
+        let n = live.NoteInfo { beat: 4.0, len: 1.5, key: 33, vel: 100u8 }
+        d.app.pending_commits.push(step(0u64, "bass", app_ui.NOTES_EDIT_KEY, 0.0, app_ui.format_note_edit_word("put", n, n)))
+        assert cl_goes(mut sess, mut d)
+        let one_part = read_song_file(path)?
+        d.does(app_ui.StudioMsg.ClipCut)
+        assert cl_goes(mut sess, mut d) && d.app.notice_text == "Cut bass" && read_song_file(path)? == nothing && d.app.song.parts.is_empty()
+        // One Undo each.
+        assert sess.undo().is_some() && read_song_file(path)? == one_part && sess.redo().is_some()
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert cl_goes(mut sess, mut d) && read_song_file(path)? == one_part
+        // Any number of times, each with notes of its own.
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert cl_goes(mut sess, mut d) && sess.part_now == "bass2" && d.app.song.parts.len() == 2u64 && d.app.song.parts[1].notes.len() == 1u64
+        d.does(app_ui.StudioMsg.ToggleLock { part_idx: 1u64 })
+        assert cl_goes(mut sess, mut d) && d.app.song.parts[1].locked
+        let kept = read_song_file(path)?
+        d.does(app_ui.StudioMsg.ClipCut)
+        assert d.app.pending_commits.is_empty() && d.app.notice_text.contains("locked") && read_song_file(path)? == kept
+        d.does(app_ui.StudioMsg.ClipCopy)
+        assert cl_goes(mut sess, mut d) && d.app.notice_text == "Copied bass2"
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert cl_goes(mut sess, mut d) && d.app.song.parts.len() == 3u64 && !d.app.song.parts[2].locked && d.app.song.parts[1].locked
+    }
+}
+
+test "what a cut part was leaned on by, and what it leaned on, is said and never lost without a word" {
+    provide { std.sys.Host } {
+        let path = es_new("clip-duck")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        assert put(mut sess, es_part("", "new|4")) == "" && put(mut sess, es_part("kick", "new|0")) == ""
+        let song = std.json.Value.parse(read_song_file(path)?)?
+        let (ducks, _) = one.changed_all(song, ["{\"set\":\"=parts.bass.duck\",\"to\":{\"by\":\"kick\",\"down\":5.0,\"attack\":1.0,\"release\":90.0}}"])?
+        atomic_write_text(path, ducks.encode())?
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        // The bass goes first, then the kick it gave way to, then the bass comes back.
+        let kick = ss_find_part(sess.current_info, "kick")
+        let bass = ss_find_part(sess.current_info, "bass")
+        d.does(app_ui.StudioMsg.SelectPart { index: bass })
+        d.does(app_ui.StudioMsg.ClipCopy)
+        d.does(app_ui.StudioMsg.SelectPart { index: kick })
+        assert cl_goes(mut sess, mut d)
+        d.does(app_ui.StudioMsg.PartDelete)
+        assert cl_goes(mut sess, mut d) && d.app.notice_text == "Deleted kick; bass no longer gives way to it"
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert cl_goes(mut sess, mut d) && d.app.notice_text == "Paste track: bass2; there is no kick to give way to"
+        assert no_song(path) == "" && !read_song_file(path)?.contains("\"duck\"")
+    }
+}
+
+test "a note keeps its word when it is cut and pasted, in whatever letters, one Undo each" {
+    provide { std.sys.Host } {
+        let path = es_new("clip-word")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        assert put(mut sess, es_part("", "new|0")) == ""
+        let id = sess.current_info.parts[0].id.clone()
+        for (at, key) in [(0.0f32, 33i32), (2.0f32, 35i32)] {
+            let n = live.NoteInfo { beat: at, len: 1.0, key, vel: 100u8 }
+            assert put(mut sess, step(0u64, id, app_ui.NOTES_EDIT_KEY, 0.0, app_ui.format_note_edit_word("put", n, n))) == ""
+        }
+        let song = std.json.Value.parse(read_song_file(path)?)?
+        let line = name_at(song, ["parts", id.clone(), "line"])
+        let word = "\"a;b|\u{e4}\""
+        let (said, _) = one.changed_all(song, ["{\"drop\":\"=lines.$line.1\"}", "{\"add\":\"$line\",\"note\":[2,1,35,100,$word]}"])?
+        atomic_write_text(path, said.encode())?
+        let sess = SongSession.open(path, .None)?
+        let first = read_song_file(path)?
+        assert first.contains("a;b|") && sess.current_info.parts[0].says.len() == 1
+        let kept = sess.current_info.parts[0].says[0].say.clone()
+        let d = new_desk(sess.current_info)
+        d.does(app_ui.StudioMsg.ToggleNotes)
+        d.does(app_ui.StudioMsg.NotesPickAll)
+        d.does(app_ui.StudioMsg.ClipCut)
+        assert cl_goes(mut sess, mut d) && !read_song_file(path)?.contains("a;b|")
+        d.app.head_beat = 8.0
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert cl_goes(mut sess, mut d) && sess.current_info.parts[0].notes.len() == 2 && sess.current_info.parts[0].says.len() == 1
+        assert sess.current_info.parts[0].says[0].beat == 10.0 && sess.current_info.parts[0].says[0].key == 35 && sess.current_info.parts[0].says[0].say == kept
+        assert sess.undo().is_some() && sess.undo().is_some() && read_song_file(path)? == first
+    }
+}
+
+test "a side without a knob does not stay open when the hand goes to its part" {
+    provide { std.sys.Host } {
+        let path = saved_as("flat-side", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        let seen = 0u64
+        for from in 0..sess.current_info.parts.len() { for to in 0..sess.current_info.parts.len() {
+            for name in ["Tone", "Filter", "Drive", "EQ", "Comp", "Space", "Level"] {
+                let (open, knobs, fx) = (false, false, false)
+                for k in sess.current_info.parts[from].knobs { if k.group == name { open = true } }
+                for k in sess.current_info.parts[to].knobs { if k.group == name { knobs = true } }
+                for e in sess.current_info.parts[to].effects { if e.tab == name { fx = true } }
+                if !open || knobs || !fx { continue }
+                seen = seen + 1
+                d.app.open_sound(from, name)
+                assert d.app.active_stage == name
+                d.does(app_ui.StudioMsg.SelectPart { index: to })
+                assert d.app.active_stage == "Main"
+            }
+        } }
+        std.sys.Stdio.eprintln("$seen pairs")
+    }
+}
+
+test "cut and paste of a part in one breath works, and after Undo the part that comes in hand is not the one Cut means" {
+    provide { std.sys.Host } {
+        let path = es_new("clip-quick")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        assert put(mut sess, es_part("", "new|0")) == "" && put(mut sess, es_part("bass", "new|4")) == ""
+        let d = new_desk(sess.current_info)
+        d.does(app_ui.StudioMsg.SelectPart { index: ss_find_part(sess.current_info, "kick") })
+        d.does(app_ui.StudioMsg.ClipCut)
+        d.does(app_ui.StudioMsg.SelectPart { index: ss_find_part(sess.current_info, "kick") })
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert cl_goes(mut sess, mut d) && d.app.song.parts.len() == 2 && d.app.notice_text.starts_with("Paste track: kick")
+        // The pasted part goes with Undo, and its neighbour is only in hand.
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert cl_goes(mut sess, mut d) && d.app.song.parts.len() == 3 && d.app.clip_from() is .Part
+        assert sess.undo().is_some()
+        apply_session_reload_to_app(mut d.app, sess, clone_song_info(sess.current_info), [false; 32], Vec.new(), Vec.new(), "", "")
+        assert d.app.song.parts.len() == 2 && d.app.clip_from() is .Nothing
+        d.does(app_ui.StudioMsg.ClipCut)
+        assert d.app.pending_commits.is_empty()
+        d.does(app_ui.StudioMsg.OpenInstrument { index: 0u64 })
+        assert d.app.clip_from() is .Nothing
+        d.does(app_ui.StudioMsg.SelectPart { index: 0u64 })
+        assert d.app.clip_from() is .Part && d.app.picked_track() == .Some(0u64)
+    }
+}

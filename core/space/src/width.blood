@@ -1,0 +1,253 @@
+namespace space
+
+// Stereo width. The middle is never touched, only the difference of the two
+// sides: so mixed to mono every sound is what it was, whatever the width.
+// Below 1 the difference gets smaller. Above 1 it gets larger above 150 Hz and
+// goes away below, and a scattered copy of the middle joins it, so that a mono
+// sound gets wide too: four small delays that let every note through equally
+// loud and only move its waves, over about 15 ms.
+priv const TURNS: [u64; 4] = [223, 180, 150, 233]
+priv const TURN_BY: f32 = 0.6
+priv const PLACE: u64 = 512
+priv const PLACE_LINE: u64 = 640
+// How much of the copy there is at 2.
+pub const COPY: f32 = 0.6
+// A filter at 150 Hz without a peak: its two states, each from the sound (X)
+// and from the states before (A and B). With g = tan(pi * 150 / 48000).
+priv const HX: f32 = 0.986211925
+priv const HA: f32 = -1.4043967
+priv const HB: f32 = -0.986211925
+priv const AX: f32 = 0.019364848
+priv const AA: f32 = 0.972423849
+priv const AB: f32 = -0.019364848
+priv const BX: f32 = 0.000190120059
+priv const BA: f32 = 0.019364848
+priv const BB: f32 = 0.99980988
+
+/// What lies above 150 Hz of two sounds at once, 12 dB for each octave, and
+/// what lies below in the first. `ends`: a cell ends here. Only there tiny
+/// numbers are taken out, so that the size of the blocks changes no sample.
+@derive(Copy)
+pub struct High { priv a: f32, priv b: f32, priv c: f32, priv d: f32 }
+
+pub fn high_rests(f: High) -> bool { f.a == 0.0 && f.b == 0.0 && f.c == 0.0 && f.d == 0.0 }
+
+pub fn high_new() -> High { High { a: 0.0, b: 0.0, c: 0.0, d: 0.0 } }
+
+@inline(always)
+pub fn high_part(mut f: High, x: [f32], y: [f32], mut high_x: [f32], mut high_y: [f32], mut low_x: [f32], ends: bool) {
+    let count = std.num.min(std.num.min(x.len, y.len), std.num.min(std.num.min(high_x.len, high_y.len), low_x.len))
+    let (a, b, c, d) = (f.a, f.b, f.c, f.d)
+    for n in 0..count {
+        let (v, w) = (x[n], y[n])
+        let h = HX * v + (HA * a + HB * b)
+        high_x[n] = h
+        // Between the two lies a band; root two of it is missing in their sum.
+        low_x[n] = v - h - 1.4142135 * (0.009817793 * h + a)
+        high_y[n] = HX * w + (HA * c + HB * d)
+        let (a1, c1) = (AX * v + (AA * a + AB * b), AX * w + (AA * c + AB * d))
+        b = BX * v + (BA * a + BB * b)
+        d = BX * w + (BA * c + BB * d)
+        a = a1
+        c = c1
+    }
+    f.a = if ends { tiny(a) } else { a }
+    f.b = if ends { tiny(b) } else { b }
+    f.c = if ends { tiny(c) } else { c }
+    f.d = if ends { tiny(d) } else { d }
+}
+
+// Tiny numbers are slow, and nobody hears them. What is no number would stay.
+@inline(always)
+priv fn tiny(x: f32) -> f32 { if x.abs() > 1.0e-15 && x.abs() < 1.0e6 { x } else { 0.0 } }
+
+/// The scattered copy. It works in cells of 64 frames that it counts itself.
+pub struct Copy { priv rings: Vec<f32>, priv into: [f32; 64], priv out: [f32; 64], priv at: u64, priv inside: u64, priv quiet: u64 }
+
+/// Makes `to` the same as `from`. Takes no memory.
+fn copy_into(from: Copy, mut to: Copy) {
+    let _ = std.slice.copy_from(mut to.rings[..], from.rings[..])
+    to.into = from.into; to.out = from.out; to.at = from.at; to.inside = from.inside; to.quiet = from.quiet
+}
+
+pub fn copy_new() -> Copy { Copy { rings: lanes.zeros(4 * PLACE_LINE), into: [0.0; 64], out: [0.0; 64], at: 0, inside: 0, quiet: 64 } }
+
+/// Empties it.
+pub fn copy_clear(mut c: Copy) {
+    for i in 0..4 * PLACE_LINE { c.rings[i] = 0.0 }
+    for n in 0..CELL { c.into[n] = 0.0; c.out[n] = 0.0 }
+    c.at = 0
+    c.inside = 0
+    c.quiet = 64
+}
+
+/// How many frames its cell still takes.
+pub fn copy_left(c: Copy) -> u64 { CELL - c.inside }
+
+/// Whether it is empty.
+pub fn copy_rests(c: Copy) -> bool { c.quiet >= 64 }
+
+/// Writes the scattered copy of `x` to `out`, a cell later.
+pub fn copy_play(mut c: Copy, x: [f32], mut out: [f32]) {
+    let done = 0u64
+    while done < x.len {
+        let count = std.num.min(CELL - c.inside, x.len - done)
+        for n in 0..count { out[done + n] = c.out[c.inside + n]; c.into[c.inside + n] = if x[done + n].abs() < 64.0 { x[done + n] } else { 0.0 } }
+        done = done + count
+        c.inside = c.inside + count
+        if c.inside == CELL { c.inside = 0; copy_cell(mut c) }
+    }
+}
+
+@overflow(wrap)
+priv fn copy_cell(mut c: Copy) {
+    let most = loudest(c.into[..])
+    if most > NOTHING { c.quiet = 0 } else {
+        // After 85 ms its ring is down by more than 100 dB.
+        if c.quiet >= 64 { return }
+        c.quiet = c.quiet + 1
+        if c.quiet == 64 { for n in 0..CELL { c.out[n] = 0.0 }; for i in 0..4 * PLACE_LINE { c.rings[i] = 0.0 }; return }
+    }
+    let rings = c.rings.view_of_mut()
+    if rings.len != 4 * PLACE_LINE { return }
+    let at = c.at & (PLACE - CELL)
+    let x = c.into
+    for i in 0..4u64 {
+        let p = i * PLACE_LINE + ((at - TURNS[i]) & (PLACE - 1))
+        let q = i * PLACE_LINE + at
+        for k in 0..8u64 {
+            let n = 8 * k
+            let old = at8(rings, p + n)
+            let new = at8(x[..], n) + all(TURN_BY) * old
+            std.simd.f32x8.store_slice(new, mut rings, q + n)
+            std.simd.f32x8.store_slice(old - all(TURN_BY) * new, mut x[..], n)
+        }
+    }
+    mirror(mut rings, 4, PLACE_LINE, PLACE, at)
+    c.out = x
+    c.at = (c.at + CELL) & (PLACE - 1)
+}
+
+/// `run`: how many frames ago it got wider than 1, up to SOFT.
+pub struct Width { priv high: High, priv copy: Copy, priv run: u32 }
+
+/// Makes `to` the same as `from`. Takes no memory.
+pub fn width_into(from: Width, mut to: Width) {
+    copy_into(from.copy, mut to.copy)
+    to.high = from.high; to.run = from.run
+}
+
+// Frames in which the copy sets in, or it would start with a click.
+pub const SOFT: u32 = 256
+
+pub fn width_new() -> Width { Width { high: high_new(), copy: copy_new(), run: 0 } }
+
+/// Whether it holds nothing: at 1 and below it need not be called then.
+pub fn width_free(w: Width) -> bool { w.run == 0 }
+/// Whether nothing sounds in it any more.
+pub fn width_rests(w: Width) -> bool { w.run == 0 || (copy_rests(w.copy) && high_rests(w.high)) }
+
+/// As if it had never been played, when nothing sounds in it any more.
+pub fn width_fresh(mut w: Width) { copy_clear(mut w.copy); w.high = high_new(); w.run = 0 }
+
+/// Turns the width of `left` and `right`: 0 is mono, 1 changes no sample, 2 is
+/// wide.
+pub fn width_play(mut w: Width, width: [f32], mut left: [f32], mut right: [f32]) {
+    let count = std.num.min(std.num.min(left.len, right.len), width.len)
+    let from = 0u64
+    // Stretches of one kind, so that the size of the blocks changes no sample.
+    while from < count {
+        let more = width[from] > 1.0
+        if !more { w.run = 0 } else if w.run == 0 {
+            // Nothing of an earlier time may come back.
+            w.high = high_new()
+            copy_clear(mut w.copy)
+        }
+        let most = if more { copy_left(w.copy) } else { CELL }
+        let to = from + 1
+        while to < count && to - from < most && (width[to] > 1.0) == more { to = to + 1 }
+        if more { wider(mut w, width[from..to], mut left[from..to], mut right[from..to]) } else { narrower(width[from..to], mut left[from..to], mut right[from..to]) }
+        from = to
+    }
+}
+
+@inline(always)
+priv fn narrower(width: [f32], mut left: [f32], mut right: [f32]) {
+    let less = 0u32
+    for n in 0..width.len { less = less + (if width[n] >= 1.0 { 0u32 } else { 1u32 }) }
+    if less == 0 { return }
+    for n in 0..width.len {
+        let (l, r, v) = (left[n], right[n], if width[n] > 0.0 { width[n] } else { 0.0 })
+        let (m, d) = (0.5 * (l + r), 0.5 * (l - r) * v)
+        left[n] = if v < 1.0 { m + d } else { l }
+        right[n] = if v < 1.0 { m - d } else { r }
+    }
+}
+
+@inline(always)
+priv fn wider(mut w: Width, width: [f32], mut left: [f32], mut right: [f32]) {
+    let count = std.num.min(std.num.min(left.len, right.len), std.num.min(width.len, 64))
+    let mid: [f32; 64] = [0.0; 64]
+    let (side, high, side_high, low, copy) = (mid, mid, mid, mid, mid)
+    for n in 0..count { mid[n] = 0.5 * (left[n] + right[n]); side[n] = 0.5 * (left[n] - right[n]) }
+    if !(high_rests(w.high) && loudest(mid[..]) + loudest(side[..]) == 0.0) {
+        high_part(mut w.high, mid[0..count], side[0..count], mut high[0..count], mut side_high[0..count], mut low[0..count], copy_left(w.copy) == count)
+    }
+    if w.run < SOFT {
+        for n in 0..count {
+            high[n] = high[n] * w.run.to_f32() / SOFT.to_f32()
+            w.run = std.num.min(w.run + 1, SOFT)
+        }
+    }
+    copy_play(mut w.copy, high[0..count], mut copy[0..count])
+    for n in 0..count {
+        let more = std.f32.min(width[n] - 1.0, 1.0)
+        // The width of what is above 150 Hz, and 2 less that of what is below.
+        let s = (1.0 - more) * side[n] + 2.0 * more * side_high[n] + COPY * more * copy[n]
+        left[n] = mid[n] + s
+        right[n] = mid[n] - s
+    }
+}
+
+fn copy_over(mut to: Copy, from: Copy) {
+    over(mut to.rings[..], from.rings[..])
+    to.into = from.into; to.out = from.out; to.at = from.at; to.inside = from.inside; to.quiet = from.quiet
+}
+
+/// `to` becomes what `from` is, in the memory it has. Every field has to stand here.
+pub fn width_over(mut to: Width, from: Width) {
+    copy_over(mut to.copy, from.copy)
+    to.high = from.high; to.run = from.run
+}
+
+// Writes one line over another of the same length.
+fn over(mut to: [f32], from: [f32]) { for i in 0..std.num.min(to.len, from.len) { to[i] = from[i] } }
+
+// What remembers for long is not copied when a song changes: the new song takes the memory itself. But the
+// old one still plays 4 ms and writes into it. So `*_stands` first gives the new one all but the long lines;
+// `*_lends` writes down what stands in the stretch the old one will write over; when the old one has played,
+// `*_fetches` puts that back, in the same order; and `*_back` swaps the lines. What is close to falling silent might begin elsewhere
+// within these 4 ms: that is copied in full by `*_stands`, and stays where it is.
+/// The most the old one may play in between, 192, in whole cells with the one it stands in.
+const STRETCH: u64 = 256
+/// Where the stretches are written down, one behind the other, and fetched in the same order.
+pub struct Store { all: Vec<f32>, at: u64 }
+/// With room for so many numbers. It takes memory, and touches it.
+pub fn store_new(room: u64) -> Store { Store { all: Vec.filled(room, 1.0f32), at: 0 } }
+/// Begins anew, to write or to fetch.
+pub fn store_begins(mut s: Store) { s.at = 0 }
+// A number below 2^24.
+fn notes(mut s: Store, x: u64) { s.all[s.at] = x.to_f32(); s.at = s.at + 1 }
+fn noted(mut s: Store) -> u64 { s.at = s.at + 1; s.all[s.at - 1].to_u64() }
+// The stretch from `at` on in each of the lines, which go round at `size`, and what stands behind their end,
+// if it is written over too: into the store, or out of it.
+fn stretch(mut s: Store, mut ring: [f32], lines: u64, line: u64, size: u64, at: u64, count: u64, out: bool) {
+    let first = std.num.min(count, size - at)
+    let behind = if at < 2 * CELL || first < count { line - size } else { 0 }
+    for i in 0..lines {
+        for (from, many) in [(i * line + at, first), (i * line, count - first), (i * line + size, behind)] {
+            if out { over(mut ring[from..from + many], s.all[s.at..s.at + many]) } else { over(mut s.all[s.at..s.at + many], ring[from..from + many]) }
+            s.at = s.at + many
+        }
+    }
+}

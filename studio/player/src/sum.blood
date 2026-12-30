@@ -1,0 +1,61 @@
+namespace player
+
+// The whole song, the Master: its volume while the hand has it, how loud it is, and whether it went over full level.
+
+pub struct SumHeard {
+    /// How loud each side is now; it falls as the levels of the parts do.
+    pub left: f32, pub right: f32,
+    /// The highest sample since it was forgotten. Above 1 it is cut off in a sound file.
+    pub high: f32,
+    /// The frame of the song where it first went over since then.
+    pub over: Option<u64>,
+}
+
+/// What the whole song is, before keys and clicks.
+pub fn Player.sum_heard(p: Player) -> Option<SumHeard> {
+    if p.picture.len() < PICTURE_ONE { return .None }
+    let first = p.picture[SUM + 3]
+    .Some(SumHeard { left: p.picture[SUM], right: p.picture[SUM + 1], high: p.picture[SUM + 2],
+        over: if first < 0.0 || first == NOT { .None } else { .Some(first.to_u64() * 65536 + p.picture[SUM + 4].to_u64()) } })
+}
+
+pub fn Player.sum_forget(mut p: Player) needs { Desk } { p.ask(FORGET, 0, 0, 0, 0, 0.0, 0.0) }
+
+/// Up four times slower than down: right after a change the volumes inside the song still glide down from those before.
+/// Down it is quick where another song begins, also when the next one is wanted already and the stock grows again. It takes the 43 ms
+/// of the stock only where it was asked for while the song is away or on its way back: then the one before is still heard.
+fn louder_step(s: OneSide) -> f32 { if s.louder_to > s.louder { 0.001 } else if s.louder_slow { 0.0015 } else { 0.016 } }
+
+/// Everything a little louder or softer than the song says, to hear two songs equally loud. It is in no file.
+pub fn Player.louder(mut p: Player, by: f32) needs { Desk } { p.with_song = .Some(by); p.ask(LOUDER, 0, 0, 0, 0, by, 0.0) }
+
+/// A changed song and how much louder or softer it sounds: that begins with its first frame, not before and not after.
+pub fn Player.song_at(mut p: Player, text: str, info: live.SongInfo, by: f32) { p.with_song = .Some(by); p.song(text, info) }
+
+/// Whether the song that was given last is the one that sounds.
+pub fn Player.has_newest(p: Player) -> bool { !p.away && !p.wants }
+
+/// The volume of the whole song as the window has it now, once a picture. The sound is told the first one too: the hand may
+/// have pulled it before the song was there.
+/// A changed song that comes meanwhile gets it as well.
+pub fn Player.sum_at(mut p: Player, gain: f32) needs { Desk } {
+    if p.sum_hand is .Some(was) { if was != gain { p.sum_told = false } }
+    p.sum_hand = .Some(gain)
+    p.sum_follows()
+}
+
+/// Tells the sound what it does not know yet: not while a take runs, or a song is on its way.
+fn Player.sum_follows(mut p: Player) needs { Desk } {
+    let .Some(gain) = p.sum_hand else { return }
+    if p.sum_told || p.take || p.away || p.wants { return }
+    let .Some(song) = p.one else { return }
+    // One that the song does not write stands last, with a point behind its name when a part is called like it.
+    let j = p.parts.len()
+    for i in 0..p.parts.len() { if p.parts[i] == one.MASTER || p.parts[i] == "${one.MASTER}." { j = i } }
+    if j >= song.ids.len() { return }
+    let at: Option<(u64, u64)> = .None
+    for k in 0..song.ids[j].len() { if song.ids[j][k] == "mix.gain" { at = .Some((j, k)) } }
+    let .Some((j, k)) = at else { return }
+    if (p.can[j] & (1u64 << k.to_u32())) != 0 { p.ask(TURN, j, k, 0, 0, gain, 0.0) }
+    p.sum_told = true
+}

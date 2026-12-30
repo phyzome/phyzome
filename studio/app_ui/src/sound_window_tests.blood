@@ -1,0 +1,696 @@
+namespace app_ui
+
+// The window of one sound over the song: `draw_sound_window`.
+
+const MAC: [f32; 10] = [19.0, 19.0, 14.0, 42.0, 19.0, 14.0, 65.0, 19.0, 14.0, 52.0]
+
+priv fn chassis() -> ui.Id { ui.key("window").child("root").child("chassis") }
+
+priv fn click(mut w: ui.Scene<StudioMsg>, mut app: StudioState, mut sh: ui.Window, x: f32, y: f32) {
+    app.settling = false
+    w.invalidate()
+    let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+    w.input(mut app, ui.Input.Down { x, y })
+    w.input(mut app, ui.Input.Up { x, y })
+    w.invalidate()
+        let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+}
+
+test "two clicks on a name open its sound in a window over the song, one there or anywhere else in the row does not" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        app.set_window_buttons(MAC, false)
+        app.playing = true
+        app.head_beat = 90.0
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        w.invalidate()
+        let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+        let rows = chassis().child("tracks")
+        let .Some(ruler) = w.rect_of(chassis().child("ruler")) else { assert false; return }
+        // M, S, between them, pan, level, a clip, an empty place of the song.
+        for key in ["m", "s", "fader"] {
+            let .Some(r) = w.rect_of(head_part(rows.index(4u64), key)) else { assert false; return }
+            click(mut w, mut app, mut sh, r.x + r.w * 0.5, r.y + r.h * 0.5)
+            assert !app.instrument_open
+        }
+        for x in [246.0f32, 800.0, 1420.0] {
+            let .Some(r) = w.rect_of(rows.index(5u64)) else { assert false; return }
+            click(mut w, mut app, mut sh, x, r.y + r.h * 0.5)
+            assert !app.instrument_open
+        }
+        click(mut w, mut app, mut sh, 900.0, ruler.y + 30.0)
+        assert !app.instrument_open
+        app.head_beat = 90.0
+        for i in [3u64, 6u64, 4u64] {
+            let .Some(r) = w.rect_of(rows.index(i)) else { assert false; return }
+            let was = app.instrument_open
+            click(mut w, mut app, mut sh, 80.0, r.y + 16.0)
+            assert app.instrument_open == was && app.selected_part == i
+            click(mut w, mut app, mut sh, 80.0, r.y + 16.0)
+            assert app.instrument_open && app.selected_part == i
+            // The song goes on, and its ruler and its Play stand where they were.
+            assert app.playing && app.head_beat == 90.0
+            assert w.rect_of(chassis().child("ruler")) is .Some(q) && q.y == ruler.y && q.h == ruler.h
+            assert w.rect_of(chassis().child("header").child("play")).is_some()
+            assert w.rect_of(sound_body(app)).is_some()
+        }
+        // Its own name once more takes nothing away.
+        let cm = ui.Cmds.new<StudioMsg>()
+        app.active_stage = "Envelope"
+        ui.App.on(mut app, StudioMsg.OpenInstrument { index: 4u64 }, mut cm)
+        assert app.active_stage == "Envelope"
+        // Pan and level were clicked above, nothing since then.
+        app.pending_commits = Vec.new()
+        ui.App.on(mut app, StudioMsg.HandleEscape, mut cm)
+        assert !app.instrument_open && app.playing && app.pending_commits.is_empty()
+    }
+}
+
+test "in the window the picture, all knobs and all names are seen whole, for every part and side, in every size" {
+    provide { std.sys.Host } {
+        let bad = ""
+        for (vw, vh) in [(1440.0f32, 900.0f32), (1100.0, 760.0), (900.0, 600.0)] {
+            for notes in [false, true] {
+                let app = new_window(.Light)?
+                let cm = ui.Cmds.new<StudioMsg>()
+                app.set_window_buttons(MAC, false)
+                app.notes.open = notes
+                let sh = ui.Window.headless(.Light)
+                let w = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+                w.prefer(.Instant)
+                for part in 0..app.song.parts.len() {
+                    ui.App.on(mut app, StudioMsg.OpenInstrument { index: part }, mut cm)
+                    for stage in ["Main", "Tone", "FM", "Filter", "Drive", "Envelope", "Movement", "EQ", "Comp", "Space", "Level"] {
+                        app.active_stage = stage.clone()
+                        w.invalidate()
+                        let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+                        let at = "${app.song.parts[part].id}, ${stage} at ${vw}, notes ${notes}"
+                        let .Some(win) = w.rect_of(window_id()) else { bad = "${bad}${at}: no window\n"; continue }
+                        // Play, the dark strip and the ruler stay free, and nothing of the window is outside.
+                        if win.y < 134.0 || win.x < 0.0 || win.x + win.w > vw || win.y + win.h > vh { bad = "${bad}${at}: ${win.x} ${win.y} ${win.w} ${win.h}\n" }
+                        let .Some(pic) = w.rect_of(picture_at(app).child("big_picture")) else { bad = "${bad}${at}: no picture\n"; continue }
+                        if pic.h < 100.0 || pic.w < 500.0 || pic.x + pic.w > win.x + win.w { bad = "${bad}${at}: picture ${pic.w} by ${pic.h}\n" }
+                        // The sides of the sound itself; its effects have cards of another kind, or none.
+                        let (names, sides) = (0u64, 0u64)
+                        for c in own_cards(app.song.parts[part], 0u64) { if effect_on(app.song.parts[part], c.title).is_none() { sides = sides + 1u64 } }
+                        for i in 0..24u64 {
+                            let .Some(t) = w.rect_of(names_at(app, vh).index(i)) else { continue }
+                            names = names + 1u64
+                            if if cards_height(app, vh) > 0.0 { t.x < 0.0 || t.x + t.w > vw + 0.5 || t.y + t.h > vh + 0.5 || t.y < win.y + win.h } else { t.x + t.w > win.x + win.w || t.y + t.h > pic.y } { bad = "${bad}${at}: name ${i} is cut\n" }
+                        }
+                        if sides < 2u64 || names < sides { bad = "${bad}${at}: ${names} names of ${sides}\n" }
+                        for i in 0..8u64 {
+                            let .Some(k) = w.rect_of(knobs_at(app).child("knobs_row").index(i)) else { break }
+                            let .Some(d) = w.rect_of(knobs_at(app).child("knobs_row").index(i).child("dialbox")) else { break }
+                            if d.h < 60.0 || k.y < pic.y + pic.h || k.x + k.w > win.x + win.w || k.y + k.h > win.y + win.h { bad = "${bad}${at}: knob ${i} is cut\n" }
+                        }
+                        if w.rect_of(knobs_at(app).child("small_vals_row")) is .Some(m) && m.y + m.h > win.y + win.h { bad = "${bad}${at}: small values are cut\n" }
+                        if stage == "Main" && !app.song.parts[part].is_group && control_lines(app, w).is_empty() { bad = "${bad}${at}: no knobs\n" }
+                    }
+                }
+                // Two sounds, two sides, and the choice of what comes beside.
+                for how in 0..4u64 {
+                    ui.App.on(mut app, StudioMsg.OpenInstrument { index: 3u64 }, mut cm)
+                    ui.App.on(mut app, StudioMsg.OpenInstrument { index: 4u64 }, mut cm)
+                    app.beside_picking = how >= 2u64
+                    if how % 2u64 == 0u64 { app.active_stage = "Tone"; app.second_stage = "Filter" } else { ui.App.on(mut app, StudioMsg.InstOpenBesidePart { index: 6u64 }, mut cm); app.beside_picking = how >= 2u64 }
+                    w.invalidate()
+                    let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+                    let at = "beside ${how} at ${vw}"
+                    let .Some(win) = w.rect_of(window_id()) else { bad = "${bad}${at}: no window\n"; continue }
+                    let .Some(k) = w.rect_of(sound_body(app).child(if how >= 2u64 { "beside_bar" } else if how % 2u64 == 0u64 { "two_stage_ctrls" } else { "pair_ctrls" })) else { bad = "${bad}${at}: no knobs\n"; continue }
+                    let .Some(t) = w.rect_of(if cards_height(app, vh) > 0.0 { cards_id() } else { sound_body(app).child("names") }) else { bad = "${bad}${at}: no names\n"; continue }
+                    if win.y < 134.0 || win.y + win.h > vh || k.y + k.h > win.y + win.h || (cards_height(app, vh) == 0.0 && (t.y + t.h > win.y + win.h || k.y + k.h > t.y)) { bad = "${bad}${at}: window ${win.y} to ${win.y + win.h}, knobs to ${k.y + k.h}, names ${t.y}\n" }
+                }
+            }
+        }
+        assert bad == ""
+    }
+}
+
+test "the line between song and notes is pulled, stops before anything is cut, and goes back on a double click" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        let cm = ui.Cmds.new<StudioMsg>()
+        app.set_window_buttons(MAC, false)
+        app.selected_part = 6u64
+        ui.App.on(mut app, StudioMsg.ToggleNotes, mut cm)
+        app.settling = false
+        let sh = ui.Window.headless(.Light)
+        // So high that the notes, over the Master, have the room to be pulled down as far as up.
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 1000.0)
+        w.prefer(.Instant)
+        let text = ui.OutlineText { advance: 7.5 }
+        w.invalidate()
+        let _ = w.step(app, mut sh, text)
+        let line = chassis().child("line")
+        let .Some(r) = w.rect_of(line) else { assert false; return }
+        w.input(mut app, ui.Input.Down { x: 700.0, y: r.y + 5.0 })
+        for (to, want) in [(r.y - 45.0, r.y - 50.0), (r.y + 65.0, r.y + 60.0)] {
+            w.input(mut app, ui.Input.Move { x: 700.0, y: to })
+            w.invalidate()
+        let _ = w.step(app, mut sh, text)
+            let .Some(q) = w.rect_of(line) else { assert false; return }
+            // It keeps under the pointer where it was taken.
+            assert (q.y - want).abs() <= 1.0
+        }
+        w.input(mut app, ui.Input.Move { x: 700.0, y: 990.0 })
+        w.invalidate()
+        let _ = w.step(app, mut sh, text)
+        assert below_height(app, 1000.0) == 304.0
+        w.input(mut app, ui.Input.Move { x: 700.0, y: 5.0 })
+        w.input(mut app, ui.Input.Up { x: 700.0, y: 5.0 })
+        w.invalidate()
+        let _ = w.step(app, mut sh, text)
+        let .Some(tracks) = w.rect_of(chassis().child("tracks")) else { assert false; return }
+        assert tracks.h >= ROW_H + ROW_H - 1.0
+        ui.App.on(mut app, StudioMsg.PullBelow { phase: 4u8, y: 0.0, foot: 992.0, high: 300.0 }, mut cm)
+        assert below_height(app, 1000.0) == std.f32.min(500.0 - 32.0 - MASTER_H, 1000.0 - 32.0 - MASTER_H - song_above(app, 5.0)).round() && app.pending_commits.is_empty()
+    }
+}
+
+test "the row of the sound that opens comes into sight" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        let cm = ui.Cmds.new<StudioMsg>()
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        let last = app.song.parts.len() - 1u64
+        for i in [last, 0u64, 12u64, last - 1u64] {
+            ui.App.on(mut app, StudioMsg.OpenInstrument { index: i }, mut cm)
+            for _ in 0..4u64 {
+                app.bring_chosen_row(mut w, 0u64)
+                w.invalidate()
+        let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+            }
+            app.bring_chosen_row(mut w, 0u64)
+            w.invalidate()
+        let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+            let .Some(t) = w.rect_of(chassis().child("tracks")) else { assert false; return }
+            let top = i.to_f32() * ROW_H - w.scroll_of(chassis().child("tracks"))
+            assert top >= -0.5 && top + ROW_H <= t.h + 0.5
+        }
+    }
+}
+
+// Every row, also where the window opens over the names.
+priv fn double_clicks() -> Vec<(u64, f32, f32)> {
+    let out: Vec<(u64, f32, f32)> = Vec.new()
+    for i in 0..29u64 { out.push((i, 1440.0f32, 900.0f32)); out.push((i, 900.0f32, 600.0f32)) }
+    out
+}
+
+test "of a double click on a name the second presses nothing" {
+    provide { std.sys.Host } {
+        for (i, vw, vh) in double_clicks() {
+            let app = new_window(.Light)?
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+            w.prefer(.Instant)
+            let text = ui.OutlineText { advance: 7.5 }
+            let _ = w.step(app, mut sh, text)
+            let .Some(r) = w.rect_of(chassis().child("tracks").index(i)) else { assert false; return }
+            let (x, y) = (80.0f32, r.y + 16.0)
+            if y > song_foot(app, vh) - 2.0 { continue }
+            for turn in 0..2u64 {
+                w.input(mut app, ui.Input.Down { x, y })
+                w.input(mut app, ui.Input.Up { x, y })
+                for k in 0..5u64 {
+                    app.bring_chosen_row(mut w, 1000000u64 + (turn * 5u64 + k) * 16000000u64)
+                    w.invalidate()
+                    let _ = w.step(app, mut sh, text)
+                }
+            }
+            assert app.instrument_open && app.selected_part == i && app.active_stage == "Main" && app.pending_commits.is_empty()
+            // Soon after, everything can be pressed again.
+            app.bring_chosen_row(mut w, 600000000u64)
+            assert !app.settling
+        }
+    }
+}
+
+test "the window and the notes stand side by side: a name changes both, and Esc closes first what was opened last" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        let cm = ui.Cmds.new<StudioMsg>()
+        ui.App.on(mut app, StudioMsg.ToggleNotes, mut cm)
+        ui.App.on(mut app, StudioMsg.OpenInstrument { index: 4u64 }, mut cm)
+        assert app.notes.open && app.instrument_open && app.selected_part == 4u64
+        ui.App.on(mut app, StudioMsg.OpenInstrument { index: 11u64 }, mut cm)
+        assert app.notes.open && app.instrument_open && app.selected_part == 11u64 && app.active_stage == "Main"
+        ui.App.on(mut app, StudioMsg.InstToggleBeside, mut cm)
+        assert app.notes.open && app.beside_picking
+        ui.App.on(mut app, StudioMsg.HandleEscape, mut cm)
+        assert !app.beside_picking && app.instrument_open
+        ui.App.on(mut app, StudioMsg.HandleEscape, mut cm)
+        assert app.notes.open && !app.instrument_open
+        ui.App.on(mut app, StudioMsg.HandleEscape, mut cm)
+        assert !app.notes.open
+        // Of two sounds the clicked one is taken in hand; both stay.
+        ui.App.on(mut app, StudioMsg.OpenInstrument { index: 4u64 }, mut cm)
+        ui.App.on(mut app, StudioMsg.InstOpenBesidePart { index: 11u64 }, mut cm)
+        ui.App.on(mut app, StudioMsg.OpenInstrument { index: 11u64 }, mut cm)
+        assert app.selected_part == 11u64 && app.other_part() == Option<u64>.Some(4u64)
+        ui.App.on(mut app, StudioMsg.SelectPart { index: 4u64 }, mut cm)
+        assert app.selected_part == 4u64 && app.other_part() == Option<u64>.Some(11u64)
+        // Esc gives the line over the notes back before anything closes.
+        ui.App.on(mut app, StudioMsg.ToggleNotes, mut cm)
+        let was = below_height(app, 900.0)
+        ui.App.on(mut app, StudioMsg.PullBelow { phase: 0u8, y: 400.0, foot: 892.0, high: was }, mut cm)
+        ui.App.on(mut app, StudioMsg.PullBelow { phase: 1u8, y: 300.0, foot: 892.0, high: was }, mut cm)
+        assert below_height(app, 900.0) > was
+        ui.App.on(mut app, StudioMsg.HandleEscape, mut cm)
+        assert below_height(app, 900.0) == was && app.instrument_open && app.notes.open && app.other_part().is_some()
+    }
+}
+
+test "the window follows the hand by its head, keeps its place, cannot be lost, and takes nothing from the song under it" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        let cm = ui.Cmds.new<StudioMsg>()
+        app.head_beat = 4.0
+        ui.App.on(mut app, StudioMsg.OpenInstrument { index: 3u64 }, mut cm)
+        app.settling = false
+        let sh = ui.Window.headless(.Light)
+        let text = ui.OutlineText { advance: 7.5 }
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        let _ = w.step(app, mut sh, text)
+        let .Some(r) = w.rect_of(window_id()) else { assert false; return }
+        // A press on its bare ground does nothing.
+        w.input(mut app, ui.Input.Down { x: r.x + 5.0, y: r.y + r.h - 5.0 })
+        w.input(mut app, ui.Input.Up { x: r.x + 5.0, y: r.y + r.h - 5.0 })
+        assert app.instrument_open && app.selected_part == 3u64 && app.head_beat == 4.0 && !app.win.held && app.pending_commits.is_empty()
+        // By the free place over the picture, left of the dot's row.
+        let (gx, gy) = (r.x + 60.0, r.y + 6.0)
+        w.input(mut app, ui.Input.Down { x: gx, y: gy })
+        for (dx, dy) in [(-7.0f32, -3.0f32), (-120.0, -40.0), (-300.0, -90.0), (-280.0, -95.0)] {
+            w.input(mut app, ui.Input.Move { x: gx + dx, y: gy + dy })
+            w.invalidate()
+            let _ = w.step(app, mut sh, text)
+            let .Some(q) = w.rect_of(window_id()) else { assert false; return }
+            assert (q.x - r.x - dx).abs() <= 1.0 && (q.y - r.y - dy).abs() <= 1.0
+        }
+        w.input(mut app, ui.Input.Up { x: gx - 280.0, y: gy - 95.0 })
+        assert !app.win.held
+        // Closed and opened with another sound: the same place.
+        ui.App.on(mut app, StudioMsg.CloseInstrument, mut cm)
+        w.invalidate()
+        let _ = w.step(app, mut sh, text)
+        assert w.rect_of(window_id()).is_none()
+        ui.App.on(mut app, StudioMsg.OpenInstrument { index: 11u64 }, mut cm)
+        app.settling = false
+        w.invalidate()
+        let _ = w.step(app, mut sh, text)
+        let .Some(again) = w.rect_of(window_id()) else { assert false; return }
+        assert (again.x - r.x + 280.0).abs() <= 1.0 && (again.y - r.y + 95.0).abs() <= 1.0
+        // Thrown out at any side, or in a smaller Studio, its dot stays to be clicked.
+        for (tx, ty, vw, vh) in [(5000.0f32, 5000.0f32, 1440.0f32, 900.0f32), (-5000.0, -5000.0, 1440.0, 900.0), (5000.0, -5000.0, 900.0, 600.0), (-5000.0, 5000.0, 900.0, 600.0)] {
+            app.win.x = tx
+            app.win.y = ty
+            let small = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+            small.prefer(.Instant)
+            let _ = small.step(app, mut sh, text)
+            let .Some(dot) = small.rect_of(sound_body(app).child("part_header").child("close")) else { assert false; return }
+            assert dot.x >= 0.0 && dot.y >= 52.0 && dot.x + dot.w <= vw && dot.y + dot.h <= vh
+            small.input(mut app, ui.Input.Down { x: dot.x + 13.0, y: dot.y + 12.0 })
+            small.input(mut app, ui.Input.Up { x: dot.x + 13.0, y: dot.y + 12.0 })
+            assert !app.instrument_open
+            app.instrument_open = true
+        }
+    }
+}
+
+test "it opens beside the line of the song where there is room, and else leaves the names of the parts free" {
+    provide { std.sys.Host } {
+        for ratio in [0.0f64, 0.1, 0.3, 0.5, 0.7, 0.95] {
+            let app = new_window(.Light)?
+            let cm = ui.Cmds.new<StudioMsg>()
+            app.head_beat = app.view.from_beat + ratio * app.view.span_beats
+            ui.App.on(mut app, StudioMsg.OpenInstrument { index: 3u64 }, mut cm)
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+            w.prefer(.Instant)
+            let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+            let .Some(r) = w.rect_of(window_id()) else { assert false; return }
+            let .Some(ticks) = w.rect_of(chassis().child("ruler").child("bars").child("ticks")) else { assert false; return }
+            let line = ticks.x + ratio.to_f32() * ticks.w
+            assert r.x >= line + 8.0 || r.x + r.w <= line - 8.0 || (r.x + r.w - 1416.0).abs() <= 1.0 && line - 16.0 - r.w < 482.0
+        }
+    }
+}
+
+test "with the Mac's Reduce Motion the window is there at once and nothing in it glides" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        app.notes.open = true
+        let cm = ui.Cmds.new<StudioMsg>()
+        let sh = ui.Window.headless(.Light)
+        let text = ui.OutlineText { advance: 7.5 }
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 680.0)
+        w.prefer(.Reduced)
+        let _ = w.step(app, mut sh, text)
+        let now = 16_000_000u64
+        w.input(mut app, ui.Input.Tick { now_ns: now })
+        for i in 0..3u64 {
+            if i == 0u64 { ui.App.on(mut app, StudioMsg.OpenInstrument { index: 14u64 }, mut cm) }
+            if i == 1u64 { ui.App.on(mut app, StudioMsg.InstSelectStage { stage: "Filter" }, mut cm) }
+            if i == 2u64 { ui.App.on(mut app, StudioMsg.InstSelectStage { stage: "Tone" }, mut cm) }
+            now = now + 16_000_000
+            w.input(mut app, ui.Input.Tick { now_ns: now })
+            w.invalidate()
+            let _ = w.step(app, mut sh, text)
+            let .Some(a) = w.rect_of(window_id()) else { assert false; return }
+            let .Some(p) = w.rect_of(sound_body(app).child("part_header").child("names").child("under").child("pill")) else { assert false; return }
+            for _ in 0..30u64 { now = now + 16_000_000; w.input(mut app, ui.Input.Tick { now_ns: now }); w.invalidate(); let _ = w.step(app, mut sh, text) }
+            assert w.rect_of(window_id()) is .Some(b) && a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+            assert w.rect_of(sound_body(app).child("part_header").child("names").child("under").child("pill")) is .Some(q) && p.x == q.x && p.w == q.w
+        }
+    }
+}
+
+priv fn rows_come(mut app: StudioState, mut w: ui.Scene<StudioMsg>, mut sh: ui.Window) {
+    for _ in 0..6u64 {
+        app.bring_chosen_row(mut w, 0u64)
+        w.invalidate()
+        let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+    }
+}
+
+test "the window leaves the whole row of its part free, for every part, one after another and each alone, and under the ruler" {
+    provide { std.sys.Host } {
+        let bad = ""
+        for (vw, vh, walk) in [(1440.0f32, 900.0f32, true), (1440.0, 900.0, false), (2560.0, 1300.0, true), (1200.0, 760.0, false), (900.0, 600.0, true), (900.0, 600.0, false), (1440.0, 600.0, true)] {
+            let app = new_window(.Light)?
+            let cm = ui.Cmds.new<StudioMsg>()
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+            w.prefer(.Instant)
+            let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+            for i in 0..app.song.parts.len() {
+                if !walk { ui.App.on(mut app, StudioMsg.CloseInstrument, mut cm); rows_come(mut app, mut w, mut sh) }
+                ui.App.on(mut app, StudioMsg.OpenInstrument { index: i }, mut cm)
+                rows_come(mut app, mut w, mut sh)
+                let first: f32 = -1.0
+                for card in ["Main", "Tone", "Filter", "Envelope", "Level"] {
+                    app.active_stage = card.clone()
+                    rows_come(mut app, mut w, mut sh)
+                    let .Some(r) = w.rect_of(window_id()) else { assert false; return }
+                    let .Some(row) = w.rect_of(chassis().child("tracks").index(i)) else { assert false; return }
+                    let .Some(t) = w.rect_of(chassis().child("tracks")) else { assert false; return }
+                    let free = r.y >= row.y + row.h || r.y + r.h <= row.y
+                    if !free || row.y < t.y - 0.5 || row.y + row.h > t.y + t.h + 0.5 || r.y < t.y || r.y + r.h > t.y + t.h || r.x + r.w > vw { bad = "$bad$vw $i $card: ${r.y} ${r.h}, row ${row.y} ${row.h}; " }
+                    if first >= 0.0 && r.y != first { bad = "$bad$vw $i $card jumps from $first to ${r.y}; " }
+                    first = r.y
+                }
+            }
+        }
+        assert bad == ""
+    }
+}
+
+test "P in the middle of a knob's turn ends the turn, and a window that glides does not turn it" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        let cm = ui.Cmds.new<StudioMsg>()
+        app.set_selected_part_by_name("growl")
+        let part = app.selected_part
+        ui.App.on(mut app, StudioMsg.OpenInstrument { index: part }, mut cm)
+        app.active_stage = "Filter"
+        app.settling = false
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        rows_come(mut app, mut w, mut sh)
+        let .Some(d) = w.rect_of(knobs_at(app).child("knobs_row").index(1u64).child("dialbox")) else { assert false; return }
+        let (x, y) = (d.x + d.w * 0.5, d.y + d.h * 0.5)
+        w.input(mut app, ui.Input.Down { x, y })
+        w.input(mut app, ui.Input.Move { x, y: y + 20.0 })
+        assert app.inst_drag_on
+        let held = active_controls_for_part(app, app.song.parts[part]).knobs[1].scale
+        app.win.free_top = app.win.free_top + 90.0
+        w.invalidate()
+        let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+        w.input(mut app, ui.Input.Move { x, y: y + 20.0 })
+        assert active_controls_for_part(app, app.song.parts[part]).knobs[1].scale == held
+        ui.App.on(mut app, StudioMsg.ToggleNotes, mut cm)
+        assert !app.inst_drag_on && app.pending_commits.is_empty()
+        rows_come(mut app, mut w, mut sh)
+        w.input(mut app, ui.Input.Move { x, y: y + 21.0 })
+        w.input(mut app, ui.Input.Up { x, y: y + 21.0 })
+        assert !app.inst_drag_on && app.pending_commits.is_empty()
+    }
+}
+
+test "two sounds, closed: once the window is gone the second is forgotten, and Down does not skip it" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        let cm = ui.Cmds.new<StudioMsg>()
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        ui.App.on(mut app, StudioMsg.OpenInstrument { index: 5u64 }, mut cm)
+        assert app.open_beside_part(6u64)
+        ui.App.on(mut app, StudioMsg.CloseInstrument, mut cm)
+        assert app.second_part.is_some()
+        app.bring_chosen_row(mut w, 1000u64)
+        app.bring_chosen_row(mut w, 500000000u64)
+        assert app.second_part.is_none()
+        ui.App.on(mut app, StudioMsg.OpenInstrument { index: 5u64 }, mut cm)
+        assert app.open_beside_part(6u64)
+        ui.App.on(mut app, StudioMsg.CloseInstrument, mut cm)
+        ui.App.on(mut app, StudioMsg.SelectNext, mut cm)
+        assert app.selected_part == 6u64
+    }
+}
+
+test "it rises at its own place from the first picture on, and glides only when it stood" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        let cm = ui.Cmds.new<StudioMsg>()
+        let sh = ui.Window.headless(.Light)
+        let text = ui.OutlineText { advance: 7.5 }
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Full)
+        let now = 16_000_000u64
+        let _ = w.step(app, mut sh, text)
+        ui.App.on(mut app, StudioMsg.OpenInstrument { index: 1u64 }, mut cm)
+        // A draw before the place is known, as a click makes one.
+        w.invalidate()
+        let _ = w.step(app, mut sh, text)
+        for _ in 0..40u64 {
+            now = now + 16_000_000
+            w.input(mut app, ui.Input.Tick { now_ns: now })
+            app.bring_chosen_row(mut w, now)
+            w.invalidate()
+            let _ = w.step(app, mut sh, text)
+            assert w.rect_of(window_id()) is .Some(r) && r.y >= app.win.free_top - 1.0 && r.y <= app.win.free_top + 17.0
+        }
+        let from = app.win.free_top
+        ui.App.on(mut app, StudioMsg.OpenInstrument { index: 3u64 }, mut cm)
+        let between = 0u64
+        for _ in 0..40u64 {
+            now = now + 16_000_000
+            w.input(mut app, ui.Input.Tick { now_ns: now })
+            app.bring_chosen_row(mut w, now)
+            w.invalidate()
+            let _ = w.step(app, mut sh, text)
+            let .Some(r) = w.rect_of(window_id()) else { assert false; return }
+            if (r.y - from).abs() > 2.0 && (r.y - app.win.free_top).abs() > 2.0 { between = between + 1u64 }
+        }
+        assert from != app.win.free_top && between >= 2u64
+    }
+}
+
+priv fn row_is_free(app: StudioState, w: ui.Scene<StudioMsg>, vh: f32) -> bool {
+    let r = w.rect_of(window_id()) ?? ui.Rect.zero()
+    let row = w.rect_of(chassis().child("tracks").index(app.selected_part)) ?? ui.Rect.zero()
+    r.h > 100.0 && row.h > 10.0 && (r.y >= row.y + row.h || r.y + r.h <= row.y) && r.y + r.h <= vh
+}
+
+test "a double click on any name leaves the window open, also when its dot comes under the pointer" {
+    provide { std.sys.Host } {
+        let bad = ""
+        for (vw, vh) in [(1440.0f32, 900.0f32), (900.0, 700.0), (900.0, 800.0)] {
+            for from in [100u64, 3, 20] {
+                for i in 0..29u64 {
+                    let app = new_window(.Light)?
+                    let sh = ui.Window.headless(.Light)
+                    let w = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+                    w.prefer(.Instant)
+                    rows_come(mut app, mut w, mut sh)
+                    if from < 29u64 { ui.App.on(mut app, StudioMsg.OpenInstrument { index: from }, mut ui.Cmds.new<StudioMsg>()); rows_come(mut app, mut w, mut sh); app.settling = false; rows_come(mut app, mut w, mut sh) }
+                    let row = w.rect_of(chassis().child("tracks").index(i)) ?? ui.Rect.zero()
+                    let (x, y) = (80.0f32, row.y + 16.0)
+                    let win = w.rect_of(window_id()) ?? ui.Rect.zero()
+                    if row.h < 10.0 || y > song_foot(app, vh) - 2.0 || y < 140.0 || (y > win.y - 2.0 && y < win.y + win.h && x > win.x - 2.0) { continue }
+                    for _ in 0..2u64 {
+                        w.input(mut app, ui.Input.Move { x, y })
+                        w.input(mut app, ui.Input.Down { x, y })
+                        w.input(mut app, ui.Input.Up { x, y })
+                        rows_come(mut app, mut w, mut sh)
+                    }
+                    if !app.instrument_open || app.selected_part != i || !app.pending_commits.is_empty() { bad = "$bad$vw $vh from $from: $i; " }
+                }
+            }
+        }
+        assert bad == ""
+    }
+}
+
+test "a smaller window, a line over the parts and new parts above: the sound's window finds its place again" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        rows_come(mut app, mut w, mut sh)
+        ui.App.on(mut app, StudioMsg.OpenInstrument { index: iv_find_part(app.song, "crack") }, mut ui.Cmds.new<StudioMsg>())
+        rows_come(mut app, mut w, mut sh)
+        assert row_is_free(app, w, 900.0)
+        w.input(mut app, ui.Input.Resize { width: 1440.0, height: 600.0 })
+        rows_come(mut app, mut w, mut sh)
+        assert row_is_free(app, w, 600.0)
+        w.input(mut app, ui.Input.Resize { width: 1440.0, height: 900.0 })
+        rows_come(mut app, mut w, mut sh)
+        assert row_is_free(app, w, 900.0)
+        // Two parts more above it: its row is two further down.
+        app.selected_part = app.selected_part + 2u64
+        rows_come(mut app, mut w, mut sh)
+        assert row_is_free(app, w, 900.0)
+    }
+}
+
+test "of two sides beside each other both names stand on a black ground, also while the first one glides" {
+    provide { std.sys.Host } {
+        for theme in [ui.tokens.Theme.Light, ui.tokens.Theme.Dark] {
+            let app = new_window(theme)?
+            let sh = ui.Window.headless(theme)
+            let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 680.0)
+            w.prefer(.Instant)
+            let cm = ui.Cmds.new<StudioMsg>()
+            ui.App.on(mut app, StudioMsg.OpenInstrument { index: iv_find_part(app.song, "growl") }, mut cm)
+            app.active_stage = "Tone"
+            app.second_stage = "Filter"
+            app.notes.open = true
+            rows_come(mut app, mut w, mut sh)
+            let light = b3_active_ink(theme)
+            let dark = b3_active_bg(theme)
+            let d = w.slab.v.decl
+            let (grounds, words) = (0u64, 0u64)
+            for i in 0..d.id.len() {
+                let st = d.styles[d.style[i].to_u64()]
+                let on = st.bg is .Some(b) && b.r == dark.r && b.g == dark.g && b.b == dark.b && b.a == 1.0
+                if d.kind[i] is ui.engine.Kind.Button && (node_text(d, i) == "Tone" || node_text(d, i) == "Filter") {
+                    let is_light = st.color is .Some(c) && c.r == light.r && c.a > 0.9
+                    if is_light { words = words + 1u64 }
+                    if node_text(d, i) == "Filter" && on { grounds = grounds + 1u64 }
+                }
+            }
+            assert words == 2u64 && grounds == 1u64
+        }
+    }
+}
+
+test "a line over the parts moves no list that the hand has scrolled away" {
+    provide { std.sys.Host } {
+        for away in [true, false] {
+            let app = new_window(.Light)?
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 700.0)
+            w.prefer(.Instant)
+            rows_come(mut app, mut w, mut sh)
+            ui.App.on(mut app, StudioMsg.OpenInstrument { index: iv_find_part(app.song, "crack") }, mut ui.Cmds.new<StudioMsg>())
+            rows_come(mut app, mut w, mut sh)
+            let list = chassis().child("tracks")
+            if away { let _ = w.eph.scroll_by(list, 260.0, 600.0, 0u64); rows_come(mut app, mut w, mut sh) }
+            let at = w.scroll_of(list)
+            assert !away || at > 200.0
+            let before = w.rect_of(list) ?? ui.Rect.zero()
+            // A change has its place in the strip and moves nothing; a broken file still has a line of its own.
+            app.has_external_changes = true
+            rows_come(mut app, mut w, mut sh)
+            assert (w.rect_of(list) ?? ui.Rect.zero()).y == before.y
+            app.file_broken = true
+            rows_come(mut app, mut w, mut sh)
+            let after = w.rect_of(list) ?? ui.Rect.zero()
+            assert after.y > before.y + 10.0
+            if away { assert w.scroll_of(list) == at } else { assert row_is_free(app, w, 700.0) }
+        }
+    }
+}
+
+test "the choice of what stands beside leaves the row free as well, and says every name whole" {
+    provide { std.sys.Host } {
+        let bad = ""
+        for (vw, vh) in [(1440.0f32, 900.0f32), (900.0, 900.0)] {
+            for name in ["growl", "kick", "sub", "lead", "crack"] {
+                let app = new_window(.Light)?
+                let sh = ui.Window.headless(.Light)
+                let w = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+                w.prefer(.Instant)
+                rows_come(mut app, mut w, mut sh)
+                let cm = ui.Cmds.new<StudioMsg>()
+                ui.App.on(mut app, StudioMsg.OpenInstrument { index: iv_find_part(app.song, name) }, mut cm)
+                rows_come(mut app, mut w, mut sh)
+                ui.App.on(mut app, StudioMsg.InstToggleBeside, mut cm)
+                rows_come(mut app, mut w, mut sh)
+                if !row_is_free(app, w, vh) { bad = "$bad$vw $name covers its row; " }
+                for line in button_words(mut w) {
+                    let f: Vec<str> = line.split("\t")
+                    if (std.num.parse_f64(f[2])?) > (std.num.parse_f64(f[3])?) + 0.5 { bad = "$bad$vw $name: $line; " }
+                }
+            }
+        }
+        assert bad == ""
+    }
+}
+
+test "whatever stands beside whatever, in every part and both sizes: the row is free, and the choice changes neither height nor place" {
+    provide { std.sys.Host } {
+        let bad = ""
+        for (vw, vh) in [(1440.0f32, 900.0f32), (900.0, 600.0), (1440.0, 600.0)] {
+            let app = new_window(.Light)?
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+            w.prefer(.Instant)
+            let cm = ui.Cmds.new<StudioMsg>()
+            rows_come(mut app, mut w, mut sh)
+            for i in 0..app.song.parts.len() {
+                ui.App.on(mut app, StudioMsg.OpenInstrument { index: i }, mut cm)
+                rows_come(mut app, mut w, mut sh)
+                let names: Vec<str> = []
+                for c in own_cards(app.song.parts[i], own_main(app.song.parts[i]).len()) { names.push(c.title.clone()) }
+                for a in names {
+                    ui.App.on(mut app, StudioMsg.InstSelectStage { stage: a.clone() }, mut cm)
+                    rows_come(mut app, mut w, mut sh)
+                    let was = w.rect_of(window_id()) ?? ui.Rect.zero()
+                    if !row_is_free(app, w, vh) { bad = "$bad$vw $i $a; " }
+                    ui.App.on(mut app, StudioMsg.InstToggleBeside, mut cm)
+                    rows_come(mut app, mut w, mut sh)
+                    let is = w.rect_of(window_id()) ?? ui.Rect.zero()
+                    if is.y != was.y || is.h != was.h { bad = "$bad$vw $i $a: the choice moves it; " }
+                    // The next name beside it, then one more choice from there.
+                    let b = names[(i + a.len()) % names.len()].clone()
+                    ui.App.on(mut app, StudioMsg.InstSelectStage { stage: b.clone() }, mut cm)
+                    rows_come(mut app, mut w, mut sh)
+                    if !row_is_free(app, w, vh) { bad = "$bad$vw $i $a beside $b; " }
+                    if app.beside_picking { ui.App.on(mut app, StudioMsg.InstToggleBeside, mut cm) }
+                    ui.App.on(mut app, StudioMsg.InstToggleBeside, mut cm)
+                    rows_come(mut app, mut w, mut sh)
+                    if !row_is_free(app, w, vh) { bad = "$bad$vw $i $a beside $b, choice; " }
+                    ui.App.on(mut app, StudioMsg.InstToggleBeside, mut cm)
+                }
+                if app.open_beside_part((i + 1u64) % app.song.parts.len()) {
+                    rows_come(mut app, mut w, mut sh)
+                    if !row_is_free(app, w, vh) { bad = "$bad$vw $i two sounds; " }
+                    ui.App.on(mut app, StudioMsg.InstToggleBeside, mut cm)
+                    rows_come(mut app, mut w, mut sh)
+                    if !row_is_free(app, w, vh) { bad = "$bad$vw $i two sounds, choice; " }
+                }
+            }
+        }
+        assert bad == ""
+    }
+}

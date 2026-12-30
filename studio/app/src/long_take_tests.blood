@@ -1,0 +1,101 @@
+namespace app
+
+priv const LT_LONG: f64 = 1.0003
+priv fn lt_line(sess: SongSession) -> Vec<(str, f64, f64, f64)> {
+    let out: Vec<(str, f64, f64, f64)> = []
+    for p in sess.current_info.pieces_of(first_part(sess.current_info)) { out.push((p.id.clone(), p.at, p.from, p.to)) }
+    out
+}
+priv fn first_part(s: live.SongInfo) -> str { if s.parts.is_empty() { "" } else { s.parts[0].id.clone() } }
+priv fn live.SongInfo.pieces_of(s: live.SongInfo, id: str) -> Vec<live.PieceInfo> { for p in s.parts { if p.id == id { return p.pieces.clone() } }; [] }
+priv fn lt_do(mut sess: SongSession, word: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let e = app_ui.PendingFileEdit { part_idx: 0, part_id: first_part(sess.current_info), param_key: app_ui.PIECE_EDIT_KEY, is_word: true, num_val: 0.0, word_val: word.clone(), off_mask: 0u32 }
+    try { let _ = sess.commit_edit(e)?; "" } catch { live.LiveError { why } => why.clone(), std.Malformed { .. } => "malformed", std.sys.IoError { .. } => "disk" }
+}
+priv fn lt_near(a: f64, b: f64) -> bool { (a - b).abs() < 0.001 }
+
+// Four minutes of silence with one short tone every thirty seconds of the song, sung with a microphone whose clock runs fast.
+test "a take of four minutes that is a little longer than the song: cut, both ends pulled, sung over, and drawn where it sounds" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let path = saved_as("long-take", new_song("x"))?
+        defer away(path)
+        let first = SongSession.open(path, .None)?
+        assert first.commit_edit(app_ui.PendingFileEdit { part_idx: 0, part_id: "", param_key: app_ui.PART_EDIT_KEY, is_word: true, num_val: 0.0, word_val: "new|${NEW_VOICES.len()}", off_mask: 0u32 })? is .Saved { .. }
+        let voice = first.current_info.parts[0].id.clone()
+        // Room for four minutes.
+        let (begun, _) = one.changed_all(std.json.Value.parse(first.history.current_json())?, ["{\"set\":\"beats\",\"to\":640}"])?
+        let line = name_at(begun, ["parts", voice.clone(), "line"])
+        let frames = (240.0 * LT_LONG * 48000.0).round().to_u64()
+        let q = record.Queue.new(48000u64, 1u64)
+        let r = record.begin(path, record.Want { name: "voice", part: voice.clone(), line: line.clone(), start: 8.0, beat: 8.0, bpm: 120.0, session: "s", title: "", late_ms: 0.0, late_from: "unknown" }, 48000u64, 1u64, [])?
+        r.n = q.start()
+        let x: Vec<f32> = Vec.filled(4800, 0.0f32)
+        let at = 0u64
+        while at < frames {
+            let n = std.num.min(4800, frames - at)
+            for i in 0..n { let s = (at + i).to_f64() / 48000.0 / LT_LONG; let near = s % 30.0; x[i] = if s > 29.0 && near < 0.02 { 0.8f32 } else { 0.0f32 } }
+            assert q.hears(x[0..n], x[0..0], at)
+            at = at + n
+            let _ = r.turn(q, 0i64)
+        }
+        q.stop()
+        while r.turn(q, 0i64) {}
+        r.runs(LT_LONG)
+        let rec = match r.finish() { .Ok(d) => { let y = d.rec.clone(); d.not_saved(); y }, .Err(u) => { let _ = u.lies(); assert false; return } }
+        assert rec.frames == frames && lt_near(rec.seconds(), 240.0) && !lt_near(rec.frames.to_f64() / 48000.0, 240.0)
+
+        let want = record.Want { name: "voice", part: voice.clone(), line: line.clone(), start: 8.0, beat: 8.0, bpm: 120.0, session: "s", title: "", late_ms: 0.0, late_from: "unknown" }
+        let (all, _) = record.changes_for(begun, rec, want, "")
+        let (song, _) = one.changed_all(begun, all[..])?
+        atomic_write_text(path, song.encode())?
+        let sess = SongSession.open(path, .None)?
+        let p = sess.current_info.pieces_of(voice)
+        std.test.assert_eq("${p.len()} pieces, whole ${p[0].whole}, at ${p[0].at}, ${p[0].from} to ${p[0].to}", p.len() == 1 && lt_near(p[0].whole, 240.0) && lt_near(p[0].at, 8.0) && lt_near(p[0].to, 240.0), true)
+
+        // Drawn, one line for each 20 ms: the tone of second 210 of the song stands there, and not 63 ms behind.
+        let w = wave_of(rec, path)
+        assert lt_near(w.seconds, 240.0) && w.sum == rec.mark() && w.sum != rec.sum
+        for s in [30.0f64, 120.0, 210.0] {
+            let a = (s / w.seconds * w.tops.len().to_f64()).to_u64()
+            let first = 0u64
+            for k in a - 10..a + 10 { if first == 0 && w.tops[k] > 0.5 { first = k } }
+            std.test.assert_eq("tone of $s at line $first, $a", first + 1 >= a && first <= a + 1, true)
+        }
+
+        // Cut in the middle: beat 248 is second 120 of the take.
+        let why = lt_do(mut sess, "cut|${p[0].id}|248")?
+        let two = lt_line(sess)
+        let told = "cut: $why"
+        for t in two { told = "$told; ${t.1} ${t.2} ${t.3}" }
+        std.test.assert_eq(told, two.len() == 2, true)
+        assert lt_near(two[0].3, 120.0) && lt_near(two[1].2, 120.0) && lt_near(two[1].1, 248.0) && lt_near(two[1].3, 240.0)
+        assert sess.undo().is_some()
+        // Both ends in, and then out again to the very last of it.
+        let pulled = "${lt_do(mut sess, "trim|${p[0].id}|28|10|200")?}, ${lt_do(mut sess, "trim|${p[0].id}|8|0|${p[0].whole}")?}"
+        std.test.assert_eq("pulled: $pulled", pulled == ", ", true)
+        let out = lt_line(sess)
+        assert out.len() == 1 && lt_near(out[0].1, 8.0) && lt_near(out[0].2, 0.0) && lt_near(out[0].3, 240.0)
+
+        // Another take from second 100 to 130 of the song's time in it: what is left of the long one keeps its places.
+        let over = rec.clone()
+        over.id = "over"; over.file = "over.wav"; over.sum = "ab".repeat(32); over.frames = 30 * 48000; over.longer = 1.0
+        let now = std.json.Value.parse(sess.history.current_json())?
+        let (more, _) = record.changes_for(now, over, record.Want { name: "voice", part: voice.clone(), line: line.clone(), start: 208.0, beat: 208.0, bpm: 120.0, session: "s", title: "", late_ms: 0.0, late_from: "unknown" }, "")
+        let wrong = try { let _ = one.changed_all(now, more[..])?; "" } catch { one.Wrong { at, why } => "$at $why" }
+        std.test.assert_eq("over: $wrong", wrong == "", true)
+        let (covered, _) = one.changed_all(now, more[..])?
+        let info = read_song(covered.encode())?
+        let left = info.pieces_of(voice)
+        let said = ""
+        for q in left { said = "$said ${q.of} ${q.at} ${q.from} ${q.to};" }
+        let (before, behind) = (false, false)
+        for q in left { if q.of == rec.id || q.of == p[0].of { if lt_near(q.at, 8.0) && lt_near(q.to, 100.0) { before = true }; if lt_near(q.at, 268.0) && lt_near(q.from, 130.0) && lt_near(q.to, 240.0) { behind = true } } }
+        std.test.assert_eq(said, left.len() == 3 && before && behind, true)
+    }
+}
+
+test "opening a song without such a take asks for nothing" {
+    provide { std.sys.Host } {
+        assert takes_right(new_song("x"), "studio/tests/studio/new-song.json") == "" && takes_right("no song", "x") == ""
+    }
+}

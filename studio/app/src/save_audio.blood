@@ -1,0 +1,388 @@
+namespace app
+
+// Export Song: the whole song as a WAV file, made beside the window by a helper of its own. The helper
+// has the song as text, as it was when the save began, and an engine that nobody else touches. So nothing
+// of the window gets into the file: no solo, no knob in the hand, no loop, no metronome, no lower level.
+// The file grows beside its place under another name, and takes its place when it is whole.
+
+/// So many frames at once: a third of a second.
+const PIECE: u64 = 16384
+
+struct AudioJob {
+    number: u64
+    text: str
+    /// The file of the song, for what lies beside it, and the file to make.
+    song: str
+    to: str
+    /// What the musician was told will not be heard.
+    told: str
+    /// Only these tracks are to be heard, as with Solo; empty: all.
+    solo: Vec<str> = []
+    /// The whole song, also the silence at its end.
+    keeps: bool = false
+    /// Only this loop; none: the whole song.
+    part: Option<AudioLoop> = .None
+}
+
+enum AudioEnd {
+    /// Decibels above full level, 0 when all is well; and whether it never came to an end by itself and was faded out;
+    /// what of the song is not in it, as found when it was made; and whether nothing at all is heard in it.
+    Whole { over: f64, faded: bool, lacks: str, silent: bool }
+    Stopped
+    /// A recording cannot be heard, and nobody was told: nothing was made.
+    Lacks { what: str }
+    No { why: str }
+    /// Only counted, for the panel. `short`: without the silence at the end; 0: there is none to leave out.
+    Long { frames: u64, short: u64, silent: bool }
+}
+struct AudioNews { number: u64, end: AudioEnd }
+
+/// What window and helper both look at while it works. The jobs and the news go by two channels beside it.
+struct AudioWay {
+    /// Frames that are done, and all of them.
+    done: std.sync.Atomic<u64>
+    all: std.sync.Atomic<u64>
+    /// The jobs up to this number are not wanted any more.
+    stopped: std.sync.Atomic<u64>
+}
+
+fn audio_way() -> AudioWay {
+    AudioWay { done: std.sync.Atomic.new<u64>(0), all: std.sync.Atomic.new<u64>(0), stopped: std.sync.Atomic.new<u64>(0) }
+}
+
+/// The helper: one song after the other, until the window is gone.
+fn audio_helper(jobs: std.sync.Channel<AudioJob>, news: std.sync.Channel<AudioNews>, way: AudioWay) needs { std.sys.Fs } {
+    let more = true
+    while more {
+        match try { Result<AudioJob, bool>.Ok(jobs.recv()?) } catch { _ => Result<AudioJob, bool>.Err(false) } {
+            .Ok(job) => { let number = job.number; let _ = news.try_send(AudioNews { number, end: save_audio(job, way) }) },
+            .Err(_) => { more = false },
+        }
+    }
+}
+
+/// Nothing is asked of the helper any more, and what it is making is not wanted.
+fn audio_ends(jobs: std.sync.Channel<AudioJob>, way: AudioWay) {
+    way.stopped.store(std.u64.MAX, .Release)
+    std.sync.Channel.close(jobs)
+}
+
+// ---------------------------------------------------------------- the sound
+
+/// The song, played from its first beat by an engine of its own.
+linear struct Band { plan: Vec<one.Plan>, player: Vec<one.Player>, shelf: takes.Shelf }
+fn Band.unmake(move b: Band) { let Band { shelf, .. } = move b; shelf.unmake(takes.Watch.new()) }
+
+/// What of this song cannot be heard is named in `lacks`.
+/// `ends`: the frame on which nothing goes on.
+priv fn band_of(text: str, song: str, mut lacks: str, ends: Option<u64> = .None) -> Band needs { std.sys.Fs } fails { live.LiveError } {
+    let v = std.json.Value.parse(text) catch { _ => fail live.LiveError { why: "it is not a song" } }
+    let plan = one.plan_of(v) catch { one.Wrong { at, why } => fail live.LiveError { why: "$at $why" } }
+    if ends is .Some(frame) { one.ends_on(mut plan, frame) }
+    let (watch, library, notes): (takes.Watch, takes.Library, Vec<folder.Note>) = (takes.Watch.new(), takes.Library.new(), [])
+    let made: Result<takes.Shelf, str> = try { .Ok(move folder.shelf(mut library, plan.recordings, real_song(song), mut notes, watch)?) } catch { folder.TooMuch { why } => .Err(why) }
+    library.unmake(watch)
+    for n in notes { if n.silent { lacks = if lacks == "" { n.why.clone() } else { "$lacks; ${n.why}" } } }
+    match move made {
+        .Ok(shelf) => { let player = one.player_with(plan, shelf, true); Band { plan: [move plan], player: [move player], shelf: move shelf } },
+        .Err(why) => fail live.LiveError { why: move why },
+    }
+}
+
+/// Solo as the desk has it: the others go on unheard, and one that gives way to them still does.
+fn Band.alone(mut b: Band, solo: Vec<str>) {
+    for i in 0..b.plan[0].parts.len() { for q in solo { if b.plan[0].parts[i].id == q { one.solo_at_once(mut b.player[0], b.plan[0], i) } } }
+}
+
+/// Up to its last beat.
+fn Band.frames(b: Band) -> u64 { b.plan[0].frames }
+
+fn Band.fill(mut b: Band, mut left: [f32], mut right: [f32]) {
+    one.fill_with(mut b.player[0], b.plan[0], b.shelf, mut left, mut right)
+}
+
+/// What of the song will not be in the file, in words, or empty: said before anything is saved.
+fn not_in_audio(text: str, song: str) -> str needs { std.sys.Fs } {
+    let lacks = ""
+    // Only by name: reading them all would hold the window. What else is wrong with one the helper finds, and then it is said the next time.
+    let kept = folder.folder_of(real_song(song))
+    for r in player.recordings(text) { if r.used && !folder.is_there("$kept/${r.file}") { lacks = if lacks == "" { "${r.file} is missing" } else { "$lacks; ${r.file} is missing" } } }
+    lacks
+}
+
+// ---------------------------------------------------------------- the file
+
+priv fn save_audio(job: AudioJob, way: AudioWay) -> AudioEnd needs { std.sys.Fs } {
+    way.done.store(0, .Release)
+    way.all.store(1, .Release)
+    try { if job.to == "" { audio_length(job, way)? } else if is_small(job.to) { AudioEnd.No { why: "only a WAV can be made here" } } else { write_any(job, way)? } } catch {
+        live.LiveError { why } => AudioEnd.No { why: why.clone() },
+        std.sys.IoError { kind, .. } => AudioEnd.No { why: why_no_file(kind) },
+    }
+}
+
+fn why_no_file(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Other { code: 28 } => "the disk is full",
+        .Other { code: 69 } => "the disk is full",
+        .Other { code: 63 } => "the name is too long",
+        .Other { code: 30 } => "nothing can be written on this disk",
+        .Denied => "this folder cannot be written",
+        .NotFound | .NotDir => "the folder is not there any more",
+        .IsDir => "there is a folder with this name",
+        _ => "the disk did not take the file",
+    }
+}
+
+fn write_any(job: AudioJob, way: AudioWay) -> AudioEnd needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError } { if job.part is .Some(q) { write_loop(job, q, way)? } else { write_audio(job, way)? } }
+
+priv fn write_audio(job: AudioJob, way: AudioWay) -> AudioEnd needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError } {
+    may_be_audio(job)?
+    let lacks = ""
+    let band = band_of(job.text, job.song, mut lacks)?
+    defer band.unmake()
+    if lacks != "" && lacks != job.told { return AudioEnd.Lacks { what: lacks.clone() } }
+    band.alone(job.solo)
+    let song = band.frames()
+    // Behind it what still rings: played whole before it is known how much of it stays.
+    let ring = one.RING_MOST
+    let all = song + ring
+    way.all.store(std.num.max(all, 1), .Release)
+    let file = std.sys.AtomicFile.create(job.to, 0o644u32)?
+    let l: Vec<f32> = Vec.filled(PIECE, 0.0f32)
+    let r: Vec<f32> = Vec.filled(PIECE, 0.0f32)
+    let (left, right) = (peak_new(), peak_new())
+    let (more_l, more_r): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(ring), Vec.with_capacity(ring))
+    let at = 0u64
+    let wrong: Option<std.sys.IoError> = .None
+    let (whole, faded) = (song, false)
+    let data = one.audio_head(song)
+    // What lies behind the last sound waits until it is known whether it stays: `kept` frames are in the file or on their way.
+    let (sounds, held, kept) = (LastSound {}, no_held(), 0u64)
+    while at < all {
+        if way.stopped.load(.Acquire) >= job.number { std.sys.AtomicFile.abort(move file); return .Stopped }
+        let n = std.num.min(PIECE, (if at < song { song } else { all }) - at)
+        band.fill(mut l[0..n], mut r[0..n])
+        let waits = 0u64
+        // The Master's last step comes here, on `l` and `r`: calm, normal or loud, with its ceiling. What follows measures and writes what it leaves.
+        if at < song {
+            left.hear(l[0..n])
+            right.hear(r[0..n])
+            sounds.hear(at, l[0..n], r[0..n])
+            if sounds.at > at || at < AUDIO_AFTER { waits = at - kept; kept = at + n; one.audio_frames(mut data, l[0..n], r[0..n]) } else { held.keep(l[0..n], r[0..n]) }
+        } else { for i in 0..n { more_l.push(l[i]); more_r.push(r[i]) } }
+        at = at + n
+        let last = at == all
+        if last {
+            let end = one.ring_ends(mut more_l, mut more_r)
+            faded = end.faded
+            whole = std.num.max(kept, audio_whole(song, sounds.at, end.frames, job.keeps))
+            waits = std.num.min(song, whole) - kept
+            left.hear(more_l[0..end.frames])
+            right.hear(more_r[0..end.frames])
+            one.audio_frames(mut data, more_l[0..end.frames], more_r[0..end.frames])
+        }
+        try {
+            // It sounds again, or the end is there: then what waited goes in, as far as the file goes.
+            if waits > 0 { held.write(file, waits)? }
+            file.write_all(data.view_of())?
+            if last { head_again(file, one.audio_head(whole).view_of())? }
+        } catch { std.sys.IoError { kind, path } => { wrong = .Some(std.sys.IoError { kind, path }) } }
+        if wrong.is_some() { std.sys.AtomicFile.abort(move file); fail (move wrong) ?? std.sys.IoError { kind: .Invalid, path: "" } }
+        data.clear()
+        way.done.store(at, .Release)
+    }
+    if sounds.at == 0 && whole == song { std.sys.AtomicFile.abort(move file); return .No { why: "nothing sounds in this song yet" } }
+    into_place(move file)?
+    let top = std.f32.max(left.end(), right.end())
+    .Whole { over: over_db(top), faded, lacks: move lacks, silent: top < 0.0001 }
+}
+
+// The first bytes once more, now that it is known how long the file is.
+fn head_again(file: std.sys.AtomicFile, head: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_os(file.temp_path(), .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let n = std.sys.write_at_non_append_fd(fd, 0, head)?
+    if n != head.len { fail std.sys.IoError { kind: .Invalid, path: "" } }
+}
+
+// The recordings of a song are named like any sound file; a song is not written over them, nor between those of another one.
+priv fn among_recordings(song: str, to: str) -> bool needs { std.sys.Fs } {
+    let whole = real_song(song)
+    let kept = "${if whole.ends_with(".json") { whole[0..whole.len() - 5].clone() } else { whole.clone() }} audio"
+    let at = std.sys.Fs.resolve(file_beside(to, ".")) catch { std.sys.IoError { .. } => return false }
+    if try { std.sys.Fs.resolve(kept)? } catch { std.sys.IoError { .. } => "" } == at { return true }
+    // "X audio" with the song X beside it, here or further up.
+    while at.len() > 1 {
+        if at.ends_with(" audio") { let of = at[0..at.len() - 6].clone(); if folder.is_there("$of.json") || folder.is_there(of) { return true } }
+        let last = file_name(at)
+        if at.len() <= last.len() + 1 { return false }
+        at = at[0..at.len() - last.len() - 1].clone()
+    }
+    false
+}
+
+// ---------------------------------------------------------------- the highest point
+
+// Also between the samples, where the loudspeaker goes on in a curve: worked out at three places from the 32 samples around.
+const AROUND: u64 = 32
+
+struct Peak { top: f32, tail: Vec<f32>, ways: Vec<f32>, sum: f32 }
+
+fn peak_new() -> Peak {
+    let ways: Vec<f32> = []
+    let most: f64 = 0.0
+    for k in 1..4u64 {
+        let all: f64 = 0.0
+        let row: [f64; 32] = [0.0; 32]
+        for i in 0..AROUND {
+            let x = i.to_f64() - 15.0 - k.to_f64() / 4.0
+            let turn = std.f64.PI * x
+            // A window that is nothing at both ends.
+            let u = std.f64.PI * x / 16.0
+            row[i] = turn.sin() / turn * (0.42 + 0.5 * u.cos() + 0.08 * (2.0 * u).cos())
+            all = all + row[i]
+        }
+        let size: f64 = 0.0
+        for i in 0..AROUND { ways.push((row[i] / all).to_f32()); size = size + (row[i] / all).abs() }
+        most = std.f64.max(most, size)
+    }
+    Peak { top: 0.0, tail: Vec.filled(AROUND - 1, 0.0f32), ways: move ways, sum: most.to_f32() }
+}
+
+/// The next samples of one side.
+fn Peak.hear(mut p: Peak, x: [f32]) {
+    let row = move p.tail
+    for q in x { row.push(q); p.top = std.f32.max(p.top, q.abs()) }
+    let places = row.len() - (AROUND - 1)
+    let i = 0u64
+    while i < places {
+        // So quiet a stretch cannot reach full level between its samples either.
+        let some = std.num.min(16u64, places - i)
+        let high: f32 = 0.0
+        for q in row[i..i + some + AROUND - 1] { high = std.f32.max(high, q.abs()) }
+        if high * p.sum > 1.0 {
+            for m in i..i + some { for k in 0..3u64 {
+                let now = std.simd.f32x4.from_array([0.0f32, 0.0, 0.0, 0.0])
+                for j in 0..8u64 { now = now + std.simd.f32x4.load_slice(row[..], m + 4 * j) * std.simd.f32x4.load_slice(p.ways[..], k * AROUND + 4 * j) }
+                p.top = std.f32.max(p.top, std.simd.f32x4.reduce_add(now).abs())
+            } }
+        }
+        i = i + some
+    }
+    let kept: Vec<f32> = Vec.with_capacity(AROUND - 1)
+    for q in row[places..row.len()] { kept.push(q) }
+    p.tail = move kept
+}
+
+/// The highest point, when nothing more comes.
+fn Peak.end(mut p: Peak) -> f32 { let calm: [f32; 32] = [0.0; 32]; p.hear(calm[..]); p.top }
+
+/// Decibels above full level, in tenths and never rounded to nothing.
+fn over_db(top: f32) -> f64 { if top <= 1.0 { 0.0 } else { std.f64.max(0.1, (20.0 * std.f64.log10(top.to_f64()) * 10.0).round() / 10.0) } }
+
+// ---------------------------------------------------------------- the window's side
+
+/// The file that is being made and its line, which stays when another song is opened.
+struct AudioDesk {
+    number: u64, to: str
+    /// What the musician is told before.
+    lacks: str
+    /// The song that is being made, and how the files of its recordings were when that began.
+    song: str, files: str
+    /// What the helper found wrong with them: true as long as it is this song and nobody touched these files.
+    found: str, found_song: str, found_files: str
+    line: app_ui.SavingLine
+    /// What the panel says, see audio_length; `now`: what was heard when it opened; `solo`: only that was asked for.
+    name: str = "", more: str = "", now: HeardNow = HeardNow {}, solo: bool = false, short: bool = false, keeps: bool = false
+    /// Only this loop was asked for; and what the panel says of it, exactly and ringing out.
+    part: Option<AudioLoop> = .None, loops: Vec<str> = []
+    long: AudioLong = AudioLong {}, long_solo: AudioLong = AudioLong {}
+}
+
+fn audio_desk() -> AudioDesk { AudioDesk { number: 0, to: "", lacks: "", song: "", files: "", found: "", found_song: "", found_files: "", line: app_ui.no_saving() } }
+
+/// The files of the recordings a song needs, so that a change to one of them shows.
+priv fn files_now(text: str, song: str) -> str needs { std.sys.Fs } {
+    let kept = folder.folder_of(real_song(song))
+    let all = ""
+    for r in player.recordings(text) {
+        if !r.used { continue }
+        all.push(r.sum)
+        all.push(try { let s = std.sys.Fs.lstat("$kept/${r.file}")?; " ${r.file} ${s.len} ${s.modified.ns} ${s.changed.ns} ${s.inode} ${s.mode}\n" } catch { std.sys.IoError { .. } => " ${r.file} -\n" })
+    }
+    move all
+}
+
+/// The name the Mac's panel suggests, and under it what will not be in the file. `muted`: the tracks the song itself mutes.
+fn audio_asks(path: str, lacks: str, muted: Vec<str>) -> str {
+    let name = if name_in(path) == "song" && folder_name(path) != "" { folder_name(path) } else { name_in(path) }
+    let more = if muted.is_empty() { "" } else { "Muted, so not in it: ${listed(muted)}." }
+    if lacks != "" { "$name.wav\nNot in the file: $lacks${if more == "" { "" } else { ". $more" }}" } else if more != "" { "$name.wav\n$more" } else { "$name.wav" }
+}
+
+/// `text`: the song as it is now. `lacks`: what the musician was told about it.
+fn AudioDesk.begin(mut d: AudioDesk, jobs: std.sync.Channel<AudioJob>, way: AudioWay, text: str, song: str, to: str, lacks: str, keeps: bool = false, move now: HeardNow = HeardNow {}, part: Option<AudioLoop> = .None) needs { std.sys.Fs } {
+    if d.line.runs { return }
+    way.stopped.store(d.number, .Release)
+    d.number = d.number + 1
+    d.to = to.clone()
+    d.song = song.clone()
+    d.files = files_now(text, song)
+    d.line = app_ui.SavingLine { name: file_name(to), runs: true, part: 0, why: "", word: "", sentence: "", over: "", asked: .None }
+    way.done.store(0, .Release)
+    let _ = jobs.try_send(AudioJob { number: d.number, text: text.clone(), song: song.clone(), to: to.clone(), told: lacks.clone(), keeps, solo: now.solo.clone(), part })
+}
+
+/// What the file will lack; also what the helper found wrong when it was tried before, if it still is so.
+fn AudioDesk.asks(mut d: AudioDesk, text: str, song: str) needs { std.sys.Fs } {
+    d.lacks = not_in_audio(text, song)
+    if d.found != "" && d.found_song == song && d.found_files == files_now(text, song) { d.lacks = d.found.clone() }
+}
+
+/// Once a round: what the hand asked of the line, what the helper says, and the line as it is now.
+fn AudioDesk.look(mut d: AudioDesk, news: std.sync.Channel<AudioNews>, way: AudioWay, mut app: app_ui.StudioState, shown: bool) needs { Frame, std.sys.Stdio } {
+    let asked = move app.saving.asked
+    app.saving.asked = .None
+    match asked {
+        .Some(.Cancel) => { if d.line.runs { way.stopped.store(d.number, .Release) } },
+        .Some(.Show) => { if shown { Frame.menu_show(std.bytes.of_str(d.to)) } },
+        .Some(.Close) => { if !d.line.runs { d.line = app_ui.no_saving() } },
+        .None => {},
+    }
+    if d.line.runs {
+        d.line.part = way.done.load(.Acquire) * 100 / std.num.max(1, way.all.load(.Acquire))
+        if news.try_recv() is .Ok(n) && n.number == d.number { d.ended(n.end, app.notice_text) }
+    } else if news.try_recv() is .Ok(n) && d.counted(n.number, n.end) {
+        if shown { Frame.menu_says(std.bytes.of_str(d.panel())) } else { let _ = try { out_line("panel\t${d.panel().replace("\n", "\t")}")?; true } catch { _ => false } }
+    }
+    app.saving = app_ui.SavingLine { name: d.line.name.clone(), runs: d.line.runs, part: d.line.part, why: d.line.why.clone(), word: d.line.word.clone(), sentence: d.line.sentence.clone(), over: d.line.over.clone(), asked: .None }
+}
+
+fn AudioDesk.ended(mut d: AudioDesk, end: AudioEnd, notice: str) {
+    d.line.runs = false
+    d.line.over = notice.clone()
+    match end {
+        .Stopped => { d.line.why = "cancelled" },
+        .No { why } => { d.line.why = why.clone() },
+        .Long { .. } => {},
+        .Lacks { what } => {
+            d.line.why = what.clone()
+            d.line.word = "Save once more to leave it out"
+            d.line.sentence = fits(what, NOTICE_MOST)
+            d.found = what.clone()
+            d.found_song = d.song.clone()
+            d.found_files = d.files.clone()
+        },
+        .Whole { over, faded, lacks, silent } => {
+            if over > 0.0 { d.line.word = "${fmt_f64_1(over)} dB too loud" }
+            // The lower line says too loud as well: with something missing, both are to be read.
+            if lacks != "" { d.line.sentence = fits("Not in the file: $lacks", NOTICE_MOST) }
+            else if over > 0.0 { d.line.sentence = "It is ${fmt_f64_1(over)} dB too loud in places and may distort" }
+            else if silent { d.line.sentence = "Nothing sounds in this song" }
+            else if faded { d.line.sentence = "It still sounded 12 seconds after the end, so it fades out there" }
+        },
+    }
+    // Something was refused, and it may be refused again in the same words: that is to be seen. The lower line stays.
+    if notice.starts_with("save failed") || notice.starts_with("Not ") { d.line.sentence = "" }
+}

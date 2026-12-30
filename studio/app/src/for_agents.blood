@@ -1,0 +1,74 @@
+namespace app
+
+// What somebody's agent can see of this window from outside: which song is open, and what became of its change. And the one
+// sentence it may leave with a change. The agreement with the agent's side: manual/agent.md says the same for people.
+
+/// Beside the song while it is open. It counts for a minute: after a crash it is too old by itself.
+priv const OPEN_FILE: str = ".phyzome-open.json"
+priv const OPEN_AGAIN_NS: u64 = 20000000000
+const KEPT_OUTSIDE: str = "the change from outside kept"
+priv const WISH: str = "wish: "
+priv const WISH_MOST: u64 = 80
+
+/// Which song says that it is open, and when that was written. A folder that takes no file has none, and nobody is bothered with it.
+struct OpenMark { path: str = "", at: u64 = 0u64 }
+
+/// Whether it is time to write it again. `marks_open` does it.
+fn OpenMark.stands(mut m: OpenMark, path: str, now: u64) -> bool {
+    if m.path != "" && now - m.at < OPEN_AGAIN_NS { return false }
+    m.path = path.clone()
+    m.at = now
+    true
+}
+fn marks_open(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let words: Vec<str> = path.split("/")
+    let name = std.json.encode(words[words.len() - 1])
+    let seconds = std.sys.Clock.wall().ns.to_u64() / 1000000000
+    let _ = try { std.sys.Fs.write_atomic(file_beside(path, OPEN_FILE), std.bytes.of_str("{\"phyzome_open\":1,\"song\":$name,\"written\":$seconds}\n"))? } catch { std.sys.IoError { .. } => () }
+}
+fn OpenMark.goes(mut m: OpenMark) needs { std.sys.Fs } {
+    if m.path == "" { return }
+    let _ = try { std.sys.Fs.remove(file_beside(m.path, OPEN_FILE))? } catch { std.sys.IoError { .. } => () }
+    m.path = ""
+}
+
+/// Keep leaves a trace in the versions, as Refuse does. The song stays the same, and it is no step of Undo.
+fn SongSession.keeps_outside(mut sess: SongSession) needs { std.sys.Fs, std.sys.Clock } {
+    let asked = sess.has_external_changes
+    sess.keep_external()
+    if !asked { return }
+    if sess.desk.beside { let _ = sess.mark_ahead(KEPT_OUTSIDE, ""); return }
+    let .Some(log) = std.mem.replace(mut sess.log, .None) else { return }
+    let _ = try { log.mark(sess.history.current_json(), HERE, KEPT_OUTSIDE)? } catch { std.sys.IoError { .. } => 0u64 }
+    sess.log = .Some(move log)
+    sess.look_ahead()
+}
+
+/// The sentence that came with the last change from outside, as somebody's words: on one line, cut to its length. "": none.
+fn SongSession.wish(sess: SongSession) -> str {
+    let .Some(log) = sess.log else { return "" }
+    let all = log.list()
+    if all.len == 0 { return "" }
+    let last = all[all.len - 1]
+    // One that takes a step back has the words of that step: they say the opposite of what it did.
+    if last.who == HERE || last.made == "undo" || !last.what.starts_with(WISH) { return "" }
+    wish_words(last.what[WISH.len()..last.what.len()])
+}
+fn wish_words(said: str) -> str {
+    let line = one.on_a_line(said)
+    // Quotation marks of its own would end ours, and what follows would look like our words.
+    for mark in ["\"", "\u{201c}", "\u{201d}", "\u{201e}", "\u{201f}", "\u{ab}", "\u{bb}", "\u{2033}", "\u{2036}", "\u{275d}", "\u{275e}", "\u{301d}", "\u{301e}", "\u{301f}", "\u{ff02}"] { line = line.replace(mark, "'") }
+    let t = line.trim()
+    if t == "" { return "" }
+    let b: [u8] = t
+    let (many, at) = (0u64, 0u64)
+    while at < b.len {
+        let n = if b[at] < 128 { 1u64 } else if b[at] < 0xe0 { 2 } else if b[at] < 0xf0 { 3 } else { 4 }
+        if many == WISH_MOST - 1 && at + n < b.len { return "${t[0..at]}\u{2026}" }
+        at = at + n
+        many = many + 1
+    }
+    "$t"
+}
+/// What the bar says: what has changed, and the sentence as a quotation. Where the room ends, the sentence is cut.
+fn bar_words(wish: str, changed: str) -> str { if wish == "" { changed.clone() } else { "$changed. An agent writes: \u{201c}$wish\u{201d}" } }

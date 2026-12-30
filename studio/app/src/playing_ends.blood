@@ -1,0 +1,41 @@
+namespace app
+
+// Playing ends where the file of the song ends: after its last sound where nobody has set the end, see audio_length.blood, or at the end that was set.
+
+/// The window asks once a round, and it is worked out once for each state of the song, whose revision this gives.
+fn SongSession.tells_the_end(sess: SongSession, mut app: app_ui.StudioState) -> str needs { std.sys.Fs } {
+    let revision = sess.history.current_revision()
+    // A copy has the same revision, and another end.
+    let of = "$revision ${sess.path}"
+    if app.end_of != of {
+        app.end_of = of
+        app.end_open = sess.end_is_open()
+        app.echo_apart = if app.end_open { echo_apart(read_value(sess.history.current_json()), std.f64.max(1.0, sess.current_info.bpm)) } else { 0.0 }
+    }
+    revision.clone()
+}
+
+/// How long it is at most from one repeat of an echo in this song to the next, in seconds: so long nothing may be heard, and more still comes.
+fn echo_apart(song: std.json.Value, bpm: f64) -> f64 {
+    let most = 0.0
+    let .Some(sounds) = song.get_view("sounds") else { return most }
+    if sounds is .Object { values, .. } { for i in 0..values.len() { most = std.f64.max(most, echoes_in(values[i], values[i], bpm)) } }
+    most
+}
+priv fn echoes_in(v: std.json.Value, sound: std.json.Value, bpm: f64) -> f64 {
+    let most = match word_in(v, "do") {
+        "echo" => at_most(v, "beats", 0.75, 8.0, sound) * 60.0 / bpm,
+        "worn_echo" => at_most(v, "seconds", 0.35, 2.5, sound),
+        _ => 0.0,
+    }
+    if v is .Object { values, .. } { for i in 0..values.len() { most = std.f64.max(most, echoes_in(values[i], sound, bpm)) } }
+    if v is .List { items } { for i in 0..items.len() { most = std.f64.max(most, echoes_in(items[i], sound, bpm)) } }
+    most
+}
+/// A number, the high end of a knob, or for a sum the most the block can do.
+priv fn at_most(b: std.json.Value, key: str, usual: f64, most: f64, sound: std.json.Value) -> f64 {
+    let .Some(x) = b.get_view(key) else { return usual }
+    if x.as_f64() is .Some(n) { return n }
+    if sound.get_view("knobs") is .Some(all) && all.get_view(x.as_str() ?? "") is .Some(k) { return number_at(k, "high") ?? most }
+    most
+}

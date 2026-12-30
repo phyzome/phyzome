@@ -1,0 +1,93 @@
+namespace app_ui
+
+priv fn mt_seen(s: StudioState) -> str {
+    let said = "${s.view.follow} ${s.view.from_beat} ${s.view.span_beats} ${s.notes.open} ${s.instrument_open} ${s.pending_commits.len()} ${s.picked_notes()} ${s.selected_part} ${s.playing} ${s.loop_enabled} ${s.metronome} ${s.head_beat} ${tool_word(s.notes.tool)} ${s.show_keys_sheet} ${s.panel_open()}"
+    for m in s.part_mute { said = "$said ${m}" }
+    for m in s.part_solo { said = "$said ${m}" }
+    move said
+}
+
+priv fn mt_app(open: bool) -> StudioState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let app = new_window(.Light)?
+    let cmds = ui.Cmds.new<StudioMsg>()
+    ui.App.on(mut app, StudioMsg.SelectPart { index: iv_find_part(app.song, "growl") }, mut cmds)
+    if open {
+        ui.App.on(mut app, StudioMsg.ToggleNotes, mut cmds)
+        ui.App.on(mut app, StudioMsg.NotesPickAll, mut cmds)
+    }
+    app.settling = false
+    move app
+}
+
+test "every item with a key does what its key does in the window" {
+    provide { std.sys.Host } {
+        let checked = 0u64
+        let bad = ""
+        for open in [false, true] {
+            let sample = mt_app(open)?
+            for r in menu_rows(sample, "", "") {
+                // As those of File, a key with Option belongs to the Mac's menu alone.
+                if r.key == "" || r.menu == "File" || r.mods.contains("o") || r.id == 20 || r.id == 21 || !r.on { continue }
+                let a = mt_app(open)?
+                let b = mt_app(open)?
+                let sh = ui.Window.headless(.Light)
+                let wa = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+                let wb = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+                wa.prefer(.Instant)
+                wb.prefer(.Instant)
+                rows_come(mut a, mut wa, mut sh)
+                rows_come(mut b, mut wb, mut sh)
+                let ch = std.bytes.of_str(r.key)[0].to_u32()
+                let key: ui.KeyIn = if ch == 13 { .Enter } else if ch == 8 { .Backspace } else if ch == 32 { .Space } else if r.key == KEY_UP { .Up } else if r.key == KEY_DOWN { .Down } else { .Char { ch } }
+                wa.input(mut a, ui.Input.Key { key, mods: ui.Mods { cmd: r.mods.contains("c"), shift: r.mods.contains("s") } })
+                let .Some(msg) = menu_step(b, r.id) else { bad = "$bad ${r.title}: no step"; continue }
+                ui.App.on(mut b, msg, mut ui.Cmds.new<StudioMsg>())
+                rows_come(mut a, mut wa, mut sh)
+                rows_come(mut b, mut wb, mut sh)
+                checked = checked + 1
+                if mt_seen(a) != mt_seen(b) { bad = "$bad ${r.title} (${open});" }
+                if mt_seen(b) == mt_seen(sample) && r.id != 24 && r.id != 22 && r.id != 52 && r.id != 51 && r.id != 26 && r.id != 71 && r.id != 72 && r.id != MENU_TOOLS { bad = "$bad ${r.title} did nothing (${open});" }
+            }
+        }
+        assert bad == ""
+        assert checked >= 28
+    }
+}
+
+test "every item has a step or is the app's, no number twice, no key twice, and grey is what cannot be done" {
+    provide { std.sys.Host } {
+        let app = mt_app(false)?
+        let rows = menu_rows(app, "Add note", "")
+        for i in 0..rows.len() {
+            if rows[i].id == 0 { continue }
+            assert menu_step(app, rows[i].id).is_some() || rows[i].menu == "File" || rows[i].id == MENU_REPORT
+            for j in 0..i { assert rows[j].id != rows[i].id && (rows[i].key == "" || rows[j].key != rows[i].key || rows[j].mods != rows[i].mods) }
+        }
+        assert menu_find(rows, "Undo Add note") is .Some(u) && !u.on
+        assert menu_find(rows, "Quantize") is .Some(q) && !q.on
+        assert menu_find(rows, "Edit/Quantize").is_some() && menu_find(rows, "Name This Version").is_some() && menu_find(rows, "Paste") is .Some(p) && !p.on
+        // While a name is typed everything waits, the keys of the bar too; only what acts on its letters does not.
+        ui.App.on(mut app, StudioMsg.PartName, mut ui.Cmds.new<StudioMsg>())
+        assert app.naming.is_some()
+        for r in menu_rows(app, "Add note", "Add note") {
+            let own = r.id >= 20 && r.id <= 22 || r.id >= 25 && r.id <= 27
+            std.test.assert_eq(r.title, r.on == own && !r.title.contains("Add note"), true)
+        }
+        let (menu, plain) = ("", true)
+        for line in menu_text(rows).split("\n") {
+            if line == "" { continue }
+            let f: Vec<str> = line.split("\t")
+            assert f.len() == 7 || f.len() == 8
+            // No menu begins or ends with a line, and no two stand together.
+            let is = f[1] == "0" && f[2] == ""
+            if f[0] != menu { assert menu == "" || !plain; menu = f[0].clone(); plain = true }
+            assert !(is && plain)
+            plain = is
+        }
+    }
+}
+
+test "the last step is named with the words of the menu bar, and a name in it stays" {
+    assert says_track("Copy part") == "Copy track" && says_track("New part, Round bass") == "New track, Round bass"
+    assert says_track("partita: Room added") == "partita: Room added"
+}

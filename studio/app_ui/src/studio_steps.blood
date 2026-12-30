@@ -1,0 +1,215 @@
+namespace app_ui
+
+// Choosing a part or a stage, and moving along the song.
+
+pub fn StudioState.total_beats(s: StudioState) -> f64 {
+    beats_of(s.song)
+}
+
+/// The nearest beginning of a bar in the song; its very end is no place to play from.
+priv fn near_bar(s: StudioState, beat: f64) -> f64 {
+    let last = std.f64.max(0.0, (StudioState.total_beats(s) / BAR_BEATS).ceil() - 1.0)
+    (beat / BAR_BEATS).round().clamp(0.0, last) * BAR_BEATS
+}
+
+/// Selects the part with this id (a name such as `growl`); false when there is none.
+pub fn StudioState.set_selected_part_by_name(mut s: StudioState, name: str) -> bool {
+    let n = s.song.parts.len()
+    for i in 0..n {
+        if s.song.parts[i].id == name {
+            select_part(mut s, i)
+            return true
+        }
+    }
+    false
+}
+
+/// Switches the active instrument stage (case-insensitive); false when not present on the selected part.
+pub fn StudioState.set_active_stage(mut s: StudioState, stage: str) -> bool {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return false }
+    let canon = canon_stage_name(stage)
+    if canon == "" { return false }
+    let p = s.song.parts[part]
+    let cards = own_cards(p, own_main(p).len())
+    let valid = false
+    for card in cards {
+        if card.title == canon {
+            valid = !card.flat
+            break
+        }
+    }
+    if !valid { return false }
+    cancel_all_inst_drags(mut s)
+    s.active_stage = canon
+    s.second_stage = ""
+    s.beside_picking = false
+    s.picked_knob = 0u64
+    true
+}
+
+/// First valid non-Main stage on the selected part not equal to `exclude` (preferring `"Filter"` if present).
+pub fn StudioState.first_other_stage(s: StudioState, exclude: str) -> str {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return "" }
+    let excl = canon_stage_name(exclude)
+    let p = s.song.parts[part]
+    let cards = own_cards(p, own_main(p).len())
+    let first = ""
+    for card in cards {
+        if card.flat || card.title == "Main" || card.title == excl { continue }
+        if card.title == "Filter" { return "Filter" }
+        if first == "" { first = card.title.clone() }
+    }
+    first
+}
+
+/// Opens a second stage beside `active_stage`; false when invalid, `"Main"`, or equal to `active_stage`.
+pub fn StudioState.set_beside_stage(mut s: StudioState, stage: str) -> bool {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return false }
+    let canon = canon_stage_name(stage)
+    if canon == "" || canon == "Main" { return false }
+    let p = s.song.parts[part]
+    let cards = own_cards(p, own_main(p).len())
+    let valid = false
+    let has_filter = false
+    for card in cards {
+        if card.title == canon { valid = !card.flat }
+        if card.title == "Filter" { has_filter = !card.flat }
+    }
+    if !valid { return false }
+    if s.active_stage == "Main" {
+        if has_filter && canon != "Filter" {
+            cancel_all_inst_drags(mut s)
+            close_pair(mut s)
+            s.active_stage = "Filter"
+            s.second_stage = canon
+            s.beside_picking = false
+            s.picked_knob = 0u64
+            return true
+        }
+        return false
+    }
+    if canon == s.active_stage { return false }
+    cancel_all_inst_drags(mut s)
+    close_pair(mut s)
+    s.second_stage = canon
+    s.beside_picking = false
+    s.picked_knob = 0u64
+    true
+}
+
+// ---------------------------------------------------------------- the picked part and its rail
+
+priv fn selected_index(s: StudioState) -> u64 {
+    let n = s.song.parts.len()
+    if n == 0u64 { 0u64 } else if s.selected_part >= n { n - 1u64 } else { s.selected_part }
+}
+
+// ---------------------------------------------------------------- the place in the song, the loop, the picked part, zoom
+
+priv fn clamp_beat(s: StudioState, beat: f64) -> f64 {
+    if !std.f64.is_finite(beat) { return 0.0 }
+    beat.clamp(0.0, StudioState.total_beats(s))
+}
+
+pub fn StudioState.seek_to(mut s: StudioState, beat: f64) {
+    // Asked for by something else than the ruler's lower half: a loop in the hand goes back.
+    match s.ruler.hold { .Nothing | .Place => {}, _ => { drop_ruler(mut s) } }
+    let b = clamp_beat(s, beat)
+    let to = live.song_frame_at_beat(s.song, b)
+    s.head_beat = b
+    s.head_frame = to
+    s.current_bpm = s.song.bpm
+    s.seek_requested = .Some(b)
+    if s.playing { s.played_from = b } else { s.place_chosen = true }
+    s.gone_back = false
+    let passed = s.has_loop() && b >= s.loop_end_beat
+    if passed != s.loop_passed {
+        s.loop_passed = passed
+        s.loop_dirty = true
+    }
+    // Under the hand the bars stay where they are.
+    if s.ruler.hold is .Nothing && !s.block.on && !s.piece.on { s.view.step_follow(b, s.playing) }
+}
+
+priv fn toggle_loop(mut s: StudioState) {
+    drop_ruler(mut s)
+    if !s.loop_enabled && !s.has_loop() {
+        let total = StudioState.total_beats(s)
+        let from = if s.head_beat >= total { 0.0 } else { s.head_beat }
+        put_loop(mut s, from, bar_down(from) + DEFAULT_LOOP_BARS * BAR_BEATS)
+    }
+    s.loop_enabled = !s.loop_enabled
+    s.loop_changed()
+}
+
+priv fn select_part(mut s: StudioState, index: u64) {
+    let n = s.song.parts.len()
+    if n == 0u64 { return }
+    let i = if index >= n { n - 1u64 } else { index }
+    if i != s.selected_part {
+        cancel_all_inst_drags(mut s)
+        close_pair(mut s)
+        // An open window goes over to this part and keeps the sides it shows, where the part has them.
+        let (one, two) = if s.instrument_open { (canon_stage_name(s.active_stage), canon_stage_name(s.second_stage)) } else { ("Main", "") }
+        s.active_stage = "Main"
+        s.second_stage = ""
+        s.beside_picking = false
+        switch_part(mut s, i)
+        let has_one = s.has_side(one)
+        let has_two = two != "" && two != "Main" && s.has_side(two)
+        if has_one {
+            s.active_stage = one
+            if has_two { s.second_stage = two }
+        } else if has_two {
+            s.active_stage = two
+        }
+    }
+}
+
+/// Whether the picked part has a card of this name that opens.
+fn StudioState.has_side(s: StudioState, side: str) -> bool {
+    for c in own_cards(s.song.parts[s.selected_part], 0u64) { if c.title == side { return !c.flat } }
+    false
+}
+
+// As select_part; of two sounds beside each other the other one is only taken in hand.
+priv fn choose_part(mut s: StudioState, index: u64) {
+    if s.other_part() == Option<u64>.Some(index) { s.swap_focus() } else { select_part(mut s, index) }
+}
+
+// Makes another part the selected one and leaves the open stages and sounds alone.
+priv fn switch_part(mut s: StudioState, i: u64) {
+    // The mouse has not moved: with the notes open the pointer still lies where it did.
+    let over = s.notes_hand.over
+    s.leave_notes()
+    s.chain = ChainPull {}
+    if s.notes.open { s.notes_hand.over = over }
+    s.bring_row = 4u8
+    s.selected_part = i
+    s.picked_knob = 0u64
+    s.target_dirty = true
+    s.notes.keys_of_part = -1i64
+    // Open notes show those of this part, wherever they lie: an empty grid looks like lost work.
+    if s.notes.open { ensure_notes_keys(mut s, 210.0) }
+}
+
+priv fn zoom_by(mut s: StudioState, factor: f64) {
+    let ratio = if s.view.span_beats > 0.0 {
+        (s.head_beat - s.view.from_beat) / s.view.span_beats
+    } else {
+        0.5
+    }
+    let anchor = if ratio >= 0.0 && ratio <= 1.0 { ratio } else { 0.5 }
+    s.view.zoom_around(factor, anchor)
+}
+
+priv fn step_bar(mut s: StudioState, dir: f64) {
+    let here = (s.head_beat / BAR_BEATS).round() * BAR_BEATS
+    // While it plays a bar back or on is a look aside: Stop still goes back to where Play began.
+    let began = s.played_from
+    StudioState.seek_to(mut s, here + dir * BAR_BEATS)
+    if s.playing { s.played_from = began }
+}

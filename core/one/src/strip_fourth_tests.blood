@@ -1,0 +1,68 @@
+namespace one
+
+// A held key, a drawn gain, a late part; the song stands.
+priv fn r4_song(it: str, points: str) -> std.json.Value fails { Wrong } {
+    after(song(), ["{\"drop\":\"parts.kick\"}", "{\"set\":\"lines.low\",\"to\":[]}", "{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp\"}", "{\"set\":\"sounds.growl.after\",\"to\":[$it]}", "{\"set\":\"bass.drawn.mix.gain\",\"to\":$points}"])?
+}
+test "a song stopped in a steep line, then an edit elsewhere: no step in a held key" {
+    let text = ""
+    for late in [false, true] { for back in [0u64, 480, 960, 1440] {
+        let v = r4_song(if late { THIRD_TUNE } else { THIRD_NO }, "[[0,1],[1,1],[1.1,0],[4,0]]")?
+        let (p, q) = (plan(v)?, plan(after(v, ["{\"set\":\"title\",\"to\":\"x\"}"])?)?)
+        let a = player_new(p, false)
+        let _ = play(mut a, p, 24480 - back, 16)
+        stand(mut a)
+        assert press(mut a, p, 0, 45.0, 127.0)
+        let _ = play(mut a, p, 24000, 256)
+        let out = play(mut a, p, 4912, 16)
+        let (was, own) = (loudest_of(out[..]), step(out[..]))
+        let b = rs_over(mut a, p, q)
+        let x = play(mut b, q, 4800, 16)
+        for y in x { out.push(y) }
+        let (now, most) = (loudest_of(x[2 * 2400..x.len()]), step(out[..]))
+        if most > 2.0 * own + 0.01 { text = "$text late $back: $was-$now, step $own-$most;" }
+    } }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a song opened standing, a place, another tempo: the drawn knob is at its beat" {
+    let text = ""
+    for late in [false, true] { for ready_ in [false, true] { for bpm in ["60", "240"] {
+        let v = r4_song(if late { THIRD_TUNE } else { THIRD_NO }, "[[0,0],[4,1]]")?
+        let (p, q) = (plan(v)?, plan(after(v, ["{\"set\":\"bpm\",\"to\":$bpm}"])?)?)
+        let a = if ready_ { player_ready(p, false) } else { player_new(p, false) }
+        stand(mut a)
+        seek(mut a, p, 48000)
+        assert press(mut a, p, 0, 57.0, 127.0)
+        let _ = play(mut a, p, 24000, 256)
+        let was = loudest_of(play(mut a, p, 4800, 64)[..])
+        let b = if ready_ { player_ready(q, false) } else { player_bare(q, false) }
+        take_over(mut b, q, mut a, p)
+        let _ = play(mut b, q, 9600, 64)
+        let now = loudest_of(play(mut b, q, 4800, 64)[..])
+        if (now - was).abs() > 0.05 { text = "$text late $late ready $ready_ to $bpm: $was then $now;" }
+    } } }
+    std.test.assert_eq(text, text == "", true)
+}
+// Sound and even changed one after the other with no row between, on something that sounds; and a key between two changes.
+test "changes with no row between them make no step in what sounds" {
+    let text = ""
+    for late in [false, true] { for order in [false, true] { for held in [false, true] {
+        let it = if late { THIRD_TUNE } else { THIRD_NO }
+        let v = after(song(), ["{\"drop\":\"parts.kick\"}", "{\"set\":\"lines.low\",\"to\":${if held { "[]" } else { "[[0,3.9,45,127]]" }}}", "{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp * level\"}", "{\"set\":\"sounds.growl.after\",\"to\":[$it]}"])?
+        let (even, sound): (str, str) = ("{\"set\":\"bass.even\",\"to\":0.4}".clone(), "{\"set\":\"sounds.growl.voice.amp.release\",\"to\":36}".clone())
+        let one = after(v, [if order { even.clone() } else { sound.clone() }])?
+        let two = after(one, [if order { sound.clone() } else { even.clone() }])?
+        let (p, q, z) = (plan(v)?, plan(one)?, plan(two)?)
+        let a = player_new(p, false)
+        if held { assert press(mut a, p, 0, 45.0, 127.0) }
+        let out = play(mut a, p, 24000, 16)
+        let own = step(out[2 * 12000..out.len()])
+        let b = rs_over(mut a, p, q)
+        if held { assert press(mut b, q, 0, 52.0, 1.0) }
+        let c = rs_over(mut b, q, z)
+        for x in play(mut c, z, 4800, 16) { out.push(x) }
+        let most = step(out[2 * 23990..out.len()])
+        if most > 1.5 * own + 0.003 { text = "$text late $late even first $order key $held: $own then $most;" }
+    } } }
+    std.test.assert_eq(text, text == "", true)
+}

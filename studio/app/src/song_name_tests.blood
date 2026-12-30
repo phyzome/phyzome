@@ -1,0 +1,117 @@
+namespace app
+
+// The song's name, its folder and its earlier versions: nothing is lost on the way.
+
+priv fn named_bed(name: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError, live.LiveError, std.Malformed } {
+    let dir = "${ss_resolve_path(["../tmp", "../../tmp"])?}/names $name"
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.make_dir_all("$dir/New Song")?
+    atomic_write_text("$dir/New Song/song.json", read_song_file("studio/tests/studio/new-song.json")?)?
+    (dir, "$dir/New Song/song.json")
+}
+priv fn unmade(dir: str) needs { std.sys.Fs } { let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () } }
+priv fn gain(mut sess: SongSession, to: f64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { live.LiveError, std.sys.IoError, std.Malformed } {
+    sess.hand = sess.hand + 1u64
+    let i = ss_find_part(sess.current_info, "pad")
+    let _ = sess.commit_edit(app_ui.PendingFileEdit { part_idx: i, part_id: "pad", param_key: "gain", is_word: false, num_val: to, word_val: "", off_mask: 0u32 })?
+}
+
+test "a song's folder goes as a whole, and never onto something or into itself" {
+    provide { std.sys.Host } {
+        let (dir, path) = named_bed("goes")?
+        defer unmade(dir)
+        for (name, made_up) in [("New Song", true), ("New Song 2", true), ("New Song 12", true), ("New Song 1", false), ("New Song x", false), ("New Songs", false), ("Mine", false)] { assert is_made_up(name) == made_up }
+        std.sys.Fs.make_dir_all("$dir/New Song/song audio")?
+        atomic_write_text("$dir/New Song/song audio/take 1.wav", "a take")?
+        std.sys.Fs.make_dir_all("$dir/Taken")?
+        assert song_goes(path, "$dir/Taken") is .Err(_)
+        assert song_goes(path, "$dir/New Song/In It") is .Err(_)
+        assert song_goes(path, "$dir/nowhere/Mine") is .Err(_)
+        assert std.sys.Fs.exists(path)?
+        let at = path.clone()
+        for name in ["M\u{e4}rz \u{fc}ber \u{df}", "Rain", "RAIN"] {
+            let .Ok(next) = song_goes(at, "$dir/$name") else { assert false; return }
+            at = next.clone()
+            assert at == "$dir/$name/song.json" && read_song_file("$dir/$name/song audio/take 1.wav")? == "a take"
+        }
+        let there: Vec<str> = []
+        for f in std.sys.Fs.list(dir)? { there.push(f.name.clone()) }
+        there.sort()
+        std.test.assert_eq("what is there", there, ["RAIN", "Taken"])
+        // A folder with more than the song in it stays, and so does a song that lies loose.
+        atomic_write_text("$dir/RAIN/other.json", "{}")?
+        assert song_goes(at, "$dir/Mine") is .Err(_) && not_nameable("$dir/RAIN/other.json") != ""
+    }
+}
+
+test "a new name is no step of its own for Undo, and Redo outlives it" {
+    provide { std.sys.Host } {
+        let (dir, path) = named_bed("undo")?
+        defer unmade(dir)
+        let sess = SongSession.open(path, .None)?
+        gain(mut sess, 0.3)?
+        let one = sess.history.current_json()
+        gain(mut sess, 0.6)?
+        let .Ok(next) = song_goes(path, "$dir/Mine") else { assert false; return }
+        let sess = SongSession.open(next, .None)?
+        assert !sess.is_named()
+        std.test.assert_eq("said", sess.takes_name(), "Named Mine")
+        assert sess.is_named() && sess.current_info.title == "Mine" && sess.shown_name() == "Mine"
+        assert sess.undo().is_some() && sess.history.current_json() == one
+        // Back there the file has its old title. The window still has the name.
+        assert sess.shown_name() == "Mine" && sess.can_redo()
+        let .Ok(last) = song_goes(next, "$dir/Other") else { assert false; return }
+        let sess = SongSession.open(last, .None)?
+        let _ = sess.takes_name()
+        assert sess.can_redo() && sess.redo().is_some() && sess.shown_name() == "Other"
+        assert sess.undo().is_some() && sess.undo().is_some()
+    }
+}
+
+test "without a step before it a new name is none for Undo; a song that was moved away meanwhile says so and leaves nothing behind" {
+    provide { std.sys.Host } {
+        let (dir, path) = named_bed("moved")?
+        defer unmade(dir)
+        let there = SongSession.open(path, .None)?
+        // Studio was cut off here while it tried whether anything can be written.
+        std.sys.Fs.write("$dir/New Song/.phyzome-name", [])?
+        let .Ok(next) = song_goes(path, "$dir/Mine") else { assert false; return }
+        assert !std.sys.Fs.exists("$dir/Mine/.phyzome-name")?
+        let sess = SongSession.open(next, .None)?
+        std.test.assert_eq("said", sess.takes_name(), "Named Mine")
+        assert sess.is_named() && !sess.can_undo() && sess.shown_name() == "Mine"
+        // Another Studio still has the song open at its old place.
+        let i = ss_find_part(there.current_info, "pad")
+        there.hand = there.hand + 1u64
+        let e = app_ui.PendingFileEdit { part_idx: i, part_id: "pad", param_key: "gain", is_word: false, num_val: 0.2, word_val: "", off_mask: 0u32 }
+        let said = try { let _ = there.commit_edit(e)?; "" } catch { live.LiveError { why } => why.clone(), std.sys.IoError { kind, .. } => new_save_failed(path, kind), std.Malformed { .. } => "text" }
+        assert said.contains("moved or renamed") && !std.sys.Fs.exists("$dir/New Song")?
+    }
+}
+
+test "an earlier version is opened, the song from before is kept, and one Undo brings it back" {
+    provide { std.sys.Host, Frame } {
+        let (dir, path) = named_bed("versions")?
+        defer unmade(dir)
+        let sess = SongSession.open(path, .None)?
+        gain(mut sess, 0.3)?
+        let good = sess.history.current_json()
+        assert sess.save_named("\u{e4}hnlich").starts_with("Saved as version") && sess.save_named("first good one").starts_with("Saved as version")
+        for g in 1..30u64 { gain(mut sess, 0.3 + g.to_f64() / 100.0)? }
+        let now = sess.history.current_json()
+        let .Some(log) = sess.log else { assert false; return }
+        let rows = version_list(log.list(), [])
+        assert rows.len() == 23u64 && rows[0].title.starts_with("First good one, ") && rows[1].title.starts_with("\u{e4}hnlich, ") && rows[2].n == 0u64 && rows[3].n > rows[4].n
+        let n = rows[0].n
+        let count = sess.log_len()
+        let .Some(got) = sess.opens_version(n) else { assert false; return }
+        assert got.json == good && read_song_file(path)? == good && sess.log_len() == count + 1u64
+        assert sess.opens_version(n).is_none() && sess.not_written != ""
+        assert sess.opens_version(99999u64).is_none() && read_song_file(path)? == good
+        assert sess.undo().is_some() && sess.history.current_json() == now && read_song_file(path)? == now
+        assert sess.redo().is_some() && sess.history.current_json() == good
+        // Also after the window was closed.
+        let sess = SongSession.open(path, .None)?
+        assert sess.undo().is_some() && sess.history.current_json() == now
+    }
+}

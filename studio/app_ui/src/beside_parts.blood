@@ -1,0 +1,94 @@
+namespace app_ui
+
+// Which parts belong beside each other, and what stands between two sounds.
+
+priv fn push_unique_idx(mut out: Vec<u64>, cur_idx: u64, idx: u64) {
+    if idx == cur_idx { return }
+    for x in out {
+        if x == idx { return }
+    }
+    out.push(idx)
+}
+
+priv fn part_ducks_on(bed: live.PartInfo, trig: live.PartInfo) -> bool {
+    if bed.duck_layer is .Some(dl) {
+        if dl == trig.id { return true }
+        if trig.group is .Some(tg) && dl == tg { return true }
+    }
+    false
+}
+
+/// Orders parts for `+ Beside`: ducking partners first (non-group preferred),
+/// then same group, then other non-group playable parts.
+pub fn related_parts_for_beside(song: live.SongInfo, cur_idx: u64) -> Vec<u64> {
+    let n = song.parts.len()
+    let out: Vec<u64> = Vec.with_capacity(n)
+    if cur_idx >= n { return out }
+    let cur = song.parts[cur_idx]
+
+    // Priority 1a: non-group parts with direct duck relationship.
+    for i in 0..n {
+        let p = song.parts[i]
+        if p.is_group { continue }
+        let direct = (p.duck_layer is .Some(dl) && dl == cur.id) || (cur.duck_layer is .Some(dl) && p.id == dl)
+        if direct { push_unique_idx(mut out, cur_idx, i) }
+    }
+    // Priority 1b: non-group parts ducking via group, or group ducking partners.
+    for i in 0..n {
+        let p = song.parts[i]
+        if p.is_group { continue }
+        if part_ducks_on(p, cur) || part_ducks_on(cur, p) {
+            push_unique_idx(mut out, cur_idx, i)
+        }
+    }
+    for i in 0..n {
+        let p = song.parts[i]
+        if !p.is_group { continue }
+        if part_ducks_on(p, cur) || part_ducks_on(cur, p) {
+            push_unique_idx(mut out, cur_idx, i)
+        }
+    }
+
+    // Priority 2: same group (non-group parts first).
+    for i in 0..n {
+        let p = song.parts[i]
+        if p.is_group { continue }
+        let same_g = match (cur.group, p.group) {
+            (.Some(cg), .Some(pg)) => cg == pg,
+            _ => false,
+        }
+        let member_of_cur = cur.is_group && (p.group is .Some(pg) && pg == cur.id)
+        if same_g || member_of_cur {
+            push_unique_idx(mut out, cur_idx, i)
+        }
+    }
+
+    // Priority 3: other non-group playable parts (with notes first, then remaining non-groups).
+    for i in 0..n {
+        let p = song.parts[i]
+        if !p.is_group && !p.notes.is_empty() && !p.mute_in_song {
+            push_unique_idx(mut out, cur_idx, i)
+        }
+    }
+    for i in 0..n {
+        let p = song.parts[i]
+        if !p.is_group {
+            push_unique_idx(mut out, cur_idx, i)
+        }
+    }
+    for i in 0..n {
+        push_unique_idx(mut out, cur_idx, i)
+    }
+    out
+}
+
+/// Controls for one half of a two-sound view (3 knobs + up to 3 small values).
+pub fn two_sound_side_controls(p: live.PartInfo, stage: str) -> StageControlSet { split_stage_side(stage_controls_for_part(p, stage)) }
+
+/// Builds the 6 knob places (3 + 3) and small values for two open sounds.
+pub fn two_sound_controls_for_parts(p0: live.PartInfo, stage0: str, p1: live.PartInfo, stage1: str) -> TwoSoundControlSet {
+    TwoSoundControlSet {
+        left: two_sound_side_controls(p0, stage0),
+        right: two_sound_side_controls(p1, stage1),
+    }
+}

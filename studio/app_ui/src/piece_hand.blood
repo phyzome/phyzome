@@ -1,0 +1,265 @@
+namespace app_ui
+
+// The hand on a recorded block of the song. Pulled it moves by whole beats, with Control freely, with Option held a copy of it; by its left or right edge it is cut or
+// pulled out again, as far as the take goes; Delete takes it out. The take itself is never touched. One Undo each.
+
+/// `move|piece|at`, `copy|piece|at`, `trim|piece|at|from|to`, `cut|piece|at` or `delete|piece`; `at` in beats, the others in
+/// seconds of the take. `over|piece|at|track`, `lend|piece|at|track`: moved or copied onto another track. `keep|piece`: into the clip. `paste|at`: out of it; the app writes behind it what the clip has.
+pub const PIECE_EDIT_KEY: str = "__piece__"
+
+@derive(Copy)
+pub enum PieceGrip { Whole, Left, Right, Comes, Goes, Level }
+
+pub struct PieceHold {
+    pub on: bool = false,
+    pub moved: bool = false,
+    pub part: str = "",
+    pub id: str = "",
+    pub grip: PieceGrip = .Whole,
+    pub grab: f64 = 0.0,
+    /// Where it lies in the hand.
+    pub at: f64 = 0.0,
+    pub beats: f64 = 0.0,
+    pub from: f64 = 0.0,
+    pub to: f64 = 0.0,
+    /// Another take lies there: let go, it goes back.
+    pub blocked: bool = false,
+    /// How far the hand is from where it took it, in beats.
+    pub by: f64 = 0.0,
+    /// With Option: what lands is one more, and the block stays where it is.
+    pub copy: bool = false,
+    /// The other track it lands on; empty: it stays on its own. And why it cannot lie under the hand.
+    pub onto: str = "",
+    pub why: str = "",
+    /// How it comes in and goes out, in ms, and how loud it is; and where the hand took it, from the top. See take_shape.blood.
+    pub comes: f64 = 3.0,
+    pub goes: f64 = 3.0,
+    pub gain: f64 = 1.0,
+    pub grab_y: f32 = 0.0,
+}
+pub struct PiecePick { pub part: str, pub id: str }
+
+/// So near an edge the hand has the edge.
+const EDGE_PT: f32 = 6.0
+/// A block narrower than this has no edges to take.
+const EDGES_FROM: f32 = 28.0
+const PIECE_LEAST: f64 = 0.25
+
+pub fn StudioState.piece_held(s: StudioState) -> bool { s.piece.on && s.piece.moved }
+
+/// What a row of the song shows as blocks.
+fn blocks_of(p: live.PartInfo, notes: [SimpleNote], total: f32) -> Vec<BarBlock> {
+    if !p.records { return phrase_blocks(notes, total) }
+    let out: Vec<BarBlock> = []
+    for x in p.pieces { out.push(BarBlock { from_beat: x.at.to_f32(), to_beat: std.f32.min(total, (x.at + x.beats).to_f32()) }) }
+    move out
+}
+
+/// The piece at this beat of a row, and what of it is under the hand. Of two that lie over each other the later one.
+pub fn StudioState.piece_at(s: StudioState, part: u64, beat: f64, lane_w: f32) -> Option<(u64, PieceGrip)> {
+    if part >= s.song.parts.len() || !s.song.parts[part].records { return .None }
+    let p = s.song.parts[part]
+    let px = if s.view.span_beats > 0.0 { lane_w.to_f64() / s.view.span_beats } else { 0.0 }
+    let k = p.pieces.len()
+    while k > 0u64 {
+        k = k - 1u64
+        let x = p.pieces[k]
+        if beat < x.at || beat >= x.at + x.beats { continue }
+        let wide = x.beats * px >= EDGES_FROM.to_f64()
+        let grip: PieceGrip = if wide && (beat - x.at) * px <= EDGE_PT.to_f64() { .Left } else if wide && (x.at + x.beats - beat) * px <= EDGE_PT.to_f64() { .Right } else { .Whole }
+        return .Some((k, grip))
+    }
+    .None
+}
+
+fn StudioState.press_piece(mut s: StudioState, part: u64, ratio: f32, lane_w: f32) {
+    s.piece = PieceHold {}
+    s.piece_pick = .None
+    let beat = s.view.from_beat + ratio.to_f64() * s.view.span_beats
+    let .Some((k, grip)) = s.piece_at(part, beat, lane_w) else { return }
+    let p = s.song.parts[part]
+    let x = p.pieces[k].same()
+    s.piece = PieceHold { on: true, part: p.id.clone(), id: x.id.clone(), grip, grab: beat, at: x.at, beats: x.beats, from: x.from, to: x.to, comes: x.comes, goes: x.goes, gain: x.gain }
+    s.piece_pick = .Some(PiecePick { part: p.id.clone(), id: x.id.clone() })
+    s.last_pick = .Take
+}
+
+// The held piece as the song has it; none: the song has changed under the hand.
+fn StudioState.held_piece(s: StudioState) -> Option<(u64, live.PieceInfo)> {
+    for i in 0..s.song.parts.len() { if s.song.parts[i].id == s.piece.part { for x in s.song.parts[i].pieces { if x.id == s.piece.id { return .Some((i, x.same())) } } } }
+    .None
+}
+
+fn StudioState.pull_piece(mut s: StudioState, ratio: f32, far: bool) {
+    if !s.piece.on { return }
+    let .Some((part, was)) = s.held_piece() else { s.piece = PieceHold {}; return }
+    if !s.piece.moved {
+        if !far { return }
+        if refuse_locked(mut s, part) { s.piece = PieceHold {}; return }
+        s.piece.moved = true
+    }
+    s.piece.by = s.view.from_beat + ratio.to_f64() * s.view.span_beats - s.piece.grab
+    s.lay_piece(part, was)
+}
+
+/// Where the held block lies now, and whether it can. Also when a key goes down or up with the mouse at rest.
+fn StudioState.lay_piece(mut s: StudioState, part: u64, was: live.PieceInfo) {
+    let by = s.piece.by
+    let total = StudioState.total_beats(s)
+    let per = 60.0 / s.song.bpm
+    match s.piece.grip {
+        .Comes | .Goes | .Level => s.lay_shape(was, per),
+        .Whole => {
+            let most = std.f64.max(0.0, total - PIECE_LEAST)
+            // By whole beats from where it lies, so that what was sung early stays early. With Control anywhere, as notes.
+            let at = was.at + by.round()
+            if s.keys_down & KEY_CONTROL != 0u32 { at = cents(was.at + by).clamp(0.0, most) }
+            while at < 0.0 { at = at + 1.0 }
+            while at > most && at >= 1.0 { at = at - 1.0 }
+            s.piece.at = at
+            s.piece.copy = s.keys_down & KEY_OPTION != 0u32
+            s.piece.onto = ""
+            s.piece.why = ""
+            if s.row_over(part) is .Some(t) {
+                s.piece.why = no_takes_on(s.song.parts[t])
+                if s.piece.why == "" { s.piece.onto = s.song.parts[t].id.clone() }
+                s.piece.blocked = s.piece.why != "" || meets(s.song.parts[t], "", at, was.beats)
+                return
+            }
+            // A copy cannot lie on the block it comes from either.
+            s.piece.blocked = at != was.at && meets(s.song.parts[part], if s.piece.copy { "" } else { was.id }, at, was.beats)
+        },
+        .Left => {
+            // Back as far as the take has sound, not before the song and not into the one before.
+            let least = std.f64.max(std.f64.max(0.0, was.at - was.from / per), ends_before(s.song.parts[part], was))
+            let at = cents(was.at + by).clamp(least, std.f64.max(least, was.at + was.beats - PIECE_LEAST))
+            s.piece.at = at
+            s.piece.from = std.f64.max(0.0, was.from + (at - was.at) * per)
+            s.piece.beats = was.at + was.beats - at
+        },
+        .Right => {
+            let most = std.f64.min(std.f64.min(total, was.at + (std.f64.max(was.whole, was.to) - was.from) / per), begins_after(s.song.parts[part], was, total))
+            let end = cents(was.at + was.beats + by).clamp(std.f64.min(most, was.at + PIECE_LEAST), std.f64.max(most, was.at + PIECE_LEAST))
+            s.piece.beats = end - was.at
+            s.piece.to = std.f64.min(std.f64.max(was.whole, was.to), was.from + s.piece.beats * per)
+        },
+    }
+}
+
+// A hundredth of a beat is nearer than an eye can place a hand.
+priv fn cents(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+priv fn meets(p: live.PartInfo, id: str, at: f64, beats: f64) -> bool {
+    for x in p.pieces { if x.id != id && x.at < at + beats - 0.001 && x.at + x.beats > at + 0.001 { return true } }
+    false
+}
+priv fn ends_before(p: live.PartInfo, was: live.PieceInfo) -> f64 {
+    let out = 0.0
+    for x in p.pieces { if x.id != was.id && x.at < was.at { out = std.f64.max(out, std.f64.min(was.at, x.at + x.beats)) } }
+    out
+}
+priv fn begins_after(p: live.PartInfo, was: live.PieceInfo, total: f64) -> f64 {
+    let out = total
+    for x in p.pieces { if x.id != was.id && x.at > was.at { out = std.f64.min(out, std.f64.max(was.at + was.beats, x.at)) } }
+    out
+}
+
+fn StudioState.drop_piece(mut s: StudioState) {
+    let h = move s.piece
+    s.piece = PieceHold {}
+    if !h.on || !h.moved { return }
+    s.piece = move h
+    let found = s.held_piece()
+    let h = move s.piece
+    s.piece = PieceHold {}
+    let .Some((part, was)) = found else { return }
+    if h.blocked { s.notice_text = lies_there(h); return }
+    match h.grip {
+        .Whole => if h.onto != "" {
+            ask_piece(mut s, part, "${if h.copy { "lend" } else { "over" }}|${h.id}|${h.at}|${h.onto}", "${if h.copy { "Copy" } else { "Move" }} take to ${h.onto}")
+        } else { if h.at != was.at { ask_piece(mut s, part, "${if h.copy { "copy" } else { "move" }}|${h.id}|${h.at}", if h.copy { "Copy take" } else { "Move take" }) } },
+        .Comes | .Goes | .Level => ask_shape(mut s, part, h, was),
+        .Left | .Right => { if h.at != was.at || h.beats != was.beats { ask_piece(mut s, part, "trim|${h.id}|${h.at}|${h.from}|${h.to}", "Trim take") } },
+    }
+}
+
+fn lies_there(h: PieceHold) -> str { if h.why != "" { h.why.clone() } else if h.copy || h.onto != "" { "A take lies there" } else { "Another take lies there" } }
+
+/// Option or Control went down or up over a held block.
+fn StudioState.piece_keys(mut s: StudioState) {
+    if !s.piece_held() { return }
+    if s.held_piece() is .Some((part, was)) { s.lay_piece(part, was) }
+}
+
+/// The clip's take at the light line, on the picked track. The app looks whether it is that take's own and whether there is room.
+fn paste_take(mut s: StudioState) {
+    let i = selected_index(s)
+    if i >= s.song.parts.len() { s.notice_text = NO_PART_YET; return }
+    if s.master_picked() { s.notice_text = "The Master is picked. Click a track first"; return }
+    if refuse_locked(mut s, i) { return }
+    let at = (s.head_beat * 1000.0).round() / 1000.0
+    if at > StudioState.total_beats(s) - PIECE_LEAST { s.notice_text = "Not pasted: the song ends here"; return }
+    ask_piece(mut s, i, "paste|$at", "Paste take")
+}
+
+/// The app has written it: this block is the picked one, if its track still is.
+pub fn StudioState.show_piece(mut s: StudioState, part: str, id: str) {
+    s.piece_pick = .Some(PiecePick { part: part.clone(), id: id.clone() })
+    if s.picked_piece().is_none() { s.piece_pick = .None; return }
+    s.block_pick = .None
+    s.last_pick = .Take
+}
+
+/// Undo or Redo brought this one back, or back to its place: it is in the hand, on whichever track it lies.
+pub fn StudioState.picks_take(mut s: StudioState, part: str, id: str) {
+    s.show_part(part)
+    s.show_piece(part, id)
+    if s.picked_piece().is_some() { s.only_picks(.Take) }
+}
+
+fn ask_piece(mut s: StudioState, i: u64, word: str, called: str) {
+    s.pending_commits.push(PendingFileEdit { part_idx: i, part_id: s.song.parts[i].id.clone(), param_key: PIECE_EDIT_KEY, is_word: true, num_val: 0.0, word_val: word.clone(), off_mask: 0u32, called: called.clone(), tells: called.clone() })
+}
+
+/// The picked block, if it is one of the picked part.
+pub fn StudioState.picked_piece(s: StudioState) -> Option<u64> {
+    let .Some(k) = s.piece_pick else { return .None }
+    let i = selected_index(s)
+    if i >= s.song.parts.len() || s.song.parts[i].id != k.part { return .None }
+    for n in 0..s.song.parts[i].pieces.len() { if s.song.parts[i].pieces[n].id == k.id { return .Some(n) } }
+    .None
+}
+
+/// Delete is about the picked block. False: it is about something else.
+fn StudioState.delete_piece(mut s: StudioState) -> bool {
+    // Another press after the take is gone means nothing, and surely nothing behind it.
+    let .Some(n) = s.picked_piece() else {
+        if !(s.last_pick is .Take) { return false }
+        if s.pending_commits.is_empty() { s.notice_text = "Nothing is picked: the take is not there any more" }
+        return true
+    }
+    let i = selected_index(s)
+    if s.piece_held() || refuse_locked(mut s, i) { return true }
+    let id = s.song.parts[i].pieces[n].id.clone()
+    s.piece_pick = .None
+    ask_piece(mut s, i, "delete|${id}", "Delete take")
+    true
+}
+
+/// Beside the block in the hand: where it lands, or how long it is now.
+pub fn piece_words(h: PieceHold, bpm: f64) -> str {
+    if h.blocked { return lies_there(h) }
+    let place = "${(h.at / BAR_BEATS).floor().to_u64() + 1u64}.${(h.at % BAR_BEATS).floor().to_u64() + 1u64}"
+    let where = if h.onto == "" { "bar $place" } else { "${h.onto}, bar $place" }
+    match h.grip { .Whole => if h.copy { "Copy to $where" } else { "To $where" }, .Comes | .Goes | .Level => shape_words(h), .Left | .Right => "${(h.beats * 600.0 / bpm).round() / 10.0} s from bar $place" }
+}
+
+/// Of a wave with heights `tops` over `seconds` the highest between two seconds.
+fn wave_top(tops: Vec<f32>, seconds: f64, from: f64, to: f64) -> f32 {
+    if tops.is_empty() || seconds <= 0.0 || from >= seconds { return 0.0 }
+    let n = tops.len().to_f64()
+    let a = (from / seconds * n).floor().clamp(0.0, n - 1.0).to_u64()
+    let b = (to / seconds * n).ceil().clamp(0.0, n).to_u64()
+    let top: f32 = 0.0
+    for k in a..std.num.max(b, a + 1u64) { top = std.f32.max(top, tops[k]) }
+    top
+}

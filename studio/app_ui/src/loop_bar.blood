@@ -1,0 +1,255 @@
+namespace app_ui
+
+// The ruler in two halves. Above: the loop, a bar one makes, moves, pulls and
+// turns off and on. Below: the place in the song.
+
+/// The upper half and the lower half of the ruler.
+pub const LOOP_H: f32 = 15.0
+// So far the hand may slip and it is still a click.
+const SLIP: f32 = 4.0
+// A place read back from the sound lies a rounded frame beside the beat it was sent to.
+const NEARLY: f64 = 1.0e-4
+
+/// What the hand has hold of. `Outside`: the upper half next to the loop, where a new one begins.
+@derive(Copy)
+pub enum LoopHold { Nothing, Outside, Start, End, Middle, Place }
+
+/// The ruler under the hand, from the press to letting go.
+@derive(Copy)
+pub struct RulerHand {
+    pub hold: LoopHold,
+    // Where it was pressed, and whether it has gone further than a slip since.
+    x: f32,
+    beat: f64,
+    pub pulled: bool,
+    // The loop as it was.
+    pub from: f64,
+    pub to: f64,
+    on: bool,
+    // The place asked for last, so that a drag asks once for each.
+    place: f64,
+}
+
+pub fn no_hand() -> RulerHand { RulerHand { hold: .Nothing, x: 0.0, beat: 0.0, pulled: false, from: 0.0, to: 0.0, on: false, place: -1.0 } }
+
+priv fn bar_down(b: f64) -> f64 { (b / BAR_BEATS + NEARLY).floor() * BAR_BEATS }
+priv fn bar_up(b: f64) -> f64 { (b / BAR_BEATS - NEARLY).ceil() * BAR_BEATS }
+
+pub fn StudioState.has_loop(s: StudioState) -> bool { s.loop_end_beat > s.loop_start_beat }
+
+/// What is under the hand at `x` in a ruler `w` wide.
+pub fn loop_hold_at(s: StudioState, x: f32, y: f32, w: f32) -> LoopHold {
+    if y >= LOOP_H { return .Place }
+    if !s.has_loop() { return .Outside }
+    let (a, b) = (s.view.beat_to_x(s.loop_start_beat, w), s.view.beat_to_x(s.loop_end_beat, w))
+    // An end can be taken a little inside and a little outside; of a narrow loop a third stays for the middle.
+    let inside = std.f32.min(8.0, (b - a) / 3.0)
+    let outside: f32 = if b - a < 24.0 { 6.0 } else { 3.0 }
+    if x < a - outside || x > b + outside { .Outside }
+    else if x < a + inside { .Start }
+    else if x > b - inside { .End }
+    else { .Middle }
+}
+
+// Whole bars, at least one, inside the song; its last bar may be a short one.
+priv fn put_loop(mut s: StudioState, from: f64, to: f64) {
+    let total = StudioState.total_beats(s)
+    let a = bar_down(from.clamp(0.0, std.f64.max(0.0, bar_up(total) - BAR_BEATS)))
+    s.loop_start_beat = a
+    s.loop_end_beat = std.f64.min(std.f64.max(bar_up(to), a + BAR_BEATS), total)
+}
+
+/// Whether the hand is on the ruler.
+pub fn StudioState.ruler_held(s: StudioState) -> bool { match s.ruler.hold { .Nothing => false, _ => true } }
+
+/// Whether the hand has the loop: what it shows then is not said yet.
+pub fn StudioState.loop_held(s: StudioState) -> bool { match s.ruler.hold { .Nothing | .Place => false, _ => true } }
+
+/// Ends what the ruler holds, and a loop half pulled is as it was. Whatever else wants the loop or the place
+/// meanwhile (a key, another song, another view) calls this first.
+pub fn drop_ruler(mut s: StudioState) {
+    let h = s.ruler
+    s.ruler = no_hand()
+    s.overview_x = .None
+    match h.hold {
+        .Nothing | .Place => {},
+        _ => {
+            s.loop_start_beat = h.from
+            s.loop_end_beat = h.to
+            s.loop_enabled = h.on
+        },
+    }
+}
+
+/// What the ruler does: 0 pressed, 1 moved, 2 let go, 3 taken away.
+pub fn ruler_hand(mut s: StudioState, phase: u8, x: f32, y: f32, w: f32) {
+    let beat = s.view.x_to_beat(x, w)
+    if phase == 0u8 {
+        s.ruler = RulerHand { hold: loop_hold_at(s, x, y, w), x, beat, pulled: false, from: s.loop_start_beat, to: s.loop_end_beat, on: s.loop_enabled, place: -1.0 }
+        if s.ruler.hold is .Place { go_to_place(mut s, beat) }
+        return
+    }
+    let h = s.ruler
+    if h.hold is .Nothing { return }
+    if phase == 3u8 { drop_ruler(mut s); return }
+    if (x - h.x).abs() > SLIP { s.ruler.pulled = true }
+    let pulled = s.ruler.pulled
+    let total = StudioState.total_beats(s)
+    if h.hold is .Place { if pulled { go_to_place(mut s, beat) } }
+    else if pulled {
+        let by = beat - h.beat
+        match h.hold {
+            .Outside => {
+                put_loop(mut s, std.f64.min(h.beat, beat), std.f64.max(h.beat, beat))
+                s.loop_enabled = true
+            },
+            .Middle => {
+                let last = std.f64.max(0.0, bar_down(total - (h.to - h.from)))
+                let from = ((h.from + by) / BAR_BEATS).round().clamp(0.0, last / BAR_BEATS) * BAR_BEATS
+                s.loop_start_beat = from
+                s.loop_end_beat = std.f64.min(from + bar_up(h.to - h.from), total)
+            },
+            // Pulled past the other end, this one becomes the other: the end that is not held stays.
+            .Start => {
+                let at = ((h.from + by) / BAR_BEATS).round() * BAR_BEATS
+                if at < h.to { put_loop(mut s, at, h.to) } else { put_loop(mut s, bar_down(h.to), at) }
+                if at == bar_up(h.to) { put_loop(mut s, bar_up(h.to) - BAR_BEATS, h.to) }
+            },
+            .End => {
+                let at = ((h.to + by) / BAR_BEATS).round() * BAR_BEATS
+                if at > h.from { put_loop(mut s, h.from, at) } else { put_loop(mut s, at, h.from) }
+                if at == h.from { put_loop(mut s, h.from, h.from + BAR_BEATS) }
+            },
+            _ => {},
+        }
+    }
+    if phase != 2u8 { return }
+    s.ruler = no_hand()
+    if h.hold is .Place { return }
+    // A click on the loop turns it off and on; a click beside it does nothing.
+    if !pulled { if h.hold is .Outside { return } else { s.loop_enabled = !s.loop_enabled } }
+    // The sound hears of it now, once, however long the hand has pulled.
+    s.loop_changed()
+}
+
+// With more than 32 bars in view a beat is a few points wide: there the nearest bar is meant.
+priv fn go_to_place(mut s: StudioState, beat: f64) {
+    let wide = s.view.span_beats > 128.0
+    let to = if wide { near_bar(s, beat) } else { clamp_beat(s, beat.round()) }
+    // Inside the loop it stays inside, also when the nearest bar is the loop's end.
+    if s.has_loop() && beat >= s.loop_start_beat && beat < s.loop_end_beat && to >= s.loop_end_beat { to = if wide { bar_down(beat) } else { beat.floor() } }
+    if to == s.ruler.place { return }
+    s.ruler.place = to
+    StudioState.seek_to(mut s, to)
+}
+
+/// Play, by button or key. With a loop it begins at the loop's start, unless a place was chosen since the pause: by the
+/// lower half of the ruler, the dark strip, the ruler of the notes, or the keys for a bar back and on. The playhead stays
+/// where one stopped until then. Without a loop it goes on from there.
+pub fn start_playing(mut s: StudioState) {
+    // In the middle of a pull the loop is taken as it stands, as if the hand had let go.
+    if s.loop_held() && s.ruler.pulled { s.ruler = no_hand(); s.loop_changed() }
+    if s.loop_enabled && s.has_loop() && !s.place_chosen { StudioState.seek_to(mut s, s.loop_start_beat) }
+    // After a pause it is still the same going.
+    if s.place_chosen || s.gone_back { s.played_from = s.head_beat }
+    s.place_chosen = false
+    s.gone_back = false
+    s.playing = true
+}
+
+/// The loop is another one, or on again: the sound goes into it, also from behind it.
+pub fn StudioState.loop_changed(mut s: StudioState) {
+    s.place_chosen = false
+    s.loop_passed = false
+    s.loop_dirty = true
+}
+
+/// Goes round now: on, and the hand has not gone to a place behind it.
+pub fn StudioState.loop_turns(s: StudioState) -> bool { s.loop_enabled && s.has_loop() && !s.loop_passed }
+
+/// Another song came in: the loop stays within it. The engine does the same by itself, and at another tempo it
+/// keeps the bars; told now, with the new song still on its way, it would do so twice.
+priv fn keep_loop(mut s: StudioState) {
+    let total = StudioState.total_beats(s)
+    if s.loop_start_beat >= total {
+        s.loop_start_beat = 0.0
+        s.loop_end_beat = 0.0
+        s.loop_enabled = false
+        s.loop_passed = false
+    } else if s.loop_end_beat > total { s.loop_end_beat = total }
+}
+
+// A section in whole bars.
+priv fn in_bars(s: StudioState, i: u64) -> (f64, f64) { (bar_down(s.song.sections[i].start_beat), std.f64.min(bar_up(s.song.sections[i].end_beat), StudioState.total_beats(s))) }
+
+priv fn section_bars(s: StudioState, beat: f64) -> Option<(f64, f64)> {
+    for i in 0..s.song.sections.len() {
+        if beat >= s.song.sections[i].start_beat && beat < s.song.sections[i].end_beat { return .Some(in_bars(s, i)) }
+    }
+    .None
+}
+
+/// "drop 1 · 16 bars", or only the length where the loop is no whole section or the place is short.
+pub fn loop_word(s: StudioState, room: f32) -> str {
+    if !s.has_loop() { return "" }
+    let bars = ((s.loop_end_beat - s.loop_start_beat) / BAR_BEATS).ceil().to_u64()
+    let long = if bars == 1u64 { "1 bar" } else { "$bars bars" }
+    for i in 0..s.song.sections.len() {
+        let (from, to) = in_bars(s, i)
+        if from != s.loop_start_beat || to != s.loop_end_beat { continue }
+        let name = live.song_section_at_beat(s.song, s.song.sections[i].start_beat)
+        let whole = "$name · $long"
+        if name != "" && whole.len().to_f32() * 6.2 + 16.0 <= room { return whole }
+    }
+    if room >= 60.0 { long } else if room >= 30.0 { "$bars" } else { "" }
+}
+
+// Where the loop was before the hand took it: a dashed line round the place.
+priv fn draw_old_loop(s: StudioState, mut c: ui.canvas.Ctx, w: f32) {
+    let h = s.ruler
+    if !h.pulled || h.to <= h.from || (h.from == s.loop_start_beat && h.to == s.loop_end_beat) { return }
+    if h.hold is .Middle {} else { return }
+    let (a, b) = (std.f32.max(0.0, s.view.beat_to_x(h.from, w)), std.f32.min(w, s.view.beat_to_x(h.to, w)))
+    if b - a < 6.0 { return }
+    let st = ui.canvas.StrokeStyle { width: 1.0, ink: col_of(PRINT_FAINT, s.theme) }
+    let step = std.f32.max(6.0, (b - a) / 40.0)
+    let x = a
+    while x < b {
+        let z = std.f32.min(b, x + step * 0.5)
+        for y in [2.0f32, LOOP_H - 2.0] { c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(z, y), st) }
+        x = x + step
+    }
+    for e in [a, b] { c.line(ui.canvas.Pt.new(e, 2.0), ui.canvas.Pt.new(e, LOOP_H - 2.0), st) }
+}
+
+/// The ruler and the loop with their places on screen, for a test by hand events.
+pub fn loop_lines(s: StudioState, w: ui.Scene<StudioMsg>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let chassis = ui.key("window").child("root").child("chassis")
+    let .Some(r) = w.rect_of(chassis.child("ruler").child("bars").child("ticks")) else { return out }
+    // Where everything ends at the left and at the right.
+    let ends = "edges"
+    let below = chassis.child("notes_drawer").child("body")
+    let row = chassis.child("tracks").index(s.selected_part)
+    for (name, id) in [("header", chassis.child("header")), ("strip", chassis.child("strip")), ("parts", row.child("mix")), ("song", row.child("lanebox")), ("bar", below.child("bar")), ("grid", below.child("roll_area")), ("strengths", below.child("strengths")), ("cards", cards_id().child("row"))] {
+        if w.rect_of(id) is .Some(q) { ends = "$ends\t$name ${fmt_f64_6(q.x.to_f64())} ${fmt_f64_6((q.x + q.w).to_f64())}" }
+    }
+    out.push(ends)
+    // The list of parts: its top, its foot, and where its last row ends.
+    if w.rect_of(chassis.child("tracks")) is .Some(l) && s.song.parts.len() > 0 {
+        let end = if w.rect_of(chassis.child("tracks").index(s.song.parts.len() - 1)) is .Some(q) { q.y + q.h } else { l.y + l.h }
+        out.push("list\t${fmt_f64_6(l.y.to_f64())}\t${fmt_f64_6((l.y + l.h).to_f64())}\t${fmt_f64_6(end.to_f64())}")
+    }
+    // What stands in the strip: the words and the song; and the name of the section, beside the clock.
+    let strip = chassis.child("strip")
+    let clock = chassis.child("header").child("lcd")
+    for (name, id) in [("said", strip.child("info").child("t")), ("clock", clock), ("name", clock.child("section")), ("song", strip.child("ovbox"))] {
+        if w.rect_of(id) is .Some(q) { out.push("strip\t${name}\t${fmt_f64_6(q.x.to_f64())}\t${fmt_f64_6(q.y.to_f64())}\t${fmt_f64_6(q.w.to_f64())}\t${fmt_f64_6(q.h.to_f64())}") }
+    }
+    let .Some(o) = w.rect_of(strip.child("ovbox").child("overview")) else { return out }
+    // Where its line lies: see song_names.blood.
+    let (a, b) = if s.has_loop() { (r.x + s.view.beat_to_x(s.loop_start_beat, r.w), r.x + s.view.beat_to_x(s.loop_end_beat, r.w)) } else { (-1.0f32, -1.0f32) }
+    out.push("ruler\t${fmt_f64_6(r.x.to_f64())}\t${fmt_f64_6(r.y.to_f64())}\t${fmt_f64_6(r.w.to_f64())}\t${fmt_f64_6(s.view.from_beat)}\t${fmt_f64_6(s.view.span_beats)}\t${fmt_f64_6(o.x.to_f64())}\t${fmt_f64_6(o.y.to_f64())}\t${fmt_f64_6(o.w.to_f64())}")
+    out.push("loop\t${if s.loop_enabled { "on" } else { "off" }}\t${if s.loop_passed { "passed" } else { "-" }}\t${fmt_f64_6(s.loop_start_beat)}\t${fmt_f64_6(s.loop_end_beat)}\t${fmt_f64_6(a.to_f64())}\t${fmt_f64_6(b.to_f64())}\t${loop_word(s, 200.0)}")
+    out
+}

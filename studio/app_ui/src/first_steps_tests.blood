@@ -1,0 +1,234 @@
+namespace app_ui
+
+// Record and Write Notes in a song that has no track for them, the bars on screen after a take, and the end of the music.
+
+fn fs_new() -> StudioState needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError, std.Malformed } {
+    let s = rc_new()?
+    s.rec_news(RecNews { input: "", level: 0.0 })
+    s
+}
+
+test "Record without a track for it makes one, and leads to the input without opening any" {
+    provide { std.sys.Host } {
+        let s = fs_new()?
+        rc_do(mut s, RecStep.Press)
+        assert s.pending_commits.len() == 1u64 && s.pending_commits[0].word_val == "new|${live.NEW_SOUNDS.len()}"
+        assert s.take_rec_asks().is_empty() && s.rec.waits && !s.rec.busy()
+        // It is there: the picked one is for recordings now.
+        s.pending_commits.clear()
+        s.song.parts[selected_index(s)].records = true
+        assert s.take_rec_asks().is_empty() && s.input_open && !s.rec.busy() && s.notice_text == "Choose an input first"
+        // With an input the same press goes on to the take.
+        let b = fs_new()?
+        b.rec_news(RecNews { input: "Input 2", level: 0.0 })
+        rc_do(mut b, RecStep.Press)
+        b.pending_commits.clear()
+        b.song.parts[selected_index(b)].records = true
+        let asks = b.take_rec_asks()
+        assert asks.len() == 1u64 && asks[0] is .Begin { .. } && b.rec.busy()
+    }
+}
+
+test "a track that did not come is not asked for again and again" {
+    provide { std.sys.Host } {
+        let s = fs_new()?
+        rc_do(mut s, RecStep.Press)
+        s.pending_commits.clear()
+        assert s.take_rec_asks().is_empty() && s.pending_commits.is_empty() && !s.rec.waits
+        std.test.assert_eq(s.notice_text, s.notice_text == record_waits(s) && s.notice_text.contains("New Track"), true)
+        // The next press may ask once more.
+        rc_do(mut s, RecStep.Press)
+        assert s.pending_commits.len() == 1u64
+    }
+}
+
+test "Record makes no track where one is there, and without a recorder" {
+    provide { std.sys.Host } {
+        let s = fs_new()?
+        s.song.parts[1].records = true
+        assert selected_index(s) != 1u64
+        rc_do(mut s, RecStep.Press)
+        assert s.pending_commits.is_empty() && s.notice_text.starts_with("To record, pick a track")
+        let none = rc_new()?
+        rc_do(mut none, RecStep.Press)
+        assert none.pending_commits.is_empty() && none.notice_text.starts_with("There is no input")
+    }
+}
+
+test "Write Notes: a track, and its notes open with the pencil once it is there" {
+    provide { std.sys.Host } {
+        let s = fs_new()?
+        rc_send(mut s, .NotesBegin)
+        assert s.pending_commits.len() == 1u64 && s.pending_commits[0].word_val == "new|$PLAIN_SOUND" && !s.notes.open
+        s.pending_commits.clear()
+        let keys = iv_find_part(s.song, "growl")
+        s.song.parts[keys].locked = false
+        rc_send(mut s, .SelectPart { index: keys })
+        s.picks_new_track()
+        assert s.notes.open && s.notes.tool == .Pencil && !s.notes_next
+        // Another new track opens nothing.
+        let b = fs_new()?
+        rc_send(mut b, .NotesBegin)
+        rc_send(mut b, .PartNew { sound: 2u64 })
+        b.picks_new_track()
+        assert !b.notes.open
+    }
+}
+
+test "the bars on screen go to a take that would be a sliver, and stay where it is seen well" {
+    let v = TimeView.new(256.0)
+    v.goes_near(0.0, 10.0)
+    assert v.from_beat == 0.0 && v.span_beats == 16.0
+    v.goes_near(38.0, 70.0)
+    assert v.from_beat == 36.0 && v.span_beats >= 34.0 && v.span_beats <= 48.0
+    // The end of the song holds.
+    v.goes_near(250.0, 256.0)
+    assert v.from_beat + v.span_beats == 256.0
+    v.toggle_all(0.0)
+    assert v.shows_all()
+    let short = TimeView.new(8.0)
+    short.goes_near(4.0, 6.0)
+    assert short.shows_all()
+}
+
+priv fn fs_short(notes_to: f32) -> StudioState needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError, std.Malformed } {
+    let s = fs_new()?
+    for i in 0..s.song.parts.len() { s.song.parts[i].notes.clear(); s.song.parts[i].pieces.clear() }
+    s.song.beats = 256.0
+    live.put_song_tempo(mut s.song, 120.0)
+    s.view = TimeView.new(256.0)
+    s.song.parts[0].notes.push(live.NoteInfo { beat: notes_to - 1.0, len: 1.0, key: 60, vel: 100 })
+    s
+}
+
+test "a song that is mostly empty opens on its music" {
+    provide { std.sys.Host } {
+        let s = fs_short(12.0)?
+        assert music_end(s.song) == 12.0
+        s.sees_the_music()
+        assert s.view.from_beat == 0.0 && s.view.span_beats == 16.0
+        let full = fs_short(200.0)?
+        full.sees_the_music()
+        assert full.view.shows_all()
+        let empty = fs_short(12.0)?
+        empty.song.parts[0].notes.clear()
+        empty.sees_the_music()
+        assert empty.view.shows_all() && music_end(empty.song) == 0.0
+    }
+}
+
+test "the first notes are seen large, and stay so when the notes close" {
+    provide { std.sys.Host } {
+        let s = fs_short(12.0)?
+        s.song.parts[0].notes.clear()
+        s.head_beat = 9.0
+        rc_send(mut s, .ToggleNotes)
+        assert s.notes.open && s.view.from_beat == 8.0 && s.view.span_beats == 32.0
+        rc_send(mut s, .ToggleNotes)
+        assert !s.notes.open && s.view.span_beats == 32.0
+        // With music there the bars on screen stay.
+        let had = fs_short(12.0)?
+        rc_send(mut had, .ToggleNotes)
+        assert had.view.shows_all()
+    }
+}
+
+test "playing ends when the music is over and has rung out, and Play begins it again" {
+    provide { std.sys.Host } {
+        let s = fs_short(12.0)?
+        s.end_open = true
+        rc_send(mut s, .TogglePlay)
+        assert s.playing
+        s.head_beat = 11.0
+        assert !s.music_is_over(5.0)
+        s.head_beat = 13.0
+        s.master.left = 0.2
+        assert !s.music_is_over(5.0) && s.playing
+        s.master.left = 0.0
+        assert !s.music_is_over(0.6) && s.music_is_over(0.6)
+        assert !s.playing && s.stop_requested && s.head_beat == 0.0
+        rc_send(mut s, .TogglePlay)
+        assert s.playing && s.played_from == 0.0
+        // A short last note with a long echo: the next repeat is waited for.
+        s.head_beat = 13.0
+        s.echo_apart = 4.0
+        assert !s.music_is_over(4.5) && s.playing
+        s.master.left = 0.1
+        assert !s.music_is_over(1.0)
+        s.master.left = 0.0
+        assert !s.music_is_over(4.5) && s.music_is_over(1.0)
+        s.echo_apart = 0.0
+        rc_send(mut s, .TogglePlay)
+        // Clicks, a loop, and a start behind the music go on.
+        s.head_beat = 13.0
+        s.metronome = true
+        assert !s.music_is_over(9.0)
+        s.metronome = false
+        s.loop_enabled = true
+        s.loop_start_beat = 0.0
+        s.loop_end_beat = 32.0
+        assert s.loop_turns() && !s.music_is_over(9.0)
+        s.loop_enabled = false
+        s.end_open = false
+        assert !s.music_is_over(9.0)
+        s.end_open = true
+        // A last bar that rests is played to its end: by the clock of the song.
+        assert seconds_to_the_end(s.song, s.song.beats - 4.0) == 2.0
+        let fast = s.song.clone()
+        live.put_song_tempo(mut fast, 240.0)
+        assert (seconds_to_the_end(fast, 252.0) - 1.0).abs() < 0.001
+        s.end_open = true
+        s.held_before.on = true
+        assert !s.music_is_over(9.0)
+        s.held_before.on = false
+        s.played_from = 40.0
+        s.head_beat = 41.0
+        assert !s.music_is_over(9.0) && s.playing
+    }
+}
+
+test "a song without a track shows both ways to begin" {
+    provide { std.sys.Host } {
+        let s = fs_new()?
+        s.song.parts.clear()
+        s.lane_blocks.clear()
+        let sh = ui.Window.headless(.Light)
+        for (wide, high) in [(1440.0f32, 900.0f32), (900.0, 600.0)] {
+            let w = ui.Scene.open<StudioMsg>(4096u64, wide, high)
+            w.prefer(.Instant)
+            rows_come(mut s, mut w, mut sh)
+            let rows = chassis().child("tracks")
+            let .Some(a) = w.rect_of(rows.child("first_record").child("lane").child("key")) else { assert false; return }
+            let .Some(b) = w.rect_of(rows.child("first_notes").child("lane").child("key")) else { assert false; return }
+            assert a.w == 120.0 && b.x == a.x && b.y == a.y + ROW_H && b.x + b.w < wide
+        }
+    }
+}
+
+test "the sign in the bar while one is heard, whatever is picked, and a press on it ends that" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        let sh = ui.Window.headless(.Light)
+        for (wide, high) in [(1440.0f32, 900.0f32), (1100.0, 700.0), (900.0, 600.0)] {
+            let w = ui.Scene.open<StudioMsg>(4096u64, wide, high)
+            w.prefer(.Instant)
+            rows_come(mut s, mut w, mut sh)
+            let sign = chassis().child("header").child("controls").child("heard")
+            assert w.rect_of(sign).is_none()
+            rc_send(mut s, .Record { step: RecStep.Hear { way: .Through } })
+            assert s.hears_a_person()
+            rc_send(mut s, .SelectPart { index: if s.selected_part == 0u64 { 1u64 } else { 0u64 } })
+            rows_come(mut s, mut w, mut sh)
+            let .Some(q) = w.rect_of(sign) else { assert false; return }
+            let .Some(lcd) = w.rect_of(chassis().child("header").child("lcd")) else { assert false; return }
+            let .Some(last) = w.rect_of(chassis().child("header").child("controls").child("keys")) else { assert false; return }
+            assert q.x >= lcd.x + lcd.w && last.x + last.w <= wide
+            w.input(mut s, ui.Input.Down { x: q.x + 9.0, y: q.y + 9.0 })
+            w.input(mut s, ui.Input.Up { x: q.x + 9.0, y: q.y + 9.0 })
+            rows_come(mut s, mut w, mut sh)
+            assert !s.hears_a_person() && w.rect_of(sign).is_none()
+            let asks = s.take_rec_asks()
+            assert asks[asks.len() - 1u64] is .Hear { on } && !on
+        }
+    }
+}

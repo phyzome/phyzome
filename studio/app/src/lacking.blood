@@ -1,0 +1,35 @@
+namespace app
+
+// A song with an instrument this version does not have: it opens, that track is silent and stays in the file as it is. This says so.
+
+/// What the bar says when a song comes in, at opening or from another program; empty where nothing is new against the song before.
+fn silent_says(json: str, before: str) -> str {
+    let song = std.json.Value.parse(json) catch { _ => return "" }
+    let lacks = one.song_lacks(song)
+    if lacks.is_empty() { return "" }
+    if before != "" {
+        let was = one.song_lacks(std.json.Value.parse(before) catch { _ => .Null })
+        let new = false
+        for (id, _) in lacks { let known = false; for (w, _) in was { if w == id { known = true } }; if !known { new = true } }
+        if !new { return "" }
+    }
+    let same = true
+    for (_, what) in lacks { if what != lacks[0].1 { same = false } }
+    let says = "silent: this version has no ${if same { lacks[0].1 } else { "such instruments" }}"
+    // A typed name comes cut already, as every sentence cuts it: cut again it would be read twice.
+    let first = lacks[0].0.clone()
+    if lacks.len() == 1 { return "${if typed_in(song, first) == "" { app_ui.short_name(first, 20) } else { called_in(song, first) }} is $says" }
+    // All of them by name where the bar has room; the window says it beside each track as well.
+    let names: Vec<str> = []
+    for (id, _) in lacks { names.push(called_in(song, id)) }
+    let all = "${std.text.join(names, ", ")} are $says"
+    if all.char_count() <= NOTICE_MOST { all } else { "${lacks.len()} tracks are $says" }
+}
+
+/// What the sound of a track is called, and whether it can be heard here: the window shows it beside the track as long as that is so.
+fn called_here(song: std.json.Value, sound: str) -> str {
+    let .Some(all) = song.get_view("sounds") else { return "" }
+    let .Some(text) = all.get_view(sound) else { return "" }
+    let title = match text.get_view("title") { .Some(t) => (t.as_str() ?? "").clone(), .None => "" }
+    if one.sound_lacks(text.to_owned()) == "" { title } else { "${live.NOT_HERE}$title" }
+}

@@ -1,0 +1,32 @@
+namespace app_ui
+
+// Where something from outside is let go over the song.
+
+pub struct PlaceUnder { pub part: str, pub fresh: bool, pub beat: f64 }
+
+/// On a track for recordings: there. On another one, or below the rows: a new track below that. At the beat under the hand; over the heads
+/// at the line. None: that is not over the song.
+pub fn place_under(s: StudioState, w: ui.Scene<StudioMsg>, x: f32, y: f32) -> Option<PlaceUnder> {
+    let n = s.song.parts.len()
+    let tracks = ui.key("window").child("root").child("chassis").child("tracks")
+    let beat = s.head_beat
+    let last = 0.0f32
+    for i in 0..n {
+        let .Some(r) = w.rect_of(tracks.index(i).child("lanebox")) else { continue }
+        if x >= r.x && x < r.x + r.w { beat = std.f64.max(0.0, (s.view.from_beat + ((x - r.x) / r.w).to_f64() * s.view.span_beats).round()) }
+        last = std.f32.max(last, r.y + r.h)
+        if y >= r.y && y < r.y + r.h { return .Some(PlaceUnder { part: s.song.parts[i].id.clone(), fresh: !s.song.parts[i].records, beat }) }
+    }
+    if n == 0u64 || y < last { return .None }
+    .Some(PlaceUnder { part: s.song.parts[n - 1u64].id.clone(), fresh: true, beat })
+}
+
+/// What comes is what will be picked, as a take that was just sung.
+pub fn StudioState.awaits_sound(mut s: StudioState) {
+    take_begins(mut s)
+    pick_none(mut s)
+    s.block_pick = .None
+    s.piece_pick = .None
+    s.row_pick = ""
+    s.last_pick = .Nothing
+}

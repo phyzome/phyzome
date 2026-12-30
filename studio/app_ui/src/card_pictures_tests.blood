@@ -1,0 +1,56 @@
+namespace app_ui
+
+test "the dot of a note goes along its envelope and never back, falls when it is let go, and is gone at the end" {
+    for (attack, decay, sustain, release, gate) in [(8.0f32, 1.0f32, 1.0f32, 200.0f32, 48000.0f32), (1.0, 1300.0, 0.08, 700.0, 15000.0), (1.4, 230.0, 0.0, 40.0, 48000.0)] {
+        let was: f32 = -1.0
+        for i in 0..200u64 {
+            let n = LiveNote { age: i.to_f32() * 480.0, gate, level: 1.0, id: 1.0 }
+            let at = note_along(n, attack, decay, sustain, release)
+            if at is .Some((u, left)) {
+                // No leap: let go early it stays and fades.
+                if was >= 0.0 && gate == 15000.0 { assert u - was < 0.05 }
+                assert left > 0.0 && left <= 1.0
+                assert u >= was && u <= 1.0
+                was = u
+                let (a, d, r) = envelope_corners(attack, decay, sustain, release)
+                let v = envelope_height(u, a, d, sustain, r)
+                assert v >= -0.001 && v <= 0.961
+            } else { assert n.age >= gate + release * RATE_MS }
+        }
+        assert was > 0.6 || gate == 15000.0
+    }
+}
+
+test "a key held by hand and let go on its way stays where it is and fades" {
+    let n = LiveNote { age: 48000.0, gate: 1.0e9, level: 1.0, id: 1.0, by_hand: true }
+    let .Some((on, _)) = note_along(n, 8.0, 1.0, 1.0, 200.0) else { assert false; return }
+    n.gate = 48000.0
+    n.age = 48480.0
+    let .Some((off, left)) = note_along(n, 8.0, 1.0, 1.0, 200.0) else { assert false; return }
+    assert (off - on).abs() < 0.001 && left > 0.9 && left < 1.0
+}
+
+test "a value beside a picture is whole, or its first half with its unit" {
+    assert value_beside("8 ms, 200 ms", 60.0) == "8 ms" && value_beside("8 ms, 200 ms", 90.0) == "8 ms, 200 ms" && value_beside("6 knobs", 60.0) == "6 knobs" && value_beside("cut 12.5 kHz", 60.0) == "12.5 kHz"
+}
+
+test "the levels behind a card are those of the picked part: another part begins anew, and with Reduce Motion they stand" {
+    provide { std.sys.Host } {
+        let s = new_window(.Light)?
+        let levels: [f32; 32] = [0.5; 32]
+        s.selected_part = 2u64
+        for _ in 0..70u64 { s.sync_loud(levels[0..32], 0.016) }
+        assert s.card_back.bars[17] > 0.9 && s.card_back.bars[0] > 0.0
+        s.selected_part = 3u64
+        s.sync_loud(levels[0..32], 0.016)
+        assert s.card_back.part == s.song.parts[3].id && s.card_back.bars[0] == 0.0 && s.card_back.bars[17] == 0.0
+        for _ in 0..70u64 { s.sync_loud(levels[0..32], 0.016) }
+        assert s.card_back.bars[17] > 0.9
+        // Nothing plays: like the level, the card is empty.
+        s.rest_loud()
+        assert s.card_back.bars[17] == 0.0
+        s.calm = true
+        for _ in 0..70u64 { s.sync_loud(levels[0..32], 0.016) }
+        assert s.card_back.bars[17] == 0.0 && !s.cards_follow_notes()
+    }
+}

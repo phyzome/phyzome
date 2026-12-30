@@ -1,0 +1,137 @@
+namespace record
+
+// Takes that are made up, as a file has them: 24 bits. `loud` is the highest point of the voice.
+priv fn takes_of(kind: str, loud: f64, secs_: u64) -> Vec<Vec<u8>> {
+    let (b, all, seed): (Vec<u8>, Vec<Vec<u8>>, u64) = ([], [], 12345)
+    for i in 0..48000 * secs_ {
+        let t = i.to_f64() / 48000.0
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let hiss = seed.to_f64() / 1073741824.0 - 1.0
+        // Syllables, three to a second and a pause after each fourth: a tone with overtones that dies away.
+        let (word, in_word) = ((t * 3.0).floor().to_u64(), t * 3.0 - (t * 3.0).floor())
+        let open = if word % 4 == 3 { 0.0 } else { std.f64.min(1.0, in_word * 20.0) * std.f64.max(0.0, 1.0 - in_word) }
+        let tone = (std.f64.sin(t * 1382.3) + 0.5 * std.f64.sin(t * 2764.6) + 0.33 * std.f64.sin(t * 4146.9) + 0.2 * std.f64.sin(t * 8293.8)) / 1.6
+        let x = match kind {
+            "voice" => loud * open * tone + 0.0002 * hiss,
+            // A knock in the middle: 15 ms, near full level.
+            "knock" => loud * open * tone + 0.0002 * hiss + (if i >= 144000 && i < 144720 { 0.9 * hiss * (1.0 - (i - 144000).to_f64() / 720.0) } else { 0.0 }),
+            "hiss" => loud * hiss,
+            "hum" => loud * std.f64.sin(t * 314.16) + 0.0003 * hiss,
+            "one word" => if t < 1.4 && t > 1.0 { loud * tone } else { 0.0002 * hiss },
+            "held" => loud * tone,
+            _ => 0.0,
+        }
+        let n = (x * 8388607.0).round().to_i64()
+        let u = if n < 0 { (n + 16777216).to_u64() } else { n.to_u64() }
+        b.push((u % 256).to_u8()); b.push((u / 256 % 256).to_u8()); b.push((u / 65536).to_u8())
+        if b.len() == 99000 { all.push(std.mem.replace(mut b, [])) }
+    }
+    all.push(move b)
+    all
+}
+
+test "a soft take gets louder by what its voice needs; noise, hum and a loud one get nothing, and no peak goes over -6 dB" {
+    for (kind, loud, least, most) in [
+        ("voice", 0.01f64, 12.0f64, 12.0f64), ("voice", 0.03, 12.0, 12.0), ("voice", 0.08, 11.5, 12.0), ("voice", 0.2, 4.0, 5.0),
+        ("voice", 0.5, 0.0, 0.0), ("voice", 0.9, 0.0, 0.0),
+        ("one word", 0.05, 12.0, 12.0), ("held", 0.05, 0.0, 0.0), ("hiss", 0.05, 0.0, 0.0), ("hum", 0.05, 0.0, 0.0),
+        ("hiss", 0.001, 0.0, 0.0), ("hiss", 0.005, 0.0, 0.0), ("hiss", 0.02, 0.0, 0.0), ("hum", 0.01, 0.0, 0.0), ("none", 0.0, 0.0, 0.0),
+        // The voice is measured as without the knock; but nothing may lift the knock itself.
+        ("knock", 0.03, 0.0, 0.0), ("knock", 0.08, 0.0, 0.0),
+    ] {
+        let h = listens(takes_of(kind, loud, 8), 0, 48000, 1, 0)
+        let by = louder_by(h)
+        std.test.assert_eq("$kind $loud: ${h.voice} ${h.quiet} ${h.peak} $by", by >= least && by <= most && (by == 0.0 || h.peak + by <= -6.0), true)
+        if kind == "knock" { assert (h.voice - listens(takes_of("voice", loud, 8), 0, 48000, 1, 0).voice).abs() < 0.5 }
+    }
+}
+test "for the voice what lies in the clicks before the take does not count, for the peak it does; and neither does how the sound came in pieces" {
+    let all: Vec<u8> = []
+    for b in takes_of("voice", 0.9, 1) { for x in b { all.push(x) } }
+    for b in takes_of("voice", 0.05, 4) { for x in b { all.push(x) } }
+    let a = listens([all.clone()], 0, 48000, 1, 48000)
+    let b = listens(takes_of("voice", 0.05, 4), 0, 48000, 1, 0)
+    assert (a.voice - b.voice).abs() < 0.2 && a.peak > -4.0
+    // So the left edge can be pulled over it.
+    assert louder_by(a) == 0.0 && louder_by(b) == 12.0
+}
+test "a card that gives nothing at first does not make its hiss a voice" {
+    let all: Vec<Vec<u8>> = takes_of("none", 0.0, 2)
+    for b in takes_of("hiss", 0.007, 6) { all.push(b.clone()) }
+    assert louder_by(listens(all, 0, 48000, 1, 0)) == 0.0
+}
+test "what the part's own Gain gives already comes off" {
+    let (w, _) = wanted(2.0, 0, 120.0, 0.0)
+    w.louder = 12.0
+    for (gain, least, most) in [(0.5f64, 12.0f64, 12.0f64), (1.0, 12.0, 12.0), (2.0, 5.9, 6.1), (3.5, 0.0, 0.0), (4.0, 0.0, 0.0)] {
+        let song = std.json.Value.parse(a_song(",\"mix\":{\"gain\":$gain}"))?
+        let by = louder_in(song, w)
+        std.test.assert_eq("$gain $by", by >= least && by <= most, true)
+    }
+}
+// Three seconds of a voice into the card, at 8,000 Hz.
+priv fn sung_softly(loud: f32) -> Result<Done, str> needs { std.sys.Fs, Drive } {
+    let (w, _) = wanted(2.0, 0, 120.0, 0.0)
+    let begun: Option<Run> = try { let x = begin(SONG, w, 8000, 1, [])?; .Some(move x) } catch { _ => .None }
+    let .Some(x) = move begun else { return .Err("not begun") }
+    let (r, q) = (move x, Queue.new(8000, 1))
+    r.n = q.start()
+    for k in 0..200u64 {
+        let b: [f32; 160] = [0.0; 160]
+        for i in 0..160u64 { let t = (160 * k + i).to_f32() / 8000.0; b[i] = loud * std.f32.sin(t * 1382.0) * (if (t * 6.0).to_u64() % 2 == 0 { 1.0f32 } else { 0.0 }) }
+        let _ = q.hears(b[..], [], 160 * k)
+        let _ = r.turn(q, (k * 20000000).to_i64())
+    }
+    ends(q, move r)
+}
+priv fn gains_now() -> Vec<f64> needs { std.sys.Fs } {
+    try {
+        let out: Vec<f64> = []
+        if song_now()?.get("lines")?.get("words")? is .List { items } { for i in 0..items.len() { out.push(match items[i].get_view("gain") { .Some(g) => g.as_f64() ?? -1.0, .None => 0.0 }) } }
+        out
+    } catch { _ => [] }
+}
+test "a soft take lands with its gain and says so, goes with it on one Undo, and what was there stays; put back it gets the same" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        // One that is there already, from before, further on in the line.
+        let old = "{\"as\":\"old\",\"at\":40,\"of\":\"old\",\"from\":0,\"to\":1}"
+        begins(a_song("").replace("\"words\":[]", "\"words\":[$old]").replace("\"lines\":", "\"recordings\":{\"old\":{\"file\":\"old.wav\",\"sha256\":\"${"0".repeat(64)}\",\"rate\":48000,\"channels\":1,\"frames\":4800000,\"peak\":-40}},\"lines\":"))?
+        let before = std.sys.Fs.read_text(SONG)?
+        match sung_softly(0.05) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => {
+            assert d.want.louder >= 10.0 && d.want.louder <= 12.0
+            let s = step_now(d)
+            std.test.assert_eq(s.note, s.note.contains("It was soft, so it plays ") && s.note.contains(" dB louder.") && s.changes.len() > 0, true)
+            // The file is as it came: its peak is that of the card.
+            assert (d.rec.peak + 26.0).abs() < 0.2
+            gone_away(move d)
+        } }
+        // Left behind and put back.
+        let k = up("hook")
+        assert k.saved && k.heard && k.note.contains("dB louder")
+        let g = gains_now()
+        assert g.len() == 2 && ((g[0] > 3.0 && g[0] <= 4.0 && g[1] == 0.0) || (g[1] > 3.0 && g[1] <= 4.0 && g[0] == 0.0))
+        let v = versions.Versions.open(SONG)?
+        let _ = v.undo("person")?
+        assert std.sys.Fs.read_text(SONG)? == before
+        // A loud one, and one of a session with a level of its own, stay as they are.
+        match sung_softly(0.6) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => { assert d.want.louder == 0.0; assert !step_now(d).note.contains("louder"); gone_away(move d) } }
+    }
+}
+test "a take that a chosen piece covers whole is not said to play louder" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        let old = "{\"as\":\"old\",\"at\":0,\"of\":\"old\",\"from\":0,\"to\":30,\"who\":\"person\"}"
+        begins(a_song("").replace("\"words\":[]", "\"words\":[$old]").replace("\"lines\":", "\"recordings\":{\"old\":{\"file\":\"old.wav\",\"sha256\":\"${"0".repeat(64)}\",\"rate\":48000,\"channels\":1,\"frames\":4800000,\"peak\":-40}},\"lines\":"))?
+        match sung_softly(0.05) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => { let s = step_now(d); gone_away(move d); std.test.assert_eq(s.note, s.note.contains("louder"), false) } }
+    }
+}
+test "put back into a part whose Gain is up" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(",\"mix\":{\"gain\":2}"))?
+        match sung_softly(0.05) { .Err(why) => std.test.assert_eq("end", why, ""), .Ok(d) => gone_away(move d) }
+        let k = up("hook")
+        let g = gains_now()
+        std.test.assert_eq("${k.note} | ${g.len()} ${g[0]}", g.len() == 1 && g[0] > 1.4 && g[0] <= 2.0 && k.note.contains("dB louder"), true)
+        let again = up("hook")
+        std.test.assert_eq("again: ${again.note} ${gains_now().len()}", gains_now().len(), 1)
+    }
+}

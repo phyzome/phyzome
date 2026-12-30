@@ -1,0 +1,240 @@
+namespace app_ui
+
+// Quantize and cut: what changes several notes at once without a pull. Each is one edit and one undo.
+
+/// The shortest note anything here leaves behind.
+const NOTE_LEAST: f64 = 0.001
+
+/// What quantize does to one note: where it goes and how long it is. `close`: it is left, because it would land on another picked one.
+@derive(Copy)
+pub struct NoteFate { pub note: live.NoteInfo, pub close: bool }
+
+/// The notes that are `picked` begin on the nearest line of `step` and keep their length; one that begins ends the one before it.
+/// No note is ever taken away: of several of one key that would land on one line the nearest goes there, and the others stay where
+/// they are. A note that is not picked is never touched: where one lies in the way, the picked one stays too.
+pub fn quantized(notes: [live.NoteInfo], picked: Vec<bool>, step: f64, total: f64) -> Vec<NoteFate> {
+    let out: Vec<NoteFate> = Vec.with_capacity(notes.len())
+    let stays: Vec<bool> = Vec.with_capacity(notes.len())
+    for i in 0..notes.len() { out.push(NoteFate { note: notes[i], close: false }); stays.push(!has(picked, i)) }
+    for key in 0..128i32 {
+        let mine: Vec<u64> = []
+        for i in 0..notes.len() { if notes[i].key == key { mine.push(i) } }
+        if mine.is_empty() { continue }
+        for i in mine { if !stays[i] { out[i].note.beat = line_for(notes[i].beat.to_f64(), step, total).to_f32() } }
+        // Of those on one line the nearest goes, of two as near the harder.
+        for a in 0..mine.len() { for b in 0..a {
+            let (i, j) = (mine[a], mine[b])
+            if stays[i] || stays[j] || (out[i].note.beat - out[j].note.beat).abs().to_f64() > NOTES_EPS { continue }
+            let (far_i, far_j) = ((notes[i].beat - out[i].note.beat).abs(), (notes[j].beat - out[j].note.beat).abs())
+            let left = if (far_i - far_j).abs() > 0.0005 { if far_i > far_j { i } else { j } } else if notes[i].vel > notes[j].vel { j } else { i }
+            stays[left] = true
+            out[left] = NoteFate { note: notes[left], close: true }
+        } }
+        // One that stays may stand in the way of another: again until nothing changes.
+        for _ in 0..mine.len() + 1 {
+            let again = false
+            for i in mine {
+                if stays[i] { continue }
+                let to = out[i].note.beat.to_f64()
+                for j in mine {
+                    if !stays[j] { continue }
+                    let over = to >= notes[j].beat.to_f64() - NOTES_EPS && to < (notes[j].beat + notes[j].len).to_f64() - NOTES_EPS
+                    // One that stays and begins right after the line would leave next to nothing of it.
+                    let gap = notes[j].beat.to_f64() - to
+                    if !over && !(gap > 0.0 && gap < std.f64.min(notes[i].len.to_f64(), step) * 0.5) { continue }
+                    stays[i] = true
+                    again = true
+                    out[i] = NoteFate { note: notes[i], close: has(picked, j) }
+                    break
+                }
+            }
+            if !again { break }
+        }
+        for i in mine {
+            if stays[i] { continue }
+            let to = out[i].note.beat.to_f64()
+            let long = out[i].note.len
+            // It ends where the next one of its key begins, and at the end of the song.
+            let end = std.f64.min(to + long.to_f64(), total)
+            for j in mine {
+                let next = out[j].note.beat.to_f64()
+                if next > to + NOTES_EPS { end = std.f64.min(end, next) }
+            }
+            // Untouched where nothing asks for less: the length is that of the song, to the last digit.
+            out[i].note.len = if end >= to + long.to_f64() - NOTES_EPS { long } else { std.f64.max(NOTE_LEAST, end - to).to_f32() }
+        }
+    }
+    out
+}
+
+fn line_for(beat: f64, step: f64, total: f64) -> f64 {
+    let to = snap_round(beat, step)
+    if to >= total - NOTES_EPS { std.f64.max(0.0, snap_down(total - 2.0 * NOTES_EPS, step)) } else { to }
+}
+
+fn on_line(beat: f64, step: f64) -> bool { (beat - snap_round(beat, step)).abs() < 0.002 }
+
+/// The picked notes, or all of the part if none is picked.
+fn quantize_notes(mut s: StudioState) {
+    let part = selected_index(s)
+    if !s.notes.open || part >= s.song.parts.len() || s.notes_held() || refuse_notes(mut s, part) { return }
+    let before = s.song.parts[part].notes.clone()
+    if before.is_empty() { return }
+    let some = s.picked_notes() > 0
+    let which = if some { s.notes_hand.picked.clone() } else { Vec.filled<bool>(before.len(), true) }
+    let fates = quantized(before[0..before.len()], which, s.notes.step, StudioState.total_beats(s))
+    let words = ""
+    let next: Vec<live.NoteInfo> = []
+    let picked: Vec<bool> = []
+    let close = 0u64
+    let in_way = 0u64
+    for i in 0..before.len() {
+        let was = before[i]
+        let f = fates[i]
+        if has(which, i) && !on_line(f.note.beat.to_f64(), s.notes.step) { if f.close { close = close + 1 } else { in_way = in_way + 1 } }
+        if (was.beat - f.note.beat).abs() > 0.00005 || (was.len - f.note.len).abs() > 0.00005 { words = joined(words, format_note_edit_word("move", was, f.note)); next.push(f.note) } else { next.push(was) }
+        picked.push(some && has(which, i))
+    }
+    let left = "${if close == 0 { "" } else { ", $close left, closer than Snap" }}${if in_way == 0 { "" } else { ", $in_way stayed: another note is in the way" }}"
+    if words == "" { s.notice_text = if in_way == 0 && close == 0 { "The notes are on the lines of Snap already" } else { "Nothing changed$left" }; return }
+    s.notice_text = "Quantized${if some { " the picked notes" } else { "" }}$left"
+    s.song.parts[part].notes = move next
+    s.notes_hand.picked = if some { move picked } else { Vec.new() }
+    s.notes_hand.quick = .New
+    sync_lane_from_part_notes(mut s, part)
+    write_notes_as(mut s, part, words, "Quantize", s.notice_text.clone())
+}
+
+// ---------------------------------------------------------------- scissors and eraser
+
+/// Where the scissors cut this note for a pointer at `beat`: on the nearest line inside it. None if there is none.
+fn cut_place(n: live.NoteInfo, beat: f64, step: f64) -> Option<f64> {
+    let from = n.beat.to_f64()
+    let to = (n.beat + n.len).to_f64()
+    let first = snap_down(from + 0.002, step) + step
+    let last = snap_round(to, step)
+    if last >= to - 0.002 { last = last - step }
+    if first > last + 0.002 { .None } else { .Some(snap_round(beat, step).clamp(first, last)) }
+}
+
+/// Cuts the note, and with it every picked one the cut goes through if it is picked itself.
+fn cut_notes(mut s: StudioState, part: u64, index: u64, at: f64) {
+    let all = has(s.notes_hand.picked, index)
+    let before = s.song.parts[part].notes.clone()
+    let words = ""
+    let next: Vec<live.NoteInfo> = []
+    let picked: Vec<bool> = []
+    let new: Vec<live.NoteInfo> = []
+    for i in 0..before.len() {
+        let n = before[i]
+        picked.push(has(s.notes_hand.picked, i))
+        let from = n.beat.to_f64()
+        let to = (n.beat + n.len).to_f64()
+        if (i == index || (all && has(s.notes_hand.picked, i))) && at > from + 0.002 && at < to - 0.002 {
+            let a = n
+            let b = n
+            a.len = (at - from).to_f32()
+            b.beat = at.to_f32()
+            b.len = (to - at).to_f32()
+            words = joined(words, format_note_edit_word("pull", n, a))
+            words = joined(words, format_note_edit_word("put", NO_NOTE, b))
+            next.push(a)
+            new.push(b)
+        } else { next.push(n) }
+    }
+    let new_n = new.len()
+    for n in new { next.push(n); picked.push(all) }
+    s.song.parts[part].notes = move next
+    s.notes_hand.picked = move picked
+    sync_lane_from_part_notes(mut s, part)
+    write_notes_as(mut s, part, words, if new_n == 1u64 { "Cut note" } else { "Cut notes" }, "")
+}
+
+/// Takes the note away, and with it all picked ones if it is picked itself.
+fn erase_note(mut s: StudioState, part: u64, index: u64) {
+    if has(s.notes_hand.picked, index) { delete_picked_notes(mut s); return }
+    let word = format_note_edit_word("del", s.song.parts[part].notes[index], NO_NOTE)
+    let kept: Vec<live.NoteInfo> = []
+    let picked: Vec<bool> = []
+    for i in 0..s.song.parts[part].notes.len() { if i != index { kept.push(s.song.parts[part].notes[i]); picked.push(has(s.notes_hand.picked, i)) } }
+    s.song.parts[part].notes = move kept
+    s.notes_hand.picked = move picked
+    sync_lane_from_part_notes(mut s, part)
+    write_notes(mut s, part, word)
+}
+
+// ---------------------------------------------------------------- the two lists of tools
+
+pub fn tool_sign(t: NotesTool) -> Sign { match t { .Arrow => .Arrow, .Pencil => .Pencil, .Scissors => .Scissors, .Eraser => .Eraser } }
+pub fn tool_name(t: NotesTool) -> str { match t { .Arrow => "Arrow", .Pencil => "Pencil", .Scissors => "Scissors", .Eraser => "Eraser" } }
+pub fn tool_word(t: NotesTool) -> str { match t { .Arrow => "arrow", .Pencil => "pencil", .Scissors => "scissors", .Eraser => "eraser" } }
+fn tool_letter_of(t: NotesTool) -> str { match t { .Arrow => "A", .Pencil => "D", .Scissors => "X", .Eraser => "W" } }
+fn tool_deed(t: NotesTool) -> str { match t { .Arrow => "pick, move, pull", .Pencil => "write", .Scissors => "cut in two", .Eraser => "take away" } }
+
+/// T: opens the list of the plain click; a second T takes the arrow.
+fn tool_letter(mut s: StudioState) {
+    if s.notes_held() { return }
+    if s.notes.list == 1u8 { s.notes.tool = .Arrow; s.notes.list = 0u8 } else { s.notes.list = 1u8 }
+}
+
+/// A tool picked in a list goes where the list belongs; by its key alone it is the one of the plain click.
+fn take_tool(mut s: StudioState, tool: NotesTool) {
+    if s.notes.list == 2u8 { s.notes.second = tool } else { s.notes.tool = tool }
+    s.notes.list = 0u8
+}
+
+pub const TOOL_BUTTON: f32 = 40.0
+const TOOL_LIST_W: f32 = 250.0
+
+/// The two buttons: what a plain click does, and what it does while Cmd is held. The one that counts now is lit.
+fn draw_tool_buttons(s: StudioState, mut v: ui.View<StudioMsg>, narrow: bool, th: ui.tokens.Theme) {
+    let held = s.keys_down & KEY_CMD != 0
+    tool_button(mut v, "tool", "Tool: ${tool_name(s.notes.tool)} (T)", tool_sign(s.notes.tool), !held, th, StudioMsg.NotesToolList { which: 1u8 })
+    if !narrow { txt(mut v, "cmd_lbl", "Cmd", 10.5, ui.FACE_SEMIBOLD, PRINT_FAINT, th) }
+    tool_button(mut v, "second", "With Cmd: ${tool_name(s.tool_with(KEY_CMD))}", tool_sign(s.tool_with(KEY_CMD)), held, th, StudioMsg.NotesToolList { which: 2u8 })
+}
+
+/// The open list, under its button; a press anywhere else closes it.
+fn draw_tool_list(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32, th: ui.tokens.Theme) {
+    if !s.notes.open || s.notes.list == 0u8 || s.notes.list_y <= 0.0 { return }
+    let high: f32 = 4.0 * 32.0 + 36.0
+    let left = std.f32.min(s.notes.list_x, vw - TOOL_LIST_W - 8.0)
+    let top = std.f32.min(s.notes.list_y, vh - high - 8.0)
+    let over = v.style(ui.Style { pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } })
+    v.col("tool_list", ui.Box { style: over, w: .Fixed(vw), h: .Fixed(vh) }) { mut v =>
+        let card = v.style(ui.Style { bg: .Some(b3_enamel(th)), radius: 10.0, corners: .Rounded, border_w: 1.0, border: .Some(b3_btn_border(th)), pad: ui.Insets.xy(6.0, 6.0) })
+        v.col("card", ui.Box { style: card, w: .Fixed(TOOL_LIST_W), h: .Fixed(high) }) { mut v =>
+            let head = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
+            v.row("head", ui.Box { style: head, w: .Fill, h: .Fixed(24.0), align: .Center }) { mut v => txt(mut v, "says", if s.notes.list == 1u8 { "A click" } else { "A click with Cmd" }, 11.0, ui.FACE_SEMIBOLD, PRINT_SOFT, th) }
+            let now = if s.notes.list == 1u8 { s.notes.tool } else { s.tool_with(KEY_CMD) }
+            tool_row(mut v, .Arrow, now is .Arrow, th)
+            tool_row(mut v, .Pencil, now is .Pencil, th)
+            tool_row(mut v, .Scissors, now is .Scissors, th)
+            tool_row(mut v, .Eraser, now is .Eraser, th)
+        }
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> { match ev.kind { .Down { .. } => ui.Reply.Take, _ => ui.Reply.Pass } })
+    }
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> { match ev.kind { .Down { .. } => ui.Reply.Send(StudioMsg.NotesToolList { which: 0u8 }), _ => ui.Reply.Pass } })
+}
+
+fn tool_row(mut v: ui.View<StudioMsg>, tool: NotesTool, chosen: bool, th: ui.tokens.Theme) {
+    let (rest, hover, press, ink) = grounds(if chosen { .On } else { .Clear }, th)
+    let wide = TOOL_LIST_W - 12.0
+    v.stack(tool_word(tool), ui.Box { w: .Fixed(wide), h: .Fixed(32.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rest), hover_bg: .Some(hover), pressed_bg: .Some(press), radius: 7.0, corners: .Rounded, pad: ui.Insets { left: 36.0, top: 6.0, right: 10.0, bottom: 6.0 }, font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Left), color: .Some(ink) })
+        v.button_box("pick", tool_name(tool), .Fixed(wide), .Fixed(32.0), st, StudioMsg.NotesTake { tool })
+        v.describe(if chosen { ui.SELECTED } else { 0u8 }, tool_deed(tool))
+        v.canvas("sign", ui.Size { w: wide, h: 32.0 }) { mut c, _t =>
+            draw_sign(mut c, tool_sign(tool), 11.0, 8.0, 16.0, ink)
+        }
+        v.decorative()
+        let soft = ink
+        soft.a = 0.75
+        let over = v.style(ui.Style { blocks_input: false, pad: ui.Insets { left: 108.0, top: 0.0, right: 12.0, bottom: 0.0 } })
+        v.row("words", ui.Box { style: over, w: .Fixed(wide), h: .Fixed(32.0), align: .Center }) { mut v =>
+            v.text("deed", tool_deed(tool), v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(soft), blocks_input: false }))
+            v.space()
+            v.text("letter", tool_letter_of(tool), v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(soft), blocks_input: false }))
+        }
+    }
+}

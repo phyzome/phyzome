@@ -1,0 +1,72 @@
+namespace app
+
+priv const SEEN_SONG: str = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":32,\"sections\":{\"a\":[1,8]},\"sounds\":{\"tone\":{\"title\":\"t\",\"rules\":2,\"knobs\":{\"level\":{\"low\":0,\"high\":1,\"start\":0.8}},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\",\"attack\":5,\"release\":100},{\"as\":\"a\",\"do\":\"saw\"}],\"out\":\"a * amp * level * 0.5\",\"ends\":\"amp\",\"after\":[AFTER]}},\"lines\":{\"l\":[[0,3,40,100],[4,3,45,90],[8,3,47,120]]},\"parts\":{\"p\":{\"sound\":\"tone\",\"line\":\"l\"}}}"
+priv fn seen_song(after: str) -> str { SEEN_SONG.replace("AFTER", after) }
+
+// Two windows play the same song: one has the page open that follows the sound, one has not.
+test "the page that follows the sound changes not one sample of what is heard" {
+    provide { std.sys.Host, player.Desk } {
+        for after in ["{\"as\":\"x\",\"do\":\"fold\",\"amount\":0.5}", "{\"as\":\"x\",\"do\":\"press\",\"over\":-30,\"ratio\":8}", "{\"as\":\"x\",\"do\":\"push\",\"amount\":0.8}", "{\"as\":\"x\",\"do\":\"worn_echo\",\"seconds\":0.2}", "{\"as\":\"x\",\"do\":\"retune\",\"to\":45}"] {
+            let json = seen_song(after)
+            let info = read_song(json)?
+            let title = info.parts[0].effects[0].side.clone()
+            let look = app_ui.StudioState.new(move info, .Light, false)
+            let rest = app_ui.StudioState.new(read_song(json)?, .Light, false)
+            look.instrument_open = true
+            assert look.set_active_stage(title)
+            let (a, b) = (player.Player.open(json, look.song)?, player.Player.open(json, rest.song)?)
+            let (sa, sb) = (live.SettingsBus.new(), live.SettingsBus.new())
+            let (ma, mb) = (live.MixerBus.new(), live.MixerBus.new())
+            let (xa, xb) = (visuals.SpectrumAnalyzer.new(), visuals.SpectrumAnalyzer.new())
+            let (ia, ib) = (UiSide { playing: false, clicks: false }, UiSide { playing: false, clicks: false })
+            let sighting = sighting_new()
+            let tapes = tapes_new()
+            look.playing = true; rest.playing = true
+            let (loud, apart) = (0.0f32, 0u64)
+            for i in 0..600u64 {
+                apply_commands(mut look, mut a, sa, ma, mut xa, mut ia)
+                apply_commands(mut rest, mut b, sb, mb, mut xb, mut ib)
+                a.pull(256u64); b.pull(256u64)
+                for k in 0..512u64 { if a.out[k] != b.out[k] { apart = apart + 1u64 }; loud = std.f32.max(loud, a.out[k].abs()) }
+                hear(mut look, mut a, mut xa, mut ia)
+                hear(mut rest, mut b, mut xb, mut ib)
+                sync_sound(mut look, mut a, xa)
+                if sighting.asks(mut look, json, "", "") is .Some(j) { sighting.comes(mut look, sight_make(move j, tapes)) }
+                sighting.sees(mut look, (i + 1u64) * 5333333u64)
+            }
+            std.test.assert_eq("$title: apart", apart, 0u64)
+            if after.contains("fold") { assert !look.notes_seen.is_empty() }
+            assert loud > 0.01
+            assert look.sight.known > 100u64
+            assert look.sight.now().i > 0.001
+            sighting.unmake()
+            let _ = tapes_close(move tapes)
+            a.close(); b.close()
+        }
+    }
+}
+
+// What a described sound asks for may be more than there is time for: then the picture rests, and the window goes on.
+test "an engine beside the window that needs too long rests" {
+    provide { std.sys.Host, player.Desk } {
+        let json = seen_song("{\"as\":\"x\",\"do\":\"press\"}")
+        let app = app_ui.StudioState.new(read_song(json)?, .Light, false)
+        app.instrument_open = true
+        assert app.set_active_stage(app.song.parts[0].effects[0].side)
+        let sighting = sighting_new()
+        let tapes = tapes_new()
+        sighting.most_ns = 0u64
+        app.playing = true
+        let steps = 0u64
+        for i in 0..40u64 {
+            app.head_frame = i * 800u64
+            if sighting.asks(mut app, json, "", "") is .Some(j) { sighting.comes(mut app, sight_make(move j, tapes)) }
+            sighting.sees(mut app, 1u64 + i * 16000000u64)
+            steps = std.num.max(steps, app.sight.known)
+        }
+        std.test.assert_eq("steps", steps, 0u64)
+        assert sighting.rests_until > 0u64
+        sighting.unmake()
+        let _ = tapes_close(move tapes)
+    }
+}

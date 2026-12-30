@@ -1,0 +1,111 @@
+namespace opening
+
+// A cutoff that opens the harder somebody sings: 24 dB an octave. It listens to
+// the voice as it came in, before anything evened it out, and filters what the
+// chain made of it. Frame by frame: rows of any length give the same samples.
+
+/// So many frames later than it came in does the sound come out.
+pub const LATE: u64 = 0
+priv const ROW: u64 = 16
+/// It can hear what lies less than so many frames back: more than all of a voice's own late blocks together.
+pub const LATEST: u64 = 4096
+
+@derive(Copy)
+priv struct Low { a: f32, b: f32 }
+pub struct State {
+    priv one_l: Low, priv one_r: Low, priv two_l: Low, priv two_r: Low,
+    // How loud it is, where the cutoff stands in octaves, and the numbers of both filters for it.
+    priv env: f32, priv now: f32, priv turn: u64, priv begun: bool, priv quiet: u64,
+    priv at: f32, priv peak: f32, priv p: [f32; 3], priv q: [f32; 3],
+    // How loud what it hears was, for a voice that has become later since; `held`: so many frames of it are not over yet.
+    priv line: [f32; 4096], priv next: u64, priv held: u64,
+}
+pub fn new() -> State {
+    let o = Low { a: 0.0, b: 0.0 }
+    State { one_l: o, one_r: o, two_l: o, two_r: o, env: 0.0, now: 0.0, turn: 0, begun: false, quiet: 0, at: -1.0, peak: -1.0, p: [0.0; 3], q: [0.0; 3], line: [0.0; 4096], next: 0, held: 0 }
+}
+/// Whether nothing is left in it, and the next sound finds it as the first one did.
+pub fn rests(s: State) -> bool { s.held == 0 && !s.begun && s.turn == 0 && empty(s) }
+priv fn empty(s: State) -> bool { s.env == 0.0 && still(s.one_l) && still(s.one_r) && still(s.two_l) && still(s.two_r) }
+/// Where the cutoff stands in Hz, 0 before the first sound. For a window to show.
+pub fn stands(s: State) -> f32 { if s.begun { std.f64.exp2(s.now.to_f64()).to_f32() } else { 0.0 } }
+/// What sounds in its filters is gone; how loud it was it still knows.
+pub fn still_now(mut s: State) { let o = Low { a: 0.0, b: 0.0 }; s.one_l = o; s.one_r = o; s.two_l = o; s.two_r = o }
+/// As if it had never been played.
+pub fn fresh(mut s: State) { s = new() }
+
+@inline(always)
+priv fn tiny(s: Low) -> bool { s.a.abs() < 0.000001 && s.b.abs() < 0.000001 }
+@inline(always)
+priv fn still(s: Low) -> bool { s.a == 0.0 && s.b == 0.0 }
+// A knob inside its ends; what is no number is `none`, so that it cannot stay in here.
+@inline(always)
+priv fn held(x: f32, low: f32, high: f32, none: f32) -> f32 { if x > high { high } else if x >= low { x } else if x < low { low } else { none } }
+
+@inline(always)
+priv fn usable(x: f32) -> f32 { if x.abs() < 1000000.0 { x } else { 0.0 } }
+@inline(always)
+priv fn small(x: f32) -> f32 { if x.abs() < 0.0000000001 { 0.0 } else { x } }
+priv fn numbers(g: f32, damp: f32) -> [f32; 3] { let a = 1.0 / (1.0 + g * (g + damp)); [a, g * a, g * g * a] }
+@inline(always)
+priv fn low(mut s: Low, k: [f32; 3], x: f32) -> f32 {
+    let v = x - s.b
+    let band = k[0] * s.a + k[1] * v
+    let deep = s.b + k[1] * s.a + k[2] * v
+    s.a = small(2.0 * band - s.a)
+    s.b = small(2.0 * deep - s.b)
+    deep
+}
+
+/// Changes a stretch of stereo sound in place. `hear_l` and `hear_r`: the voice it listens to, in step with it.
+///   usual   -100 to 0 dB: how loud this ear finds the usual vowel. A chain finds it for a voice.
+///   soft    20 to 16000 Hz: where it stands 6 dB under the usual, and below that
+///   hard    20 to 16000 Hz: where it stands 6 dB over it, and above; it may lie under `soft`
+///   peak    0 to 1 (0.25): how much it sings at the cutoff
+pub fn play(mut s: State, hear_l: [f32], hear_r: [f32], usual: [f32], soft: [f32], hard: [f32], peak: [f32], mut left: [f32], mut right: [f32]) { play_late(mut s, 0, hear_l, hear_r, usual, soft, hard, peak, mut left, mut right) }
+/// The same where the sound has become `late` frames later than what it hears, below `LATEST`: that waits for it.
+pub fn play_late(mut s: State, late: u64, hear_l: [f32], hear_r: [f32], usual: [f32], soft: [f32], hard: [f32], peak: [f32], mut left: [f32], mut right: [f32]) {
+    let back = std.num.min(late, LATEST - 1)
+    // Nothing waits any more: what is in the line is old.
+    if back == 0 && s.held > 0 { s.line = [0.0; 4096]; s.held = 0 }
+    for n in 0..left.len {
+        let (l, r) = (usable(left[n]), usable(right[n]))
+        // Each side for itself, so that opposite ones do not cancel.
+        let loud = 0.5 * (usable(hear_l[n]).abs() + usable(hear_r[n]).abs())
+        if back > 0 {
+            // At rest the line holds nothing, all of it, so that the next sound finds it as the first one did.
+            if loud != 0.0 { s.held = LATEST } else if s.held > 0 { s.held = s.held - 1 }
+            if s.held > 0 {
+                s.line[s.next] = loud
+                loud = s.line[(s.next + LATEST - back) % LATEST]
+                s.next = (s.next + 1) % LATEST
+            }
+        }
+        s.quiet = if l == 0.0 && r == 0.0 && loud == 0.0 && s.held == 0 { std.num.min(s.quiet + 1, 48000) } else { 0 }
+        // After a second of nothing, what a low cutoff still holds below -120 dB is let go.
+        if s.quiet == 48000 && !empty(s) && tiny(s.one_l) && tiny(s.one_r) && tiny(s.two_l) && tiny(s.two_r) { fresh(mut s) }
+        if l == 0.0 && r == 0.0 && loud == 0.0 && s.held == 0 && empty(s) { s.turn = 0; s.begun = false; left[n] = 0.0; right[n] = 0.0; continue }
+        // Up in 7 ms, down in 100.
+        s.env = s.env + (if loud > s.env { 0.003f32 } else { 0.0002f32 }) * (loud - s.env)
+        if s.env < 0.0000001 { s.env = 0.0 }
+        if s.turn == 0 {
+            let over = 20.0 * std.f64.log10(s.env.to_f64() + 1e-9) - held(usual[n], -100.0, 0.0, -30.0).to_f64()
+            let from = std.f64.log2(held(soft[n], 20.0, 16000.0, 16000.0).to_f64())
+            let to = std.f64.log2(held(hard[n], 20.0, 16000.0, 16000.0).to_f64())
+            let aim = (from + (to - from) * std.num.clamp(0.5 + over / 12.0, 0.0, 1.0)).to_f32()
+            // A jump takes about 5 ms.
+            s.now = if s.begun { s.now + 0.065 * (aim - s.now) } else { aim }
+            s.begun = true
+            if s.at != s.now || s.peak != held(peak[n], 0.0, 1.0, 0.0) {
+                s.at = s.now
+                s.peak = held(peak[n], 0.0, 1.0, 0.0)
+                let g = std.f64.tan(std.f64.PI * std.f64.exp2(s.now.to_f64()) / 48000.0).to_f32()
+                s.p = numbers(g, 1.4142135)
+                s.q = numbers(g, (1.4142135623730951 / std.f64.exp2(4.0849625 * s.peak.to_f64())).to_f32())
+            }
+        }
+        s.turn = (s.turn + 1) % ROW
+        left[n] = low(mut s.two_l, s.q, low(mut s.one_l, s.p, l))
+        right[n] = low(mut s.two_r, s.q, low(mut s.one_r, s.p, r))
+    }
+}

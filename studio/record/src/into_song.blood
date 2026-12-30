@@ -1,0 +1,238 @@
+namespace record
+
+// A finished take goes into the song.
+
+// ---- into the song
+
+/// What a take does to a song, as one step: the changes that belong together, and what has to be said. `heard`: some of it
+/// sounds. `note` says everything that is not as wanted: why it ended, what may be damaged, why it is not heard; "" if
+/// nothing. No changes: the song has this take already.
+pub struct Step {
+    pub what: str,
+    pub id: str,
+    pub changes: Vec<str>,
+    pub heard: bool,
+    pub note: str
+}
+
+/// For a host that saves the song itself. The step for the song as it is now, in the host's memory; nothing is written
+/// here. The host saves it as one step of its own, and then says `saved` or `not_saved`. A step holds for the song it was
+/// made from and for no other: if that has changed since, also by the step of another take, it has to be asked again from
+/// the changed song. Two steps from the same song would each write the line, and only the second take would be heard.
+/// An answer in words: the song does not take it at all.
+pub fn Done.step(d: Done, now: std.json.Value) -> Result<Step, str> { d.step_as(now, d.want) }
+/// The same for another part and its line, when its own cannot have it any more.
+pub fn Done.step_in(d: Done, now: std.json.Value, part: str, line: str) -> Result<Step, str> {
+    let w = d.want.clone()
+    w.part = part.clone()
+    w.line = line.clone()
+    d.step_as(now, w)
+}
+priv fn Done.step_as(d: Done, now: std.json.Value, want: Want) -> Result<Step, str> {
+    match step_for(now, d.rec, want, d.note) {
+        .Ok((s, next)) => {
+            let (step, note) = (s.clone(), d.note.clone())
+            says(mut note, s.note)
+            // One that was put back is the older one: nobody means it to win without knowing.
+            if d.old.is_some() && !s.note.contains("In the line it covers ") { says(mut note, covered(now, next, want.line)) }
+            says(mut note, d.stay)
+            step.note = move note
+            .Ok(move step)
+        },
+        .Err(why) => .Err(why.clone()),
+    }
+}
+/// The host's save is on the disk for good. Only now the paper goes, and only if the song that lies there has the take: it
+/// names the recording, the file lies where this song looks for it, and its piece is in the line, unless the line takes
+/// none. The song is read and not written. False: one of these is not so, or the disk does not confirm it. The paper then
+/// stays and the take is offered again; `take_up` and a new `step` from the song as it is by then bring it in.
+pub fn Done.saved(move d: Done, song: str) -> bool needs { std.sys.Fs } {
+    let Done { rec, want, own, old, .. } = move d
+    let dir = folder.folder_of(versions.real_song(song))
+    let bad: Vec<str> = []
+    let good = (if song_of(song, mut bad) is .Some(now) { settled(now, rec, want) } else { false }) && same_file(dir, rec.file, rec.sum) && confirmed(song)
+    if good {
+        clears(dir, rec.file, move own, move old, true)
+    } else {
+        shuts(move own)
+        shuts_old(move old)
+    }
+    good
+}
+priv fn shuts_old(move o: Option<Old>) needs { std.sys.Fs } { match move o { .Some(x) => x.shut(), .None => {} } }
+priv fn last_of(path: str) -> str { try { path[std.text.rfind(path, "/")? + 1..path.len()].clone() } catch { std.NotFound { .. } => path.clone() } }
+/// The host could not save it. The paper stays, and the take is offered again; the same happens if the program ends
+/// before either was said.
+pub fn Done.not_saved(move d: Done) needs { std.sys.Fs } {
+    let Done { own, old, .. } = move d
+    shuts(move own)
+    shuts_old(move old)
+}
+
+/// What became of it where the song is saved here, in words a person is shown. `saved`: the song names the recording.
+/// `heard` and `note` as in `Step`.
+pub struct Kept {
+    pub id: str,
+    pub saved: bool,
+    pub heard: bool,
+    pub note: str
+}
+
+/// For a host that does not save the song itself. Into the song as it is now, whoever has changed it meanwhile. If the
+/// part will not have it, the recording is in the song all the same, and the note says why it is not heard. If the song
+/// cannot be saved, or the disk does not confirm it, the paper stays.
+pub fn Done.into_song(move d: Done, song: str) -> Kept needs { std.sys.Fs, std.sys.Clock } {
+    let Done { rec, want, own, old, note, stay, .. } = move d
+    let (k, sure) = saves(song, rec, want, note)
+    let dir = folder.folder_of(versions.real_song(song))
+    if k.saved && sure && same_file(dir, rec.file, rec.sum) {
+        clears(dir, rec.file, move own, move old, true)
+    } else {
+        shuts(move own)
+        shuts_old(move old)
+    }
+    says(mut note, k.note)
+    says(mut note, stay)
+    k.note = move note
+    k
+}
+priv fn too_much(p: one.Plan) -> bool {
+    let (much, sums): (u64, std.Set<str>) = (0, std.Set.new())
+    for r in p.recordings { if r.used && sums.insert(r.mark()) { much = much + 4 * r.channels * r.frames_48k() } }
+    much > folder.MOST
+}
+// Whether the song has all of this take that it will have: its recording, and its piece in a line, if the line takes one.
+priv fn settled(now: std.json.Value, rec: takes.Recording, want: Want) -> bool {
+    let own = there_as(now, rec.file, rec.sum)
+    if own == "" { return false }
+    if want.part == "" || in_line(now, own) { return true }
+    match step_for(now, rec, want, "") { .Ok((s, _)) => s.changes.is_empty(), .Err(_) => true }
+}
+priv fn song_of(song: str, mut bad: Vec<str>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let path = versions.real_song(song)
+    try { .Some(std.json.Value.parse(std.sys.Fs.read_text(path)?)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound { bad.push(last_of(path)) }
+            .None
+        }, _ => .None
+    }
+}
+// The step, and the song after it. What was said of the sound before (`said`) stays with the take and is not in the note.
+priv fn step_for(now: std.json.Value, rec: takes.Recording, want: Want, said: str) -> Result<(Step, std.json.Value), str> {
+    let s = Step { what: "Take recorded", id: free_id(now, "recordings", rec.id), changes: [], heard: false, note: "" }
+    let own = there_as(now, rec.file, rec.sum)
+    if own != "" && (want.part == "" || in_line(now, own)) {
+        s.id = move own
+        s.note = "This take is in the song already."
+        let _ = try {
+            let (yes, _) = is_heard(now, one.plan_of(now)?, rec, want, true)
+            s.heard = yes
+        } catch { one.Wrong { .. } => {} }
+        return .Ok((move s, now.clone()))
+    }
+    if own != "" { s.id = own.clone() }
+    let (all, without) = changes_for(now, rec, want, said)
+    let next: Option<std.json.Value> = try {
+        let (n, p) = one.changed_all(now, all[..])?
+        let (yes, why) = is_heard(n, p, rec, want, all.len() > without)
+        s.heard = yes
+        s.note = move why
+        if too_much(p) {
+            s.heard = false
+            s.note = "It is in the song, but with it the recordings need more memory than there is for them: the song cannot be played like this."
+        }
+        .Some(move n)
+    } catch {
+        one.Wrong { at, why } => {
+            s.note = "It is in the song but not heard: $at $why."
+            .None
+        }
+    }
+    if next.is_none() {
+        while all.len() > without { let _ = all.try_pop() }
+        next = try {
+            let (n, _) = one.changed_all(now, all[..])?
+            .Some(move n)
+        } catch { one.Wrong { at, why } => return .Err("The song does not take it: $at $why. It lies in its folder as ${rec.file}.") }
+    }
+    // Also of a new one: since the line goes back after a take, the next one is easily sung over it.
+    if next is .Some(n) { says(mut s.note, covered(now, n, want.line)) }
+    let louder = louder_in(now, want)
+    if louder > 0.0 && (if next is .Some(n) { in_line(n, s.id) } else { false }) {
+        says(mut s.note, "It was soft, so it plays ${louder.round().to_u64()} dB louder.")
+    }
+    // It has the recording already, and the line does not take the piece: nothing is left to be done.
+    if own != "" && !(if next is .Some(n) { in_line(n, own) } else { false }) { return .Ok((move s, now.clone())) }
+    says(mut s.note, session_note(now, want))
+    says(mut s.note, level_note(now, rec.id, want))
+    s.changes = move all
+    .Ok((move s, next ?? .Null))
+}
+// Whether not even the folder is there in which the song lies.
+priv fn is_out(path: str) -> bool needs { std.sys.Fs } { !folder.is_there(try { path[0..std.num.max(1u64, std.text.rfind(path, "/")?)].clone() } catch { std.NotFound { .. } => "." }) }
+priv fn saves(song: str, rec: takes.Recording, want: Want, said: str) -> (Kept, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let k = Kept { id: rec.id.clone(), saved: false, heard: false, note: "" }
+    let path = versions.real_song(song)
+    let out = "The disk is not there any more, or the folder of the song has a new name. The take lies beside the song as ${rec.file} and is offered when the disk is back."
+    if is_out(path) {
+        k.note = move out
+        return (move k, false)
+    }
+    if !folder.is_there("${folder.folder_of(path)}/${rec.file}") {
+        k.note = "The song was renamed or moved: ${rec.file} does not lie where it looks for its recordings."
+        return (move k, false)
+    }
+    for _ in 0..8u64 {
+        let sure = false
+        let done = try {
+            let v = versions.Versions.open(song)?
+            let was = std.sys.Fs.read_text(versions.real_song(song))?
+            let now = std.json.Value.parse(was) catch {
+                std.json.Bad { .. } => {
+                    k.note = "The song cannot be read. The take lies in its folder as ${rec.file}."
+                    return (move k, false)
+                }
+            }
+            let (s, next) = match step_for(now, rec, want, said) {
+                .Ok(both) => both.clone(), .Err(why) => {
+                    k.note = why.clone()
+                    return (move k, false)
+                }
+            }
+            k.id = s.id.clone()
+            k.heard = s.heard
+            k.note = s.note.clone()
+            if s.changes.is_empty() {
+                sure = confirmed(song)
+                true
+            } else { match v.save(.Some(move was), one.song_text(next), versions.Edit { who: "person", what: "take ${s.id}", changes: s.changes.clone(), hand: 0 })? {
+                .Done { unsure, .. } => {
+                    sure = !unsure
+                    if unsure {
+                        says(mut k.note, "The disk did not confirm that the song is saved: a power cut now may bring back the one from before. The take is offered again then.")
+                    }
+                    true
+                },
+                _ => false,
+            } }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                k.heard = false
+                k.note = if is_out(path) { out.clone() } else if is_full(kind) { "The disk is full, so the song could not be saved. The take is kept in its folder as ${rec.file}. Make room, then it can be brought in." } else { "The song could not be saved. The take lies in its folder as ${rec.file}." }
+                return (move k, false)
+            },
+            std.Malformed { .. } => {
+                k.heard = false
+                k.note = "The song could not be saved. The take lies in its folder as ${rec.file}."
+                return (move k, false)
+            },
+        }
+        if done {
+            k.saved = true
+            return (move k, sure)
+        }
+    }
+    k.heard = false
+    k.note = "The song changed all the time. The take lies in its folder as ${rec.file}."
+    (move k, false)
+}

@@ -1,0 +1,231 @@
+namespace record
+
+// The writing thread's side: a file that grows, and can be read at any time. Beside `hook.part.wav` lies
+// `hook.take.json`, the paper, written before the first sound: everything the song will have to say of the take, and later
+// under which name and with which sum it lies there. It is held with a lock while somebody sings, so another program does
+// not take the file for one that was left behind.
+//
+// The order: the paper, the file with its head, then the sound; once a second first the sound is on the disk, then the
+// head says so. At the end: the length, read back, the paper says the name, the file gets it, the song, and last the paper
+// goes. So wherever the program stops, there is a file that can be read, and a song names only files that are there.
+//
+// One rule over all: nothing sung is deleted, cut off, replaced or called good without the person being told, and what
+// they are told is true. All of the sound stays in memory until a file was read back and is right.
+
+/// What the disk has free, and that it forgets what lies in memory of a file.
+pub shareable service Drive {
+    fn free(dir: str) -> u64
+    fn forget(fd: std.os.Fd, size: u64)
+    /// Another program holds a file for a moment: so many ms until the next try. Never on the sound card's thread.
+    fn waits(_ms: u32) {}
+}
+// Its C keeps nothing between two calls, so any thread may call it.
+priv shareable extern service DriveC {
+    fn free(path: [u8]) -> u64 = "record_free"
+    fn forget(fd: i32, size: u64) -> i32 = "record_forget"
+    fn waits(ms: u32) = "record_waits"
+}
+pub layer RealDrive: Drive needs { DriveC } {
+    fn free(dir: str) -> u64 { DriveC.free(dir) }
+    fn forget(fd: std.os.Fd, size: u64) { let _ = DriveC.forget(fd.borrow().raw_fd(), size) }
+    fn waits(ms: u32) { DriveC.waits(ms) }
+}
+
+/// Below the first no take begins, below the second it ends, while there is room to save the song.
+pub const FREE_BEGIN: u64 = 500000000
+pub const FREE_END: u64 = 200000000
+// For the paper and the song, when a take is brought in.
+priv const ROOM: u64 = 10000000
+priv const HEAD: u64 = 44
+// So long nothing may come from the card.
+priv const SILENT: i64 = 2000000000
+// So long the disk may refuse to write: as long as the ring holds.
+priv const REFUSES: i64 = 10000000000
+// A take shorter than this is not worth beginning.
+priv const SHORTEST: u64 = 10
+
+pub linear struct Run {
+    pub n: u64,
+    pub id: str,
+    dir: str,
+    want: Want,
+    rate: u64,
+    channels: u64,
+    /// The file, its name while it grows, and the paper beside it, which is locked; `own` is its name without the end.
+    fd: std.os.Fd,
+    part: str,
+    paper: std.os.Fd,
+    own: str,
+    /// Frames that came, those in the file, those its head tells of, and the most there may be.
+    frames: u64,
+    written: u64,
+    told: u64,
+    most: u64,
+    /// All of the sound; the first `there` pieces of it are in the file, `at` is where the next one goes.
+    bytes: Vec<Vec<u8>>,
+    there: u64,
+    at: u64,
+    peak: u64,
+    /// Why it ended, since when the disk refuses, and when something last came. -1: not so.
+    why: u64,
+    refuses: i64,
+    full: bool,
+    came_at: i64,
+    /// What has to be said of it.
+    note: str,
+    /// The song it was begun for, and the names of the recordings it had then.
+    song: str,
+    taken: Vec<str>,
+    /// By how much it is longer than the song (`takes.Recording`), what its paper says of that, and after how many frames it said so.
+    longer: f64 = 1.0,
+    noted: f64 = 1.0,
+    noted_at: u64 = 0,
+}
+
+/// Makes ready for a run: the disk has room, and the paper and an empty file lie in the song's folder. `taken`: the
+/// names of the song's recordings. Then `Queue.start`, whose answer belongs into `n`.
+pub fn begin(song: str, w: Want, rate: u64, channels: u64, taken: Vec<str>) -> Run needs { std.sys.Fs, Drive } fails { std.sys.IoError, Trouble } {
+    let dir = folder.ready(song) catch { takes.Bad { why } => fail trouble(why), _ => ? }
+    let free = Drive.free(dir)
+    if free < FREE_BEGIN { fail trouble("The disk has ${free / 1000000} MB left. A take needs ${FREE_BEGIN / 1000000} MB.") }
+    // Nor longer than a file that can be read back; the last byte makes its size even.
+    let most = std.num.min(room_for(song, rate, channels), (takes.FILE_MOST - HEAD - 1) / (3 * channels))
+    if most < SHORTEST * rate { fail trouble("The recordings of this song fill all the memory there is for them. There is no room for a take.") }
+    let (name, names) = (folder.name_from(w.name), names_in(dir)?)
+    for k in 1..10000u64 {
+        let id = if k == 1 { name.clone() } else { "${name}_$k" }
+        if !is_free(dir, names, taken, id) { continue }
+        let want = w.clone()
+        // A name the song does not have, and this take was to get it: that is this take, whatever it is called now.
+        if w.level_from != "" && !taken.contains(w.level_from) && (w.level_from == w.name || w.level_from == name) { want.level_from = id.clone() }
+        let .Some(paper) = new_file(dir, "$id.take.json", std.bytes.of_str(paper_text(want, rate, channels)), true)? else { continue }
+        let file: Result<Option<std.os.Fd>, std.sys.IoError> = try {
+            let f = new_file(dir, "$id.part.wav", head_of(rate, channels, 0)[..], false)?
+            .Ok(move f)
+        } catch { err => .Err(err) }
+        match file {
+            .Ok(.Some(fd)) => return Run {
+                n: 0,
+                song: song.clone(),
+                taken: taken.clone(),
+                part: "$id.part.wav",
+                own: id.clone(),
+                id: move id,
+                dir: move dir,
+                want: move want,
+                rate,
+                channels,
+                fd: move fd,
+                paper: move paper,
+                frames: 0,
+                written: 0,
+                told: 0,
+                most,
+                bytes: [],
+                there: 0,
+                at: HEAD,
+                peak: 0,
+                why: 0,
+                refuses: -1,
+                full: false,
+                came_at: -1,
+                note: ""
+            },
+            .Ok(.None) => {
+                gone_own("$dir/$id.take.json", paper)
+                std.sys.Fs.close_quiet(move paper)
+            },
+            .Err(err) => {
+                gone_own("$dir/$id.take.json", paper)
+                std.sys.Fs.close_quiet(move paper)
+                fail err
+            },
+        }
+    }
+    fail Trouble { why: "There are too many takes of this name." }
+}
+
+// What has come and is not yet in the file. One piece at a time; one that did not get through is written again whole.
+fn Run.writes(mut r: Run) needs { std.sys.Fs } fails { std.sys.IoError } {
+    while r.there < r.bytes.len() {
+        let k = r.there
+        writes_at(r.fd, r.at, r.bytes[k][..])?
+        r.at = r.at + r.bytes[k].len()
+        r.written = r.written + r.bytes[k].len() / (3 * r.channels)
+        r.there = k + 1
+    }
+}
+// All of the sound is on the disk, then the head says how long it is, and that is on the disk too.
+fn Run.tells(mut r: Run) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync(r.fd, .Stable)?
+    writes_at(r.fd, 0, head_of(r.rate, r.channels, r.written)[..])?
+    std.sys.Fs.sync(r.fd, .Stable)?
+    r.told = r.written
+}
+
+/// Several times a second: writes what has come. `now`: a clock in ns. If the disk refuses, it is asked again each time,
+/// for ten seconds, and nothing that came is lost. False: the run has ended and everything of it was fetched; then `finish`.
+pub fn Run.turn(mut r: Run, q: Queue, now: i64) -> bool needs { std.sys.Fs, Drive } {
+    let running = q.end_of(r.n) == 0
+    let b: Vec<u8> = []
+    let many = q.fetch(r.n, std.num.min(r.rate, r.most - r.frames), mut b, mut r.peak)
+    if many > 0 {
+        r.came_at = now
+        r.bytes.push(move b)
+        r.frames = r.frames + many
+        if r.frames >= r.most { q.ends(r.n, LONG) }
+    } else if r.came_at < 0 { r.came_at = now } else if running && now - r.came_at > SILENT { q.ends(r.n, GONE) }
+    let refused: Option<std.sys.IoKind> = try {
+        r.writes()?
+        // A disk that takes seconds for this is asked once for all that waits, or the take would come further and further behind.
+        let behind = r.written - r.told
+        if behind >= r.rate && (q.room - q.room_left() < r.rate || behind >= 10 * r.rate) {
+            r.tells()?
+            if Drive.free(r.dir) < FREE_END { q.ends(r.n, LOW) }
+        }
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+    match refused {
+        .None => { r.refuses = -1 },
+        .Some(kind) => {
+            if r.refuses < 0 { r.refuses = now }
+            r.full = is_full(kind)
+            if now - r.refuses > REFUSES { q.ends(r.n, if r.full { LOW } else { BROKEN }) }
+        },
+    }
+    r.why = q.end_of(r.n)
+    running || many > 0
+}
+
+/// With microphone and headphones on two devices: how many times as long as the song the file is, as it is known now (`longer_of`). Said
+/// again and again while somebody sings, and before `finish`. The paper knows it from ten seconds on, so that a take that was left behind has it too.
+pub fn Run.runs(mut r: Run, longer: f64) needs { std.sys.Fs } {
+    if !is_longer(longer) { return }
+    r.longer = longer
+    if r.refuses < 0 && r.frames >= r.noted_at + 10 * r.rate {
+        r.noted_at = r.frames
+        let _ = try { r.notes_longer()? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+fn Run.notes_longer(mut r: Run) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (r.longer - r.noted).abs() < 0.0000005 { return }
+    notes_down(r.paper, longer_row(r.longer).trim())?
+    r.noted = r.longer
+}
+/// How many times as long as the song a take is, from the frames and the seconds of both devices while it was made. None if they ran for less
+/// than ten seconds, for then the times are too rough and so short a take does not drift; also if it cannot be true.
+pub fn longer_of(in_rate: f64, in_frames: f64, in_seconds: f64, out_rate: f64, out_frames: f64, out_seconds: f64) -> Option<f64> {
+    if !(in_seconds >= 10.0 && out_seconds >= 10.0 && in_rate > 0.0 && out_rate > 0.0 && in_frames > 0.0 && out_frames > 0.0) { return .None }
+    let x = ((in_frames / in_seconds / in_rate) / (out_frames / out_seconds / out_rate) * 1000000000.0).round() / 1000000000.0
+    if !is_longer(x) { .None } else if (x - 1.0).abs() >= 0.0000002 { .Some(x) } else { .Some(1.0) }
+}
+
+/// The card left out so many frames of this take, at `many` places, the first behind frame `first`, and it went on.
+pub fn Run.left_out(mut r: Run, many: u64, frames: u64, first: u64) {
+    if many == 0 { return }
+    let ms = "${std.num.max(1u64, (1000 * frames + r.rate / 2) / r.rate)} ms"
+    // Whoever listens for it counts from where the singing begins, not from the first click.
+    let clicks = std.f64.max(0.0, ((r.want.start - r.want.beat) * 60.0 / r.want.bpm + r.want.late_ms / 1000.0) * r.rate.to_f64()).round().to_u64()
+    let at = if first < clicks { "in the clicks" } else if many == 1 { "${secs(first - clicks, r.rate)} into the take" } else { "at ${secs(first - clicks, r.rate)}" }
+    says(mut r.note, if many == 1 { "The card left out $ms, $at." } else { "The card left out $ms at $many places, first $at." })
+}

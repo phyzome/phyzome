@@ -1,0 +1,313 @@
+namespace record
+
+// Where a take comes to lie in the song: as changes, as anybody could send them.
+
+/// What a run is for. `line` is that of `part`, which has a sound without a voice. `start`: the beat with which the
+/// singing begins; `beat`: the beat on which the file begins, the count-in before it, so also below 0. `bpm`: that of the
+/// song which is heard. `session`: one the song has, or the name of a new one. `level`: the peak this session was set to,
+/// -30 to 0 dB, if somebody played their hardest for it. `level_from`: the recording that was measured, by its name in the
+/// song; or `name`, for this take itself. `louder`: how many dB its piece is to play louder than its file; `finish` and
+/// `take_up` find that out.
+pub struct Want { pub name: str, pub part: str, pub line: str, pub start: f64, pub beat: f64, pub bpm: f64, pub session: str, pub title: str, pub late_ms: f64, pub late_from: str, pub level: Option<f64> = .None, pub level_from: str = "", pub louder: f64 = 0.0 }
+
+/// The frames of a card at this rate for a count-in of so many clicks, and the beat on which it begins.
+pub fn count_in(start: f64, clicks: u64, bpm: f64, rate: u64) -> (u64, f64) {
+    let beat = 60.0 * rate.to_f64() / bpm
+    let frames = (clicks.to_f64() * beat).round().to_u64()
+    (frames, start - frames.to_f64() / beat)
+}
+
+priv fn quoted(t: str) -> str { std.json.encode(t) }
+priv fn has(song: std.json.Value, list: str, id: str) -> bool { match song.get_view(list) { .Some(all) => all.get_view(id).is_some(), .None => false } }
+priv fn free_id(song: std.json.Value, list: str, id: str) -> str {
+    if !has(song, list, id) { return id.clone() }
+    for n in 2..100000u64 { if !has(song, list, "${id}_$n") { return "${id}_$n" } }
+    id.clone()
+}
+/// A name for a new session of this song.
+pub fn new_session(song: std.json.Value) -> str { free_id(song, "sessions", "session") }
+
+/// The changes that put a take into this song, and of these the first so many without its piece, for when the part will
+/// not have one: the recording is then in the song and unheard. `said`: what was said of its sound; that stays with the take.
+pub fn changes_for(song: std.json.Value, r: takes.Recording, w: Want, said: str) -> (Vec<str>, u64) {
+    let all: Vec<str> = []
+    // One the song has already, but not in its line, gets what is missing.
+    let own_id = there_as(song, r.file, r.sum)
+    let of = r.clone()
+    of.id = if own_id == "" { free_id(song, "recordings", r.id) } else { own_id.clone() }
+    if own_id == "" { all.push(folder.as_change(of)) }
+    // Of one without a paper nobody knows where it belongs.
+    if w.part == "" { let n = all.len(); return (move all, n) }
+    // One that is there may have been put right since; it stays.
+    if !has(song, "sessions", w.session) {
+        let title = if w.title == "" { "" } else { "\"title\":${quoted(w.title)}," }
+        all.push("{\"set\":\"sessions.${w.session}\",\"to\":{$title\"late_ms\":${w.late_ms},\"late_from\":${quoted(w.late_from)}${level_in(song, of.id, r.id, w)}}}")
+    }
+    let own = if said == "" { "" } else { ",\"note\":${quoted(said)}" }
+    if own_id == "" || !has(song, "takes", of.id) { all.push("{\"set\":\"takes.${of.id}\",\"to\":{\"session\":${quoted(w.session)},\"beat\":${w.beat},\"bpm\":${w.bpm}$own}}") }
+    let without = all.len()
+    // The seconds are those of the take's own clock and tempo; the beat holds at any.
+    let from = (w.start - w.beat) * 60.0 / w.bpm
+    // How much longer it is than the song, the song may know better by now.
+    if own_id != "" && song.get_view("recordings") is .Some(all) && all.get_view(own_id) is .Some(one) { of.longer = if one.get_view("longer") is .Some(x) { x.as_f64() ?? 1.0 } else { 1.0 } }
+    let to = from + sung(song, of, w)
+    if to - from >= 0.001 { all.push("{\"set\":${quoted("lines.${w.line}")},\"to\":[${line_with(song, w.line, of.id, w.start, from, to, louder_in(song, w))}]}") }
+    (move all, without)
+}
+
+priv fn is_level(w: Want) -> bool { if w.level is .Some(x) { x >= -30.0 && x <= 0.0 } else { false } }
+// Level and where it is from, as a new session says them. The song takes no level outside its bounds and no name of a
+// recording it does not have, and would refuse the whole take with it. `own`: the take's name in the song, `id`: its first.
+priv fn level_in(song: std.json.Value, own: str, id: str, w: Want) -> str {
+    let t = if w.level is .Some(x) { if is_level(w) { ",\"level\":$x" } else { "" } } else { "" }
+    if w.level_from == id { t.push(",\"level_from\":${quoted(own)}") }
+    else if w.level_from != "" && has(song, "recordings", w.level_from) { t.push(",\"level_from\":${quoted(w.level_from)}") }
+    t
+}
+// What has to be said of the level: it was not taken, or the session of the song has another than was played with.
+fn level_note(song: std.json.Value, id: str, w: Want) -> str {
+    if w.part == "" { return "" }
+    if !has(song, "sessions", w.session) {
+        let t = if w.level is .Some(x) { if is_level(w) { "" } else { "The level of $x dB is not between -30 and 0, so the session ${w.session} has none." } } else { "" }
+        if w.level_from != "" && w.level_from != id && !has(song, "recordings", w.level_from) { if t != "" { t.push(" ") }; t.push("The recording ${w.level_from}, from which the level was taken, is no longer in the song. The session ${w.session} does not name it.") }
+        return t
+    }
+    let .Some(played) = w.level else { return "" }
+    let there: Option<f64> = match song.get_view("sessions") { .Some(all) => match all.get_view(w.session) { .Some(s) => match s.get_view("level") { .Some(x) => x.as_f64(), .None => .None }, .None => .None }, .None => .None }
+    match there {
+        .Some(x) => if (x - played).abs() < 0.1 { "" } else { "The session ${w.session} has a level of $x dB, but the take was played with $played: it may sound different." },
+        .None => "The session ${w.session} has no level, but the take was played with $played dB: it may sound different.",
+    }
+}
+
+// Which recording of this song is this very file, "" for none. If several are, one that a line plays.
+fn there_as(song: std.json.Value, file: str, sum: str) -> str {
+    let first = ""
+    if song.get_view("recordings") is .Some(all) { if all is .Object { keys, values } { for i in 0..keys.len() { if text(values[i], "file") == file && text(values[i], "sha256") == sum {
+        if in_line(song, keys[i]) { return keys[i].clone() }
+        if first == "" { first = keys[i].clone() }
+    } } } }
+    first
+}
+// Whether a piece of this recording lies in any line; somebody may have moved it to another one.
+fn in_line(song: std.json.Value, id: str) -> bool {
+    if song.get_view("lines") is .Some(lines) { if lines is .Object { keys, .. } { for i in 0..keys.len() { if room_of(lines, keys[i], id) > 0.0 { return true } } } }
+    false
+}
+// How many seconds of a recording a line has.
+priv fn room_of(lines: std.json.Value, line: str, id: str) -> f64 {
+    let all = 0.0f64
+    if lines.get_view(line) is .Some(old) { if old is .List { items } { for i in 0..items.len() { if text(items[i], "of") == id { all = all + number(items[i], "to") - number(items[i], "from") } } } }
+    all
+}
+// What a new take in this line covers, in words: the whole of a recording, or a part of it. "": nothing.
+fn covered(before: std.json.Value, after: std.json.Value, line: str) -> str { let t = displaced(before, after, line); if t == "" { t } else { "In the line it covers $t." } }
+// The recordings that have less room in this line than before.
+fn displaced(before: std.json.Value, after: std.json.Value, line: str) -> str {
+    let t = ""
+    if (before.get_view("recordings")) is .Some(all) { if all is .Object { keys, .. } { for i in 0..keys.len() {
+        let (was, is) = (match before.get_view("lines") { .Some(x) => room_of(x, line, keys[i]), .None => 0.0 }, match after.get_view("lines") { .Some(x) => room_of(x, line, keys[i]), .None => 0.0 })
+        if was - is > 0.001 { if t != "" { t.push(", ") }; if is > 0.001 { t.push("part of ") }; t.push(keys[i]) }
+    } } }
+    t
+}
+
+// The delay that counts: that of the session, if the song has it.
+priv fn late_in(song: std.json.Value, w: Want) -> f64 { match song.get_view("sessions") { .Some(all) => match all.get_view(w.session) { .Some(s) => number(s, "late_ms"), .None => w.late_ms }, .None => w.late_ms } }
+// The session stays as it is, for a person may have put it right; but then the new take lies as the old ones do.
+fn session_note(song: std.json.Value, w: Want) -> str {
+    let late = late_in(song, w)
+    if w.part == "" || (late - w.late_ms).abs() < 0.1 { return "" }
+    let own = if w.late_from == "unknown" { "the delay of the card is not known now" } else { "the card says ${tenth(w.late_ms)} ms now" }
+    "The session ${w.session} has a delay of ${tenth(late)} ms, but $own. The take was placed with that of the session, so it may lie ${tenth((late - w.late_ms).abs())} ms off."
+}
+fn tenth(x: f64) -> str { let n = (x * 10.0).round().to_u64(); if n % 10 == 0 { "${n / 10}" } else { "${n / 10}.${n % 10}" } }
+
+/// The seconds of the count-in, which are in the sound before the singing.
+fn clicks_of(w: Want) -> f64 { if w.bpm > 0.0 { std.f64.max(0.0, (w.start - w.beat) * 60.0 / w.bpm) } else { 0.0 } }
+// The seconds from the beginning of the singing to the end of the sound.
+priv fn sung(song: std.json.Value, r: takes.Recording, w: Want) -> f64 { r.seconds() - late_in(song, w) / 1000.0 - (w.start - w.beat) * 60.0 / w.bpm }
+
+// Whether the take sounds in this song, and everything that stands against it, in words. `placed`: it has a piece.
+fn is_heard(song: std.json.Value, p: one.Plan, r: takes.Recording, w: Want, placed: bool) -> (bool, str) {
+    if w.part == "" { return (false, "It is in the song but not heard: nothing says where it belongs.") }
+    if !placed { return (false, "It is in the song but not heard: it is shorter than the count-in and the delay of the card.") }
+    // The part may have another name by now, and another one its old name. So first any that plays this
+    // take and is not muted, then any that plays it, and only then the name alone; between equals the name counts.
+    let (own, best) = (p.parts.len(), 0u64)
+    for i in 0..p.parts.len() {
+        let plays = false
+        for c in p.parts[i].pieces { if p.recordings[c.of].sum == r.sum { plays = true } }
+        let named = p.parts[i].id == w.part
+        let mute = p.parts[i].mute || (if p.parts[i].into is .Some(g) { p.parts[g].mute } else { false })
+        let rank = (if plays && !mute { 4u64 } else if plays { 2u64 } else { 0u64 }) + (if named { 1u64 } else { 0u64 })
+        if rank > best { best = rank; own = i }
+    }
+    if own == p.parts.len() { return (false, "It is in the song but not heard: the part ${w.part} is no longer there.") }
+    // How much of it lies in the line, and how much of that before the end of the song.
+    let (lies, sounds) = (0u64, 0u64)
+    for c in p.parts[own].pieces { if p.recordings[c.of].sum == r.sum { lies = lies + c.count; if c.start < p.frames { sounds = sounds + std.num.min(c.count, p.frames - c.start) } } }
+    if lies == 0 {
+        let line = match song.get_view("parts") { .Some(all) => match all.get_view(w.part) { .Some(one) => text(one, "line"), .None => "" }, .None => "" }
+        return (false, if line == w.line { "It is in the song but not heard: a piece that a person has chosen lies there." } else { "It is in the song but not heard: the part ${w.part} plays another line now." })
+    }
+    if sounds == 0 { return (false, "It is in the song but not heard: it begins after the end of the song.") }
+    if p.parts[own].mute { return (false, "It is in the song but not heard: the part ${p.parts[own].id} is muted.") }
+    if p.parts[own].into is .Some(g) { if p.parts[g].mute { return (false, "It is in the song but not heard: ${p.parts[own].id} goes into ${p.parts[g].id}, and that is muted.") } }
+    let note = ""
+    // Less than a tenth of a second is the rest of a block.
+    if lies >= sounds + 4800 { says(mut note, "The last ${secs(lies - sounds, 48000)} of it lie after the end of the song.") }
+    let under = sung(song, r, w) * 48000.0 - lies.to_f64()
+    if under > 96.0 { says(mut note, "${secs(under.round().to_u64(), 48000)} of it are not heard: a piece that a person has chosen lies there.") }
+    (true, move note)
+}
+
+// A hand that moves a piece or cuts its ends does not choose it: neither writes `who`. So such a piece gives way when
+// somebody records again on top of it, as any other take does. Only the choice between takes is `"who":"person"`.
+
+/// The change that moves a piece of a line to this beat.
+pub fn moved(line: str, piece: str, at: f64) -> Vec<str> { ["{\"set\":${quoted("$line@$piece.at")},\"to\":$at}"] }
+/// The changes that cut a piece to these seconds of its recording. What is left of it stays on its beat; nothing is
+/// brought back from before the recording or before the song.
+pub fn trimmed(song: std.json.Value, line: str, piece: str, from: f64, to: f64) -> Vec<str> {
+    let bpm = match song.get_view("bpm") { .Some(x) => x.as_f64() ?? 120.0, .None => 120.0 }
+    let (at, first) = (0.0f64, from)
+    if song.get_view("lines") is .Some(lines) { if lines.get_view(line) is .Some(old) { if old is .List { items } { for i in 0..items.len() { if text(items[i], "as") == piece { at = number(items[i], "at"); first = number(items[i], "from") } } } } }
+    let begins = std.f64.max(std.f64.max(0.0, first - at * 60.0 / bpm), from)
+    let beat = std.f64.max(0.0, at + (begins - first) * bpm / 60.0)
+    ["{\"set\":${quoted("$line@$piece.from")},\"to\":$begins}", "{\"set\":${quoted("$line@$piece.to")},\"to\":$to}", "{\"set\":${quoted("$line@$piece.at")},\"to\":$beat}"]
+}
+
+/// The changes that put a take right of which it is known only now that it is so many times as long as the song. Every piece keeps
+/// what it plays. One that lies where it was sung also moves to where that belongs; one that somebody has moved stays on its beat.
+pub fn put_right(song: std.json.Value, id: str, longer: f64) -> Vec<str> {
+    let all: Vec<str> = []
+    let (bpm, was) = (match song.get_view("bpm") { .Some(x) => x.as_f64() ?? 120.0, .None => 120.0 }, match song.get_view("recordings") { .Some(r) => match r.get_view(id) { .Some(one) => if one.get_view("longer") is .Some(x) { x.as_f64() ?? 1.0 } else { 1.0 }, .None => return all }, .None => return all })
+    let by = was / longer
+    if (by - 1.0).abs() < 0.0000002 { return all }
+    all.push("{\"set\":\"recordings.$id.longer\",\"to\":$longer}")
+    // Where the file began and at which tempo; 0: it is no take.
+    let (first, tempo) = (0.0f64, 0.0f64)
+    if song.get_view("takes") is .Some(x) && x.get_view(id) is .Some(y) { first = number(y, "beat"); tempo = number(y, "bpm") }
+    let .Some(lines) = song.get_view("lines") else { return all }
+    let .Object { keys, values } = lines else { return all }
+    for l in 0..keys.len() { if values[l] is .List { items } { for i in 0..items.len() {
+        if text(items[i], "of") != id { continue }
+        let (at, from, to, place) = (number(items[i], "at"), number(items[i], "from"), number(items[i], "to"), quoted("${keys[l]}@${text(items[i], "as")}"))
+        let path = place[1..place.len() - 1].clone()
+        // Both ends count from the beginning of the file, so all of it draws together there.
+        // Where it lies now, in beats. What would come before the song is cut off.
+        let lies = if tempo > 0.0 && (tempo - bpm).abs() < 0.0001 && (at - (first + from * bpm / 60.0)).abs() < 0.001 * bpm / 60.0 { at + from * (by - 1.0) * bpm / 60.0 } else { at }
+        all.push("{\"set\":\"$path.from\",\"to\":${from * by + std.f64.max(0.0, 0.0 - lies) * 60.0 / bpm}}")
+        all.push("{\"set\":\"$path.to\",\"to\":${to * by}}")
+        if lies != at { all.push("{\"set\":\"$path.at\",\"to\":${std.f64.max(0.0, lies)}}") }
+    } } }
+    all
+}
+/// What `hook.wav.clocks.json` beside a take says: `longer_of` of it. None: there is none, or it was not measured.
+pub fn clocks_beside(recording: str) -> Option<f64> needs { std.sys.Fs } {
+    let v: Option<std.json.Value> = try { .Some(std.json.Value.parse(std.sys.Fs.read_text("$recording.clocks.json")?)?) } catch { _ => .None }
+    let .Some(c) = v else { return .None }
+    let (.Some(i), .Some(o)) = (c.get_view("in"), c.get_view("out")) else { return .None }
+    longer_of(number(i, "rate"), number(i, "frames"), number(i, "seconds"), number(o, "rate"), number(o, "frames"), number(o, "seconds"))
+}
+/// For a song that is opened: the changes for all its takes that were sung with two devices before a song could say so. None: nothing to do.
+pub fn rights(song: std.json.Value, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let (all, dir): (Vec<str>, str) = ([], folder.folder_of(versions.real_song(path)))
+    if song.get_view("recordings") is .Some(r) { if r is .Object { keys, values } { for i in 0..keys.len() {
+        if values[i].get_view("longer").is_some() || !is_name(text(values[i], "file")) { continue }
+        if clocks_beside("$dir/${text(values[i], "file")}") is .Some(x) { for c in put_right(song, keys[i], x) { all.push(c.clone()) } }
+    } } }
+    all
+}
+
+// Less than this is hardly more than its two soft ends: such a rest is not kept. Also not what is left of a take that was cut in two,
+// whose first half goes on for 3 ms into the second.
+priv const SCRAP: f64 = 0.007
+// The shortest fade, in ms: what every piece has.
+priv const SOFT: f64 = 3.0
+
+/// One stretch of a line, in seconds of the song.
+@derive(Copy)
+priv struct Bit { begins: f64, ends: f64 }
+
+// The line with the new piece in it. A piece that a person has chosen stays, and the new one leaves its place free;
+// of any other, what lies under the new one gives way.
+priv fn line_with(song: std.json.Value, line: str, id: str, at: f64, from: f64, to: f64, louder: f64) -> str {
+    let bpm = match song.get_view("bpm") { .Some(x) => x.as_f64() ?? 120.0, .None => 120.0 }
+    let (texts, names): (Vec<str>, Vec<str>) = ([], [])
+    let begins = at * 60.0 / bpm
+    let free: Vec<Bit> = [Bit { begins: begins, ends: begins + to - from }]
+    if song.get_view("lines") is .Some(lines) { if lines.get_view(line) is .Some(old) { if old is .List { items } {
+        for i in 0..items.len() { names.push(text(items[i], "as")) }
+        for i in 0..items.len() {
+            let (start, first, last) = (number(items[i], "at") * 60.0 / bpm, number(items[i], "from"), number(items[i], "to"))
+            let end = start + last - first
+            if text(items[i], "who") == "person" { free = without(free, Bit { begins: start, ends: end }); texts.push(items[i].encode()); continue }
+            if end <= begins || start >= begins + to - from { texts.push(items[i].encode()); continue }
+            // What it has before the new piece, and what behind.
+            if begins - start >= SCRAP { texts.push(with(items[i], text(items[i], "as"), number(items[i], "at"), first, first + begins - start, true)) }
+            let behind = begins + to - from
+            if end - behind >= SCRAP { let own = another(names, text(items[i], "as")); names.push(own.clone()); texts.push(with(items[i], own, behind * bpm / 60.0, on_its_frame(first, start, behind), last, false)) }
+        }
+    } } }
+    for b in free {
+        let own = another(names, id)
+        names.push(own.clone())
+        let beat = if b.begins == begins { at } else { b.begins * bpm / 60.0 }
+        texts.push("{\"as\":${quoted(own)},\"at\":$beat,\"of\":${quoted(id)},\"from\":${from + b.begins - begins},\"to\":${if b.ends == begins + to - from { to } else { from + b.ends - begins }}${if louder > 0.0 { ",\"gain\":${as_factor(louder)}" } else { "" }}}")
+    }
+    let t = ""
+    for x in texts { if !t.is_empty() { t.push(",") }; t.push(x) }
+    t
+}
+priv fn without(free: Vec<Bit>, b: Bit) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    for f in free {
+        if b.ends <= f.begins || b.begins >= f.ends { out.push(f); continue }
+        if b.begins - f.begins >= 0.001 { out.push(Bit { begins: f.begins, ends: b.begins }) }
+        if f.ends - b.ends >= 0.001 { out.push(Bit { begins: b.ends, ends: f.ends }) }
+    }
+    out
+}
+priv fn another(names: Vec<str>, id: str) -> str {
+    if !names.contains(id) { return id.clone() }
+    for n in 2..100000u64 { if !names.contains("${id}_$n") { return "${id}_$n" } }
+    id.clone()
+}
+priv fn text(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => (x.as_str() ?? "").clone(), .None => "" } }
+priv fn number(v: std.json.Value, key: str) -> f64 { match v.get_view(key) { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 } }
+// The second of the take that was heard there. The place and the second are each put on a whole frame, and that can be one frame apart
+// from what was heard; then the second is that frame itself.
+priv fn on_its_frame(first: f64, start: f64, behind: f64) -> f64 {
+    let (plain, frame) = (first + behind - start, (first * 48000.0).round() + (behind * 48000.0).round() - (start * 48000.0).round())
+    if (plain * 48000.0).round() == frame { plain } else { frame / 48000.0 }
+}
+
+// What is left of a piece, before (`front`) or behind a new one. It keeps the fade of its outer end; the new end has the usual one.
+// Where the rest ends in the middle of that fade, it is as long as the rest and goes to a level that much lower: so it is the
+// same line, and the rest sounds as it did.
+priv fn with(v: std.json.Value, id: str, at: f64, from: f64, to: f64, front: bool) -> str {
+    let (gain, comes, goes) = (match v.get_view("gain") { .Some(x) => x.as_f64() ?? 1.0, .None => 1.0 }, SOFT, SOFT)
+    let faded = false
+    if v.get_view("fades") is .Some(f) { if f is .List { items } { if items.len() == 2 { faded = true; comes = items[0].as_f64() ?? SOFT; goes = items[1].as_f64() ?? SOFT } } }
+    let (outer, room, by) = (if front { comes } else { goes }, std.f64.max(SOFT, (to - from) * 1000.0 - SOFT), 1.0f64)
+    if faded && outer > room { by = room / outer; outer = room }
+    if front { comes = outer; goes = SOFT } else { goes = outer; comes = SOFT }
+    let t = "{\"as\":${quoted(id)},\"at\":$at,\"from\":$from,\"to\":$to"
+    if v is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "as" && keys[i] != "at" && keys[i] != "from" && keys[i] != "to" {
+        if keys[i] == "fades" && faded { if comes != SOFT || goes != SOFT { t.push(",\"fades\":[$comes,$goes]") }; continue }
+        if keys[i] == "gain" && by != 1.0 { continue }
+        t.push(",${quoted(keys[i])}:${values[i].encode()}")
+    } } }
+    if by != 1.0 { t.push(",\"gain\":${gain * by}") }
+    "$t}"
+}
+
+/// Whether this song would take such a take at all; asked before anybody sings.
+pub fn may_take(song: std.json.Value, w: Want) fails { Trouble } {
+    let digits = "0"
+    let r = takes.Recording { id: "take", file: "take.wav", sum: digits.repeat(64), rate: 48000, channels: 1, frames: 48000 * 600, peak: 0.0, used: true }
+    let (all, _) = changes_for(song, r, w, "")
+    let _ = one.changed_all(song, all[..]) catch { one.Wrong { at, why } => fail Trouble { why: "This part cannot be sung to: $at $why." } }
+}

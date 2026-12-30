@@ -1,0 +1,195 @@
+namespace command
+
+// A song on the disk: found by its folder, read, looked at as text, and written with its versions.
+
+struct Song {
+    /// The folder's name, as it was typed; and song.json in it.
+    name: str, path: str,
+    text: str, value: std.json.Value,
+    /// Things to tell that are no refusal.
+    warnings: Vec<str>,
+    /// A saved sound with something to play, in place of a song.
+    is_sound: bool,
+    version: Option<u64>,
+}
+
+priv const MOST_TEXT: u64 = 67108864
+fn is_dir(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false } }
+fn is_there(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
+fn last_of(path: str) -> str { let w = path.split("/"); let t = ""; for x in w { if x != "" { t = x.clone() } }; t }
+fn folder_of(path: str) -> str { let i = std.text.rfind(path, "/") catch { _ => return "." }; if i == 0 { "/" } else { path[0..i].clone() } }
+/// The whole path, also of a file that is not there yet.
+fn full(path: str) -> str needs { std.sys.Fs } {
+    let base = try { std.sys.Fs.resolve(folder_of(path))? } catch { std.sys.IoError { .. } => return path.clone() }
+    if base == "/" { "/${last_of(path)}" } else { "$base/${last_of(path)}" }
+}
+fn file_text(path: str) -> str needs { std.sys.Fs } fails { No } {
+    let b = std.sys.Fs.read_regular_bounded(path, MOST_TEXT) catch { std.sys.IoError { kind, .. } => fail no(path, why_not(kind), "", "check the path") }
+    b.to_str() catch { _ => fail no(path, "is not text", "", "give the file that was meant") }
+}
+fn why_not(k: std.sys.IoKind) -> str {
+    match k {
+        .NotFound => "is not there", .Denied => "may not be read or written", .Exists => "is there already, and is left alone",
+        .WouldBlock => "is in use by another program", .Invalid => "is damaged or not text", .NotDir => "leads through something that is no folder", .IsDir => "is a folder",
+        .Other { code } => if code == std.os.ENOSPC { "does not fit any more: the disk is full" } else { "could not be read or written" }, _ => "could not be read or written",
+    }
+}
+fn json_in(text: str, at: str) -> std.json.Value fails { No } {
+    std.json.Value.parse(text) catch { bad => fail no(at, "is not readable JSON: ${bad.format_in(std.bytes.of_str(text)[..])}", "", "mend it at that place; names and texts stand in double quotation marks") }
+}
+
+/// Where song.json of this name lies.
+priv fn song_path(name: str) -> str needs { std.sys.Fs } fails { No } {
+    let t = name.clone()
+    while t.len() > 1 && t.ends_with("/") { t = t[0..t.len() - 1].clone() }
+    if is_dir(t) {
+        let inside = "$t/song.json"
+        if is_there(inside) { return inside }
+        fail no(name, "is a folder without a song in it", "a song's folder holds song.json", "begin one with phyzome new NAME, or give the song's folder${others(t)}")
+    }
+    if is_there(t) { return t }
+    fail no(name, "is not there", "", "give the song's folder, or begin it with phyzome new $name${others(folder_of(t))}")
+}
+// The songs that lie in this folder.
+priv fn others(dir: str) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let all = std.sys.Fs.list(dir) catch { _ => return "" }
+    for e in all { if e.kind == .Dir && names.len() < 12 { if is_there("$dir/${e.name}/song.json") { names.push(e.name.clone()) } } }
+    if names.is_empty() { "" } else { names.sort(); "; songs here: ${std.text.join(names, ", ")}" }
+}
+
+fn song_of(name: str, version: Option<f64>) -> Song needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    let path = song_path(name)?
+    let n: Option<u64> = if version is .Some(x) { .Some(x.to_u64()) } else { .None }
+    let text = if n is .Some(k) { version_text(path, k)? } else { file_text(path)? }
+    let value = json_in(text, name) catch { bad => {
+        let kept = try { looked(path)?.list().len } catch { std.sys.IoError { .. } => 0u64 }
+        if n.is_none() && kept > 0 { fail no(bad.at, bad.why, bad.limit, "phyzome undo $name brings back the last whole version; phyzome versions $name lists them all") }
+        fail bad
+    } }
+    let shown = if path.ends_with("/song.json") { last_of(folder_of(path)) } else { last_of(path) }
+    if shown == "." || shown == "" { shown = last_of(folder_of(full(path))) }
+    let s = Song { name: move shown, path: move path, text: move text, value: move value, warnings: [], is_sound: false, version: n }
+    if s.value.get_view("preset").is_some() { s.is_sound = true; return move s }
+    if s.value.get_view("one").is_none() {
+        fail no(name, if s.value.get_view("layers").is_some() || s.value.get_view("format").is_some() { "is a song of the old command line" } else { "is no PHYZOME song" }, "a song says {\"one\": 1, ...}", "this PHYZOME does not read it, and the file is as it was; begin a new song with phyzome new")
+    }
+    for (track, what) in one.song_lacks(s.value) { s.warnings.push("$track is silent: it needs the $what, which this version of ${brand.NAME} does not have; the song keeps the track as it is, and all others are heard") }
+    // Older sounds are heard as they were meant.
+    let older = one.bringing(s.value) catch { one.Wrong { at, why } => fail from_engine(at, why) }
+    if !older.untold.is_empty() { s.warnings.push("${std.text.join(older.untold, ", ")}: without the number of its sound rules; write \"rules\":${one.RULES} into it, {\"set\":\"sounds.NAME.rules\",\"to\":${one.RULES}}") }
+    if !older.changes.is_empty() {
+        s.warnings.push("sounds from an older ${brand.NAME}, heard as they were: ${std.text.join(older.brought, ", ")}; phyzome renew $name writes them for now")
+        let (now, _) = one.changed_all(s.value, older.changes[..]) catch { one.Wrong { at, why } => fail from_engine(at, why) }
+        s.value = move now
+    }
+    move s
+}
+fn version_text(path: str, n: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    let v = looked(path) catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { fail held_long() } else { fail no("version $n", if kind == .NotFound { "is not there: this song has no versions yet" } else { why_not(kind) }, "", "work with the song as it is now") } }
+    let t = v.text(n) catch { _ => Option<str>.None }
+    t ?? { fail no("version $n", "is none that can be read", "there are 1 to ${newest(v)}", "phyzome versions SONG lists them") }
+}
+fn newest(v: versions.Versions) -> u64 { let n = 0u64; for e in v.list() { n = e.n }; n }
+fn Song.plan(s: Song) -> one.Plan fails { No } { one.plan_of(s.value) catch { one.Wrong { at, why } => fail from_engine(at, why) } }
+
+// ---- what is in it
+
+// Only what lies there is copied, never the whole song on the way to it.
+fn under(v: std.json.Value, path: [str]) -> Option<std.json.Value> {
+    if path.len == 0 { return .Some(v.clone()) }
+    match v.get_view(path[0]) { .Some(x) => under(x, path[1..path.len]), .None => .None }
+}
+fn text_at(v: std.json.Value, path: [str]) -> str { match under(v, path) { .Some(x) => (x.as_str() ?? "").clone(), .None => "" } }
+fn keys_of(v: std.json.Value) -> Vec<str> { let t: Vec<str> = []; if v is .Object { keys, values: _ } { for i in 0..keys.len() { t.push(keys[i].clone()) } }; t }
+fn keys_at(v: std.json.Value, key: str) -> Vec<str> { match v.get_view(key) { .Some(x) => keys_of(x.to_owned()), .None => [] } }
+fn number_at(v: std.json.Value, path: [str]) -> Option<f64> { match under(v, path) { .Some(x) => x.as_f64(), .None => .None } }
+fn items_of(v: std.json.Value) -> Vec<std.json.Value> { let t: Vec<std.json.Value> = []; if v is .List { items } { for i in 0..items.len() { t.push(items[i].clone()) } }; t }
+fn Song.beats(s: Song) -> f64 { number_at(s.value, ["beats"]) ?? 0.0 }
+fn Song.bpm(s: Song) -> f64 { number_at(s.value, ["bpm"]) ?? 120.0 }
+fn Song.bars(s: Song) -> u64 { std.num.max(1u64, (s.beats() / 4.0).ceil().to_u64()) }
+
+/// A new song has to hold something, so it holds a group in which nothing is. It is no track to anybody, and goes with the first one that comes.
+const NOTHING: str = "empty"
+fn is_nothing(song: std.json.Value) -> bool {
+    match under(song, ["parts", NOTHING]) { .Some(p) => p.encode() == "{\"sound\":\"$NOTHING\"}" && !plays_notes(song, NOTHING) && items_of(under(song, ["sounds", NOTHING, "after"]) ?? .Null).is_empty(), .None => false }
+}
+/// The tracks as people see them: without the Master and without that.
+fn tracks_of(song: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let nothing = is_nothing(song)
+    for id in keys_at(song, "parts") { if !(id == NOTHING && nothing) && !(id == one.MASTER && under(song, ["parts", id.clone(), "sum"]).is_some()) { out.push(id.clone()) } }
+    out
+}
+fn has_track(song: std.json.Value, id: str) -> bool { tracks_of(song).contains(id) || (id == one.MASTER && under(song, ["parts", one.MASTER]).is_some()) }
+fn no_track(song: std.json.Value, id: str) -> No {
+    let all = tracks_of(song)
+    if all.is_empty() { return no(id, "is no track: the song has none yet", "", "put one in: phyzome add SONG WHAT --track $id") }
+    no(id, "is no track of this song", "there are ${std.text.join(all, ", ")}", if nearest(id, all) is .Some(x) { "take one of these; did you mean $x?" } else { "take one of these" })
+}
+/// The places of these tracks in the plan; none asked for is all.
+fn places(s: Song, p: one.Plan, names: Vec<str>) -> Vec<u64> fails { No } {
+    let out: Vec<u64> = []
+    for n in names {
+        if !has_track(s.value, n) { fail no_track(s.value, n) }
+        for i in 0..p.parts.len() { if p.parts[i].id == n && i != p.sum { out.push(i) } }
+        if n == one.MASTER { fail no(n, "is what all tracks run through", "", "leave it out: every track is heard through it anyway") }
+    }
+    out
+}
+/// Whether this sound plays notes, by a voice or as a kit. One that does not is only effects.
+fn plays_notes(song: std.json.Value, sound: str) -> bool { match under(song, ["sounds", sound.clone()]) { .Some(x) => one.plays_notes(x), .None => false } }
+fn sound_name(song: std.json.Value, track: str) -> str { text_at(song, ["parts", track.clone(), "sound"]) }
+fn line_name(song: std.json.Value, track: str) -> str { text_at(song, ["parts", track.clone(), "line"]) }
+fn sound_title(song: std.json.Value, track: str) -> str { let id = sound_name(song, track); let t = text_at(song, ["sounds", id.clone(), "title"]); if t == "" { id } else { t } }
+/// Other tracks with the same sound, or the same notes.
+fn sharing(song: std.json.Value, track: str, field: str) -> Vec<str> {
+    let own = text_at(song, ["parts", track.clone(), field.clone()])
+    let out: Vec<str> = []
+    if own == "" || own == "always" { return out }
+    for id in tracks_of(song) { if id != track && text_at(song, ["parts", id.clone(), field.clone()]) == own { out.push(id.clone()) } }
+    out
+}
+
+// ---- writing it
+
+/// Makes the changes to the song as it is now, all or none and keeps it as a version. The changes were worked out from `s`: if the song is
+/// another one by now, nothing is written, and the whole command is done again from that one (`answered`).
+/// Gives the song and the number of its version.
+fn keep(s: Song, changes: Vec<str>, what: str, mut warnings: Vec<str>) -> (std.json.Value, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } { keep_how(s, changes, what, false, mut warnings)? }
+/// `at_once`: see `saved`.
+fn keep_how(s: Song, changes: Vec<str>, what: str, at_once: bool, mut warnings: Vec<str>) -> (std.json.Value, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    let (next, _) = one.changed_all(s.value, changes[..]) catch { one.Wrong { at, why } => fail from_engine(at, why) }
+    // A song may have come with an instrument that is not here. None is put in, for nobody would hear it.
+    let had = one.song_lacks(s.value)
+    for (track, what) in one.song_lacks(next) {
+        let known = false
+        for (_, w) in had { if w == what { known = true } }
+        if !known { fail from_engine("parts.$track", "asks for the $what, and this version of ${brand.NAME} is built without it") }
+    }
+    if is_nothing(next) && tracks_of(next).len() > 0 {
+        let (less, _) = one.changed_all(next, ["{\"drop\":\"=parts.$NOTHING\"}".clone(), "{\"drop\":\"=sounds.$NOTHING\"}".clone()][..]) catch { one.Wrong { at, why } => fail from_engine(at, why) }
+        next = move less
+    }
+    if keep_text(s.path, .Some(s.text.clone()), one.song_text(next), what, changes, at_once, mut warnings)? is .Some(n) { return (move next, n) }
+    fail no(AGAIN, "is being changed by other programs all the time", "", "wait until they have finished; nothing was written over")
+}
+/// The place of a refusal that only says: the song is newer than what was read.
+const AGAIN: str = "the song"
+/// None: somebody else was faster.
+fn keep_text(path: str, was: Option<str>, next: str, what: str, changes: Vec<str>, at_once: bool, mut warnings: Vec<str>) -> Option<u64> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    let (done, v) = saved(path, was, next, versions.Edit { who: "command", what: what.clone(), changes: changes.clone(), hand: 0u64 }, at_once) catch { std.sys.IoError { kind, path: at } => fail if kind is .WouldBlock { if at_once { held_now() } else { held_long() } } else { no(if at == "" { path.clone() } else { at.clone() }, why_not(kind), "", "nothing was changed; make room or give the folder its rights, then try again") } }
+    match done {
+        .Done { unsure, .. } => { if unsure { warnings.push("the disk did not confirm it: a power cut now may bring back the song from before") }; .Some(newest(v)) },
+        _ => .None,
+    }
+}
+/// One line of at most 80 signs, without any that are not seen.
+fn wish_of(text: str) -> str {
+    let t = ""
+    for piece in one.on_a_line(text).split(" ") { if piece != "" { if t != "" { t.push(" ") }; t.push(piece) } }
+    let (n, cut) = (0u64, t.len())
+    for i in 0..t.len() { if t.is_char_boundary(i) { if n == 79 { cut = i }; n = n + 1 } }
+    if n <= 80 { return t }
+    "${t[0..cut]}\u{2026}"
+}

@@ -1,0 +1,41 @@
+namespace app
+
+/// The step that puts the take into this song, with a piece that plays it. Where its line cannot have it any more, because somebody
+/// took the part or the line out meanwhile or made something else of it, it brings a part of its own; the name of that, or "". Where
+/// no part could have it there is no step: it stays beside the song and is offered, and is never in the song with no way to it.
+fn steps_in(song: std.json.Value, info: live.SongInfo, d: record.Done) -> (Result<record.Step, str>, str) {
+    let first = d.step(song)
+    let there = false
+    for p in keys_at(song, "parts") { if name_at(song, ["parts", p.clone(), "line"]) == d.want.line { there = true } }
+    // Of one without a paper nobody knows where it belongs; one that is in the song already or that has no singing in it asks for no place.
+    let done = d.want.part == ""
+    if first is .Ok(s) { if s.changes.is_empty() || s.note.contains("it is shorter than the count-in") || there && has_piece(s) { done = true } }
+    if done { return (move first, "") }
+    if d.want.start >= info.beats { return (.Err(PAST_END), "") }
+    let new = NewEdit { json: "", changes: [], part: "", also: "" }
+    let with = song.clone()
+    try {
+        part_changes(song, info, app_ui.PendingFileEdit { part_idx: 0u64, part_id: if info.parts.is_empty() { "" } else { info.parts[info.parts.len() - 1].id.clone() }, param_key: app_ui.PART_EDIT_KEY, is_word: true, num_val: 0.0, word_val: "new|${live.NEW_SOUNDS.len()}", off_mask: 0u32 }, mut new)?
+        let (v, _) = one.changed_all(song, new.changes[..])?
+        with = move v
+    } catch {
+        live.LiveError { why } => return (.Err(why.clone()), ""),
+        one.Wrong { .. } => return (.Err("its track is gone"), ""),
+    }
+    match d.step_in(with, new.part, name_at(with, ["parts", new.part.clone(), "line"])) {
+        .Err(why) => (.Err(why.clone()), ""),
+        .Ok(s) => {
+            if !has_piece(s) { return (.Err("no track can play it"), "") }
+            let all = new.changes.clone()
+            for c in s.changes { all.push(c.clone()) }
+            s.changes = move all
+            s.note = "${if there { "It does not fit its track" } else { "Its track is gone" }}, so it has one of its own: ${new.part}.${if s.note == "" { "" } else { " ${s.note}" }}"
+            (.Ok(move s), new.part.clone())
+        },
+    }
+}
+const PAST_END: str = "It begins after the song's end. Make the song longer, then Put It Back"
+priv fn has_piece(s: record.Step) -> bool {
+    for c in s.changes { if c.starts_with("{\"set\":\"lines.") && c.contains("\"of\":\"${s.id}\"") { return true } }
+    false
+}

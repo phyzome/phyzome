@@ -1,0 +1,41 @@
+namespace one
+
+// What still sounds behind the last beat: echoes, rooms, held notes, and a recording that is longer than the song.
+// The numbers say where it ends, and nothing else, so that everything that plays a song comes to the same.
+
+/// So many frames behind the last beat are played and handed to `ring_ends`: 12 seconds. More is never kept.
+pub const RING_MOST: u64 = 576000
+
+pub struct Ring {
+    /// How many of the frames belong to the song.
+    pub frames: u64
+    /// It still sounded at the end of them all, and its last second fades out.
+    pub faded: bool
+}
+
+// -80 dB.
+priv const RING_LOW: f32 = 0.0001
+// Half a second and one.
+priv const RING_LAST: u64 = 24000
+priv const RING_FADE: u64 = 48000
+
+/// Where the ringing ends, in the RING_MOST frames behind the last beat: behind the last sample of -80 dB or more.
+/// All of them are looked at, not only up to the first quiet half second: an echo can come back after four seconds.
+/// If the last half second still sounds, all of them stay and the last second is faded out here, down to nothing.
+pub fn ring_ends(mut l: [f32], mut r: [f32]) -> Ring {
+    let most = std.num.min(l.len, r.len)
+    let frames = most
+    // Asked this way round, what is no number counts as sound.
+    while frames > 0 && l[frames - 1].abs() < RING_LOW && r[frames - 1].abs() < RING_LOW { frames = frames - 1 }
+    if most == 0 || frames + RING_LAST <= most { return Ring { frames, faded: false } }
+    let fade = std.num.min(RING_FADE, most)
+    for i in 0..fade {
+        let g = (0.5 + 0.5 * std.f64.cos(std.f64.PI * (i + 1).to_f64() / fade.to_f64())).to_f32()
+        l[most - fade + i] = l[most - fade + i] * g
+        r[most - fade + i] = r[most - fade + i] * g
+    }
+    // The last one is nothing, whatever the rounding.
+    l[most - 1] = 0.0
+    r[most - 1] = 0.0
+    Ring { frames: most, faded: true }
+}

@@ -1,0 +1,231 @@
+namespace one
+
+// The effects of `shapes.blood` in a song: at rest, in blocks of any size, and
+// when the song changes.
+priv const ALL: str = "[{\"as\":\"wide\",\"do\":\"chorus\",\"add\":0.25},{\"as\":\"ends\",\"do\":\"cut\",\"from\":\"low\",\"to\":9500},{\"as\":\"mid\",\"do\":\"center\",\"below\":\"low\"},{\"as\":\"nose\",\"do\":\"bell_eq\",\"hz\":2400,\"db\":8,\"q\":0.45},{\"as\":\"hold\",\"do\":\"press\",\"mix\":0.6,\"over\":-22,\"attack\":8,\"release\":80},{\"as\":\"tint\",\"do\":\"color\",\"amount\":\"dirt\"},{\"as\":\"bits\",\"do\":\"crush\",\"amount\":0.12},{\"as\":\"bend\",\"do\":\"fold\",\"amount\":\"dirt * 0.4\"},{\"as\":\"edge\",\"do\":\"clip\",\"amount\":\"dirt\"}]"
+priv fn shaped(after_: str, more: [str]) -> std.json.Value fails { Wrong } {
+    let v = soft(["{\"set\":\"sounds.glue\",\"to\":{\"title\":\"Glue\",\"knobs\":{\"low\":{\"name\":\"Low\",\"low\":20,\"high\":2000,\"start\":170,\"scale\":\"log\"},\"dirt\":{\"name\":\"Dirt\",\"low\":0,\"high\":1,\"start\":0.4}},\"after\":$after_}}", "{\"set\":\"parts.both\",\"to\":{\"sound\":\"glue\"}}", "{\"set\":\"parts.bass.into\",\"to\":\"both\"}"])?
+    for m in more { v = after(v, [m.clone()])? }
+    v
+}
+
+test "a group with every effect plays the same in blocks of any size, and rests in the end" {
+    let p = plan(shaped(ALL, ["{\"set\":\"parts.bass.line\",\"to\":\"late\"}", "{\"set\":\"both.drawn.low\",\"to\":[[1,20],[4,900]]}", "{\"set\":\"both.drawn.dirt\",\"to\":[[1,0],[3,1]]}"])?)?
+    let a = player_new(p, false)
+    let x = play(mut a, p, 120000, 256)
+    assert(loudest_of(x) > 0.1)
+    for block in [1u64, 7, 97, 1000] { let b = player_new(p, false); std.test.assert_eq("$block", x == play(mut b, p, 120000, block), true) }
+    let quiet = rings(mut a, p)
+    std.test.assert_eq("rests after $quiet", quiet < 96000 && silence(a, p, 512) > 0, true)
+}
+
+test "effects that come, go and change make no click" {
+    let first = shaped("[{\"as\":\"ends\",\"do\":\"cut\",\"from\":\"low\",\"to\":9500},{\"as\":\"hold\",\"do\":\"press\"}]", [])?
+    let (x, _, _) = quick(first, 40108, [("", 0u64)][..0], false)?
+    let own = step_from(x, 30000)
+    for item in ["{\"as\":\"n\",\"do\":\"chorus\",\"add\":0.25}", "{\"as\":\"n\",\"do\":\"bell_eq\",\"hz\":200,\"db\":6}", "{\"as\":\"n\",\"do\":\"color\",\"amount\":0.5}", "{\"as\":\"n\",\"do\":\"fold\",\"amount\":0.1}", "{\"as\":\"n\",\"do\":\"clip\",\"amount\":0.2}", "{\"as\":\"n\",\"do\":\"cut\",\"to\":3000}", "{\"as\":\"n\",\"do\":\"center\",\"below\":300}", "{\"as\":\"n\",\"do\":\"press\",\"over\":-30}"] {
+        for gap in [4000u64, 64] {
+            let (y, _, _) = quick(first, 40108, [("{\"add\":\"sounds.glue.after\",\"item\":${item.clone()}}", gap), ("{\"set\":\"both.low\",\"to\":300}", gap), ("{\"drop\":\"sounds.glue.after.ends\"}", gap), ("{\"drop\":\"sounds.glue.after.n\"}", 6000)][..], false)?
+            std.test.assert_eq("$item $gap: ${step_from(y, 39000)} $own ${bend_from(y, 39000)}", bend_from(y, 39000) < 0.012 && step_from(y, 39000) < 0.03, true)
+        }
+    }
+}
+
+test "a knob of these effects turns without a click" {
+    let p = plan(shaped("[{\"as\":\"ends\",\"do\":\"cut\",\"from\":\"low\"},{\"as\":\"edge\",\"do\":\"clip\",\"amount\":\"dirt * 0.3\"},{\"as\":\"bend\",\"do\":\"fold\",\"amount\":\"dirt * 0.2\"},{\"as\":\"tint\",\"do\":\"color\",\"amount\":\"dirt\"}]", [])?)?
+    let a = player_new(p, false)
+    let g = 0u64
+    for i in 0..p.parts.len() { if p.parts[i].group && i != p.sum { g = i } }
+    let x = play(mut a, p, 40108, 256)
+    for n in 0..20u64 {
+        turn(mut a, p, g, n % 2, if n % 4 < 2 { if n % 2 == 0 { 20.0 } else { 0.0 } } else if n % 2 == 0 { 600.0 } else { 1.0 })?
+        for y in play(mut a, p, 600, 64) { x.push(y) }
+    }
+    std.test.assert_eq("${bend_from(x, 39000)}", bend_from(x, 39000) < 0.012, true)
+}
+
+// The soft tone with these effects, whose knob `k` runs from `low` to `high`.
+priv fn knobbed(after_: str, low: f32, high: f32, start: f32, more: [str]) -> Plan fails { Wrong } {
+    let v = soft(["{\"set\":\"sounds.soft.knobs.k\",\"to\":{\"name\":\"K\",\"low\":$low,\"high\":$high,\"start\":$start}}", "{\"set\":\"sounds.soft.after\",\"to\":$after_}"])?
+    for m in more { v = after(v, [m.clone()])? }
+    plan(v)?
+}
+// It plays, and the knob goes to `to`. How far it bends then.
+priv fn turned(p: Plan, to: f32) -> (f32, f32) fails { Wrong } {
+    let a = player_new(p, false)
+    let i = part_of(p, "bass")
+    let k = 0u64
+    for n in 0..p.parts[i].knobs.len() { if p.parts[i].knobs[n].id == "k" { k = n } }
+    let x = play(mut a, p, 20000, 256)
+    turn(mut a, p, i, k, to)?
+    for y in play(mut a, p, 4000, 64) { x.push(y) }
+    (bend_from(x, 19000), step_from(x, 19000))
+}
+
+// How loud the difference of the two sides is, and their middle, for one tone on the left alone.
+priv fn centered(below: f32, hz: f32) -> (f32, f32) {
+    let q = shape_new()
+    let (d, m) = (0.0f32, 0.0f32)
+    let k = [[below; 16]]
+    for row in 0..600u64 {
+        let (left, right): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+        for n in 0..16u64 { left[n] = std.f32.sin(((row * 16 + n) % 48000).to_f32() * hz * 0.00013089969) }
+        shape_row(.Center, mut q, k[..], 16, mut left, mut right)
+        for n in 0..16u64 { if row > 300 { d = std.f32.max(d, (left[n] - right[n]).abs()); m = std.f32.max(m, (left[n] + right[n]).abs()) } }
+    }
+    (d, m)
+}
+test "center takes the low sides into the middle, 6 dB an octave, and leaves the middle" {
+    for (hz, want) in [(240.0f32, 0.7071f32), (60.0, 0.2425), (960.0, 0.9701)] {
+        let (d, m) = centered(240.0, hz)
+        std.test.assert_eq("$hz $d $m", (d - want).abs() < 0.02 * (1.0 + hz / 960.0) && (m - 1.0).abs() < 0.003, true)
+    }
+    let (d, _) = centered(20.0, 60.0)
+    std.test.assert_eq("off $d", (d - 1.0).abs() < 0.003, true)
+}
+
+test "level, height and ratio turn smoothly, not in stairs" {
+    for (what, low, high, from, to) in [("\"do\":\"press\",\"over\":0,\"up\":\"k\"}", 0.0f32, 18.0f32, 0.0f32, 18.0f32), ("\"do\":\"press\",\"over\":0,\"up\":\"k\"}", 0.0, 18.0, 18.0, 0.0), ("\"do\":\"press\",\"ratio\":40,\"over\":\"k\"}", -80.0, 0.0, 0.0, -80.0),
+        ("\"do\":\"press\",\"over\":-40,\"ratio\":\"k\"}", 1.0, 40.0, 1.0, 40.0), ("\"do\":\"bell_eq\",\"hz\":110,\"db\":\"k\"}", -24.0, 24.0, -24.0, 12.0), ("\"do\":\"bell_eq\",\"hz\":110,\"db\":\"k\"}", -24.0, 24.0, 12.0, 0.0),
+        ("\"do\":\"bell_eq\",\"db\":12,\"hz\":\"k\"}", 110.0, 9000.0, 110.0, 2000.0), ("\"do\":\"cut\",\"to\":\"k\"}", 20.0, 20000.0, 20.0, 20000.0)] {
+        let item = "[{\"as\":\"n\",$what]"
+        let (bend, step) = turned(knobbed(item, low, high, from, [])?, to)?
+        std.test.assert_eq("$what $from $to: bend $bend step $step", bend < 0.03, true)
+    }
+}
+
+test "clip and fold leave 0 without a jump, however loud the sound is" {
+    for kind in ["clip", "fold"] { for (from, to) in [(0.0f32, 0.001f32), (0.001, 0.0)] {
+        let p = knobbed("[{\"as\":\"n\",\"do\":\"$kind\",\"amount\":\"k\"}]", 0.0, 1.0, from, ["{\"set\":\"sounds.soft.out\",\"to\":\"tone * amp * 3\"}"])?
+        let (_, step) = turned(p, to)?
+        std.test.assert_eq("$kind $from $to $step", step < 0.12, true)
+    } }
+}
+
+test "what is turned in silence is done before the next note, also in the filters" {
+    for (what, low, high, from, to) in [("\"do\":\"cut\",\"from\":\"k\"", 20.0f32, 8000.0f32, 20.0f32, 4000.0f32), ("\"do\":\"bell_eq\",\"hz\":110,\"db\":\"k\"", -24.0, 24.0, 0.0, -24.0)] {
+        let late = "{\"set\":\"parts.bass.line\",\"to\":\"late\"}"
+        let p = knobbed("[{\"as\":\"n\",$what}]", low, high, from, [late.clone()])?
+        let there = knobbed("[{\"as\":\"n\",$what}]", low, high, to, [late.clone()])?
+        let i = part_of(p, "bass")
+        let k = 0u64
+        for n in 0..p.parts[i].knobs.len() { if p.parts[i].knobs[n].id == "k" { k = n } }
+        let start = p.parts[i].hits[0].start
+        let b = player_new(there, false)
+        let want = play(mut b, there, start + 20000, 256)
+        for gap in [480u64, 2400] { for stands in [false, true] {
+            let a = player_new(p, false)
+            let _ = play(mut a, p, start - gap, 256)
+            if stands { stand(mut a) }
+            turn(mut a, p, i, k, to)?
+            if stands { let _ = play(mut a, p, 48000, 256); go(mut a, p) }
+            let y = play(mut a, p, gap + 20000 + (if stands { a.ahead } else { 0 }), 256)
+            std.test.assert_eq("$what $gap $stands ${loudest_of(y)} ${loudest_of(want)}", (loudest_of(y) - loudest_of(want)).abs() < 0.02 * loudest_of(want), true)
+        } }
+    }
+}
+
+test "a step drawn on the beat of a note is there from its first sample" {
+    for bpm in [120.0f32, 140.0, 119.93] { for (what, low, high, from, to) in [("\"do\":\"cut\",\"to\":\"k\"", 20.0f32, 20000.0f32, 20000.0f32, 100.0f32), ("\"do\":\"press\",\"over\":-40,\"ratio\":\"k\"", 1.0, 40.0, 1.0, 20.0), ("\"do\":\"clip\",\"amount\":\"k\"", 0.0, 1.0, 0.0, 1.0),
+        ("\"do\":\"fold\",\"amount\":\"k\"", 0.0, 1.0, 0.0, 1.0), ("\"do\":\"bell_eq\",\"hz\":110,\"db\":\"k\"", -24.0, 24.0, 0.0, -24.0)] {
+        let late = "{\"set\":\"parts.bass.line\",\"to\":\"late\"}"
+        let tempo = "{\"set\":\"bpm\",\"to\":$bpm}"
+        let there = knobbed("[{\"as\":\"n\",$what}]", low, high, to, [late.clone(), tempo.clone()])?
+        let i = part_of(there, "bass")
+        let start = there.parts[i].hits[0].start
+        let beat = start.to_f64() * there.bpm / 2880000.0
+        let p = knobbed("[{\"as\":\"n\",$what}]", low, high, from, [late.clone(), tempo.clone(), "{\"set\":\"parts.bass.drawn\",\"to\":{\"k\":[[0,$from,\"hold\"],[$beat,$to]]}}"])?
+        let (a, b) = (player_new(p, false), player_new(there, false))
+        let (x, y) = (play(mut a, p, start + 4000, 256), play(mut b, there, start + 4000, 256))
+        let far = 0.0f32
+        for n in 0..x.len() { far = std.f32.max(far, (x[n] - y[n]).abs()) }
+        std.test.assert_eq("$bpm $what: $far apart, loudest ${loudest_of(y)}", far < (if bpm == 120.0 { 0.0001f32 } else { 0.0005 }) && loudest_of(y) > 0.001, true)
+    } }
+}
+
+test "a step on the beat is there also when the note before has just died away" {
+    // The second note at beat 2, the first one gone so many frames before it.
+    for (what, low, high, from, to) in [("\"do\":\"cut\",\"to\":\"k\"", 20.0f32, 20000.0f32, 20000.0f32, 100.0f32), ("\"do\":\"bell_eq\",\"hz\":110,\"db\":\"k\"", -24.0, 24.0, 0.0, -24.0)] { for part in 0..14u64 {
+        let gap = 20 + part * 53
+        let second = "[2,1,45,100]"
+        let len = (43200 - gap).to_f64() / 24000.0
+        let alone = knobbed("[{\"as\":\"n\",$what}]", low, high, to, ["{\"set\":\"lines.late\",\"to\":[$second]}", "{\"set\":\"parts.bass.line\",\"to\":\"late\"}"])?
+        let both = knobbed("[{\"as\":\"n\",$what}]", low, high, from, ["{\"set\":\"lines.late\",\"to\":[[0,$len,45,100],$second]}", "{\"set\":\"parts.bass.line\",\"to\":\"late\"}", "{\"set\":\"parts.bass.drawn\",\"to\":{\"k\":[[0,$from,\"hold\"],[2,$to]]}}"])?
+        let (a, b) = (player_new(both, false), player_new(alone, false))
+        let (x, y) = (play(mut a, both, 52000, 256), play(mut b, alone, 52000, 256))
+        let far = 0.0f32
+        for n in 96000u64..x.len() { far = std.f32.max(far, (x[n] - y[n]).abs()) }
+        std.test.assert_eq("$what $gap: $far apart", far < 0.0005 && loudest_of(x) > 0.1, true)
+    } }
+}
+
+test "a narrow bell made wide lets nothing burst out, also right on the note" {
+    // The note is at 110 Hz.
+    for (hz, db, from, to) in [(200.0f32, 24.0f32, 12.0f32, 0.1f32), (110.0, 24.0, 12.0, 0.1), (110.0, 24.0, 12.0, 1.0), (110.0, 12.0, 12.0, 0.5), (110.0, 12.0, 4.0, 0.5), (110.0, 24.0, 0.1, 12.0)] {
+        let p = knobbed("[{\"as\":\"n\",\"do\":\"bell_eq\",\"hz\":$hz,\"db\":$db,\"q\":\"k\"}]", 0.1, 12.0, from, [])?
+        let a = player_new(p, false)
+        let i = part_of(p, "bass")
+        let k = 0u64
+        for n in 0..p.parts[i].knobs.len() { if p.parts[i].knobs[n].id == "k" { k = n } }
+        let _ = play(mut a, p, 24000, 256)
+        let before = loudest_of(play(mut a, p, 8000, 256))
+        turn(mut a, p, i, k, to)?
+        let during = loudest_of(play(mut a, p, 24000, 64))
+        let behind = loudest_of(play(mut a, p, 8000, 256))
+        std.test.assert_eq("$hz $db $from $to: $before $during $behind", during < 1.4 * std.f32.max(before, behind), true)
+    }
+}
+
+test "a bell taken to 0 dB and back at once does not forget what rings in it" {
+    for wait in [128u64, 256, 320] {
+        let v = soft(["{\"set\":\"sounds.soft.knobs\",\"to\":{\"k\":{\"name\":\"K\",\"low\":0.1,\"high\":12,\"start\":12},\"d\":{\"name\":\"D\",\"low\":-24,\"high\":24,\"start\":24}}}", "{\"set\":\"sounds.soft.after\",\"to\":[{\"as\":\"n\",\"do\":\"bell_eq\",\"hz\":110,\"db\":\"d\",\"q\":\"k\"}]}"])?
+        let p = plan(v)?
+        let a = player_new(p, false)
+        let i = part_of(p, "bass")
+        let (k, d) = (0u64, 0u64)
+        for n in 0..p.parts[i].knobs.len() { if p.parts[i].knobs[n].id == "k" { k = n } else if p.parts[i].knobs[n].id == "d" { d = n } }
+        let _ = play(mut a, p, 24000, 256)
+        let before = loudest_of(play(mut a, p, 8000, 256))
+        turn(mut a, p, i, d, 0.0)?
+        let _ = play(mut a, p, 192, 64)
+        turn(mut a, p, i, k, 0.1)?
+        let _ = play(mut a, p, wait - 64, 64)
+        turn(mut a, p, i, d, 24.0)?
+        let during = loudest_of(play(mut a, p, 24000, 64))
+        std.test.assert_eq("$wait: $before $during", during < 1.4 * before, true)
+    }
+}
+
+test "an effect that is dropped and put back at once begins from silence" {
+    for item in ["{\"as\":\"n\",\"do\":\"chorus\",\"add\":0.5}", "{\"as\":\"n\",\"do\":\"echo\",\"add\":0.5,\"beats\":0.05}"] { for gap in [0u64, 16, 96] {
+        let first = shaped("[$item]", [])?
+        let (y, _, _) = quick(first, 40108, [("{\"set\":\"sounds.glue.after\",\"to\":[]}", gap), ("{\"set\":\"sounds.glue.after\",\"to\":[$item]}", 6000)][..], false)?
+        std.test.assert_eq("$item $gap ${bend_from(y, 39000)}", bend_from(y, 39000) < 0.006, true)
+    } }
+}
+
+test "a cut whose log knob stands at its end is off" {
+    let log = "{\"set\":\"sounds.soft.knobs.k.scale\",\"to\":\"log\"}"
+    let p = knobbed("[{\"as\":\"n\",\"do\":\"cut\",\"to\":\"k\"}]", 500.0, 20000.0, 20000.0, [log])?
+    let without = knobbed("[]", 500.0, 20000.0, 20000.0, [])?
+    let (a, b) = (player_new(p, false), player_new(without, false))
+    std.test.assert_eq("off", play(mut a, p, 30000, 256) == play(mut b, without, 30000, 256), true)
+}
+
+test "a group that was at rest rings out after a short note, without a hole" {
+    // The group sleeps up to each 512th frame; the notes come at other places before it.
+    for item in ["{\"as\":\"n\",\"do\":\"cut\",\"from\":30}", "{\"as\":\"n\",\"do\":\"cut\",\"to\":150}", "{\"as\":\"n\",\"do\":\"room\",\"add\":0.5}"] { for off in [32u64, 200, 480] {
+        let beat = (47 * 512 + off).to_f64() / 24000.0
+        let quick_gate = "{\"set\":\"sounds.soft.voice.amp\",\"to\":{\"as\":\"amp\",\"do\":\"gate\",\"attack\":0.5,\"release\":1}}"
+        let p = plan(shaped("[$item]", [quick_gate, "{\"set\":\"lines.late\",\"to\":[[$beat,0.002,69,127]]}", "{\"set\":\"parts.bass.line\",\"to\":\"late\"}"])?)?
+        let a = player_new(p, false)
+        let x = play(mut a, p, 26000, 256)
+        // The same, but nothing ever rests: a player that sleeps to no frame.
+        let b = player_new(p, false)
+        let y: Vec<f32> = []
+        for _ in 0..1625u64 { for i in 0..b.parts.len() { b.parts[i].wakes = 0 }; for v in play(mut b, p, 16, 16) { y.push(v) } }
+        let far = 0.0f32
+        for n in 0..x.len() { far = std.f32.max(far, (x[n] - y[n]).abs()) }
+        std.test.assert_eq("$item $off: $far apart", far == 0.0 && loudest_of(x) > 0.02, true)
+    } }
+}

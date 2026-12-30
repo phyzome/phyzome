@@ -1,0 +1,54 @@
+namespace one
+
+// A group and a part in it whose effects are switched by chance, late ones and others, also while the change before
+// still goes over. Nobody chose these orders: three faults of this kind were found one by one before.
+priv fn r_next(mut x: u64) -> u64 { x = (x * 1103515245 + 12345) % 2147483648; x / 65536 }
+priv fn r_run(states: Vec<Plan>, seed: u64, changes: u64) -> (f32, f32, str) {
+    let (shelf, x, most, quiet) = (h_tone(), seed, 0.0f32, 0.0f32)
+    // The steepest any of them is by itself.
+    for p in states { let a = player_with(p, shelf, false); quiet = std.f32.max(quiet, h_step(hear(mut a, p, shelf, 60000, 16), 24000, 59000)) }
+    let now = 0u64
+    let old = player_with(states[0], shelf, false)
+    let y = hear(mut old, states[0], shelf, 30000, 16)
+    let (way, at) = ("", 30000u64)
+    let (last_l, worst) = (y[2 * 29999], "")
+    for k in 0..changes {
+        let next = r_next(mut x) % states.len()
+        if next == now { next = (next + 1) % states.len() }
+        // Half of them within 4 ms of the one before.
+        let wait = if r_next(mut x) % 2 == 0 { 16 * (1 + r_next(mut x) % 11) } else { 16 * (12 + r_next(mut x) % 90) }
+        let new = c2_next(mut old, states[now], states[next], shelf)
+        let z = hear(mut new, states[next], shelf, wait, 16)
+        // As the playing side does: the next one waits until the groups of this one have said their last.
+        while !may_take_over(new) { for s in hear(mut new, states[next], shelf, 16, 16) { z.push(s) }; wait = wait + 16 }
+        way = "$now>$next:$wait"
+        for n in 0..wait { let d = (z[2 * n] - last_l).abs(); if d > most { most = d; worst = "$way + $n" }; last_l = z[2 * n] }
+        at = at + wait
+        std.mem.swap(mut old, mut new)
+        now = next
+    }
+    off(move shelf)
+    (most, quiet, "$worst")
+}
+test "a group whose lateness changes by chance, again and again: no step" {
+    let (text, tried, bad, worst) = ("", 0u64, 0u64, 0.0f32)
+    let rows = [
+        "{\"as\":\"a\",\"do\":\"cut\",\"from\":250},{\"as\":\"b\",\"do\":\"push\",\"amount\":0.4},{\"as\":\"c\",\"do\":\"push\",\"amount\":0.2}",
+        "{\"as\":\"a\",\"do\":\"push\",\"amount\":0.3},{\"as\":\"b\",\"do\":\"highs\",\"hz\":250},{\"as\":\"c\",\"do\":\"push\",\"amount\":0.2}",
+        "{\"as\":\"a\",\"do\":\"lift\",\"db\":6},{\"as\":\"b\",\"do\":\"retune\",\"to\":0},{\"as\":\"c\",\"do\":\"push\",\"amount\":0.4}",
+        "{\"as\":\"a\",\"do\":\"push\",\"amount\":0.4},{\"as\":\"b\",\"do\":\"push\",\"amount\":0.2},{\"as\":\"c\",\"do\":\"echo\",\"beats\":0.0625}",
+        "{\"as\":\"a\",\"do\":\"push\",\"amount\":0.4},{\"as\":\"b\",\"do\":\"room\"},{\"as\":\"c\",\"do\":\"push\",\"amount\":0.2}",
+    ]
+    for row in rows { for own in [THIRD_NO, THIRD_PUSH] {
+        let v = c2_late(own, "[[0,1]]", row)
+        let states: Vec<Plan> = []
+        for off_ in ["", "a", "b", "c", "a\",\"b", "b\",\"c", "a\",\"c"] { states.push(plan_of(if off_ == "" { v.clone() } else { h_after(v, ["{\"set\":\"g.off\",\"to\":[\"$off_\"]}"])? })?) }
+        for seed in 1..5u64 {
+            let (most, quiet, how) = r_run(states, seed * 7919 + tried, 30)
+            tried = tried + 1
+            worst = std.f32.max(worst, most / quiet)
+            if most > 1.5 * quiet + 0.002 { bad = bad + 1; if bad < 4 { text = "$text [$tried x${most / quiet} $how]" } }
+        }
+    } }
+    std.test.assert_eq("$bad of $tried, worst $worst:$text", bad == 0 && tried == 40, true)
+}

@@ -1,0 +1,95 @@
+namespace app_ui
+
+// Where the music is: the bars on screen go to it when it would be a sliver, and playing ends with it.
+
+const SEEN_LEAST: f64 = 16.0
+/// While a take runs so many beats are on screen at most.
+const TAKE_SPAN: f64 = 32.0
+/// So long nothing is heard after the last note or take before playing ends; what rings on is heard to its end.
+const QUIET_FOR: f64 = 1.0
+/// So near the end of the song it is played to there: a last bar that rests. The file does the same.
+const QUIET_REST: f64 = 4.0
+const QUIET_UNDER: f32 = 0.001
+
+/// Where the last note or take ends, in beats; 0 without any.
+pub fn music_end(song: live.SongInfo) -> f64 {
+    let end = 0.0
+    for p in song.parts {
+        for n in p.notes { end = std.f64.max(end, (n.beat + n.len).to_f64()) }
+        for x in p.pieces { end = std.f64.max(end, x.at + x.beats) }
+    }
+    std.f64.min(end, beats_of(song))
+}
+
+/// The bars from the one of `from` on, near enough to see what ends at `to`, and a little after it.
+pub fn TimeView.goes_near(mut v: TimeView, from: f64, to: f64) {
+    if !v.shows_all() { v.prev_from = v.from_beat; v.prev_span = v.span_beats }
+    let start = (std.f64.max(0.0, from) / BAR_BEATS + 1.0e-6).floor() * BAR_BEATS
+    let long = std.f64.max(0.0, to - start) * 1.2
+    v.from_beat = start
+    v.span_beats = std.f64.max(SEEN_LEAST, (long / BAR_BEATS - 1.0e-6).ceil() * BAR_BEATS)
+    clamp_window(mut v)
+}
+
+/// A song is opened: where most of it is empty its music fills the window, and All shows the rest.
+pub fn StudioState.sees_the_music(mut s: StudioState) {
+    if s.view_stays { return }
+    let end = music_end(s.song)
+    if end > 0.0 && end * 2.0 < s.view.total_beats { s.view.goes_near(0.0, end) }
+}
+
+/// For the checks: all of the song, and it stays.
+pub fn StudioState.shows_whole(mut s: StudioState) {
+    s.view_stays = true
+    s.view = TimeView.new(s.view.total_beats)
+}
+
+/// A take begins at this beat: it grows large, not as a sliver of the whole song.
+fn sees_where_it_records(mut s: StudioState, beat: f64) {
+    if s.view_stays { return }
+    if s.view.span_beats > TAKE_SPAN * 2.0 { s.view.goes_near(beat, beat + TAKE_SPAN * 0.8) }
+}
+
+/// Notes are opened in a song without any music: what is written first is large, not a sliver of 64 empty bars.
+fn sees_first_notes(mut s: StudioState) {
+    if s.view_stays || music_end(s.song) > 0.0 || s.view.span_beats <= TAKE_SPAN { return }
+    let from = s.head_beat
+    s.view.goes_near(from, from + TAKE_SPAN * 0.8)
+}
+
+/// A take has come into the song. Where the hand looks near enough at it already, nothing moves.
+fn sees_the_take(mut s: StudioState, part: str, id: str) {
+    if s.view_stays { return }
+    for p in s.song.parts { if p.id == part { for x in p.pieces { if x.id == id {
+        let (from, to) = (x.at, x.at + x.beats)
+        let there = from >= s.view.from_beat - 1.0e-6 && to <= s.view.from_beat + s.view.span_beats + 1.0e-6
+        if !there || x.beats * 4.0 < s.view.span_beats { s.view.goes_near(from, to) }
+        return
+    } } } }
+}
+
+/// By the song's own clock, whose tempo may change on the way.
+fn seconds_to_the_end(song: live.SongInfo, beat: f64) -> f64 {
+    let (end, now) = (live.song_frame_at_beat(song, song.beats), live.song_frame_at_beat(song, beat))
+    if end > now { (end - now).to_f64() / 48000.0 } else { 0.0 }
+}
+
+/// Asked while the song plays, after `seconds` more of it. True: the music is over and has rung out; the line is where Play
+/// began, as after Stop. Not in a loop, a take or with the clicks on, nor where Play was begun behind the music or the song's end was set,
+/// nor while the song as it was is heard: that one may have more music.
+pub fn StudioState.music_is_over(mut s: StudioState, seconds: f64) -> bool {
+    let end = music_end(s.song)
+    let sounds = std.f32.max(s.master.left, s.master.right) > QUIET_UNDER
+    if !s.playing || s.rec.busy() || s.metronome || s.loop_turns() || !s.end_open || s.held_before.on || end <= 0.0 || s.head_beat < end || s.played_from >= end || sounds || s.ruler_held() { s.quiet = 0.0; return false }
+    s.quiet = s.quiet + seconds
+    if seconds_to_the_end(s.song, s.head_beat) + s.quiet <= QUIET_REST { return false }
+    if s.quiet < QUIET_FOR + s.echo_apart { return false }
+    s.quiet = 0.0
+    s.playing = false
+    s.stop_requested = true
+    let to = s.played_from
+    StudioState.seek_to(mut s, to)
+    s.place_chosen = false
+    s.gone_back = true
+    true
+}

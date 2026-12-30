@@ -1,0 +1,78 @@
+namespace one
+
+// Where everything falls, for a video tool: in the form of `phyzome cues` of PHYZOME 0.7, with `parts` for its layers. The
+// frames of notes and pieces are those of the plan the player plays; bars and beats go through the same `frame_of`.
+
+priv fn q_beat(x: f64) -> f64 { (x * 1000000.0).round() / 1000000.0 }
+priv fn q_seconds(frame: u64) -> f64 { q_beat(frame.to_f64() / 48000.0) }
+// `beat` counts from 0, `bar` and `beat_in_bar` from 1. The bar follows from the beat as it is given here.
+priv fn q_place(written: f64, frame: u64, bar: f64) -> str {
+    let beat = q_beat(written)
+    let at = (beat / bar).floor()
+    "\"beat\":$beat,\"bar\":${at.to_u64() + 1},\"beat_in_bar\":${q_beat(std.f64.max(beat - at * bar, 0.0) + 1.0)},\"frame\":$frame,\"seconds\":${q_seconds(frame)}"
+}
+priv fn q_grid(beats: f64, step: u64, bpm: f64, bar: f64) -> str {
+    let (t, n) = ("", 0u64)
+    while n.to_f64() < beats { t.push("${if n == 0 { "" } else { "," }}\n {${q_place(n.to_f64(), frame_of(n.to_f64(), bpm), bar)}}"); n = n + step }
+    t
+}
+// Whether a part can be heard: it is open, with something in it, and so is the group it goes into. A group has in it
+// what its parts say.
+priv fn q_heard(p: Plan, i: u64) -> bool {
+    let part = p.parts[i]
+    if !q_open(part) { return false }
+    if part.into is .Some(g) { if !q_open(p.parts[g]) { return false } }
+    if !q_open(p.parts[p.sum]) { return false }
+    if !part.group { return !part.hits.is_empty() || !part.pieces.is_empty() }
+    for j in 0..p.parts.len() { if p.parts[j].into is .Some(g) { if g == i && q_open(p.parts[j]) && !(p.parts[j].hits.is_empty() && p.parts[j].pieces.is_empty()) { return true } } }
+    false
+}
+// Not muted, and not at gain 0 all along.
+priv fn q_open(p: PartPlan) -> bool {
+    if p.mute { return false }
+    for i in 0..p.knobs.len() { if p.knobs[i].id == "mix.gain" {
+        if p.places[i] <= 0.0 { return false }
+        // What is drawn is times what is set.
+        for l in p.lanes { if l.knob == i { for x in l.points { if x.place > 0.0 { return true } }; return false } }
+        return true
+    } }
+    true
+}
+
+/// `bar`: beats in a bar, 1 to 16; a song does not say it, and only the names of the places change.
+pub fn cues_of(song: std.json.Value, bar: u64) -> str fails { Wrong } {
+    if bar < 1 || bar > 16 { fail Wrong { at: "beats in a bar", why: "is $bar, outside 1 to 16" } }
+    let p = plan_of(song)?
+    let (beats, by) = (number_of(song, "", "beats")?, bar.to_f64())
+    let t = "{\"ok\":true,\"command\":\"cues\",\"title\":${std.json.encode(text_of(song, "", "title")?)},\"rate\":48000,\"bpm\":${p.bpm},\"frames_per_beat\":${q_beat(2880000.0 / p.bpm)},\"beats_per_bar\":$bar,\n\"score\":{\"beats\":$beats,\"frames\":${p.frames},\"seconds\":${q_seconds(p.frames)}},\n\"sections\":["
+    let first = true
+    for s in sections_of(song, beats)? {
+        // A section counts bars of the song's own, whatever they are called here.
+        let (from, to) = ((s.first - 1).to_f64() * BAR.to_f64(), std.f64.min(s.last.to_f64() * BAR.to_f64(), beats))
+        let end = frame_of(to, p.bpm)
+        t.push("${if first { "" } else { "," }}\n {\"id\":\"${s.id}\",${q_place(from, frame_of(from, p.bpm), by)},\"end_beat\":${q_beat(to)},\"end_frame\":$end,\"end_seconds\":${q_seconds(end)}}")
+        first = false
+    }
+    t.push("],\n\"bars\":[${q_grid(beats, bar, p.bpm, by)}],\n\"beats\":[${q_grid(beats, 1, p.bpm, by)}],\n\"parts\":[")
+    for i in 0..p.parts.len() {
+        let part = p.parts[i]
+        if i == p.sum { continue }
+        t.push("${if t.ends_with("[") { "" } else { "," }}\n {\"id\":\"${part.id}\",\"sound\":\"${p.names[part.sound]}\",\"audible\":${q_heard(p, i)},\"notes\":[")
+        for n in 0..part.hits.len() {
+            let h = part.hits[n]
+            t.push("${if n == 0 { "" } else { "," }}\n  {\"index\":$n,\"key\":${h.key},\"vel\":${(h.vel * 127.0).round()},${q_place(h.beat, h.start, by)},\"end_frame\":${h.stop},\"end_seconds\":${q_seconds(h.stop)}}")
+        }
+        t.push("]")
+        if part.recorded {
+            t.push(",\"pieces\":[")
+            for n in 0..part.pieces.len() {
+                let c = part.pieces[n]
+                t.push("${if n == 0 { "" } else { "," }}\n  {\"index\":$n,\"recording\":\"${p.recordings[c.of].id}\",${q_place(c.beat, c.start, by)},\"end_frame\":${c.start + c.count},\"end_seconds\":${q_seconds(c.start + c.count)}}")
+            }
+            t.push("]")
+        }
+        t.push("}")
+    }
+    t.push("]}")
+    t
+}

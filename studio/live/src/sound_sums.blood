@@ -1,0 +1,338 @@
+namespace live
+
+// A sound of a description, worked out as numbers and not as sound: how loud it is so long into a note, and how much of
+// each tone its filters let through then. The small pictures of the Filter and of the Envelope are drawn from it.
+// It follows the sums of the description block by block, as the engine does. What it leaves out: a drive makes no new
+// tones here, a slow swing stands in its middle, and chance is a half.
+
+/// One step of a sum: a number, a knob, a block before it, a word of the note, or a sign.
+@derive(Copy)
+priv struct SumOp { code: u8, n: u64, x: f32 }
+
+const NUMBER: u8 = 0
+const KNOB: u8 = 1
+const WIRE: u8 = 2
+const WORD: u8 = 3
+const ADD: u8 = 4
+const TAKE: u8 = 5
+const TIMES: u8 = 6
+const OVER: u8 = 7
+const LEAST: u8 = 8
+const MOST: u8 = 9
+const SUM_WORDS: [str; 8] = ["key", "hz", "vel", "seconds", "side", "tempo", "beat", "chance"]
+
+@derive(Copy)
+priv enum StepKind { Gate, Fall, Value, Sine, Saw, Pulse, Swing, Noise, Low, Band, High, Mild, Drive }
+/// `lane`: which of the sounding blocks it is.
+priv struct SumStep { name: str, kind: StepKind, sums: Vec<Vec<SumOp>>, lane: u64 }
+
+/// So many sounding blocks are followed; a sound with more has no such picture.
+const LANES: u64 = 24
+pub struct SoundSums { steps: Vec<SumStep>, out: Vec<SumOp>, lanes: u64 }
+
+/// The note it is worked out for, and how long it is held already.
+@derive(Copy)
+pub struct SumNote { pub key: f32, pub vel: f32, pub ms: f32, pub tempo: f32 }
+
+/// A number, and how much of each sounding block is in it.
+@derive(Copy)
+priv struct Mixed { num: f32, much: [f32; 24] }
+priv fn mixed_num(x: f32) -> Mixed { Mixed { num: x, much: [0.0; 24] } }
+
+/// What stands at one moment.
+@derive(Copy)
+/// `gain`: how much a drive leaves of what goes in, as loud as that is now. `taken`: a filter whose sound is taken away
+/// from what went into it (a sound less its lows). Open, it takes nothing.
+priv struct Lane { kind: StepKind, hz: f32, res: f32, much: [f32; 24], gain: f32 = 1.0, taken: bool = false }
+pub struct SumMoment { lanes: Vec<Lane>, out: [f32; 24] }
+
+// ---------------------------------------------------------------- reading
+
+/// None: it holds something that is not followed here.
+pub fn sums_of(sound: std.json.Value, knobs: Vec<KnobInfo>) -> Option<SoundSums> {
+    let out = SoundSums { steps: [], out: [], lanes: 0u64 }
+    let .Some(voice) = sound.get_view("voice") else { return .None }
+    let .List { items } = voice else { return .None }
+    for i in 0..items.len() {
+        let b = items[i]
+        let does = sum_said(b, "do")
+        let (kind, keys): (StepKind, Vec<(str, f32)>) = match does {
+            "gate" => (.Gate, [("attack", 1.0f32), ("release", 10.0f32), ("hold", 3600000.0f32), ("decay", 250.0f32), ("sustain", 1.0f32)]),
+            "fall" => (.Fall, [("time", 100.0f32)]),
+            "value" => (.Value, [("in", 0.0f32)]),
+            "sine" | "saw" | "pulse" => (if does == "sine" { .Sine } else if does == "saw" { .Saw } else { .Pulse }, [("pitch", -1000.0f32), ("times", 1.0f32), ("detune", 0.0f32)]),
+            "swing" => (.Swing, []),
+            "noise" => (.Noise, []),
+            "low" | "band" | "high" => (if does == "low" { .Low } else if does == "band" { .Band } else { .High }, [("in", 0.0f32), ("cutoff", 16000.0f32), ("resonance", 0.0f32)]),
+            "mild" => (.Mild, [("in", 0.0f32), ("cutoff", 16000.0f32)]),
+            "drive" | "warm" => (.Drive, [("in", 0.0f32), ("amount", 0.0f32)]),
+            _ => return .None,
+        }
+        let sums: Vec<Vec<SumOp>> = []
+        for (key, else_at) in keys {
+            let .Some(ops) = sum_read(b, key, else_at, knobs, out.steps) else { return .None }
+            sums.push(ops)
+        }
+        let step = SumStep { name: sum_said(b, "as"), kind, sums: move sums, lane: out.lanes }
+        if step_sounds(kind) { out.lanes = out.lanes + 1u64 }
+        out.steps.push(step)
+    }
+    if out.lanes > LANES { return .None }
+    let .Some(ops) = sum_read(sound, "out", 0.0, knobs, out.steps) else { return .None }
+    out.out = ops
+    .Some(out)
+}
+
+priv fn step_sounds(kind: StepKind) -> bool { match kind { .Gate | .Fall | .Value | .Swing => false, _ => true } }
+priv fn sum_said(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => (x.as_str() ?? "").clone(), .None => "" } }
+
+priv fn sum_read(b: std.json.Value, key: str, else_at: f32, knobs: Vec<KnobInfo>, steps: Vec<SumStep>) -> Option<Vec<SumOp>> {
+    let ops: Vec<SumOp> = []
+    let .Some(v) = b.get_view(key) else {
+        if else_at == -1000.0 { ops.push(SumOp { code: WORD, n: 0u64, x: 0.0 }) } else { ops.push(SumOp { code: NUMBER, n: 0u64, x: else_at }) }
+        return .Some(ops)
+    }
+    if v.as_f64() is .Some(x) { ops.push(SumOp { code: NUMBER, n: 0u64, x: x.to_f32() }); return .Some(ops) }
+    let text = sum_said(b, key)
+    let at = 0u64
+    if !sum_added(text, mut at, knobs, steps, mut ops) { return .None }
+    sum_blank(std.bytes.of_str(text), mut at)
+    if at < text.len() { return .None }
+    .Some(ops)
+}
+
+priv fn sum_blank(b: [u8], mut at: u64) { while at < b.len && b[at] == 32u8 { at = at + 1u64 } }
+priv fn sum_sign(mut ops: Vec<SumOp>, code: u8) { ops.push(SumOp { code, n: 0u64, x: 0.0 }) }
+
+priv fn sum_added(s: str, mut at: u64, knobs: Vec<KnobInfo>, steps: Vec<SumStep>, mut ops: Vec<SumOp>) -> bool {
+    if !sum_timed(s, mut at, knobs, steps, mut ops) { return false }
+    let b: [u8] = std.bytes.of_str(s)
+    while true {
+        sum_blank(b, mut at)
+        if at >= b.len || b[at] != 43u8 && b[at] != 45u8 { return true }
+        let code = if b[at] == 43u8 { ADD } else { TAKE }
+        at = at + 1u64
+        if !sum_timed(s, mut at, knobs, steps, mut ops) { return false }
+        sum_sign(mut ops, code)
+    }
+    true
+}
+
+priv fn sum_timed(s: str, mut at: u64, knobs: Vec<KnobInfo>, steps: Vec<SumStep>, mut ops: Vec<SumOp>) -> bool {
+    if !sum_alone(s, mut at, knobs, steps, mut ops) { return false }
+    let b: [u8] = std.bytes.of_str(s)
+    while true {
+        sum_blank(b, mut at)
+        if at >= b.len || b[at] != 42u8 && b[at] != 47u8 { return true }
+        let code = if b[at] == 42u8 { TIMES } else { OVER }
+        at = at + 1u64
+        if !sum_alone(s, mut at, knobs, steps, mut ops) { return false }
+        sum_sign(mut ops, code)
+    }
+    true
+}
+
+// Past this sign, or false.
+priv fn sum_past(b: [u8], mut at: u64, what: u8) -> bool { sum_blank(b, mut at); if at < b.len && b[at] == what { at = at + 1u64; true } else { false } }
+
+priv fn sum_alone(s: str, mut at: u64, knobs: Vec<KnobInfo>, steps: Vec<SumStep>, mut ops: Vec<SumOp>) -> bool {
+    let b: [u8] = std.bytes.of_str(s)
+    if sum_past(b, mut at, 40u8) { return sum_added(s, mut at, knobs, steps, mut ops) && sum_past(b, mut at, 41u8) }
+    if sum_past(b, mut at, 45u8) {
+        ops.push(SumOp { code: NUMBER, n: 0u64, x: 0.0 })
+        if !sum_alone(s, mut at, knobs, steps, mut ops) { return false }
+        sum_sign(mut ops, TAKE)
+        return true
+    }
+    let from = at
+    while at < b.len && (b[at] >= 97u8 && b[at] <= 122u8 || b[at] >= 48u8 && b[at] <= 57u8 || b[at] == 95u8 || b[at] == 46u8) { at = at + 1u64 }
+    if at == from { return false }
+    let word: str = s[from..at]
+    if b[from] >= 48u8 && b[from] <= 57u8 {
+        let x = std.num.parse_f64(word) catch { _ => return false }
+        ops.push(SumOp { code: NUMBER, n: 0u64, x: x.to_f32() })
+        return true
+    }
+    if (word == "min" || word == "max") && sum_past(b, mut at, 40u8) {
+        if !(sum_added(s, mut at, knobs, steps, mut ops) && sum_past(b, mut at, 44u8) && sum_added(s, mut at, knobs, steps, mut ops) && sum_past(b, mut at, 41u8)) { return false }
+        sum_sign(mut ops, if word == "min" { LEAST } else { MOST })
+        return true
+    }
+    for i in 0..8u64 { if SUM_WORDS[i] == word { ops.push(SumOp { code: WORD, n: i, x: 0.0 }); return true } }
+    for i in 0..knobs.len() { if knobs[i].id == word { ops.push(SumOp { code: KNOB, n: i, x: 0.0 }); return true } }
+    for i in 0..steps.len() { if steps[i].name == word { ops.push(SumOp { code: WIRE, n: i, x: 0.0 }); return true } }
+    false
+}
+
+// ---------------------------------------------------------------- one moment
+
+priv fn sum_hz(key: f32) -> f32 { 440.0 * std.f32.pow(2.0, (key - 69.0) / 12.0) }
+priv fn sum_softly(u: f32) -> f32 { let x = u.clamp(0.0, 1.0); x * x * (3.0 - 2.0 * x) }
+
+/// How everything stands so long into a note that is held. `now`: each knob, in the order of the part. `side`: −1 left, 1 right.
+pub fn SoundSums.at(s: SoundSums, now: Vec<f32>, note: SumNote, side: f32) -> SumMoment {
+    let words: [f32; 8] = [note.key, sum_hz(note.key), note.vel, note.ms * 0.001, side, note.tempo, 0.0, 0.5]
+    let wires: Vec<Mixed> = Vec.with_capacity(s.steps.len())
+    let lanes: Vec<Lane> = Vec.with_capacity(s.lanes)
+    for k in s.steps {
+        let v: [Mixed; 5] = [mixed_num(0.0); 5]
+        for i in 0..k.sums.len() { v[i] = summed(k.sums[i], now, words, wires) }
+        let mixed = mixed_num(0.0)
+        match k.kind {
+            .Gate => {
+                // Held, unless it ends by itself.
+                let up = sum_softly(note.ms / std.f32.max(0.01, v[0].num))
+                let down = 1.0 - (1.0 - v[4].num.clamp(0.0, 1.0)) * sum_softly((note.ms - v[0].num) / std.f32.max(0.01, v[3].num))
+                mixed.num = up * down * sum_softly(1.0 - (note.ms - v[2].num) / std.f32.max(0.01, v[1].num))
+            },
+            .Fall => { mixed.num = std.f32.exp(-note.ms / std.f32.max(0.1, v[0].num)) },
+            .Value => { mixed = v[0] },
+            .Swing => {},
+            _ => {
+                mixed.much[k.lane] = 1.0
+                let pitched = k.kind is .Sine || k.kind is .Saw || k.kind is .Pulse
+                let hz = if pitched { sum_hz(v[0].num + v[2].num * 0.01) * v[1].num } else { v[1].num.clamp(20.0, 16000.0) }
+                lanes.push(Lane { kind: k.kind, hz, res: (if k.kind is .Drive { v[1].num } else { v[2].num }).clamp(0.0, 1.0), much: if pitched || k.kind is .Noise { [0.0; 24] } else { v[0].much } })
+            },
+        }
+        wires.push(mixed)
+    }
+    let m = SumMoment { lanes: move lanes, out: summed(s.out, now, words, wires).much }
+    for j in 0..m.lanes.len() {
+        if !filter_of(m.lanes[j].kind) { continue }
+        let taken = against(m.out, m.lanes[j].much, j)
+        for k in j + 1u64..m.lanes.len() { taken = taken || against(m.lanes[k].much, m.lanes[j].much, j) }
+        m.lanes[j].taken = taken
+    }
+    // A drive presses down what is loud: its own curve at the height that goes in.
+    for j in 0..m.lanes.len() {
+        if !(m.lanes[j].kind is .Drive) { continue }
+        let amount = m.lanes[j].res
+        let high = m.power(m.lanes[j].much, j) * 1.5
+        m.lanes[j].gain = (1.0 + 0.46 * amount) / std.f32.sqrt(1.0 + 1.48 * amount * amount * high)
+    }
+    m
+}
+
+// Whether a mix holds block `j` against what goes into it.
+priv fn against(mix: [f32; 24], into: [f32; 24], j: u64) -> bool {
+    let sum: f32 = 0.0
+    for i in 0..j { sum = sum + mix[i] * into[i] }
+    sum * mix[j] < 0.0
+}
+
+priv fn summed(ops: Vec<SumOp>, now: Vec<f32>, words: [f32; 8], wires: Vec<Mixed>) -> Mixed {
+    let stack: [Mixed; 12] = [mixed_num(0.0); 12]
+    let n = 0u64
+    for op in ops {
+        if op.code <= WORD {
+            if n >= 12u64 { return mixed_num(0.0) }
+            stack[n] = if op.code == NUMBER { mixed_num(op.x) } else if op.code == KNOB { mixed_num(if op.n < now.len() { now[op.n] } else { 0.0 }) } else if op.code == WIRE { wires[op.n] } else { mixed_num(words[op.n]) }
+            n = n + 1u64
+            continue
+        }
+        if n < 2u64 { return mixed_num(0.0) }
+        let (a, b) = (stack[n - 2u64], stack[n - 1u64])
+        let to = a
+        if op.code == ADD || op.code == TAKE {
+            let way: f32 = if op.code == ADD { 1.0 } else { -1.0 }
+            to.num = a.num + way * b.num
+            for i in 0..LANES { to.much[i] = a.much[i] + way * b.much[i] }
+        } else if op.code == TIMES {
+            to.num = a.num * b.num
+            // Two sounds times each other: as loud as the one makes the other on the whole.
+            let other: f32 = 0.0
+            for i in 0..LANES { other = other + b.much[i] * b.much[i] }
+            other = std.f32.sqrt(other * 0.4)
+            for i in 0..LANES { to.much[i] = a.much[i] * (b.num + other) + b.much[i] * a.num }
+        } else if op.code == OVER {
+            let by = if b.num.abs() < 0.000001 { 0.000001 } else { b.num }
+            to.num = a.num / by
+            for i in 0..LANES { to.much[i] = a.much[i] / by }
+        } else if (op.code == LEAST && b.num < a.num) || (op.code == MOST && b.num > a.num) { to = b }
+        n = n - 1u64
+        stack[n - 1u64] = to
+    }
+    if n == 1u64 { stack[0] } else { mixed_num(0.0) }
+}
+
+// ---------------------------------------------------------------- what comes out
+
+@derive(Copy)
+priv struct Turned { re: f32, im: f32 }
+
+// What a filter does to a tone: how much of it is left and how far it is turned. The same curves as the engine's.
+priv fn lane_through(l: Lane, hz: f32) -> Turned {
+    if l.kind is .Drive { return Turned { re: l.gain, im: 0.0 } }
+    let w = std.f32.tan(3.1415927 * std.f32.min(hz, 23900.0) / 48000.0) / std.f32.tan(3.1415927 * std.f32.max(l.hz, 20.0) / 48000.0)
+    if l.kind is .Mild { let d = 1.0 + w * w; return Turned { re: 1.0 / d, im: -w / d } }
+    let (a, b) = (1.0 - w * w, (1.6 - 1.35 * l.res) * w)
+    let d = std.f32.max(0.0000001, a * a + b * b)
+    match l.kind {
+        .Low => Turned { re: a / d, im: -b / d },
+        .Band => Turned { re: b * b / d, im: a * b / d },
+        _ => Turned { re: -w * w * a / d, im: w * w * b / d },
+    }
+}
+
+// The square of what is left of one source at one tone. `whole`: as if there were no filters.
+priv fn SumMoment.left(m: SumMoment, source: u64, hz: f32, whole: bool, to: [f32; 24], end: u64) -> f32 {
+    let g: [Turned; 24] = [Turned { re: 0.0, im: 0.0 }; 24]
+    g[source].re = 1.0
+    for j in source + 1u64..end {
+        let l = m.lanes[j]
+        let (re, im) = (0.0f32, 0.0f32)
+        for i in source..j { re = re + l.much[i] * g[i].re; im = im + l.much[i] * g[i].im }
+        if re == 0.0 && im == 0.0 { continue }
+        let h = if whole && !(l.kind is .Drive) { Turned { re: if l.taken { 0.0 } else { 1.0 }, im: 0.0 } } else { lane_through(l, hz) }
+        g[j] = Turned { re: re * h.re - im * h.im, im: re * h.im + im * h.re }
+    }
+    let (re, im) = (0.0f32, 0.0f32)
+    for i in source..end { re = re + to[i] * g[i].re; im = im + to[i] * g[i].im }
+    re * re + im * im
+}
+
+priv fn source_of(k: StepKind) -> bool { k is .Sine || k is .Saw || k is .Pulse || k is .Noise }
+priv fn filter_of(k: StepKind) -> bool { k is .Low || k is .Band || k is .High || k is .Mild }
+
+/// Whether anything that sounds goes through a filter.
+pub fn SumMoment.filtered(m: SumMoment) -> bool { for l in m.lanes { if filter_of(l.kind) { for x in l.much { if x != 0.0 { return true } } } }; false }
+
+/// What its filters leave of a tone, in decibels: the sound with them against the same sound without them.
+/// A sine has only one tone: it counts only where nothing broader sounds.
+pub fn SumMoment.filter_db(m: SumMoment, hz: f32) -> f32 {
+    let (with, without) = (0.0f32, 0.0f32)
+    for broad in [true, false] {
+        for i in 0..m.lanes.len() {
+            let l = m.lanes[i]
+            if !source_of(l.kind) || broad == (l.kind is .Sine) { continue }
+            let dense = if l.kind is .Noise { 0.0000139 } else if l.kind is .Sine { 1.0 } else { 0.2 * std.f32.max(1.0, l.hz) / (hz * hz) }
+            with = with + dense * m.left(i, hz, false, m.out, m.lanes.len())
+            without = without + dense * m.left(i, hz, true, m.out, m.lanes.len())
+        }
+        if without > 0.0 { break }
+    }
+    if without <= 0.0 { return 0.0 }
+    10.0 * std.f32.log10(std.f32.max(0.00000000001, with / without))
+}
+
+/// How strong it is: the root of all its power.
+pub fn SumMoment.strength(m: SumMoment) -> f32 { std.f32.sqrt(m.power(m.out, m.lanes.len())) }
+
+// All the power in a mix of the first `end` blocks.
+priv fn SumMoment.power(m: SumMoment, to: [f32; 24], end: u64) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..end {
+        let l = m.lanes[i]
+        if l.kind is .Sine { sum = sum + 0.5 * m.left(i, l.hz, false, to, end) }
+        else if l.kind is .Noise { let hz: f32 = 40.0; while hz < 20000.0 { sum = sum + 0.0000139 * 0.7 * hz * m.left(i, hz, false, to, end); hz = hz * 2.0 } }
+        else if l.kind is .Saw || l.kind is .Pulse {
+            // Overtone by overtone, and further up some at once.
+            for (nth, many) in [(1.0f32, 1.0f32), (2.0, 1.0), (3.0, 1.0), (4.0, 1.5), (6.0, 2.0), (8.0, 3.0), (12.0, 4.0), (16.0, 6.0), (24.0, 8.0), (32.0, 12.0), (48.0, 16.0)] {
+                if l.hz * nth > 20000.0 { break }
+                sum = sum + 0.2 * many / (nth * nth) * m.left(i, l.hz * nth, false, to, end)
+            }
+        }
+    }
+    sum
+}

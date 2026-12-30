@@ -1,0 +1,148 @@
+namespace worn_tape
+
+// A worn tape machine. The
+// sound drifts in pitch, saturates and loses its top. It may use nothing but
+// its numbers: this package may only calculate. Its settings arrive for each frame,
+// held between the ends the table of blocks gives them.
+priv const LINE: u64 = 4096
+priv const TURN: f32 = 6.2831855
+priv const SOFTLY: f32 = 1.0 / 4800.0
+
+pub struct State {
+    priv left: Vec<f32>,
+    priv right: Vec<f32>,
+    priv at: u64,
+    priv phase: f32,
+    priv low_l: f32,
+    priv low_r: f32,
+    // For so many frames what comes in is added to what is there, see `wind_back`.
+    priv adds: u64,
+    // More than 0: what comes in is there at once, and comes in over so many frames.
+    priv soft: u64,
+    // How many frames late the last one was heard.
+    priv late: u64,
+    // How much of its least sway there is, 0 to 1; under 0: nothing was played yet, so it is at once what it should be.
+    priv sways: f32,
+}
+
+/// Makes `to` the same as `from`. Takes no memory.
+pub fn into(from: State, mut to: State) {
+    let _ = std.slice.copy_from(mut to.left[..], from.left[..])
+    let _ = std.slice.copy_from(mut to.right[..], from.right[..])
+    to.at = from.at; to.phase = from.phase; to.low_l = from.low_l; to.low_r = from.low_r; to.adds = from.adds; to.soft = from.soft; to.late = from.late; to.sways = from.sways
+}
+
+pub fn new() -> State {
+    State { left: lanes.zeros(LINE), right: lanes.zeros(LINE), at: 0, phase: 0.0, low_l: 0.0, low_r: 0.0, adds: 0, soft: 0, late: 0, sways: -1.0 }
+}
+
+/// Whether nothing is left in it.
+pub fn rests(s: State) -> bool {
+    for n in 0..LINE { if s.left[n] != 0.0 || s.right[n] != 0.0 { return false } }
+    s.low_l.abs() < 1e-20 && s.low_r.abs() < 1e-20
+}
+/// Silences it at once, as if it had never been played.
+pub fn hush(mut s: State) { for n in 0..LINE { s.left[n] = 0.0; s.right[n] = 0.0 }; fresh(mut s) }
+/// Nothing is left in it, but it turns on where it was.
+pub fn still(mut s: State) { for n in 0..LINE { s.left[n] = 0.0; s.right[n] = 0.0 }; s.low_l = 0.0; s.low_r = 0.0; s.adds = 0; s.soft = 0; s.sways = -1.0 }
+/// The most frames it can be wound back, with all it still needs before them.
+pub const WINDS: u64 = LINE - 1900
+/// The same sound begins again `back` frames ago, softly over `over` frames, the first of them after `after`: what was
+/// on the tape from there on goes out in the same time, and the new one comes on top. So nothing is missing before it.
+/// The end of the old one went out softly already, over the last `over` frames that came in, once in each of the first
+/// `many` of `faded`: so much later than it was made softer there. `full`: the new one does not begin softly by itself.
+/// `turned`: other cards stand in front of it than before, or in another order.
+pub fn wind_back(mut s: State, back: u64, after: u64, over: u64, faded: [u64; 6], many: u64, full: bool, turned: bool) {
+    if back > WINDS || back < over { still(mut s); return }
+    s.at = (s.at + LINE - back) % LINE
+    s.adds = std.num.min(back, after + over)
+    s.soft = if full { over } else { 0 }
+    let ends = back - over
+    for n in 0..s.adds {
+        let much = down(n, after, over)
+        for k in 0..many { much = much / std.f32.max(down(n, ends + faded[k], over), 0.02) }
+        // Only what is already softer than it should be is lifted, and not without end.
+        much = std.f32.min(much, 8.0)
+        let at = (s.at + n) % LINE
+        s.left[at] = s.left[at] * much
+        s.right[at] = s.right[at] * much
+    }
+    if !turned { return }
+    // Its row stands in another order now: what is on it does not go on where the old one began to go out, nor
+    // where a late card in front stopped giving what it held in the old order. Down to nothing there, and up again.
+    dips(mut s, ends)
+    for k in 0..many { if faded[k] > 0 { dips(mut s, ends + faded[k]) } }
+}
+priv const DIP: u64 = 32
+priv fn dips(mut s: State, middle: u64) {
+    for n in 0..2 * DIP {
+        if middle + n < DIP || middle + n - DIP >= s.adds { continue }
+        let at = (s.at + middle + n - DIP) % LINE
+        let much = (if n < DIP { DIP - n - 1 } else { n - DIP }).to_f32() / DIP.to_f32()
+        s.left[at] = s.left[at] * much
+        s.right[at] = s.right[at] * much
+    }
+}
+priv fn down(n: u64, after: u64, over: u64) -> f32 { if n < after { 1.0 } else if n + 1 >= after + over { 0.0 } else { (after + over - n - 1).to_f32() / over.to_f32() } }
+/// As if it had never been played, when nothing is left in it.
+pub fn fresh(mut s: State) { s.adds = 0; s.soft = 0; s.late = 0; s.at = 0; s.phase = 0.0; s.low_l = 0.0; s.low_r = 0.0; s.sways = -1.0 }
+/// `to` becomes what `from` is, with all it remembers `much` times as loud: for a gain that was in front of it and now is behind it.
+pub fn over_by(mut to: State, from: State, much: f32) {
+    over(mut to, from)
+    for n in 0..LINE { to.left[n] = to.left[n] * much; to.right[n] = to.right[n] * much }
+    to.low_l = to.low_l * much; to.low_r = to.low_r * much
+}
+/// `to` becomes what `from` is, in the memory it has.
+pub fn over(mut to: State, from: State) {
+    for n in 0..LINE { to.left[n] = from.left[n]; to.right[n] = from.right[n] }
+    to.at = from.at; to.phase = from.phase; to.low_l = from.low_l; to.low_r = from.low_r; to.adds = from.adds; to.soft = from.soft; to.late = from.late; to.sways = from.sways
+}
+
+/// How many frames late it is heard just now.
+pub fn late(s: State) -> u64 { s.late }
+
+/// Change a stretch of stereo sound in place.
+pub fn play(mut s: State, wobble: [f32], rate: [f32], drive: [f32], mix: [f32], mut left: [f32], mut right: [f32]) {
+    for n in 0..left.len {
+        // What is no number would stay in what it remembers. A healthy sound and a healthy knob go through as they are.
+        let (wobble, rate, drive, mix) = (fine(wobble[n]), fine(rate[n]), fine(drive[n]), fine(mix[n]))
+        left[n] = fine(left[n])
+        right[n] = fine(right[n])
+        if s.adds > 0 {
+            s.adds = s.adds - 1
+            let much = if s.soft == 0 { 1.0f32 } else if s.adds >= s.soft { 0.0 } else { 1.0 - s.adds.to_f32() / s.soft.to_f32() }
+            s.left[s.at] = s.left[s.at] + much * left[n]
+            s.right[s.at] = s.right[s.at] + much * right[n]
+        } else {
+            s.left[s.at] = left[n]
+            s.right[s.at] = right[n]
+        }
+        s.phase = s.phase + TURN * rate / 48000.0
+        if s.phase > TURN { s.phase = s.phase - TURN }
+        let push = 1.0 + 7.0 * drive
+        let level = 1.0 / soft(push)
+        // Below 0.02 the sway goes to nothing: at 0 the tape stands still. However fast the knob turns, that takes 100 ms,
+        // or the tape would run many times too fast for a moment and click.
+        let aim = std.f32.min(1.0, 50.0 * wobble)
+        s.sways = if s.sways < 0.0 { aim } else { std.f32.max(s.sways - SOFTLY, std.f32.min(s.sways + SOFTLY, aim)) }
+        let back = 4.0 + (40.0 * s.sways + 900.0 * wobble) * (1.0 + std.f32.sin(s.phase))
+        let whole = back.to_u64()
+        let part = back - whole.to_f32()
+        let a = (s.at + LINE - whole) % LINE
+        let b = (a + LINE - 1) % LINE
+        let l = soft((s.left[a] + part * (s.left[b] - s.left[a])) * push) * level
+        let r = soft((s.right[a] + part * (s.right[b] - s.right[a])) * push) * level
+        // `over_by` may have made what is on the tape louder than any number.
+        s.low_l = fine(s.low_l + 0.6 * (l - s.low_l))
+        s.low_r = fine(s.low_r + 0.6 * (r - s.low_r))
+        left[n] = left[n] + mix * (s.low_l - left[n])
+        right[n] = right[n] + mix * (s.low_r - right[n])
+        s.at = (s.at + 1) % LINE
+        s.late = whole
+    }
+}
+
+/// What is no usable number is 0.
+@inline(always)
+priv fn fine(x: f32) -> f32 { if x.abs() <= 1000000000000000000000000000000.0 { x } else { 0.0 } }
+priv fn soft(x: f32) -> f32 { x / (1.0 + x.abs()) }

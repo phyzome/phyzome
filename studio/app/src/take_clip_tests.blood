@@ -1,0 +1,181 @@
+namespace app
+
+// Copy, Cut and Paste of a block of a take, and Option with a pull, from the hand to the file.
+
+// The song of the tests with a track "sings" at the end and the block p1 on it: beats 0 to 3 s of a recording of 4 s, louder and faded.
+priv fn tc_song(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError, std.json.Bad, one.Wrong } {
+    let path = saved_as(folder, read_song_file("studio/tests/studio/new-song.json")?)?
+    let json = sw_after(sw_song(path, 4u64)?, ["{\"set\":\"lines.sung\",\"to\":[{\"as\":\"p1\",\"at\":4,\"of\":\"low\",\"from\":0.5,\"to\":1.5,\"gain\":1.5,\"fades\":[20,30],\"who\":\"person\"}]}"])?
+    atomic_write_text(path, one.song_text(std.json.Value.parse(json)?))?
+    path
+}
+priv fn tc_track(d: NewDesk) -> u64 { for i in 0..d.app.song.parts.len() { if d.app.song.parts[i].id == "sings" { return i } }; 1000u64 }
+// A press on the block that begins at this beat, and let go: it is picked. The lane is 1000 points wide and shows the whole song.
+priv fn tc_pick(mut d: NewDesk, beat: f64) {
+    let i = tc_track(d)
+    let at = ((beat + 0.5 - d.app.view.from_beat) / d.app.view.span_beats).to_f32()
+    d.does(app_ui.StudioMsg.LaneHand { index: i, phase: 0u8, x: at * 1000.0, y: 100.0, ratio: at, wide: 1000.0 })
+    d.does(app_ui.StudioMsg.LaneHand { index: i, phase: 2u8, x: at * 1000.0, y: 100.0 })
+}
+priv fn tc_pull(mut d: NewDesk, beat: f64, by: f64) {
+    let i = tc_track(d)
+    let (at, to) = (((beat + 0.5 - d.app.view.from_beat) / d.app.view.span_beats).to_f32(), ((beat + 0.5 + by - d.app.view.from_beat) / d.app.view.span_beats).to_f32())
+    d.does(app_ui.StudioMsg.LaneHand { index: i, phase: 0u8, x: at * 1000.0, y: 100.0, ratio: at, wide: 1000.0, mods: d.app.keys_down })
+    d.does(app_ui.StudioMsg.LaneHand { index: i, phase: 1u8, x: to * 1000.0, y: 100.0, ratio: to })
+    d.does(app_ui.StudioMsg.LaneHand { index: i, phase: 2u8, x: to * 1000.0, y: 100.0 })
+}
+priv fn tc_goes(mut sess: SongSession, mut d: NewDesk) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { drain_pending_commits(mut sess, mut d.app).failed_parts.is_empty() }
+priv fn tc_line(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, live.LiveError } { word_at(std.json.Value.parse(read_song_file(path)?)?, ["lines", "sung"]) }
+const TC_ONE: str = "\"of\":\"low\",\"from\":0.5,\"to\":1.5,\"gain\":1.5,\"fades\":[20,30],\"who\":\"person\"}"
+
+test "a take is copied and lies at the line again, with all it says and a name of its own; one Undo, and the recording is there once" {
+    provide { std.sys.Host } {
+        let path = tc_song("take-copy")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let first = read_song_file(path)?
+        let d = new_desk(sess.current_info)
+        tc_pick(mut d, 4.0)
+        d.does(app_ui.StudioMsg.ClipCopy)
+        assert tc_goes(mut sess, mut d) && d.app.notice_text == "Copied a take of 1.0 s" && read_song_file(path)? == first && !sess.can_undo()
+        d.app.head_beat = 12.3456
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert tc_goes(mut sess, mut d)
+        std.test.assert_eq("the line", tc_line(path)?, "[{\"as\":\"p1\",\"at\":4,$TC_ONE,{\"as\":\"p1_2\",\"at\":12.346,$TC_ONE]")
+        assert keys_at(std.json.Value.parse(read_song_file(path)?)?, "recordings").len() == 2u64
+        // The new one is in hand: Copy, Delete and a pull are about it.
+        assert d.app.picked_piece() == .Some(1u64) && d.app.last_pick is .Take && d.app.notice_text == "Paste take"
+        assert sess.undo().is_some() && read_song_file(path)? == first && !sess.can_undo()
+        // And again, from the same clip; then it is taken out.
+        d.app.song = clone_song_info(sess.current_info)
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert tc_goes(mut sess, mut d)
+        d.does(app_ui.StudioMsg.NotesDeleteSelected)
+        assert tc_goes(mut sess, mut d) && read_song_file(path)? == first
+    }
+}
+
+test "Cut takes the block and Paste brings it back; two quick ones do not lose it; copied and pasted in one breath" {
+    provide { std.sys.Host } {
+        let path = tc_song("take-cut")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let first = read_song_file(path)?
+        let d = new_desk(sess.current_info)
+        tc_pick(mut d, 4.0)
+        d.does(app_ui.StudioMsg.ClipCut)
+        assert tc_goes(mut sess, mut d) && tc_line(path)? == "[]" && d.app.notice_text == "Cut take"
+        d.does(app_ui.StudioMsg.ClipCut)
+        assert tc_goes(mut sess, mut d) && d.app.notice_text == "No take is picked" && d.app.clip is .Take { .. }
+        d.app.head_beat = 8.0
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert tc_goes(mut sess, mut d)
+        std.test.assert_eq("the line", tc_line(path)?, "[{\"as\":\"p1_2\",\"at\":8,$TC_ONE]")
+        assert sess.undo().is_some() && sess.undo().is_some() && read_song_file(path)? == first
+        d.app.song = clone_song_info(sess.current_info)
+        tc_pick(mut d, 4.0)
+        d.app.head_beat = 16.0
+        d.does(app_ui.StudioMsg.ClipCopy)
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert tc_goes(mut sess, mut d) && d.app.song.parts[tc_track(d)].pieces.len() == 2u64
+    }
+}
+
+test "on another track, behind the end and on a locked one nothing is pasted, and the bar says why" {
+    provide { std.sys.Host } {
+        let path = tc_song("take-refused")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let first = read_song_file(path)?
+        let d = new_desk(sess.current_info)
+        tc_pick(mut d, 4.0)
+        d.does(app_ui.StudioMsg.ClipCopy)
+        assert tc_goes(mut sess, mut d)
+        d.app.head_beat = sess.current_info.beats
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert d.app.pending_commits.is_empty() && d.app.notice_text.starts_with("Not pasted")
+        d.app.head_beat = 20.0
+        let i = tc_track(d)
+        d.does(app_ui.StudioMsg.SelectPart { index: 0u64 })
+        d.does(app_ui.StudioMsg.ClipPaste)
+        let _ = tc_goes(mut sess, mut d)
+        assert d.app.notice_text == "Not done: ${d.app.song.parts[0].id} is not a track for recordings" && read_song_file(path)? == first
+        d.does(app_ui.StudioMsg.SelectPart { index: i })
+        d.app.song.parts[i].locked = true
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert d.app.pending_commits.is_empty() && d.app.notice_text == "sings is locked"
+        // It sticks out over the end: it is there, and that is said.
+        d.app.song.parts[i].locked = false
+        d.app.head_beat = sess.current_info.beats - 1.0
+        d.does(app_ui.StudioMsg.ClipPaste)
+        assert tc_goes(mut sess, mut d) && d.app.notice_text == "Paste take, the song ends before it does"
+        assert sess.undo().is_some() && read_song_file(path)? == first
+    }
+}
+
+test "a Copy or Cut that cannot be done says so and leaves the clip empty, so that Paste brings nothing older" {
+    provide { std.sys.Host } {
+        let path = tc_song("take-empty")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let first = read_song_file(path)?
+        let d = new_desk(sess.current_info)
+        let i = tc_track(d)
+        let other = 0u64
+        for j in 0..d.app.song.parts.len() { if !d.app.song.parts[j].is_group && j != i { other = j } }
+        for k in 0..5u64 {
+            d.does(app_ui.StudioMsg.SelectPart { index: other })
+            d.does(app_ui.StudioMsg.ClipCopy)
+            let kept = tc_goes(mut sess, mut d)
+            std.test.assert_eq("$k ${d.app.notice_text}", kept && d.app.clip is .Part { .. }, true)
+            d.app.notice_text = ""
+            tc_pick(mut d, 4.0)
+            if k == 0 { d.app.last_pick = .Card; d.does(app_ui.StudioMsg.ClipCopy) }
+            if k == 1 { d.app.last_pick = .Notes; d.app.piece_pick = .None; d.does(app_ui.StudioMsg.ClipCopy) }
+            if k == 2 { d.app.song.parts[i].locked = true; d.does(app_ui.StudioMsg.ClipCut); d.app.song.parts[i].locked = false }
+            // The take went away under the hand, by another program.
+            if k == 3 { d.app.song.parts[i].pieces[0].id = "gone"; d.app.piece_pick = .Some(app_ui.PiecePick { part: "sings", id: "gone" }); d.does(app_ui.StudioMsg.ClipCopy); d.app.song.parts[i].pieces[0].id = "p1" }
+            if k == 4 { d.app.song.parts[i].pieces[0].id = "gone"; d.app.piece_pick = .Some(app_ui.PiecePick { part: "sings", id: "gone" }); d.does(app_ui.StudioMsg.ClipCut); d.app.song.parts[i].pieces[0].id = "p1" }
+            let _ = tc_goes(mut sess, mut d)
+            std.test.assert_eq("$k ${d.app.notice_text}", d.app.clip is .Nothing && d.app.notice_text != "", true)
+            d.does(app_ui.StudioMsg.ClipPaste)
+            let _ = tc_goes(mut sess, mut d)
+            assert d.app.notice_text == "Nothing was cut or copied yet" && read_song_file(path)? == first
+        }
+    }
+}
+
+test "Option and a pull leave the take where it is and put a copy down; without Option it moves; with Control it lands anywhere" {
+    provide { std.sys.Host } {
+        let path = tc_song("take-pull")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let first = read_song_file(path)?
+        let d = new_desk(sess.current_info)
+        d.app.keys_down = app_ui.KEY_OPTION
+        tc_pull(mut d, 4.0, 8.0)
+        assert tc_goes(mut sess, mut d)
+        std.test.assert_eq("the line", tc_line(path)?, "[{\"as\":\"p1\",\"at\":4,$TC_ONE,{\"as\":\"p1_2\",\"at\":12,$TC_ONE]")
+        assert d.app.picked_piece() == .Some(1u64)
+        assert sess.undo().is_some() && read_song_file(path)? == first
+        // Not onto itself.
+        d.app.song = clone_song_info(sess.current_info)
+        tc_pull(mut d, 4.0, 2.0)
+        assert d.app.pending_commits.is_empty() && d.app.notice_text == "A take lies there"
+        d.app.keys_down = 0u32
+        tc_pull(mut d, 4.0, 8.0)
+        assert tc_goes(mut sess, mut d) && tc_line(path)? == "[{\"as\":\"p1\",\"at\":12,$TC_ONE]"
+        assert sess.undo().is_some()
+        d.app.song = clone_song_info(sess.current_info)
+        d.app.keys_down = app_ui.KEY_CONTROL
+        let i = tc_track(d)
+        let x = (4.5 / d.app.view.span_beats).to_f32()
+        d.does(app_ui.StudioMsg.LaneHand { index: i, phase: 0u8, x: x * 1000.0, y: 100.0, ratio: x, wide: 1000.0 })
+        d.does(app_ui.StudioMsg.LaneHand { index: i, phase: 1u8, x: 900.0, y: 100.0, ratio: (12.13 / d.app.view.span_beats).to_f32() })
+        assert (d.app.piece.at - 11.63).abs() < 0.02 && d.app.piece.at != d.app.piece.at.round()
+        // The key is let go with the mouse at rest: on the grid at once.
+        d.app.keys_down = 0u32
+        d.app.keys_changed()
+        assert d.app.piece.at == 12.0
+    }
+}

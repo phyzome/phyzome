@@ -1,0 +1,30 @@
+namespace app
+
+// A line that comes from the take: its value in `drawn` is the word "take". Neither a pulled point nor moved notes write a list over it.
+
+test "a line from the take: no point of it is pulled, and moved, copied and deleted bars leave its word alone" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/blocks-song.json")?
+        let info = read_song(json)?
+        let song = std.json.Value.parse(json)?
+        let points = word_at(song, ["parts", "first", "drawn", "cutoff"])
+        let taken = song.encode().replace(points, "\"take\"")
+        assert name_at(std.json.Value.parse(taken)?, ["parts", "first", "drawn", "cutoff"]) == "take"
+        let i = ss_find_part(info, "first")
+        let why = try { let _ = new_edit(taken, info, step(i, "first", "__lane_point__", 500.0, "cutoff|0"))?; "" } catch { live.LiveError { why } => why.clone() }
+        assert why == "this line comes from the take, not from the hand"
+        for word in ["move|16|32|16", "copy|16|32|16", "delete|16|32|0"] {
+            for (text, moves) in [(json.clone(), true), (taken.clone(), false)] {
+                let out = NewEdit { json: "", changes: [], part: "first", also: "" }
+                block_changes(std.json.Value.parse(text)?, info, step(i, "first", app_ui.BLOCK_EDIT_KEY, 0.0, word), mut out)?
+                let (lines, notes) = (false, false)
+                for c in out.changes { if c.contains(".drawn.") { lines = true }; if c.contains("=lines.") { notes = true } }
+                assert notes && lines == moves
+            }
+        }
+        // Back home its word goes as it was.
+        let said = ""
+        for c in changes_home(taken, "first") { if c.contains(".drawn.cutoff") { said = c.clone() } }
+        assert said == "{\"set\":\"=parts.first.drawn.cutoff\",\"to\":\"take\"}"
+    }
+}

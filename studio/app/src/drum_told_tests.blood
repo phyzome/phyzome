@@ -1,0 +1,59 @@
+namespace app
+
+test "a drum is known by its sound: none of ours is missed, and nothing that is held is taken for one, whatever it is called" {
+    provide { std.sys.Host } {
+        for (name, text) in NEW_VOICES { std.test.assert_eq(name, is_struck(read_value(text)), name == "kick" || name == "snare" || name == "hat") }
+        for (name, text) in READY_VOICES { std.test.assert_eq(name, is_struck(read_value(text)), name == "wood_kick" || name == "wood_snare" || name == "thin_hat" || name.ends_with("_kit")) }
+        // A click of its own beside what is held makes no drum.
+        assert !is_struck(read_value("{\"voice\":[{\"as\":\"amp\",\"do\":\"gate\"},{\"as\":\"tick\",\"do\":\"gate\",\"hold\":1}],\"out\":\"a * amp + b * tick\"}"))
+        // By its name a pad is a drum ("beat"), and a kick is none.
+        let path = saved_as("struck", new_song("x"))?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        for (sound, called) in [("pad", "Heartbeat pad"), ("lead", "Prime lead"), ("kick", "Low thing"), ("wood_snare", "Anna")] {
+            let which = 0u64
+            for i in 0..NEW_VOICES.len() { if NEW_VOICES[i].0 == sound { which = i } }
+            for i in 0..READY_VOICES.len() { if READY_VOICES[i].0 == sound { which = NEW_VOICES.len() + 1u64 + i } }
+            d.app.pending_commits.push(app_ui.PendingFileEdit { part_idx: 0u64, part_id: if sess.current_info.parts.is_empty() { "" } else { sess.current_info.parts[0].id.clone() }, param_key: app_ui.PART_EDIT_KEY, is_word: true, num_val: 0.0, word_val: "new|$which", off_mask: 0u32 })
+            let _ = drain_pending_commits(mut sess, mut d.app)
+            let i = ss_find_part(sess.current_info, sess.part_now)
+            d.app.pending_commits.push(app_ui.PendingFileEdit { part_idx: i, part_id: sess.part_now.clone(), param_key: app_ui.PART_EDIT_KEY, is_word: true, num_val: 0.0, word_val: "name|$called", off_mask: 0u32 })
+            let _ = drain_pending_commits(mut sess, mut d.app)
+            let p = sess.current_info.parts[ss_find_part(sess.current_info, sess.part_now)]
+            std.test.assert_eq("$called: ${p.called} ${d.app.notice_text}", p.typed == called && p.strikes == (sound == "kick" || sound == "wood_snare"), true)
+        }
+    }
+}
+
+// Every sound we give with Studio, by the folders themselves: one that comes new has to be told here too.
+test "every ready sound that is a drum by its list is told as one, and no other" {
+    provide { std.sys.Host } {
+        let .List { items } = read_value(read_song_file("sounds/list.json")?) else { assert false; return }
+        assert items.len() >= 25
+        let struck = 0u64
+        for k in 0..items.len() {
+            let it = items[k].clone()
+            let id = name_at(it, ["id"])
+            let .Some(file) = read_value(read_song_file("sounds/$id.json")?).get_view("sound") else { std.test.assert_eq("$id has a sound", false, true); return }
+            // The first of its words says what it is.
+            let first = ""
+            if it.get_view("words") is .Some(all) && all is .List { items } { if items.len() > 0u64 { first = (items[0].as_str() ?? "").clone() } }
+            let drum = first == "drum" || file.get_view("kit").is_some()
+            std.test.assert_eq("$id, first word $first, sum ${voice_sum(file)}", is_struck(file), drum)
+            if drum { struck = struck + 1u64 }
+        }
+        std.test.assert_eq("$struck drums", struck >= 7, true)
+        let ours = 0u64
+        for f in std.sys.Fs.list(ss_resolve_path(["studio/tests/begin"])?)? {
+            let file = f.name.clone()
+            if !file.ends_with(".json") { continue }
+            let sound = read_value(read_song_file("studio/tests/begin/$file")?)
+            let (drum, called) = (false, name_at(sound, ["title"]).split(",")[0].clone().lower())
+            for word in ["kick", "snare", "hat", "tom", "clap", "crack", "cymbal"] { if called.contains(word) { drum = true } }
+            std.test.assert_eq("$file, ${name_at(sound, ["title"])}, sum ${voice_sum(sound)}", is_struck(sound), drum)
+            if drum { ours = ours + 1u64 }
+        }
+        std.test.assert_eq("$ours of our own", ours >= 9, true)
+    }
+}

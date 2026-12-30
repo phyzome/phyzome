@@ -1,0 +1,779 @@
+namespace app_ui
+
+// The notes under the song: where a key and a beat lie, their names, which notes are in each other's way, and the drawing.
+// A canvas takes 128 triangles and 256 strokes and leaves out the rest without a word; the drawing here stays below that.
+
+pub const NOTES_BAR_H: f32 = 30.0
+pub const NOTES_KEYS_W: f32 = 52.0
+pub const NOTES_RULER_H: f32 = 18.0
+pub const NOTES_MIN_KEYS: i32 = 24
+pub const NOTES_KEY_PT: f32 = 15.0
+pub const NOTES_EPS: f64 = 1.0e-4
+/// The most strokes one canvas is given; what needs more goes on in the next one.
+pub const NOTES_MAX_STROKES: u64 = 240u64
+/// The line of strengths under the roll, and the least that is left to the roll beside it.
+const DOTS_MOST_H: f32 = 72.0
+const DOTS_LEAST_H: f32 = 36.0
+const ROLL_LEAST_H: f32 = 90.0
+pub const NOTES_DEFAULT_STEP: f64 = 0.25
+pub const NOTES_DEFAULT_LEN: f64 = 1.0
+pub const NOTES_DEFAULT_VEL: u8 = 90u8
+pub const NOTES_EDIT_KEY: str = "__note_edit__"
+
+@derive(Copy)
+pub struct NoteGrid {
+    pub from: f64
+    pub beats: f64
+    pub low: f64
+    pub keys: f64
+    pub w: f32
+    pub h: f32
+}
+
+@derive(Copy)
+pub struct NoteHit {
+    pub index: u64
+    pub at_end: bool
+    pub at_start: bool
+    /// Beside the note, on the place that is only there to pull its end by.
+    pub beside: bool
+}
+
+/// The least room to take an end of a note by.
+pub const NOTE_END: f32 = 5.0
+
+@derive(Copy)
+pub struct NoteBox {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@derive(Copy)
+pub struct NotesState {
+    pub open: bool
+    pub step: f64
+    pub low_key: f64
+    pub key_span: f64
+    pub keys_of_part: i64
+    pub last_len: f64
+    pub last_vel: u8
+    /// How long the pencil's notes are, in beats; 0: like the last one.
+    pub write_len: f64
+    /// Of a plain click, and of one while Cmd is held.
+    pub tool: NotesTool
+    pub second: NotesTool
+    /// The open list of tools, 1 of the plain click, 2 of the other, 0 none; and where it hangs.
+    pub list: u8
+    list_x: f32
+    list_y: f32
+}
+
+pub fn NotesState.new() -> NotesState {
+    NotesState {
+        open: false,
+        step: NOTES_DEFAULT_STEP,
+        low_key: 48.0,
+        key_span: 24.0,
+        keys_of_part: -1i64,
+        last_len: NOTES_DEFAULT_LEN,
+        last_vel: NOTES_DEFAULT_VEL,
+        write_len: 0.0,
+        tool: .Arrow,
+        second: .Pencil,
+        list: 0u8,
+        list_x: 0.0,
+        list_y: 0.0,
+    }
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn is_black_key(key: i32) -> bool {
+    let m = ((key % 12i32) + 12i32) % 12i32
+    m == 1i32 || m == 3i32 || m == 6i32 || m == 8i32 || m == 10i32
+}
+
+pub fn pitch_name(key: i32) -> str {
+    let k = clamp_i32(key, 0i32, 127i32)
+    let m = k % 12i32
+    let oct = k / 12i32 - 1i32
+    let name = match m {
+        0i32 => "C",
+        1i32 => "C#",
+        2i32 => "D",
+        3i32 => "D#",
+        4i32 => "E",
+        5i32 => "F",
+        6i32 => "F#",
+        7i32 => "G",
+        8i32 => "G#",
+        9i32 => "A",
+        10i32 => "A#",
+        _ => "B",
+    }
+    "${name}${oct}"
+}
+
+pub fn note_step_value(idx: u64) -> f64 {
+    match idx {
+        0u64 => 1.0,
+        1u64 => 0.5,
+        2u64 => 1.0 / 3.0,
+        3u64 => 0.25,
+        _ => 0.125,
+    }
+}
+
+pub fn snap_down(beat: f64, step: f64) -> f64 {
+    let st = if step > 1.0e-6 { step } else { 0.25 }
+    (beat / st + 1.0e-6).floor() * st
+}
+
+pub fn snap_round(beat: f64, step: f64) -> f64 {
+    let st = if step > 1.0e-6 { step } else { 0.25 }
+    (beat / st).round() * st
+}
+
+pub fn notes_fit_range(notes: [live.NoteInfo], h: f32) -> (f64, f64) {
+    let avail = if h > NOTES_RULER_H + 12.0 { h - NOTES_RULER_H } else { 180.0 }
+    let few = (avail / NOTES_KEY_PT).ceil().to_i32()
+    let low: i32 = if notes.len() == 0u64 { 54i32 } else { 127i32 }
+    let high: i32 = if notes.len() == 0u64 { 66i32 } else { 0i32 }
+    for i in 0..notes.len() {
+        let k = clamp_i32(notes[i].key, 0i32, 127i32)
+        if k < low { low = k }
+        if k > high { high = k }
+    }
+    let span = high - low + 7i32
+    if span < NOTES_MIN_KEYS { span = NOTES_MIN_KEYS }
+    if span < few { span = few }
+    if span > 128i32 { span = 128i32 }
+    let mid = (low + high + 1i32) / 2i32
+    let start = clamp_i32(mid - span / 2i32, 0i32, 128i32 - span)
+    (start.to_f64(), span.to_f64())
+}
+
+pub fn notes_octave_range(octs: i32, center_key: f64) -> (f64, f64) {
+    if octs <= 0i32 {
+        return (0.0, 128.0)
+    }
+    let span = clamp_i32(octs * 12i32, 12i32, 128i32).to_f64()
+    let low = if octs == 1i32 {
+        (center_key / 12.0).floor() * 12.0
+    } else {
+        ((center_key - span * 0.5) / 12.0).round() * 12.0
+    }
+    (low.clamp(0.0, 128.0 - span), span)
+}
+
+pub fn notes_clash(beat: f64, len: f64, key: i32, notes: [live.NoteInfo], skip_idx: i64) -> bool {
+    let end = beat + len
+    for i in 0..notes.len() {
+        if i.to_i64() == skip_idx { continue }
+        let o = notes[i]
+        if o.key == key {
+            let ob = o.beat.to_f64()
+            let oe = ob + o.len.to_f64()
+            if beat < oe - NOTES_EPS && ob < end - NOTES_EPS {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn notes_fitted_len(beat: f64, len: f64, key: i32, notes: [live.NoteInfo], skip_idx: i64, song_end: f64) -> f64 {
+    let room = if song_end > beat { song_end - beat } else { len }
+    let max_len = if len < room { len } else { room }
+    for i in 0..notes.len() {
+        if i.to_i64() == skip_idx { continue }
+        let o = notes[i]
+        if o.key == key {
+            let ob = o.beat.to_f64()
+            if ob >= beat - NOTES_EPS {
+                let gap = ob - beat
+                if gap > 1.0e-3 && gap < max_len {
+                    max_len = gap
+                }
+            }
+        }
+    }
+    max_len
+}
+
+pub fn notes_make_drawn(beat: f64, key: i32, step: f64, len: f64, vel: u8, song_end: f64) -> live.NoteInfo {
+    let st = if step > 1.0e-6 { step } else { 0.25 }
+    let end_max = if song_end - st > 0.0 { song_end - st } else { 0.0 }
+    let b = snap_down(beat, st).clamp(0.0, end_max)
+    let avail = if song_end - b > 0.0 { song_end - b } else { st }
+    let l = if len < avail { len } else { avail }
+    live.NoteInfo {
+        beat: b.to_f32(),
+        len: (if l > 1.0e-3 { l } else { st }).to_f32(),
+        key: clamp_i32(key, 0i32, 127i32),
+        vel,
+    }
+}
+
+pub fn NoteGrid.key_h(g: NoteGrid) -> f32 {
+    let ks = if g.keys > 1.0 { g.keys } else { 1.0 }
+    let avail = if g.h > NOTES_RULER_H + 1.0 { g.h - NOTES_RULER_H } else { 1.0 }
+    avail / ks.to_f32()
+}
+
+pub fn NoteGrid.x_of(g: NoteGrid, beat: f64) -> f32 {
+    let span = if g.beats > 1.0e-6 { g.beats } else { 1.0e-6 }
+    ((beat - g.from) / span).to_f32() * g.w
+}
+
+pub fn NoteGrid.y_of(g: NoteGrid, key: i32) -> f32 {
+    NOTES_RULER_H + (g.low + g.keys - 1.0 - key.to_f64()).to_f32() * NoteGrid.key_h(g)
+}
+
+pub fn NoteGrid.beat_at(g: NoteGrid, x: f32) -> f64 {
+    let w = if g.w > 1.0 { g.w } else { 1.0 }
+    g.from + (x / w).to_f64() * g.beats
+}
+
+pub fn NoteGrid.key_at(g: NoteGrid, y: f32) -> i32 {
+    let kh = NoteGrid.key_h(g)
+    let up = g.low + g.keys - ((y - NOTES_RULER_H) / kh).to_f64()
+    let low_i = (g.low + 1.0e-6).floor().clamp(0.0, 127.0).to_i32()
+    let high_i = clamp_i32((g.low + g.keys - 1.0e-6).ceil().to_i32() - 1i32, low_i, 127i32)
+    clamp_i32(up.ceil().to_i32() - 1i32, low_i, high_i)
+}
+
+pub fn NoteGrid.rect_of(g: NoteGrid, n: live.NoteInfo) -> Option<NoteBox> {
+    let low_i = (g.low + 1.0e-6).floor().clamp(0.0, 127.0).to_i32()
+    let high_i = clamp_i32((g.low + g.keys - 1.0e-6).ceil().to_i32(), low_i + 1i32, 128i32)
+    if n.key < low_i || n.key >= high_i {
+        return .None
+    }
+    let a = NoteGrid.x_of(g, n.beat.to_f64())
+    let b = NoteGrid.x_of(g, (n.beat + n.len).to_f64())
+    if b <= 0.0 || a >= g.w {
+        return .None
+    }
+    let ca = if a > 0.0 { a } else { 0.0 }
+    let cb = if b < g.w { b } else { g.w }
+    let kh = NoteGrid.key_h(g)
+    let rw = if cb - ca - 1.0 > 2.0 { cb - ca - 1.0 } else { 2.0 }
+    let rh = if kh - 1.0 > 2.0 { kh - 1.0 } else { 2.0 }
+    .Some(NoteBox { x: ca, y: NoteGrid.y_of(g, n.key), w: rw, h: rh })
+}
+
+/// The note under the hand, and whether it is held in the middle or by an end. A note with room has its ends inside; the
+/// shorter it is, the further they lie outside, so that the middle stays to move it by. Where notes lie side by side, the
+/// one that is under the hand comes before the end of its neighbour.
+pub fn NoteGrid.hit_test(g: NoteGrid, notes: [live.NoteInfo], x: f32, y: f32) -> Option<NoteHit> {
+    let best: Option<NoteHit> = .None
+    let best_d: f32 = 1.0e9
+    let rev = notes.len()
+    while rev > 0u64 {
+        rev = rev - 1u64
+        let .Some(bx) = NoteGrid.rect_of(g, notes[rev]) else { continue }
+        if y < bx.y - 0.5 || y > bx.y + bx.h + 1.0 { continue }
+        let half = bx.w * 0.5
+        let mid = bx.x + half
+        // From the middle to where an end begins, and to where it is over.
+        let inner = std.f32.max(half - 6.0, 3.0)
+        let outer = std.f32.max(half + 1.0, inner + NOTE_END)
+        let far = (x - mid).abs()
+        if far > outer { continue }
+        let under = far <= half
+        let beside = far > std.f32.max(half + 1.0, inner)
+        let at_start = x < mid - inner && NoteGrid.x_of(g, notes[rev].beat.to_f64()) >= 0.0
+        // An edge that is out of view cannot be taken, and beside it there is nothing.
+        if beside && x < mid && !at_start { continue }
+        let d = (y - (bx.y + bx.h * 0.5)).abs() + if under { 0.0 } else { 1000.0 + far - half }
+        if d < best_d {
+            best_d = d
+            best = .Some(NoteHit { index: rev, at_end: x > mid + inner, at_start, beside })
+        }
+    }
+    best
+}
+
+pub fn note_part_readonly(p: live.PartInfo) -> bool {
+    p.locked || p.is_group || p.records || p.voice == "always"
+}
+
+pub fn note_readonly_reason(p: live.PartInfo) -> str {
+    if p.locked { return "locked" }
+    if p.is_group { return "group" }
+    if p.records { return "audio" }
+    if p.voice == "always" { return "always" }
+    ""
+}
+
+priv fn fmt_2dp(v: f64) -> str {
+    let scaled = (v * 100.0).round().to_i64()
+    let neg = scaled < 0i64
+    let abs_s = if neg { -scaled } else { scaled }
+    let whole = abs_s / 100i64
+    let frac = abs_s % 100i64
+    let pad = if frac < 10i64 { "0" } else { "" }
+    if neg { "-${whole}.${pad}${frac}" } else { "${whole}.${pad}${frac}" }
+}
+
+priv fn fmt_4dp(v: f64) -> str {
+    let scaled = (v * 10000.0).round().to_i64()
+    let neg = scaled < 0i64
+    let abs_s = if neg { -scaled } else { scaled }
+    let whole = abs_s / 10000i64
+    let frac = abs_s % 10000i64
+    let pad = if frac < 10i64 {
+        "000"
+    } else if frac < 100i64 {
+        "00"
+    } else if frac < 1000i64 {
+        "0"
+    } else {
+        ""
+    }
+    if neg { "-${whole}.${pad}${frac}" } else { "${whole}.${pad}${frac}" }
+}
+
+pub fn format_note_readout(n: live.NoteInfo) -> str {
+    let b = n.beat.to_f64()
+    let bar = (b / 4.0).floor().to_i64() + 1i64
+    let beat_in_bar = ((b - (bar - 1i64).to_f64() * 4.0)).floor().to_i64() + 1i64
+    "${pitch_name(n.key)}  ${bar}.${beat_in_bar}  ${fmt_2dp(n.len.to_f64())}b  v${n.vel}"
+}
+
+pub fn format_note_edit_word(action: str, old_n: live.NoteInfo, new_n: live.NoteInfo) -> str {
+    "${action}|${old_n.key},${fmt_4dp(old_n.beat.to_f64())},${fmt_4dp(old_n.len.to_f64())},${old_n.vel}|${new_n.key},${fmt_4dp(new_n.beat.to_f64())},${fmt_4dp(new_n.len.to_f64())},${new_n.vel}"
+}
+
+// --------------------------------------------------------- places
+
+/// How high the roll and the line of strengths are in `room`. Where little is left the line is lower, and before the
+/// roll gets under 90 points it is not there.
+pub fn notes_heights(room: f32) -> (f32, f32) {
+    let dots = (room * 0.24).clamp(DOTS_LEAST_H, DOTS_MOST_H).round()
+    if room - dots < ROLL_LEAST_H { (std.f32.max(ROLL_LEAST_H, room), 0.0) } else { (room - dots, dots) }
+}
+
+/// One dot of the line of strengths.
+@derive(Copy)
+pub struct StrengthDot { pub index: u64, pub x: f32, pub vel: u8 }
+
+const DOT_R: f32 = 3.5
+/// Dots of one chord stand so far apart.
+const DOT_APART: f32 = 7.0
+
+/// From strength 0 to 127 in a line of this height.
+fn dot_room(h: f32) -> f32 { std.f32.max(8.0, h - 14.0) }
+
+pub fn StrengthDot.y_in(d: StrengthDot, h: f32) -> f32 { h - 5.0 - d.vel.to_f32() / 127.0 * dot_room(h) }
+
+/// The dots in view, from left to right; those of one chord side by side, from its lowest note on.
+pub fn strength_dots(g: NoteGrid, notes: [live.NoteInfo]) -> Vec<StrengthDot> {
+    let order: Vec<u64> = []
+    for i in 0..notes.len() {
+        let b = notes[i].beat.to_f64()
+        if b >= g.from - NOTES_EPS && b < g.from + g.beats { order.push(i) }
+    }
+    order.sort_by { a, b =>
+        let (p, q) = (notes[a], notes[b])
+        if (p.beat - q.beat).abs() > 0.001 { if p.beat < q.beat { std.Ordering.Less } else { std.Ordering.Greater } }
+        else if p.key != q.key { if p.key < q.key { std.Ordering.Less } else { std.Ordering.Greater } }
+        else if a < b { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    let out: Vec<StrengthDot> = []
+    let i = 0u64
+    while i < order.len() {
+        let beat = notes[order[i]].beat
+        let j = i
+        while j < order.len() && (notes[order[j]].beat - beat).abs() <= 0.001 { j = j + 1 }
+        let x = NoteGrid.x_of(g, beat.to_f64()) + DOT_R
+        // Closer where the next note is near, so that a chord does not run over it.
+        let room = if j < order.len() { NoteGrid.x_of(g, notes[order[j]].beat.to_f64()) + DOT_R - x } else { 1000.0 }
+        let apart = (room / (j - i).to_f32()).clamp(2.0, DOT_APART)
+        for k in i..j { out.push(StrengthDot { index: order[k], x: x + (k - i).to_f32() * apart, vel: notes[order[k]].vel }) }
+        i = j
+    }
+    out
+}
+
+/// A note as it is drawn.
+@derive(Copy)
+pub struct RollNote { pub at: NoteBox, pub picked: bool }
+
+/// The notes in view, the picked ones last, so that they lie on top.
+pub fn roll_notes(g: NoteGrid, notes: [live.NoteInfo], picked: Vec<bool>) -> Vec<RollNote> {
+    let out: Vec<RollNote> = []
+    for turn in [false, true] { for i in 0..notes.len() {
+        if has(picked, i) != turn { continue }
+        if NoteGrid.rect_of(g, notes[i]) is .Some(at) { out.push(RollNote { at, picked: turn }) }
+    } }
+    out
+}
+
+/// A name on a key of the piano, `y` its upper edge.
+@derive(Copy)
+pub struct KeyName { pub y: f32, pub key: i32 }
+
+const NAME_H: f32 = 10.0
+
+/// Names on the keys the part uses, from top to bottom, as many as have room; on the Cs where it uses none in view.
+pub fn piano_names(g: NoteGrid, notes: [live.NoteInfo], lit: i32) -> Vec<KeyName> {
+    let used: [bool; 128] = [false; 128]
+    for n in notes { if n.key >= 0 && n.key < 128 { used[n.key.to_u64()] = true } }
+    if lit >= 0 && lit < 128 { used[lit.to_u64()] = true }
+    let kh = NoteGrid.key_h(g)
+    let out: Vec<KeyName> = []
+    for only_c in [false, true] {
+        let free = NOTES_RULER_H
+        let k: i32 = 127
+        while k >= 0 {
+            let y = NoteGrid.y_of(g, k) + (kh - NAME_H) * 0.5
+            if (if only_c { k % 12 == 0 } else { used[k.to_u64()] }) && y >= free - 1.5 && y + NAME_H <= g.h + 1.5 {
+                out.push(KeyName { y: std.f32.max(free, y), key: k })
+                free = std.f32.max(free, y) + NAME_H
+            }
+            k = k - 1
+        }
+        if !out.is_empty() { break }
+    }
+    out
+}
+
+/// A number over the roll: a bar, or a beat in it.
+pub struct RollMark { pub x: f32, pub word: str, pub bar: bool }
+
+pub fn roll_marks(g: NoteGrid) -> Vec<RollMark> {
+    let out: Vec<RollMark> = []
+    let beat_w = g.w.to_f64() / std.f64.max(1.0e-6, g.beats)
+    let step: u64 = if beat_w >= 46.0 { 1 } else { 4 }
+    while step.to_f64() * beat_w < 34.0 && step < 100000 { step = step * 2 }
+    let b = (g.from / step.to_f64() - 1.0e-6).ceil().to_u64() * step
+    while b.to_f64() < g.from + g.beats - 1.0e-6 {
+        let bar = b % 4 == 0
+        out.push(RollMark { x: NoteGrid.x_of(g, b.to_f64()), word: if bar { "${b / 4 + 1}" } else { "${b / 4 + 1}.${b % 4 + 1}" }, bar })
+        b = b + step
+    }
+    out
+}
+
+/// What is picked, in a word.
+fn picked_word(s: StudioState, part: u64) -> str {
+    let n = s.picked_notes()
+    if n != 1 { return if n == 0 { "" } else { "$n notes" } }
+    for i in 0..s.song.parts[part].notes.len() { if has(s.notes_hand.picked, i) { return format_note_readout(s.song.parts[part].notes[i]) } }
+    ""
+}
+
+fn held_bits(m: ui.Mods) -> u32 { (if m.cmd { KEY_CMD } else { 0 }) | (if m.shift { KEY_SHIFT } else { 0 }) | (if m.opt { KEY_OPTION } else { 0 }) }
+
+// --------------------------------------------------------- drawing
+
+priv fn push_quad(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, col: ui.Color) {
+    if w <= 0.0 || h <= 0.0 { return }
+    fill_rect_seamless(mut c, x, y, x + w, y + h, col)
+}
+
+fn line_to(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, ink: ui.Color) {
+    c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.StrokeStyle { width, ink })
+}
+
+fn red() -> ui.Color { ui.Color.from_rgb(ACCENT, 1.0) }
+
+/// The keys in view: the lowest, and the one above the highest.
+fn keys_in(g: NoteGrid) -> (i32, i32) {
+    let low = (g.low + 1.0e-6).floor().clamp(0.0, 127.0).to_i32()
+    (low, clamp_i32((g.low + g.keys - 1.0e-6).ceil().to_i32(), low + 1, 128))
+}
+
+fn draw_piano_keys(g: NoteGrid, lit: i32, th: ui.tokens.Theme, mut c: ui.canvas.Ctx) {
+    let (w, h) = (c.bounds.w, c.bounds.h)
+    if !(w > 4.0 && h > NOTES_RULER_H + 4.0) { return }
+    push_quad(mut c, 0.0, 0.0, w, NOTES_RULER_H, studio_color(ENAMEL_WELL, th))
+    push_quad(mut c, 0.0, NOTES_RULER_H, w, h - NOTES_RULER_H, ui.Color.from_rgb(if th is .Light { BUTTON } else { PIANO_NIGHT }, 1.0))
+    let (low, high) = keys_in(g)
+    let kh = NoteGrid.key_h(g)
+    let seam = ui.Color.from_rgb(SEAM, 1.0)
+    let bw = black_w(kh)
+    for k in low..high {
+        let y = NoteGrid.y_of(g, k)
+        if k == lit { line_to(mut c, 0.0, y + kh * 0.5, w, y + kh * 0.5, kh, red()) }
+        else if is_black_key(k) { line_to(mut c, 0.0, y + kh * 0.5, bw, y + kh * 0.5, std.f32.max(1.0, kh - 1.0), ui.Color.from_rgb(INK, 1.0)) }
+        if kh >= 5.0 || k % 12 == 0 { line_to(mut c, if is_black_key(k) || is_black_key(k - 1) { bw } else { 0.0 }, y + kh, w, y + kh, 0.8, seam) }
+    }
+    line_to(mut c, w - 0.5, 0.0, w - 0.5, h, 1.0, seam)
+}
+
+/// How long a black key is. Its name stands on it; keys too low for that are shorter, and all names beside them.
+fn black_w(kh: f32) -> f32 { if kh >= NAME_H { 34.0 } else { 25.0 } }
+
+fn draw_piano(s: StudioState, mut v: ui.View<StudioMsg>, g: NoteGrid, light: NotesLight, h: f32, th: ui.tokens.Theme) {
+    let part = selected_index(s)
+    let clear = v.style(ui.Style { clip_children: true })
+    let lit = s.notes_hand.lit
+    let (bw, wide, kit) = (black_w(NoteGrid.key_h(g)), notes_keys_w(s), drums_shown(s))
+    v.stack("piano", ui.Box { style: clear, w: .Fixed(wide), h: .Fixed(h) }) { mut v =>
+        v.canvas_styled("keys", ui.Size { w: wide, h }, clear) { mut c, _t => if kit { draw_drum_keys(s, g, lit, th, mut c) } else { draw_piano_keys(g, lit, th, mut c) } }
+        if part < s.song.parts.len() {
+            let names = names_beside(s, g, lit)
+            v.col("names", ui.Box { style: clear, w: .Fixed(wide), h: .Fixed(h), gap: 0.0 }) { mut v =>
+                let at: f32 = 0.0
+                for i in 0..names.len() {
+                    let n = names[i]
+                    if n.y - at > 0.01 { v.rect("g$i", ui.Box { w: .Fixed(1.0), h: .Fixed(n.y - at) }) }
+                    let on_black = !kit && is_black_key(n.key) && bw > 30.0
+                    // On a red key it is light, where the whole name stands on the red.
+                    let ink = if on_black || (n.key == lit && bw > 30.0) { GLASS_LINE } else { INK }
+                    let st = v.style(ui.Style { font: ui.Font.aligned(9.0, ui.FACE_SEMIBOLD, .Right), color: .Some(ui.Color.from_rgb(ink, 1.0)) })
+                    v.text_box("n$i", row_word(s, n.key), .Fixed(if on_black { bw - 4.0 } else { wide - 3.0 }), .Fixed(NAME_H), st)
+                    at = n.y + NAME_H
+                }
+            }
+        }
+        // The key under the pointer lies on top with its name, so that no other name has to move.
+        let (low, high) = keys_in(g)
+        let on = light.key >= low && light.key < high
+        let kh = NoteGrid.key_h(g)
+        let high_of = std.f32.max(kh, NAME_H + 2.0)
+        let y = if on { (NoteGrid.y_of(g, light.key) + (kh - high_of) * 0.5).clamp(NOTES_RULER_H, std.f32.max(NOTES_RULER_H, h - high_of)) } else { 0.0 }
+        v.canvas_styled("under", ui.Size { w: wide, h }, clear) { mut c, _t => if on {
+            push_quad(mut c, 0.0, y, c.bounds.w - 1.0, high_of, ui.Color.from_rgb(if th is .Light { BUTTON } else { GLASS_CREAM }, 1.0))
+            push_quad(mut c, 0.0, y, c.bounds.w - 1.0, high_of, ui.Color.from_rgb(ACCENT, 0.3))
+        } }
+        let place = v.style(ui.Style { clip_children: true, pad: ui.Insets { left: 0.0, top: y + (high_of - NAME_H) * 0.5, right: 0.0, bottom: 0.0 } })
+        v.col("under_name", ui.Box { style: place, w: .Fixed(wide), h: .Fixed(h), gap: 0.0 }) { mut v =>
+            let st = v.style(ui.Style { font: ui.Font.aligned(9.0, ui.FACE_SEMIBOLD, .Right), color: .Some(ui.Color.from_rgb(INK, 1.0)) })
+            v.text_box("n", if on { row_word(s, light.key) } else { "" }, .Fixed(wide - 3.0), .Fixed(NAME_H), st)
+        }
+    }
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        match ev.kind {
+            .Down { button: .Left, .. } => ui.Reply.Send(StudioMsg.NotesPiano { y: ev.y, h, shift: ev.mods.shift }),
+            .Move => ui.Reply.Send(StudioMsg.NotesPianoOver { y: ev.y, h }),
+            .Leave => ui.Reply.Send(StudioMsg.NotesLeave { area: .Piano }),
+            .Wheel { dx: _, dy, precise: _ } => ui.Reply.Send(StudioMsg.NotesWheel { dx: 0.0, dy, ratio: 0.5, w: g.w, key_h: NoteGrid.key_h(g), zoom: false }),
+            _ => ui.Reply.Pass,
+        }
+    })
+}
+
+fn draw_roll_ground(g: NoteGrid, step: f64, lit: i32, th: ui.tokens.Theme, mut c: ui.canvas.Ctx) {
+    let (w, h) = (c.bounds.w, c.bounds.h)
+    if !(w > 8.0 && h > NOTES_RULER_H + 8.0) { return }
+    push_quad(mut c, 0.0, 0.0, w, NOTES_RULER_H, studio_color(ENAMEL_WELL, th))
+    push_quad(mut c, 0.0, NOTES_RULER_H, w, h - NOTES_RULER_H, studio_color(NOTE_ROW, th))
+    let tint = studio_sheer(STUDIO_SHADE, if th is .Light { 0.06 } else { 0.07 }, th)
+    let (low, high) = keys_in(g)
+    let kh = NoteGrid.key_h(g)
+    for k in low..high {
+        let y = NoteGrid.y_of(g, k)
+        if is_black_key(k) { line_to(mut c, 0.0, y + kh * 0.5, w, y + kh * 0.5, kh, tint) }
+        if k == lit { line_to(mut c, 0.0, y + kh * 0.5, w, y + kh * 0.5, kh, ui.Color.from_rgb(ACCENT, if th is .Light { 0.12 } else { 0.3 })) }
+        if k % 12 == 0 { line_to(mut c, 0.0, y + kh, w, y + kh, 1.0, studio_sheer(STUDIO_LINE, 0.16, th)) }
+    }
+    let bar_line = studio_sheer(STUDIO_LINE, 0.26, th)
+    let step_line = studio_sheer(STUDIO_LINE, 0.09, th)
+    line_to(mut c, 0.0, NOTES_RULER_H, w, NOTES_RULER_H, 1.0, bar_line)
+    // Bars, beats and steps, each only where they do not stand too close.
+    let bar_w = w.to_f64() / std.f64.max(1.0e-6, g.beats) * 4.0
+    let bars = 1.0f64
+    while bars * bar_w < 12.0 { bars = bars * 2.0 }
+    let fine = if step * bar_w / 4.0 >= 9.0 { step } else if bar_w >= 36.0 { 1.0 } else { 0.0 }
+    if fine > 0.0 {
+        let i = (g.from / fine).ceil()
+        while i * fine < g.from + g.beats && c.len() < 160 {
+            let beat = i * fine
+            let on_beat = (beat - beat.round()).abs() < 0.01
+            if (beat / 4.0 - (beat / 4.0).round()).abs() > 0.002 { line_to(mut c, NoteGrid.x_of(g, beat), NOTES_RULER_H, NoteGrid.x_of(g, beat), h, if on_beat { 1.0 } else { 0.6 }, if on_beat { studio_sheer(STUDIO_LINE, 0.15, th) } else { step_line }) }
+            i = i + 1.0
+        }
+    }
+    let i = (g.from / 4.0 / bars - 1.0e-6).ceil()
+    while i * 4.0 * bars < g.from + g.beats && c.len() < NOTES_MAX_STROKES {
+        let x = NoteGrid.x_of(g, i * 4.0 * bars)
+        line_to(mut c, x, 4.0, x, h, 1.1, bar_line)
+        i = i + 1.0
+    }
+}
+
+/// Notes in ink, the picked ones red; softer in a part that cannot be changed.
+fn note_ink(picked: bool, readonly: bool, th: ui.tokens.Theme) -> ui.Color {
+    let alpha: f32 = if readonly { 0.55 } else { 1.0 }
+    if picked { ui.Color.from_rgb(if th is .Light { ACCENT } else { ACCENT_NIGHT }, 1.0) } else if th is .Light { ui.Color.from_rgb(INK, alpha) } else { ui.Color.from_rgb(GLASS_CREAM, alpha) }
+}
+
+const NOTE_ROUND: f32 = 2.5
+
+fn draw_roll_note(n: RollNote, round: bool, readonly: bool, th: ui.tokens.Theme, mut c: ui.canvas.Ctx) {
+    let b = n.at
+    let ink = note_ink(n.picked, readonly, th)
+    if !round || readonly || b.w < 3.0 * NOTE_ROUND {
+        line_to(mut c, b.x, b.y + b.h * 0.5, b.x + b.w, b.y + b.h * 0.5, b.h, ink)
+        return
+    }
+    // Two round lines at the edges and a wide one between them.
+    let edge = ui.canvas.StrokeStyle { width: 2.0 * NOTE_ROUND, ink, caps: ui.CAP_ROUND }
+    for y in [b.y + NOTE_ROUND, b.y + b.h - NOTE_ROUND] { c.line(ui.canvas.Pt.new(b.x + NOTE_ROUND, y), ui.canvas.Pt.new(b.x + b.w - NOTE_ROUND, y), edge) }
+    line_to(mut c, b.x, b.y + b.h * 0.5, b.x + b.w, b.y + b.h * 0.5, b.h - 2.0 * NOTE_ROUND, ink)
+}
+
+fn glow(th: ui.tokens.Theme) -> ui.Color { ui.Color.from_rgb(ACCENT, if th is .Light { 0.45 } else { 0.7 }) }
+
+// Behind the notes: the row under the pointer, a glow round its note, and the note the pencil would write.
+fn draw_under_pointer(g: NoteGrid, key: i32, on: Option<NoteBox>, faint: Option<NoteBox>, th: ui.tokens.Theme, mut c: ui.canvas.Ctx) {
+    let (low, high) = keys_in(g)
+    let kh = NoteGrid.key_h(g)
+    if key >= low && key < high {
+        let y = NoteGrid.y_of(g, key) + kh * 0.5
+        line_to(mut c, 0.0, y, c.bounds.w, y, kh, studio_sheer(STUDIO_LINE, 0.1, th))
+    }
+    if on is .Some(b) { c.line(ui.canvas.Pt.new(b.x, b.y + b.h * 0.5), ui.canvas.Pt.new(b.x + b.w, b.y + b.h * 0.5), ui.canvas.StrokeStyle { width: b.h + 6.0, ink: glow(th), caps: if b.w > b.h { ui.CAP_ROUND } else { 0 } }) }
+    if faint is .Some(b) {
+        let ink = note_ink(false, false, th)
+        ink.a = 0.3
+        push_quad(mut c, b.x, b.y, b.w, b.h, ink)
+    }
+}
+
+fn draw_line_and_frame(s: StudioState, g: NoteGrid, th: ui.tokens.Theme, mut c: ui.canvas.Ctx) {
+    if s.notes_hand.hold is .Frame {
+        let f = frame_box(s, g)
+        push_quad(mut c, f.x, f.y, f.w, f.h, ui.Color.from_rgb(ACCENT, if th is .Light { 0.12 } else { 0.05 }))
+        let dash = ui.canvas.StrokeStyle { width: 1.4, ink: red(), dash_period: 7.0, dash_duty: 0.6, caps: ui.CAP_DASH }
+        let (a, b, d, e) = (ui.canvas.Pt.new(f.x, f.y), ui.canvas.Pt.new(f.x + f.w, f.y), ui.canvas.Pt.new(f.x + f.w, f.y + f.h), ui.canvas.Pt.new(f.x, f.y + f.h))
+        c.line(a, b, dash); c.line(b, d, dash); c.line(e, d, dash); c.line(a, e, dash)
+    }
+    draw_cut(s, g, th, mut c)
+    draw_notes_line(s, g, th, mut c)
+}
+
+// Where the scissors would cut the note under them, and the picked ones with it.
+fn draw_cut(s: StudioState, g: NoteGrid, th: ui.tokens.Theme, mut c: ui.canvas.Ctx) {
+    let part = selected_index(s)
+    if s.notes_held() || part >= s.song.parts.len() { return }
+    let p = s.notes_press(s.notes_hand.over, s.keys_down, 1)
+    if !(p.deed is .Cut) || p.beat < 0.0 { return }
+    let all = has(s.notes_hand.picked, p.index)
+    for i in 0..s.song.parts[part].notes.len() {
+        let n = s.song.parts[part].notes[i]
+        if (i != p.index && !(all && has(s.notes_hand.picked, i))) || p.beat <= n.beat.to_f64() + 0.002 || p.beat >= (n.beat + n.len).to_f64() - 0.002 { continue }
+        let .Some(b) = NoteGrid.rect_of(g, n) else { continue }
+        let x = NoteGrid.x_of(g, p.beat)
+        line_to(mut c, x, b.y - 4.0, x, b.y + b.h + 4.0, 3.6, ui.Color.from_rgb(if th is .Light { BUTTON } else { GLASS_CREAM }, 1.0))
+        line_to(mut c, x, b.y - 4.0, x, b.y + b.h + 4.0, 1.4, red())
+    }
+}
+
+// Where the song is.
+fn draw_notes_line(s: StudioState, g: NoteGrid, th: ui.tokens.Theme, mut c: ui.canvas.Ctx) {
+    if s.head_beat < g.from || s.head_beat > g.from + g.beats { return }
+    let x = NoteGrid.x_of(g, s.head_beat)
+    line_to(mut c, x, 0.0, x, c.bounds.h, 1.5, ui.Color.from_rgb(moving_line(th), 1.0))
+}
+
+fn draw_roll(s: StudioState, mut v: ui.View<StudioMsg>, g: NoteGrid, light: NotesLight, readonly: bool, th: ui.tokens.Theme) {
+    let part = selected_index(s)
+    let (w, h) = (g.w, g.h)
+    let clear = v.style(ui.Style { clip_children: true })
+    let (step, lit) = (s.notes.step, s.notes_hand.lit)
+    v.stack("roll", ui.Box { style: clear, w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.canvas_styled("ground", ui.Size { w, h }, clear) { mut c, _t => draw_roll_ground(g, step, lit, th, mut c) }
+        v.row("marks", ui.Box { style: clear, w: .Fixed(w), h: .Fixed(NOTES_RULER_H), gap: 0.0, align: .Center }) { mut v =>
+            let at: f32 = 0.0
+            let marks = roll_marks(g)
+            for i in 0..marks.len() {
+                let m = marks[i]
+                let x = m.x + 4.0
+                if x + 32.0 > w || x < at { continue }
+                if x > at { v.rect("g$i", ui.Box { w: .Fixed(x - at), h: .Fixed(1.0) }) }
+                txt_fixed(mut v, "m$i", m.word, 32.0, 10.0, if m.bar { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Left, if m.bar { PRINT } else { PRINT_SOFT }, th)
+                at = x + 32.0
+            }
+        }
+        if part < s.song.parts.len() {
+            let pnotes = s.song.parts[part].notes
+            let seen = roll_notes(g, pnotes[0..pnotes.len()], s.notes_hand.picked)
+            let round = NoteGrid.key_h(g) >= 8.0 && seen.len() <= 320
+            let each = if round { NOTES_MAX_STROKES / 3 } else { NOTES_MAX_STROKES }
+            let on: Option<NoteBox> = if light.note < pnotes.len() { NoteGrid.rect_of(g, pnotes[light.note]) } else { .None }
+            let faint: Option<NoteBox> = if light.faint is .Some(n) { NoteGrid.rect_of(g, n) } else { .None }
+            v.canvas_styled("under", ui.Size { w, h }, clear) { mut c, _t => draw_under_pointer(g, light.key, on, faint, th, mut c) }
+            for k in 0..(seen.len() + each - 1) / each {
+                let to = std.num.min(seen.len(), (k + 1) * each)
+                v.canvas_styled("notes$k", ui.Size { w, h }, clear) { mut c, _t => for i in k * each..to { draw_roll_note(seen[i], round, readonly, th, mut c) } }
+            }
+        }
+        v.canvas_styled("line", ui.Size { w, h }, clear) { mut c, _t => draw_line_and_frame(s, g, th, mut c) }
+    }
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        let (x, y) = (ev.x, ev.y)
+        match ev.kind {
+            .Down { button: .Left, clicks } => ui.Reply.Send(StudioMsg.NotesPointer { phase: 0u8, x, y, w, h, clicks, mods: held_bits(ev.mods) }),
+            .Move => ui.Reply.Send(StudioMsg.NotesPointer { phase: 1u8, x, y, w, h, clicks: 0u32 }),
+            .Up { .. } => ui.Reply.Send(StudioMsg.NotesPointer { phase: 2u8, x, y, w, h, clicks: 0u32 }),
+            .Cancel => ui.Reply.Send(StudioMsg.NotesPointer { phase: 3u8, x, y, w, h, clicks: 0u32 }),
+            .Leave => ui.Reply.Send(StudioMsg.NotesLeave { area: .Roll }),
+            .Wheel { dx, dy, precise: _ } => ui.Reply.Send(StudioMsg.NotesWheel { dx, dy, ratio: if w > 1.0 { x / w } else { 0.5 }, w, key_h: NoteGrid.key_h(g), zoom: ev.mods.cmd || s.keys_down & KEY_CMD != 0 }),
+            _ => ui.Reply.Pass,
+        }
+    })
+}
+
+fn draw_strengths(s: StudioState, mut v: ui.View<StudioMsg>, g: NoteGrid, light: NotesLight, h: f32, readonly: bool, th: ui.tokens.Theme) {
+    let part = selected_index(s)
+    let w = g.w
+    let clear = v.style(ui.Style { clip_children: true })
+    let ground = v.style(ui.Style { bg: .Some(studio_color(ENAMEL_LOW, th)), pad: ui.Insets { left: 0.0, top: 6.0, right: 5.0, bottom: 0.0 } })
+    v.row("strengths", ui.Box { w: .Fill, h: .Fixed(h), gap: 0.0 }) { mut v =>
+        v.col("side", ui.Box { style: ground, w: .Fixed(notes_keys_w(s)), h: .Fixed(h), align: .End }) { mut v => txt(mut v, "word", "Strength", 10.0, ui.FACE_SEMIBOLD, PRINT_SOFT, th) }
+        v.stack("dots", ui.Box { style: clear, w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+            v.canvas_styled("ground", ui.Size { w, h }, clear) { mut c, _t =>
+                push_quad(mut c, 0.0, 0.0, w, h, studio_color(ENAMEL_LOW, th))
+                line_to(mut c, 0.0, 0.5, w, 0.5, 1.0, studio_sheer(STUDIO_LINE, 0.26, th))
+                line_to(mut c, 0.0, h - 4.5, w, h - 4.5, 1.0, studio_sheer(STUDIO_LINE, 0.26, th))
+            }
+            if part < s.song.parts.len() {
+                let pnotes = s.song.parts[part].notes
+                let dots = strength_dots(g, pnotes[0..pnotes.len()])
+                let each = NOTES_MAX_STROKES / 2
+                // Thinner where they stand close, so that they do not run together.
+                let near: f32 = 2.0 * DOT_R
+                for i in 1..dots.len() { let gap = dots[i].x - dots[i - 1].x; if gap > 0.01 { near = std.f32.min(near, gap) } }
+                let (thick, dot) = (std.f32.min(1.6, std.f32.max(0.5, near * 0.4)), std.f32.max(1.6, near))
+                v.canvas_styled("under", ui.Size { w, h }, clear) { mut c, _t => for d in dots { if d.index == light.note {
+                    let y = d.y_in(h)
+                    c.line(ui.canvas.Pt.new(d.x - 0.05, y), ui.canvas.Pt.new(d.x + 0.05, y), ui.canvas.StrokeStyle { width: dot + 6.0, ink: glow(th), caps: ui.CAP_ROUND })
+                } } }
+                // The picked ones in a second round, on top.
+                let order: Vec<StrengthDot> = []
+                for turn in [false, true] { for d in dots { if has(s.notes_hand.picked, d.index) == turn { order.push(d) } } }
+                for k in 0..(order.len() + each - 1) / each {
+                    let to = std.num.min(order.len(), (k + 1) * each)
+                    v.canvas_styled("dots$k", ui.Size { w, h }, clear) { mut c, _t => for i in k * each..to {
+                        let d = order[i]
+                        let ink = note_ink(has(s.notes_hand.picked, d.index), readonly, th)
+                        let y = d.y_in(h)
+                        line_to(mut c, d.x, h - 5.0, d.x, y, thick, ink)
+                        c.line(ui.canvas.Pt.new(d.x - 0.05, y), ui.canvas.Pt.new(d.x + 0.05, y), ui.canvas.StrokeStyle { width: dot, ink, caps: ui.CAP_ROUND })
+                    } }
+                }
+            }
+            v.canvas_styled("line", ui.Size { w, h }, clear) { mut c, _t => draw_notes_line(s, g, th, mut c) }
+        }
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+            let (x, y) = (ev.x, ev.y)
+            match ev.kind {
+                .Down { button: .Left, clicks } => ui.Reply.Send(StudioMsg.NotesDot { phase: 0u8, x, y, w, h, clicks, mods: held_bits(ev.mods) }),
+                .Move => ui.Reply.Send(StudioMsg.NotesDot { phase: 1u8, x, y, w, h, clicks: 0u32 }),
+                .Up { .. } => ui.Reply.Send(StudioMsg.NotesDot { phase: 2u8, x, y, w, h, clicks: 0u32 }),
+                .Cancel => ui.Reply.Send(StudioMsg.NotesDot { phase: 3u8, x, y, w, h, clicks: 0u32 }),
+                .Leave => ui.Reply.Send(StudioMsg.NotesLeave { area: .Dots }),
+                .Wheel { dx, dy, precise: _ } => ui.Reply.Send(StudioMsg.NotesWheel { dx, dy, ratio: if w > 1.0 { x / w } else { 0.5 }, w, key_h: NoteGrid.key_h(g), zoom: ev.mods.cmd || s.keys_down & KEY_CMD != 0 }),
+                _ => ui.Reply.Pass,
+            }
+        })
+    }
+}

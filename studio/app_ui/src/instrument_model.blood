@@ -1,0 +1,108 @@
+namespace app_ui
+
+// What the opened instrument shows: its main knobs, and the controls of each stage.
+
+pub struct InstKnobSpec {
+    pub label: str
+    pub param_key: str
+    pub scale: RailScale
+    pub unit: RailUnit
+    pub default_val: f64
+    pub disabled: bool
+}
+
+pub struct InstSmallValSpec {
+    pub label: str
+    pub param_key: str
+    pub scale: RailScale
+    pub unit: RailUnit
+    pub default_val: f64
+    pub disabled: bool
+}
+
+pub struct StageControlSet {
+    pub knobs: Vec<InstKnobSpec>
+    pub small_vals: Vec<InstSmallValSpec>
+}
+
+pub struct TwoSoundControlSet {
+    pub left: StageControlSet
+    pub right: StageControlSet
+}
+
+priv fn knob_to_small_val(k: InstKnobSpec) -> InstSmallValSpec {
+    InstSmallValSpec {
+        label: k.label.clone(),
+        param_key: k.param_key.clone(),
+        scale: k.scale,
+        unit: k.unit,
+        default_val: k.default_val,
+        disabled: k.disabled,
+    }
+}
+
+/// Splits a stage's controls for half-width two-stage mode: 3 knobs + up to 3 small values.
+pub fn split_stage_side(cs: StageControlSet) -> StageControlSet {
+    let knobs: Vec<InstKnobSpec> = Vec.with_capacity(3u64)
+    let small_vals: Vec<InstSmallValSpec> = Vec.with_capacity(3u64)
+    let k_take = std.num.min(3u64, cs.knobs.len())
+    for i in 0..k_take {
+        knobs.push(cs.knobs[i].clone())
+    }
+    let k_promo_end = std.num.min(6u64, cs.knobs.len())
+    for i in k_take..k_promo_end {
+        if small_vals.len() >= 3u64 { break }
+        small_vals.push(knob_to_small_val(cs.knobs[i]))
+    }
+    for sv in cs.small_vals {
+        if small_vals.len() >= 3u64 { break }
+        small_vals.push(sv.clone())
+    }
+    StageControlSet { knobs: move knobs, small_vals: move small_vals }
+}
+
+/// Combines two stages into 6 knob places (3 + 3) and up to 6 small value pills (up to 3 + 3).
+pub fn two_stage_controls_for_part(p: live.PartInfo, left_stage: str, right_stage: str) -> StageControlSet {
+    let left = split_stage_side(stage_controls_for_part(p, left_stage))
+    let right = split_stage_side(stage_controls_for_part(p, right_stage))
+    let knobs: Vec<InstKnobSpec> = Vec.with_capacity(6u64)
+    let small_vals: Vec<InstSmallValSpec> = Vec.with_capacity(6u64)
+    for k in left.knobs { knobs.push(k.clone()) }
+    for k in right.knobs { knobs.push(k.clone()) }
+    for sv in left.small_vals { small_vals.push(sv.clone()) }
+    for sv in right.small_vals { small_vals.push(sv.clone()) }
+    StageControlSet { knobs: move knobs, small_vals: move small_vals }
+}
+
+pub fn canon_stage_name(stage: str) -> str {
+    let low = ascii_lower(stage)
+    if low == "main" { "Main" }
+    else if low == "filter" { "Filter" }
+    else if low == "drive" { "Drive" }
+    else if low == "tone" { "Tone" }
+    else if low == "fm" { "FM" }
+    else if low == "envelope" || low == "note" { "Envelope" }
+    else if low == "movement" { "Movement" }
+    else if low == "eq" { "EQ" }
+    else if low == "comp" { "Comp" }
+    else if low == "space" { "Space" }
+    else if low == "level" { "Level" }
+    else if low == "hit" { "Hit" }
+    else if low == "fall" { "Fall" }
+    else if low == "body" { "Body" }
+    else if low == "noise" { "Noise" }
+    // A sound with many knobs has a second tab of a name: "Tone 2".
+    else if low.len() > 2u64 && (low.ends_with(" 2") || low.ends_with(" 3") || low.ends_with(" 4")) && canon_stage_name(low[0..low.len() - 2u64].clone()) != low[0..low.len() - 2u64] {
+        "${canon_stage_name(low[0..low.len() - 2u64].clone())}${low[low.len() - 2u64..low.len()]}"
+    }
+    // The page of an effect.
+    else { stage.clone() }
+}
+
+pub fn stage_controls_for_part(p: live.PartInfo, stage: str) -> StageControlSet { own_controls(p, canon_stage_name(stage)) }
+
+/// Whether this knob stands on the part's Main now.
+pub fn is_on_main(p: live.PartInfo, param_key: str) -> bool {
+    for k in own_main(p) { if k.param_key == param_key { return true } }
+    false
+}

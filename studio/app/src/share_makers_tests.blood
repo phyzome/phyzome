@@ -1,0 +1,26 @@
+namespace app
+
+// The file that remembers who made the sounds of a song is never written over unless all of it was read.
+
+priv fn sm_read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { _ => "none" } }
+
+test "a file of makers that cannot be read is kept aside, and one that is too large stays" {
+    provide { std.sys.Host } {
+        let path = saved_as("share-makers", new_song("x"))?
+        let file = origins_file(path)
+        let (one_aside, two_aside) = ("$file, unreadable", "$file, unreadable 2")
+        defer away(path)
+        let .Some(it) = opens_beside(sound_file("studio/tests/studio/sounds/Silver voice.phyzome")?).opened else { assert false; return }
+        for (torn, aside) in [("{\"sounds\":[{\"title\":\"First\"", one_aside.clone()), ("[\"second\"]", two_aside)] {
+            std.sys.Fs.write(file, std.bytes.of_str(torn))?
+            remember_origin(path, it)
+            std.test.assert_eq("kept aside", sm_read(aside), torn)
+            assert sm_read(file).contains("June")
+        }
+        std.test.assert_eq("the first one too", sm_read(one_aside), "{\"sounds\":[{\"title\":\"First\"")
+        let large = "{\"sounds\":[]}${" ".repeat(1048576)}"
+        std.sys.Fs.write(file, std.bytes.of_str(large))?
+        remember_origin(path, it)
+        std.test.assert_eq("too large: it stays", sm_read(file) == large, true)
+    }
+}

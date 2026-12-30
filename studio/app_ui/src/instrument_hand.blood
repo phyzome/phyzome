@@ -1,0 +1,246 @@
+namespace app_ui
+
+// A hand on the opened instrument's knobs, small values, keys and stages.
+
+const INST_KNOB_DRAG_PT: f32 = 180.0
+priv const INST_SMALL_DRAG_PT: f32 = 320.0
+priv fn active_controls_for_part(s: StudioState, p: live.PartInfo) -> StageControlSet {
+    if s.panel.pulls { return stage_controls_for_part(p, "Main") }
+    if s.other_part().is_some() { return two_sound_side_controls(p, s.active_stage) }
+    let sec = canon_stage_name(s.second_stage)
+    if sec != "" && sec != "Main" {
+        two_stage_controls_for_part(p, s.active_stage, sec)
+    } else {
+        stage_controls_for_part(p, s.active_stage)
+    }
+}
+
+pub fn handle_close_stage(mut s: StudioState, side: u8) {
+    cancel_all_inst_drags(mut s)
+    let sec = canon_stage_name(s.second_stage)
+    if side == 0u8 {
+        if sec != "" && sec != "Main" {
+            s.active_stage = sec
+            s.second_stage = ""
+        } else {
+            s.active_stage = "Main"
+            s.second_stage = ""
+        }
+    } else {
+        s.second_stage = ""
+    }
+    s.beside_picking = false
+    s.picked_knob = 0u64
+}
+
+pub fn handle_open_beside_stage(mut s: StudioState, stage: str) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return }
+    let canon = canon_stage_name(stage)
+    if canon == "" { return }
+    let p = s.song.parts[part]
+    let cards = own_cards(p, own_main(p).len())
+    let valid = false
+    for card in cards {
+        if card.title == canon {
+            valid = !card.flat
+            break
+        }
+    }
+    if !valid { return }
+    if canon == "Main" {
+        s.beside_picking = false
+        return
+    }
+    cancel_all_inst_drags(mut s)
+    close_pair(mut s)
+    if s.active_stage == "Main" || s.active_stage == "" {
+        s.active_stage = canon
+        s.second_stage = ""
+    } else if canon != s.active_stage {
+        s.second_stage = canon
+    }
+    s.beside_picking = false
+    s.picked_knob = 0u64
+}
+
+pub fn cancel_inst_drag(mut s: StudioState) {
+    if !s.inst_drag_on { return }
+    let part = selected_index(s)
+    let slot = s.inst_drag_slot
+    let orig_val = s.inst_drag_orig_val
+    s.inst_drag_on = false
+    s.inst_drag_moved = false
+    if part >= s.song.parts.len() { return }
+    let knobs = active_controls_for_part(s, s.song.parts[part]).knobs
+    if slot >= knobs.len() { return }
+    apply_static_inst_param(mut s, part, knobs[slot].param_key, orig_val.to_f32())
+}
+
+pub fn cancel_small_val_drag(mut s: StudioState) {
+    if !s.small_drag_on { return }
+    let part = selected_index(s)
+    let idx = s.small_drag_idx
+    let orig_val = s.small_drag_orig_val
+    s.small_drag_on = false
+    s.small_drag_moved = false
+    if part >= s.song.parts.len() { return }
+    let svs = active_controls_for_part(s, s.song.parts[part]).small_vals
+    if idx >= svs.len() { return }
+    apply_static_inst_param(mut s, part, svs[idx].param_key, orig_val.to_f32())
+}
+
+pub fn cancel_peak_drag(mut s: StudioState) {
+    if !s.peak_drag_on { return }
+    let part = selected_index(s)
+    let li = s.peak_drag_lane_idx
+    let pi = s.peak_drag_point_idx
+    let orig = s.peak_drag_orig_val
+    s.peak_drag_on = false
+    s.peak_drag_moved = false
+    if part < s.song.parts.len() && li < s.song.parts[part].lanes.len() && pi < s.song.parts[part].lanes[li].points.len() {
+        s.song.parts[part].lanes[li].points[pi].value = orig
+        recompute_lane_minmax(mut s.song.parts[part].lanes[li])
+    }
+}
+
+priv fn cancel_all_inst_drags(mut s: StudioState) {
+    s.block = no_block()
+    drop_ruler(mut s)
+    if s.peak_drag_on { cancel_peak_drag(mut s) }
+    if s.inst_drag_on { cancel_inst_drag(mut s) }
+    if s.small_drag_on { cancel_small_val_drag(mut s) }
+}
+
+pub fn handle_inst_knob_drag(mut s: StudioState, slot: u64, phase: u8, x: f32, y: f32, fine: bool) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return }
+    let knobs = active_controls_for_part(s, s.song.parts[part]).knobs
+    if slot >= knobs.len() { return }
+    let k = knobs[slot]
+
+    if phase == 0u8 {
+        if refuse_locked(mut s, part) || k.disabled {
+            s.inst_drag_on = false
+            s.inst_drag_moved = false
+            return
+        }
+        s.picked_knob = slot
+        s.inst_drag_on = true
+        s.inst_drag_moved = false
+        s.inst_drag_slot = slot
+        s.inst_drag_last_x = x
+        s.inst_drag_last_y = y
+        let cur = own_value(s, part, k.param_key)
+        s.inst_drag_orig_val = cur
+        s.inst_drag_acc_turn = scale_turn(k.scale, cur)
+    } else if phase == 1u8 {
+        if !s.inst_drag_on || s.inst_drag_slot != slot { return }
+        let up = (s.inst_drag_last_y - y) + (x - s.inst_drag_last_x) * 0.5
+        s.inst_drag_last_x = x
+        s.inst_drag_last_y = y
+        if up.abs() <= 1.0e-5 { return }
+        let factor: f32 = if fine { 0.15 } else { 1.0 }
+        let dt = (up * factor / INST_KNOB_DRAG_PT).to_f64()
+        s.inst_drag_acc_turn = (s.inst_drag_acc_turn + dt).clamp(0.0, 1.0)
+        let real = scale_real(k.scale, s.inst_drag_acc_turn).to_f32()
+        apply_static_inst_param(mut s, part, k.param_key, real)
+        s.inst_drag_moved = true
+    } else if phase == 2u8 {
+        if !s.inst_drag_on || s.inst_drag_slot != slot {
+            s.inst_drag_on = false
+            s.inst_drag_moved = false
+            return
+        }
+        let moved = s.inst_drag_moved
+        s.inst_drag_on = false
+        s.inst_drag_moved = false
+        if moved { commit_static_inst_param(mut s, part, k.param_key) }
+    } else {
+        cancel_inst_drag(mut s)
+    }
+}
+
+pub fn handle_inst_knob_reset(mut s: StudioState, slot: u64) {
+    s.inst_drag_on = false
+    s.inst_drag_moved = false
+    let part = selected_index(s)
+    if part >= s.song.parts.len() || refuse_locked(mut s, part) { return }
+    let knobs = active_controls_for_part(s, s.song.parts[part]).knobs
+    if slot >= knobs.len() { return }
+    let k = knobs[slot]
+    if k.disabled { return }
+    put_back(mut s, part, k.param_key)
+}
+
+pub fn handle_inst_step_knob(mut s: StudioState, dir: i32, fine: bool) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() || refuse_locked(mut s, part) { return }
+    let knobs = active_controls_for_part(s, s.song.parts[part]).knobs
+    if knobs.is_empty() { return }
+    let slot = if s.picked_knob < knobs.len() { s.picked_knob } else { 0u64 }
+    let k = knobs[slot]
+    if k.disabled { return }
+    let step = dir.to_f64() * (if fine { 0.005 } else { 0.025 })
+    let next_t = (scale_turn(k.scale, own_value(s, part, k.param_key)) + step).clamp(0.0, 1.0)
+    apply_static_inst_param(mut s, part, k.param_key, scale_real(k.scale, next_t).to_f32())
+    commit_static_inst_param(mut s, part, k.param_key)
+}
+
+pub fn handle_small_val_drag(mut s: StudioState, idx: u64, phase: u8, x: f32, fine: bool) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return }
+    let svs = active_controls_for_part(s, s.song.parts[part]).small_vals
+    if idx >= svs.len() { return }
+    let sv = svs[idx]
+
+    if phase == 0u8 {
+        if refuse_locked(mut s, part) || sv.disabled {
+            s.small_drag_on = false
+            s.small_drag_moved = false
+            return
+        }
+        s.small_drag_on = true
+        s.small_drag_moved = false
+        s.small_drag_idx = idx
+        s.small_drag_last_x = x
+        let cur = own_value(s, part, sv.param_key)
+        s.small_drag_orig_val = cur
+        s.small_drag_acc_turn = scale_turn(sv.scale, cur)
+    } else if phase == 1u8 {
+        if !s.small_drag_on || s.small_drag_idx != idx { return }
+        let dx = x - s.small_drag_last_x
+        s.small_drag_last_x = x
+        if dx.abs() <= 1.0e-5 { return }
+        let factor: f32 = if fine { 0.15 } else { 1.0 }
+        let dt = (dx * factor / INST_SMALL_DRAG_PT).to_f64()
+        s.small_drag_acc_turn = (s.small_drag_acc_turn + dt).clamp(0.0, 1.0)
+        let real = scale_real(sv.scale, s.small_drag_acc_turn).to_f32()
+        apply_static_inst_param(mut s, part, sv.param_key, real)
+        s.small_drag_moved = true
+    } else if phase == 2u8 {
+        if !s.small_drag_on || s.small_drag_idx != idx {
+            s.small_drag_on = false
+            s.small_drag_moved = false
+            return
+        }
+        let moved = s.small_drag_moved
+        s.small_drag_on = false
+        s.small_drag_moved = false
+        if moved { commit_static_inst_param(mut s, part, sv.param_key) }
+    } else {
+        cancel_small_val_drag(mut s)
+    }
+}
+
+pub fn handle_small_val_reset(mut s: StudioState, idx: u64) {
+    s.small_drag_on = false
+    s.small_drag_moved = false
+    let part = selected_index(s)
+    if part >= s.song.parts.len() || refuse_locked(mut s, part) { return }
+    let svs = active_controls_for_part(s, s.song.parts[part]).small_vals
+    if idx >= svs.len() { return }
+    let sv = svs[idx]
+    if sv.disabled { return }
+    put_back(mut s, part, sv.param_key)
+}

@@ -1,0 +1,98 @@
+namespace player
+
+// Two songs made equally loud: the louder one never gets the softer one's help, however fast the hand goes from one to the other.
+
+// Goes over to `text` as with a sound card: the stock is played while the song is away, and is still there when the changed song comes with its own loudness.
+priv fn over_to(mut p: Player, text: str, by: f32, mut most: f32) needs { Desk } fails { one.Wrong } {
+    p.song_of(text)?
+    p.with_song = .Some(by)
+    // The change before has to be played out before the next one can be asked for.
+    let next = p.job()
+    for _ in 0..400u64 { if next.is_some() { break }; p.pull(64); most = std.f32.max(most, loud_block(p)); let _ = p.look(); next = p.job() }
+    let .Some(job) = next else { fail one.Wrong { at: "", why: "no job" } }
+    let Ready { song, plan } = one_ready(job)?
+    let fresh = one.player_bare(plan, true)
+    let made = one_made(job, move song, plan)
+    let box = cross_asks(job.desk)
+    for _ in 0..400u64 { if Desk.lending(p.desk) == LENT { break }; p.pull(64); most = std.f32.max(most, loud_block(p)) }
+    louder_with(box, job.louder)
+    cross_gives(job.desk, box, move plan, move fresh, takes.Shelf.new())
+    let _ = p.take(made)
+}
+priv fn with_master(gain: str) -> str { ONE.replace("\"parts\":{", "\"parts\":{\"master\":{\"sum\":true,\"mix\":{\"gain\":$gain}},") }
+priv fn loud_block(p: Player) -> f32 { let top: f32 = 0.0; for x in p.out { top = std.f32.max(top, x.abs()) }; top }
+
+test "a changed song brings its loudness along from its first frame on, and between the two nothing gets loud" {
+    provide { Desk } {
+        let (loud, soft) = (with_master("0.4"), with_master("0.13"))
+        let (p, q) = (Player.open(loud, nobody()?)?, Player.open(loud, nobody()?)?)
+        p.play(true)
+        q.play(true)
+        // The loudest the loud song gets, all along.
+        let top: f32 = 0.0
+        for _ in 0..12000u64 { q.pull(64); top = std.f32.max(top, loud_block(q)) }
+        let most: f32 = 0.0
+        for rest in [600u64, 1, 5, 20, 40, 0, 3] {
+            over_to(mut p, soft, 3.0, mut most)?
+            for _ in 0..rest { p.pull(64); most = std.f32.max(most, loud_block(p)) }
+            for _ in 0..60u64 { p.pull(64); most = std.f32.max(most, loud_block(p)); let _ = p.look() }
+            over_to(mut p, loud, 1.0, mut most)?
+            for _ in 0..60u64 { p.pull(64); most = std.f32.max(most, loud_block(p)); let _ = p.look() }
+        }
+        std.test.assert_eq("the loud song reaches $top, going to and fro $most", top > 0.01 && most < top * 1.15 && most > top * 0.5, true)
+        assert p.counts().gaps == 0
+        p.close()
+        q.close()
+    }
+}
+
+test "the hand goes on before a louder song has got softer: nothing gets loud" {
+    provide { Desk } {
+        let loud = with_master("0.4")
+        let q = Player.open(loud, nobody()?)?
+        q.play(true)
+        let top: f32 = 0.0
+        for _ in 0..12000u64 { q.pull(64); top = std.f32.max(top, loud_block(q)) }
+        // The next change is wanted so many blocks after the loud song was heard again.
+        // Twenty decibels apart there is a short peak while the one goes up and the other down, far below the louder song.
+        for (soft, by, room) in [(with_master("0.1"), 0.25f32, 1.15f32), (with_master("0.04"), 0.1, 2.0)] { for rest in 0..8u64 {
+            let p = Player.open(loud, nobody()?)?
+            p.play(true)
+            p.louder(by)
+            for _ in 0..400u64 { p.pull(64) }
+            let most: f32 = 0.0
+            for _ in 0..12u64 {
+                over_to(mut p, soft, 1.0, mut most)?
+                for _ in 0..60u64 { p.pull(64); most = std.f32.max(most, loud_block(p)); let _ = p.look() }
+                over_to(mut p, loud, by, mut most)?
+                for _ in 0..rest { p.pull(64); most = std.f32.max(most, loud_block(p)); let _ = p.look() }
+            }
+            std.test.assert_eq("$rest blocks: evened by $by $top is ${top * by}, heard $most", most < top * by * room && most > top * by * 0.4, true)
+            p.close()
+        } }
+        q.close()
+    }
+}
+
+test "louder waits until the song before is played out, softer counts at once, and the last word counts" {
+    provide { Desk } {
+        let p = Player.open(ONE, nobody()?)?
+        p.play(true)
+        for _ in 0..40u64 { p.pull(64) }
+        let most: f32 = 0.0
+        over_to(mut p, ONE, 0.5, mut most)?
+        p.louder(3.0)
+        p.louder(0.25)
+        for _ in 0..400u64 { p.pull(64) }
+        let q = Player.open(ONE, nobody()?)?
+        q.play(true)
+        q.louder(0.25)
+        for _ in 0..40u64 { q.pull(64) }
+        // Both are at the same place of the same song once as much was played.
+        let (a, b): (f32, f32) = (0.0, 0.0)
+        for _ in 0..3000u64 { p.pull(64); a = std.f32.max(a, loud_block(p)); q.pull(64); b = std.f32.max(b, loud_block(q)) }
+        std.test.assert_eq("$a and $b", (a - b).abs() < b * 0.1 && b > 0.0, true)
+        p.close()
+        q.close()
+    }
+}

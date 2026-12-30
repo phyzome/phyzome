@@ -1,0 +1,130 @@
+namespace app_ui
+
+// The small pictures, about 50 by 20 points: the same shapes as the large ones, standing still, so that a card or a line
+// of a list says by its look what the effect does. They are worked out from the numbers of the song as the knobs stand.
+
+/// One on its own, `w` by `h` points (50 by 20), in one ink: for a line of a list. `strength`: 0.35 for one that is off.
+fn draw_small_plate(s: StudioState, p: live.PartInfo, e: live.EffectInfo, w: f32, h: f32, ink: u32, strength: f32, mut v: ui.View<StudioMsg>) {
+    let (full, half) = (ui.Color.from_rgb(ink, 1.0), ui.Color.from_rgb(ink, 0.35))
+    let f = Frame { x: 2.5, y: 2.0, w: w - 5.0, h: h - 4.0, ink: full, soft: half, ground: ui.Color.from_rgb(ink, 0.1) }
+    v.canvas_styled("small", ui.Size { w, h }, v.style(ui.Style { clip_children: true, blocks_input: false, opacity: strength })) { mut c, _t =>
+        draw_small_picture(s, p, e, f, Pens { ink: full, soft: half, faint: half, ground: f.ground, lit: full, big: false }, mut c)
+    }
+    v.decorative()
+}
+
+/// The picture of an effect in the frame `f`; `n.big` is false. For the cards and for any other place that lists effects.
+fn draw_small_picture(s: StudioState, p: live.PartInfo, e: live.EffectInfo, f: Frame, n: Pens, mut c: ui.canvas.Ctx) {
+    let kind = sight_kind(e)
+    if kind != .None { draw_sight_small(s, p, e, kind, f, n, mut c); return }
+    if e.drawn { draw_effect_picture(s, p, e, f, n, mut c); return }
+    if e.blocks.len() == 1u64 && block_of(e, "ceiling") is .Some(b) {
+        // In against out from 24 dB under full to 6 over it: nothing gets past its top.
+        let top = block_at(s, p, e.blocks[b], "top")
+        let v: [f32; 41] = [0.0; 41]
+        for i in 0..41u64 { v[i] = (std.f32.min(-24.0 + 0.75 * i.to_f32(), top) + 24.0) / 34.0 }
+        c.line(f.at(0.8, 0.7058824), f.at(1.0, 0.88), small_pen(n.soft))
+        small_line(mut c, f, v, n.ink)
+        return
+    }
+    // Made of blocks that have no picture of their own: what they do to low and high, or else to the wave.
+    let w = ways_of(s, p, e)
+    if !w.steps.is_empty() || w.low_at != 1000u64 { small_curve(mut c, f, w, 0.5, 48.0, n.ink); return }
+    let pushes = pushes_of(s, p, e)
+    small_wave(mut c, f, Pushes { all: [] }, n.soft)
+    if !pushes.all.is_empty() { small_wave(mut c, f, pushes, n.ink) } else { c.line(f.at(0.0, 0.5), f.at(1.0, 0.5), ui.canvas.StrokeStyle { width: 1.4, ink: n.ink, caps: ui.CAP_ROUND }) }
+}
+
+/// Whether the card draws this one, and not the picture of the tab it belongs to.
+fn small_differs(e: live.EffectInfo) -> bool { e.drawn || sight_kind(e) != .None || !side_has_picture(e.tab) }
+
+fn small_pen(ink: ui.Color) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width: 1.8, ink, caps: ui.CAP_ROUND } }
+fn small_curve(mut c: ui.canvas.Ctx, f: Frame, w: Ways, middle: f32, reach: f32, ink: ui.Color) {
+    let v: [f32; 41] = [0.0; 41]
+    for i in 0..41u64 { v[i] = middle + w.at(visuals.freq_at_norm(i.to_f32() / 40.0)) / reach }
+    small_line(mut c, f, v, ink)
+}
+fn small_line(mut c: ui.canvas.Ctx, f: Frame, v: [f32; 41], ink: ui.Color) {
+    for i in 0..40u64 { if (v[i] > 0.0 && v[i] < 1.0) || (v[i + 1u64] > 0.0 && v[i + 1u64] < 1.0) { c.line(f.at(i.to_f32() / 40.0, v[i]), f.at((i + 1u64).to_f32() / 40.0, v[i + 1u64]), small_pen(ink)) } }
+}
+/// A turn and a half of a tone through the bend.
+fn small_wave(mut c: ui.canvas.Ctx, f: Frame, pushes: Pushes, ink: ui.Color) {
+    let v: [f32; 41] = [0.0; 41]
+    for i in 0..41u64 { v[i] = 0.5 + 1.3 * pushes.at(0.25 * std.f32.sin(9.424778 * i.to_f32() / 40.0)) }
+    small_line(mut c, f, v, ink)
+}
+
+fn draw_sight_small(s: StudioState, p: live.PartInfo, e: live.EffectInfo, kind: SightKind, f: Frame, n: Pens, mut c: ui.canvas.Ctx) {
+    let v: [f32; 41] = [0.0; 41]
+    match kind {
+        .Gate => {
+            // Bars that get softer; those under its line are gone.
+            let below = match block_of(e, "hush") { .Some(b) => block_at(s, p, e.blocks[b], "below"), .None => -60.0 }
+            for i in 0..9u64 {
+                let h = both_ways(-10.0 - 7.0 * i.to_f32())
+                stroke(mut c, f, (i.to_f32() + 0.5) / 9.0, 0.5 - h, 0.5 + h, 2.2, if -10.0 - 7.0 * i.to_f32() < below { n.soft } else { n.ink })
+            }
+        },
+        .Comp => {
+            let h = holds_of(s, p, e)
+            c.line(f.at(0.0, 0.0), f.at(1.0, 0.8), small_pen(n.soft))
+            for i in 0..41u64 { v[i] = h.height(i.to_f32() / 40.0) }
+            small_line(mut c, f, v, n.ink)
+        },
+        .Wah => {
+            let b = e.blocks[block_of(e, "touch") ?? 0u64]
+            for (hz, ink) in [(block_at(s, p, b, "low"), n.ink), (block_at(s, p, b, "high"), n.soft)] {
+                for i in 0..41u64 { v[i] = (mouth_at(hz, block_at(s, p, b, "peak"), block_at(s, p, b, "mix"), visuals.freq_at_norm(i.to_f32() / 40.0)) + 30.0) / 42.0 }
+                small_line(mut c, f, v, ink)
+            }
+        },
+        .Boost => { c.line(f.at(0.0, 0.2), f.at(1.0, 0.2), small_pen(n.soft)); small_curve(mut c, f, ways_of(s, p, e), 0.2, 37.5, n.ink) },
+        .Drive => { small_wave(mut c, f, Pushes { all: [] }, n.soft); small_wave(mut c, f, pushes_of(s, p, e), n.ink) },
+        .Tremolo => {
+            let b = e.blocks[block_of(e, "tremble") ?? 0u64]
+            let (depth, square) = (block_at(s, p, b, "depth"), block_at(s, p, b, "square"))
+            for i in 0..41u64 { v[i] = 0.5 + 0.44 * tremble_at(i.to_f64() / 40.0 * 2.5, depth, square) }
+            small_line(mut c, f, v, n.ink)
+            for i in 0..41u64 { v[i] = 1.0 - v[i] }
+            small_line(mut c, f, v, n.ink)
+        },
+        .Echo => {
+            let t = tape_of(s, p, e)
+            stroke(mut c, f, 0.03, 0.5 - tape_height(0.25), 0.5 + tape_height(0.25), 2.6, n.soft)
+            for k in 1..24u64 {
+                let (u, h) = (0.03 + k.to_f32() * t.every / 4.0, tape_height(t.peak(0.25, k)))
+                if u > 1.0 || h < 0.02 { break }
+                stroke(mut c, f, u, 0.5 - h, 0.5 + h, 2.6, n.ink)
+            }
+        },
+        .Amp => {
+            let r = f.h * 0.5 - 1.0
+            let mid = ui.canvas.Pt.new(f.x + r + 1.0, f.y + f.h * 0.5)
+            c.arc(mid, r, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 1.6, ink: n.ink })
+            c.arc(mid, r * 0.36, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 1.4, ink: n.soft })
+            small_curve(mut c, f.part(std.f32.min(0.5, (f.h + 5.0) / f.w), 1.0), ways_of(s, p, e), 30.0 / 42.0, 42.0, n.ink)
+        },
+        .Tones => { c.line(f.at(0.0, 0.5), f.at(1.0, 0.5), small_pen(n.soft)); small_curve(mut c, f, ways_of(s, p, e), 0.5, 40.0, n.ink) },
+        .Chorus => {
+            c.line(f.at(0.0, 0.92), f.at(1.0, 0.92), small_pen(n.soft))
+            for k in 0..2u64 { for i in 0..41u64 { v[i] = 0.42 + (if k == 0u64 { 0.16 } else { -0.16 }) + 0.1 * std.f32.sin(6.2831855 * (i.to_f32() / 40.0 * 1.4 + 0.4 * k.to_f32())) }; small_line(mut c, f, v, n.ink) }
+        },
+        .Crush => {
+            let steps = std.f32.max(2.0, 14.0 - 12.0 * match block_of(e, "crush") { .Some(b) => block_at(s, p, e.blocks[b], "amount"), .None => 0.5 })
+            let last: f32 = 0.5
+            for i in 0..41u64 {
+                let y = 0.5 + 0.42 * (std.f32.sin(6.2831855 * i.to_f32() / 40.0) * steps * 0.5).round() / (steps * 0.5)
+                let u = i.to_f32() / 40.0
+                if i > 0u64 { c.line(f.at(u - 0.025, last), f.at(u, last), small_pen(n.ink)); if y != last { c.line(f.at(u, last), f.at(u, y), small_pen(n.ink)) } }
+                last = y
+            }
+        },
+        .Tuning => {
+            for y in [0.2f32, 0.5, 0.8] { c.line(f.at(0.0, y), f.at(1.0, y), ui.canvas.StrokeStyle { width: 1.0, ink: n.soft }) }
+            let pull = match block_of(e, "retune") { .Some(b) => block_at(s, p, e.blocks[b], "amount").clamp(0.0, 1.0), .None => 1.0 }
+            for i in 0..41u64 { let u = i.to_f32() / 40.0; v[i] = 0.5 - 0.22 * (1.0 - pull * (u * 3.0 - 0.4).clamp(0.0, 1.0)) }
+            small_line(mut c, f, v, n.ink)
+        },
+        .None => {},
+    }
+}

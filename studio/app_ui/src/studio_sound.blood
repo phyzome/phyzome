@@ -1,0 +1,46 @@
+namespace app_ui
+
+// Between the window and the sound that runs: what the engine is told, and what it tells.
+
+/// Brings the head, tempo, spectrum and (when following) the view up to the engine's position.
+pub fn StudioState.sync_audio(mut s: StudioState, frame: u64, spec: visuals.SpectrumAnalyzer) {
+    watch_swings(mut s, frame)
+    s.head_frame = frame
+    s.head_beat = live.song_beat_at_frame(s.song, frame)
+    s.current_bpm = s.song.bpm
+    for b in 0..visuals.SPECTRUM_BANDS {
+        s.spectrum[b] = spec.band(b)
+    }
+    if s.ruler.hold is .Nothing && !s.notes_held() && !s.block.on && !s.piece.on { s.view.step_follow(s.head_beat, s.playing) }
+    hold_axis(mut s)
+}
+
+/// Writes what the hand changed into the engine: the knobs of each part go to SettingsBus, mute and solo to MixerBus. Lock-free.
+pub fn StudioState.flush_settings(mut s: StudioState, settings: live.SettingsBus, mixer: live.MixerBus) {
+    let n = std.num.min(32u64, s.song.parts.len())
+    if s.mixer_dirty { clear_marks_behind(n, mixer) }
+    for i in 0..n {
+        if s.mixer_dirty {
+            mixer.set_mute(i, s.part_mute[i])
+            mixer.set_solo(i, s.part_solo[i])
+        }
+        flush_own(mut s, i, settings)
+    }
+    s.mixer_dirty = false
+}
+
+/// Neither muted nor left out by a solo, groups included, nor silent in the song itself.
+pub fn StudioState.is_heard(s: StudioState, index: u64) -> bool { index < s.song.parts.len() && !s.song.parts[index].mute_in_song && part_heard(s, index) }
+
+priv fn toggle_mute(mut s: StudioState, index: u64) {
+    if index >= 32u64 || index >= s.song.parts.len() { return }
+    s.part_mute[index] = !s.part_mute[index]
+    s.mixer_dirty = true
+    push_num_commit(mut s, index, "mute", if s.part_mute[index] { 1.0 } else { 0.0 })
+}
+
+priv fn toggle_solo(mut s: StudioState, index: u64) {
+    if index >= 32u64 || index >= s.song.parts.len() { return }
+    s.part_solo[index] = !s.part_solo[index]
+    s.mixer_dirty = true
+}

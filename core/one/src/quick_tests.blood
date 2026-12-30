@@ -1,0 +1,171 @@
+namespace one
+
+// Changes close upon each other, and what must end, begin or rest by itself.
+// Each of these went wrong once.
+priv const SOFT_SONG: str = "{\"one\":1,\"title\":\"Soft\",\"bpm\":120,\"beats\":32,\"sounds\":{\"soft\":{\"title\":\"Soft\",\"knobs\":{},\"voice\":[{\"as\":\"tone\",\"do\":\"sine\"},{\"as\":\"amp\",\"do\":\"gate\",\"attack\":5,\"release\":100}],\"out\":\"tone * amp * 0.3\",\"ends\":\"amp\"},\"glue\":{\"title\":\"Glue\",\"knobs\":{},\"after\":[{\"as\":\"hall\",\"do\":\"room\",\"add\":0.4,\"time\":1.2}]},\"none\":{\"title\":\"None\",\"knobs\":{}}},\"lines\":{\"long\":[[0,30,45,100]],\"short\":[[0,0.1,45,100]],\"late\":[[2,1,45,100]]},\"parts\":{\"bass\":{\"sound\":\"soft\",\"line\":\"long\"}}}"
+priv fn soft(more: [str]) -> std.json.Value fails { Wrong } {
+    let v = std.json.Value.parse(SOFT_SONG) catch { _ => .Null }
+    for m in more { v = after(v, [m.clone()])? }
+    v
+}
+// Plays `first`, then each change with so many frames after it.
+priv fn quick(first: std.json.Value, before: u64, steps: [(str, u64)], stands: bool) -> (Vec<f32>, Player, Plan) fails { Wrong } {
+    let v = first.clone()
+    let p = plan(v)?
+    let a = player_new(p, false)
+    let x = play(mut a, p, before, 256)
+    if stands { stand(mut a); for y in play(mut a, p, 480, 16) { x.push(y) } }
+    for (text, frames) in steps {
+        let (next, _, q) = changed(v, change(text))?
+        let fresh = player_bare(q, false)
+        take_over(mut fresh, q, mut a, p)
+        a = move fresh
+        p = move q
+        v = move next
+        for y in play(mut a, p, frames, 16) { x.push(y) }
+    }
+    (move x, move a, move p)
+}
+priv fn end_of(x: [f32], frames: u64) -> f32 { loudest_of(x[x.len - 2 * frames..x.len]) }
+// The largest step from the frame `from` on; and the largest bend, which a click shows and a quick fade does not.
+priv fn step_from(x: [f32], from: u64) -> f32 { step(x[2 * from..x.len]) }
+priv fn bend_from(x: [f32], from: u64) -> f32 {
+    let most = 0.0f32
+    for n in from + 2..x.len / 2 { most = std.f32.max(most, (x[2 * n] - 2.0 * x[2 * n - 2] + x[2 * n - 4]).abs()) }
+    most
+}
+
+test "a part that is always there no longer ends with its line, and comes in with it" {
+    let always = "{\"set\":\"parts.bass.line\",\"to\":\"always\"}"
+    let written = "{\"set\":\"parts.bass.line\",\"to\":\"short\"}"
+    let (x, _, _) = quick(soft([always.clone()])?, 20000, [(written.clone(), 24000u64)][..], false)?
+    assert(loudest_of(x[30000..40000]) > 0.05)
+    std.test.assert_eq("ends ${end_of(x, 4000)}", end_of(x, 4000) < 0.0001, true)
+    let (y, _, _) = quick(soft(["{\"set\":\"parts.bass.line\",\"to\":\"short\"}"])?, 40000, [(always.clone(), 40000u64)][..], false)?
+    std.test.assert_eq("begins ${end_of(y, 4000)}", end_of(y, 4000) > 0.05, true)
+    // Also over a note that sounds, and there is one note then, not two.
+    let (z, a, _) = quick(soft([])?, 20000, [(always.clone(), 40000u64)][..], false)?
+    let on = 0u64
+    for n in a.parts[0].notes { if n.on { on = on + 1 } }
+    std.test.assert_eq("one note, $on", on == 1 && end_of(z, 4000) > 0.05, true)
+    let (w, _, _) = quick(soft([])?, 20000, [("{\"set\":\"parts.wind\",\"to\":{\"sound\":\"soft\",\"line\":\"always\"}}", 40000u64), ("{\"drop\":\"parts.bass\"}", 20000)][..], false)?
+    std.test.assert_eq("added ${end_of(w, 4000)}", end_of(w, 4000) > 0.05, true)
+    // While the song stands it stays silent, whatever is changed.
+    let (s, _, _) = quick(soft([always.clone()])?, 20000, [("{\"set\":\"bpm\",\"to\":119}", 60000u64)][..], true)?
+    std.test.assert_eq("stands ${end_of(s, 4000)}", end_of(s, 4000) < 0.0001, true)
+    // Another voice and another number of beats at once: to the new end.
+    let (_, b, q) = quick(soft([always.clone()])?, 20000, [("{\"set\":\"beats\",\"to\":40}", 48u64), ("{\"set\":\"sounds.soft.voice.tone.do\",\"to\":\"saw\"}", 4000)][..], false)?
+    let _ = play(mut b, q, 18 * 48000, 256)
+    assert(loudest_of(play(mut b, q, 4000, 256)) > 0.05)
+}
+
+test "two and more changes of a group within 4 ms make no click" {
+    let v = soft(["{\"set\":\"parts.both\",\"to\":{\"sound\":\"glue\"}}", "{\"set\":\"parts.bass.into\",\"to\":\"both\"}"])?
+    let (x, _, _) = quick(v, 40000, [("", 0u64)][..0], false)?
+    let own = step_from(x, 30000)
+    let space_ = "{\"add\":\"sounds.glue.after\",\"item\":{\"as\":\"far\",\"do\":\"space\",\"add\":0.2}}"
+    for gap in [16u64, 48, 96, 144, 176, 192] { for second in ["{\"set\":\"sounds.glue.after.hall.time\",\"to\":1.3}", space_.clone()] {
+        let (y, _, _) = quick(v, 40000, [("{\"set\":\"sounds.glue.after.hall.time\",\"to\":0.4}", gap), (second.clone(), 4000u64)][..], false)?
+        std.test.assert_eq("$gap ${step_from(y, 39000)} $own", step_from(y, 39000) < 1.5 * own, true)
+        // And four in a row.
+        let (z, _, _) = quick(v, 40000, [("{\"set\":\"sounds.glue.after.hall.time\",\"to\":0.4}", gap / 32 * 16), (second.clone(), gap / 32 * 16), ("{\"set\":\"sounds.glue.after.hall.time\",\"to\":0.9}", gap / 32 * 16), ("{\"set\":\"sounds.glue.after.hall.time\",\"to\":2}", 4000u64)][..], false)?
+        std.test.assert_eq("four, $gap ${step_from(z, 39000)} $own ${bend_from(z, 39000)}", step_from(z, 39000) < 2.0 * own && bend_from(z, 39000) < 0.004, true)
+    } }
+}
+
+test "a quiet group that goes with its parts takes them along quietly" {
+    for quiet in ["{\"set\":\"parts.both.mute\",\"to\":true}", "{\"set\":\"both.mix.gain\",\"to\":0.01}"] {
+        let v = soft(["{\"set\":\"parts.both\",\"to\":{\"sound\":\"none\"}}", "{\"set\":\"parts.bass.into\",\"to\":\"both\"}", quiet.clone()])?
+        let (x, _, _) = quick(v, 40000, [("{\"set\":\"parts\",\"to\":{\"other\":{\"sound\":\"soft\",\"line\":\"late\"}}}", 480u64)][..], false)?
+        std.test.assert_eq("$quiet ${end_of(x, 480)}", end_of(x, 480) < 0.004, true)
+        // The group changed a moment ago and nobody has heard that yet.
+        let (y, _, _) = quick(v, 40000, [("{\"set\":\"sounds.none.title\",\"to\":\"x\"}", 0u64), ("{\"set\":\"sounds.none.after\",\"to\":[{\"as\":\"hall\",\"do\":\"room\",\"add\":0,\"time\":1}]}", 0), ("{\"set\":\"parts\",\"to\":{\"other\":{\"sound\":\"soft\",\"line\":\"late\"}}}", 480)][..], false)?
+        std.test.assert_eq("$quiet ${end_of(y, 480)}", end_of(y, 480) < 0.004, true)
+    }
+}
+
+test "a part that has given way comes back all the way, and then all rests" {
+    for release in ["90", "2000"] {
+        let v = soft(["{\"set\":\"parts.kick\",\"to\":{\"sound\":\"soft\",\"line\":\"short\"}}", "{\"set\":\"parts.bass.line\",\"to\":\"late\"}", "{\"set\":\"parts.bass.duck\",\"to\":{\"by\":\"kick\",\"down\":12,\"attack\":1,\"release\":$release}}"])?
+        let p = plan(v)?
+        let a = player_new(p, false)
+        let _ = play(mut a, p, 24000, 256)
+        assert(a.parts[0].down.gain < 0.999)
+        let _ = play(mut a, p, 48000 * 40, 256)
+        std.test.assert_eq("$release ${a.parts[0].down.gain}", a.parts[0].down.gain == 1.0 && silence(a, p, 512) > 0, true)
+    }
+}
+
+test "many changes of where a part goes make no click" {
+    let v = soft(["{\"set\":\"parts.a\",\"to\":{\"sound\":\"none\"}}", "{\"set\":\"parts.b\",\"to\":{\"sound\":\"none\"}}", "{\"set\":\"parts.c\",\"to\":{\"sound\":\"none\"}}"])?
+    let (x, _, _) = quick(v, 40000, [("", 0u64)][..0], false)?
+    let own = step_from(x, 30000)
+    let (a, b, c, none) = ("{\"set\":\"parts.bass.into\",\"to\":\"a\"}", "{\"set\":\"parts.bass.into\",\"to\":\"b\"}", "{\"set\":\"parts.bass.into\",\"to\":\"c\"}", "{\"drop\":\"parts.bass.into\"}")
+    let (y, _, _) = quick(v, 40108, [(a.clone(), 96u64), (b.clone(), 48), (c.clone(), 2000)][..], false)?
+    std.test.assert_eq("${step_from(y, 39000)} $own", step_from(y, 39000) < 1.2 * own, true)
+    let (z, _, _) = quick(v, 40000, [(a.clone(), 16u64), (b.clone(), 16), (c.clone(), 16), (none.clone(), 16), (a.clone(), 16), (b.clone(), 16), (c.clone(), 16), (none.clone(), 2000)][..], false)?
+    std.test.assert_eq("${step_from(z, 39000)} $own", step_from(z, 39000) < 1.2 * own, true)
+}
+
+test "what a hand or a change does in silence is done before the next note, in blocks of any size" {
+    let v = soft(["{\"set\":\"parts.bass.line\",\"to\":\"late\"}", "{\"set\":\"parts.a\",\"to\":{\"sound\":\"none\"}}", "{\"set\":\"a.mix.gain\",\"to\":0.25}"])?
+    let p = plan(v)?
+    for how in 0..3u64 {
+        let all: Vec<Vec<f32>> = []
+        for block in [1u64, 16, 256] {
+            let a = player_new(p, false)
+            if how == 0 { mute(mut a, 0, true) } else if how == 1 { solo(mut a, p, 1, true); a.parts[1].solo = false; solo(mut a, p, 1, false); mute(mut a, 0, true) }
+            let _ = play(mut a, p, 46800, 16)
+            if how < 2 {
+                mute(mut a, 0, false)
+                if how == 1 { solo(mut a, p, 0, true) }
+                all.push(play(mut a, p, 24000, block))
+            } else {
+                let (_, _, q) = changed(v, change("{\"set\":\"parts.bass.into\",\"to\":\"a\"}"))?
+                let fresh = player_bare(q, false)
+                take_over(mut fresh, q, mut a, p)
+                all.push(play(mut fresh, q, 24000, block))
+            }
+        }
+        assert(loudest_of(all[0]) > 0.02)
+        std.test.assert_eq("$how ${most_apart(all[0], all[2])}", all[0] == all[1] && all[0] == all[2], true)
+    }
+}
+
+test "two changes with nothing played in between, and a note that ends while a part goes over" {
+    let v = soft(["{\"set\":\"parts.k\",\"to\":{\"sound\":\"none\"}}", "{\"set\":\"parts.k2\",\"to\":{\"sound\":\"none\"}}", "{\"set\":\"parts.a\",\"to\":{\"sound\":\"none\"}}"])?
+    let (x, _, _) = quick(v, 40108, [("", 0u64)][..0], false)?
+    let own = step_from(x, 30000)
+    let into = "{\"set\":\"parts.bass.into\",\"to\":\"a\"}"
+    for then in ["{\"drop\":\"parts.bass.into\"}", "{\"set\":\"parts\",\"to\":{\"bass\":{\"sound\":\"soft\",\"line\":\"long\"}}}", "{\"set\":\"parts.bass.into\",\"to\":\"k2\"}"] {
+        let (y, _, _) = quick(v, 40108, [(into.clone(), 0u64), (then.clone(), 4000)][..], false)?
+        std.test.assert_eq("$then ${step_from(y, 39000)} $own ${end_of(y, 2000)}", step_from(y, 39000) < 1.2 * own && end_of(y, 2000) < 0.31, true)
+    }
+    let always = "{\"set\":\"parts.bass.line\",\"to\":\"always\"}"
+    for gap in [0u64, 48, 96, 144, 192] {
+        let (y, _, _) = quick(soft([always.clone()])?, 20000, [("{\"set\":\"parts.bass.line\",\"to\":\"late\"}", gap), ("{\"set\":\"bpm\",\"to\":119}", 2000u64)][..], false)?
+        std.test.assert_eq("$gap ${bend_from(y, 19000)}", bend_from(y, 19000) < 0.004, true)
+    }
+    // Glide comes and goes under a part that is always there.
+    let (_, a, p) = quick(soft([always.clone()])?, 20000, [("{\"set\":\"sounds.soft.glide\",\"to\":30}", 48000u64)][..], false)?
+    let z = play(mut a, p, 4000, 256)
+    std.test.assert_eq("glide ${loudest_of(z)}", loudest_of(z) > 0.05 && loudest_of(z) < 0.31, true)
+    let (w, _, _) = quick(soft([always.clone(), "{\"set\":\"sounds.soft.glide\",\"to\":30}"])?, 20000, [("{\"set\":\"beats\",\"to\":33}", 100u64), ("{\"drop\":\"sounds.soft.glide\"}", 48000)][..], false)?
+    std.test.assert_eq("no glide ${end_of(w, 4000)}", end_of(w, 4000) > 0.05 && end_of(w, 4000) < 0.31, true)
+}
+
+test "who gives way to whom does not depend on the order of the parts" {
+    let bass = "\"bass\":{\"sound\":\"soft\",\"line\":\"long\",\"duck\":{\"by\":\"kick\",\"down\":24,\"attack\":0.1,\"release\":100}}"
+    let kick = "\"kick\":{\"sound\":\"soft\",\"line\":\"late\"}"
+    let top = "\"top\":{\"sound\":\"soft\",\"line\":\"short\",\"duck\":{\"by\":\"bass\",\"down\":12,\"attack\":1,\"release\":100}}"
+    let first: Vec<f32> = []
+    for parts in ["$kick,$bass,$top", "$bass,$kick,$top", "$top,$bass,$kick"] {
+        let p = plan(soft(["{\"set\":\"parts\",\"to\":{$parts}}"])?)?
+        let a = player_new(p, false)
+        let x = play(mut a, p, 60000, 256)
+        if first.is_empty() { first = x.clone() }
+        let far = 0.0f32
+        for n in 0..x.len() { far = std.f32.max(far, (x[n] - first[n]).abs()) }
+        std.test.assert_eq("$parts: $far apart, loudest ${loudest_of(x)}", far < 0.00001 && loudest_of(x) > 0.1, true)
+    }
+}

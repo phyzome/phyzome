@@ -1,0 +1,196 @@
+namespace app_ui
+
+// The panel at the left: everything about the picked track, from top to bottom as the sound runs. Here is what it is, how wide,
+// when it is open and in which order its sections stand; the sections themselves are in panel_sections.blood.
+
+pub const PANEL_W: f32 = 232.0
+/// In a window narrower than this it begins closed.
+const PANEL_FROM: f32 = 1100.0
+// The head, the band over a section, a line in one, and the edge left and right.
+const PANEL_HEAD: f32 = RULER_H
+const BAND_H: f32 = 32.0
+const LINE_H: f32 = 36.0
+const SIDE: f32 = 16.0
+const INNER: f32 = PANEL_W - 2.0 * SIDE
+
+/// `wish`: what the person said; before that the width of the window decides, where the app lets it.
+pub struct PanelState { pub wish: Option<bool> = .None, pub by_width: bool = false, pub wide: f32 = 0.0, pub exports: bool = false, pub folded: u64 = 0, pulls: bool = false }
+
+@derive(Eq)
+pub enum PanelStep {
+    Toggle
+    /// The menu with every new track, at the pointer.
+    NewTrack
+    /// A line of an effect under the hand, as `ChainStep.Hand`; pulled up or down it goes to another place.
+    Row { k: u64, phase: u8, x: f32, y: f32, twice: bool = false }
+    Switch { k: u64 }
+    /// The sound's own window, and away again; a section; a main knob of the sound.
+    Window
+    Fold { which: u64 }
+    Knob { slot: u64, phase: u8, x: f32, fine: bool }
+    /// A bar at the right or at the foot, where the song goes on.
+    Ends { down: bool, phase: u8, at: f32, free: f32 }
+    Export
+}
+
+/// What stays from one song to the next and with the app: what is folded, and whether a hand closed (8) or opened (16) it.
+pub fn PanelState.kept(p: PanelState) -> u64 { p.folded + match p.wish { .None => 0u64, .Some(on) => if on { 16u64 } else { 8u64 } } }
+pub fn PanelState.takes(mut p: PanelState, kept: u64) {
+    p.folded = kept & 7u64
+    p.wish = if kept & 8u64 != 0u64 { .Some(false) } else if kept & 16u64 != 0u64 { .Some(true) } else { .None }
+}
+pub fn StudioState.panel_open(s: StudioState) -> bool {
+    match s.panel.wish { .Some(on) => on, .None => s.panel.by_width && s.panel.wide >= PANEL_FROM }
+}
+pub fn StudioState.panel_w(s: StudioState) -> f32 { if s.panel_open() { PANEL_W } else { 0.0 } }
+/// The air under everything where the row of cards stands at the foot.
+pub fn foot_air(s: StudioState) -> f32 { if s.panel_open() { 0.0 } else { 8.0 } }
+
+pub fn panel_id() -> ui.Id { ui.key("window").child("panel_at").child("panel") }
+pub fn panel_part(section: str, name: str) -> ui.Id { panel_id().child("all").child(section).child(name) }
+/// The card of an effect, in the row at the foot or in the panel.
+pub fn effect_id(s: StudioState, k: u64) -> ui.Id { if s.panel_open() { panel_part("effects", "effect$k") } else { cards_id().child("row").child("effect$k") } }
+pub fn plus_id(s: StudioState, k: u64) -> ui.Id { if s.panel_open() { panel_part("effects", "band").child("plus") } else { cards_id().child("row").child("plus$k") } }
+
+fn panel_step(mut s: StudioState, step: PanelStep) {
+    match step {
+        .Toggle => {
+            s.panel.wish = .Some(!s.panel_open())
+            s.chain = ChainPull {}
+            s.input_open = false
+        },
+        .NewTrack => { s.side_asked = true },
+        .Ends { down, phase, at, free } => ends_hand(mut s, down, phase, at, free),
+        .Export => { s.panel.exports = true },
+        .Fold { which } => { s.panel.folded = if s.panel_folded(which) { s.panel.folded - which } else { s.panel.folded + which } },
+        .Knob { slot, phase, x, fine } => panel_knob(mut s, slot, phase, x, fine),
+        .Window => { if s.instrument_open { ui.App.on(mut s, StudioMsg.CloseInstrument, mut ui.Cmds.new<StudioMsg>()) } else { s.open_sound(selected_index(s), "Main") } },
+        .Switch { k } => { if s.shows_chain() { let part = selected_index(s); if k < s.song.parts[part].effects.len() { switch_effect(mut s, part, k) } } },
+        .Row { k, phase, x, y, twice } => {
+            if !s.shows_chain() { return }
+            let part = selected_index(s)
+            let n = s.song.parts[part].effects.len()
+            if phase != 0u8 && s.chain.on && s.chain.moved && n > 0u64 {
+                let to = (s.chain.from.to_f32() + (y - s.chain.y) / LINE_H).round()
+                // Beside the panel it falls back to where it was.
+                s.chain.to = if x > PANEL_W + 40.0 { s.chain.from } else { std.num.min(n - 1u64, std.f32.max(0.0, to).to_u64()) }
+            }
+            chain_hand(mut s, part, k, phase, x, y, 100.0, 0.0, twice, .None)
+        },
+    }
+}
+
+fn draw_panel(s: StudioState, mut v: ui.View<StudioMsg>, vh: f32, th: ui.tokens.Theme) {
+    if !s.panel_open() { return }
+    let top = HEAD_H + banner_h(s) + STRIP_H
+    let at = v.style(ui.Style { blocks_input: false, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } })
+    v.stack("panel_at", ui.Box { style: at, w: .Fixed(PANEL_W), h: .Fixed(vh) }) { mut v =>
+        let ground = v.style(ui.Style { bg: .Some(panel_ground(th)) })
+        v.col("panel", ui.Box { style: ground, w: .Fixed(PANEL_W), h: .Fixed(vh - top) }) { mut v =>
+            draw_panel_head(s, mut v, th)
+            v.scroll("all", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_sections(s, mut v, th) }
+        }
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> { match ev.kind { .Down { .. } => ui.Reply.Take, _ => ui.Reply.Pass } })
+        // The seam to the heads of the tracks.
+        v.canvas("seam", ui.Size { w: PANEL_W, h: vh - top }) { mut c, _t => c.line(ui.canvas.Pt.new(PANEL_W - 0.5, 0.0), ui.canvas.Pt.new(PANEL_W - 0.5, c.bounds.h), ui.canvas.StrokeStyle { width: 1.0, ink: track_bed(s.theme) }) }
+        v.decorative()
+    }
+}
+
+/// The order of the sections.
+fn draw_sections(s: StudioState, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    if s.master_picked() { panel_loudness(s, mut v, th); panel_master_level(s, mut v, th); panel_export(s, mut v, th); return }
+    let i = selected_index(s)
+    if i >= s.song.parts.len() { return }
+    let p = s.song.parts[i]
+    if p.records && s.rec.there { panel_input(s, mut v, th) }
+    if !p.records { panel_sound(s, p, mut v, th) }
+    if s.shows_chain() { panel_effects(s, p, mut v, th) }
+    panel_level(s, i, mut v, th)
+}
+
+priv fn draw_panel_head(s: StudioState, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let i = selected_index(s)
+    let (name, kind) = if s.master_picked() { ("Master", "The whole song") } else if i >= s.song.parts.len() { ("No track yet", "") } else {
+        let p = s.song.parts[i]
+        (live.track_read(p), if p.is_group { "Group" } else if p.records { "Audio" } else { "MIDI" })
+    }
+    let edge = v.style(ui.Style { pad: ui.Insets { left: SIDE, top: 0.0, right: 8.0, bottom: 0.0 } })
+    v.row("head", ui.Box { style: edge, w: .Fill, h: .Fixed(PANEL_HEAD), gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("name", name, .Fill, .Fixed(20.0), v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_BOLD), color: .Some(track_ink(th)) }))
+        v.text("kind", kind, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(track_soft(th)) }))
+        v.stack("close", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0) }) { mut v =>
+            v.button_box("key", "Close the track panel", .Fixed(26.0), .Fixed(26.0), clear_key(mut v, th), StudioMsg.Panel { step: .Toggle })
+            v.canvas("sign", ui.Size { w: 26.0, h: 26.0 }) { mut c, _t =>
+                let pen = ui.canvas.StrokeStyle { width: 1.6, ink: track_soft(th), caps: ui.CAP_ROUND }
+                c.line(ui.canvas.Pt.new(15.0, 7.5), ui.canvas.Pt.new(10.0, 13.0), pen)
+                c.line(ui.canvas.Pt.new(10.0, 13.0), ui.canvas.Pt.new(15.0, 18.5), pen)
+            }
+            v.decorative()
+        }
+    }
+}
+
+// Nothing until the pointer is on it; its word is only for the ear.
+fn clear_key(mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(track_bed(th)), pressed_bg: .Some(track_bed(th)), radius: 5.0, corners: .Rounded, color: .Some(ui.Color.clear()) })
+}
+
+const SIGHT_W: f32 = 40.0
+const SIGHT_H: f32 = 36.0
+/// In the bar, a sign that is on or off: the line with an arrow for going along, the two walls for the whole song.
+fn draw_sight_key(mut v: ui.View<StudioMsg>, key: str, word: str, says: str, on: bool, goes: bool, th: ui.tokens.Theme, move msg: StudioMsg) {
+    let bed = v.style(ui.Style { bg: .Some(if on { track_bed(th) } else { ui.Color.clear() }), radius: 9.0, corners: .Rounded })
+    v.stack(key, ui.Box { style: bed, w: .Fixed(SIGHT_W), h: .Fixed(SIGHT_H) }) { mut v =>
+        // Under the pointer half as dark while it is off: what a click did is seen at once.
+        let half = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color { a: 0.5, ..track_bed(th) }), pressed_bg: .Some(track_bed(th)), radius: 9.0, corners: .Rounded, color: .Some(ui.Color.clear()) })
+        v.button_box("key", word, .Fixed(SIGHT_W), .Fixed(SIGHT_H), half, msg)
+        v.describe(if on { ui.CHECKED } else { 0u8 }, says)
+        let mid = v.style(ui.Style { blocks_input: false, pad: ui.Insets { left: (SIGHT_W - 32.0) * 0.5, top: (SIGHT_H - 32.0) * 0.5, right: 0.0, bottom: 0.0 } })
+        v.stack("mid", ui.Box { style: mid, w: .Fixed(SIGHT_W), h: .Fixed(SIGHT_H) }) { mut v => v.canvas("sign", ui.Size { w: 32.0, h: 32.0 }) { mut c, _t =>
+            let pen = ui.canvas.StrokeStyle { width: 1.7, ink: track_ink(th), caps: ui.CAP_ROUND }
+            let heads: [(f32, f32); 2] = if goes { [(24.0, -1.0), (24.0, -1.0)] } else { [(11.5, 1.0), (20.5, -1.0)] }
+            c.line(ui.canvas.Pt.new(8.0, 9.0), ui.canvas.Pt.new(8.0, 23.0), pen)
+            if !goes { c.line(ui.canvas.Pt.new(24.0, 9.0), ui.canvas.Pt.new(24.0, 23.0), pen) }
+            c.line(ui.canvas.Pt.new(if goes { 12.0 } else { 11.5 }, 16.0), ui.canvas.Pt.new(if goes { 24.0 } else { 20.5 }, 16.0), pen)
+            for (x, d) in heads { for up in [-1.0f32, 1.0] { c.line(ui.canvas.Pt.new(x, 16.0), ui.canvas.Pt.new(x + d * 3.5, 16.0 + up * 3.5), pen) } }
+        }; v.decorative() }
+    }
+}
+
+/// In the bar: opens and closes it. A window with its left column, filled while the panel is there.
+fn draw_panel_key(s: StudioState, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    v.stack("panel", ui.Box { w: .Fixed(SIGHT_W), h: .Fixed(SIGHT_H) }) { mut v =>
+        v.button_box("key", "Track panel", .Fixed(SIGHT_W), .Fixed(SIGHT_H), clear_key(mut v, th), StudioMsg.Panel { step: .Toggle })
+        v.describe(if s.panel_open() { ui.CHECKED } else { 0u8 }, "everything about the picked track, at the left (I)")
+        let mid = v.style(ui.Style { blocks_input: false, pad: ui.Insets { left: (SIGHT_W - 32.0) * 0.5, top: (SIGHT_H - 32.0) * 0.5, right: 0.0, bottom: 0.0 } })
+        v.stack("mid", ui.Box { style: mid, w: .Fixed(SIGHT_W), h: .Fixed(SIGHT_H) }) { mut v => v.canvas("sign", ui.Size { w: 32.0, h: 32.0 }) { mut c, _t =>
+            let pen = ui.canvas.StrokeStyle { width: 1.6, ink: track_ink(th), caps: ui.CAP_ROUND }
+            let (a, z, t, b) = (8.0f32, 24.0f32, 10.0f32, 22.0f32)
+            for y in [t, b] { c.line(ui.canvas.Pt.new(a, y), ui.canvas.Pt.new(z, y), pen) }
+            for x in [a, 13.5f32, z] { c.line(ui.canvas.Pt.new(x, t), ui.canvas.Pt.new(x, b), pen) }
+            if s.panel_open() { fill_rect_seamless(mut c, a, t, 13.5, b, track_ink(th)) }
+        }; v.decorative() }
+    }
+}
+
+/// The window of the input, beside the panel.
+fn draw_panel_over(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32, th: ui.tokens.Theme) {
+    let i = selected_index(s)
+    if i >= s.song.parts.len() || !s.shows_chain() { return }
+    let p = s.song.parts[i]
+    let top = HEAD_H + banner_h(s) + STRIP_H + PANEL_HEAD
+    if s.input_open && s.rec.there && p.records { draw_beside(446.0, input_window_height(s), top, vw, vh, false, mut v, th) { mut v => draw_input_window(s, mut v, th) } }
+}
+
+// As `draw_over`, but from the edge of the panel.
+priv fn draw_beside(w: f32, h: f32, y: f32, vw: f32, vh: f32, holds: bool, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme, body: |mut ui.View<StudioMsg>| -> ()) {
+    let top = std.f32.max(8.0, std.f32.min(y, vh - h - 8.0))
+    let beside = v.style(ui.Style { blocks_input: holds, pad: ui.Insets { left: PANEL_W + 8.0, top, right: 0.0, bottom: 0.0 } })
+    v.stack("chain_over", ui.Box { style: beside, w: .Fixed(vw), h: .Fixed(vh) }) { mut v =>
+        let card = v.style(ui.Style { bg: .Some(b3_card(th)), radius: 10.0, corners: .Rounded, border_w: 1.0, border: .Some(col_of(SEAM_SOFT, th)), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.25, pad: ui.Insets.xy(16.0, 14.0) })
+        v.col("card", ui.Box { style: card, w: .Fixed(w), h: .Fixed(h), gap: 8.0 }) { mut v => body(mut v) }
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> { match ev.kind { .Down { .. } => ui.Reply.Take, _ => ui.Reply.Pass } })
+    }
+    if holds { v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> { match ev.kind { .Down { .. } => ui.Reply.Send(StudioMsg.Chain { step: ChainStep.Close }), _ => ui.Reply.Pass } }) }
+}

@@ -1,0 +1,64 @@
+namespace player
+
+// The desk's own sound card, when it does not open or stops.
+
+/// For a check, what happens to the card of memory: "back" all is well again, "stops" it stops and can be opened again,
+/// "gone" it stops and cannot, "slow" opening one takes two seconds. False: no such word.
+pub fn made_up_card(what: str) -> bool needs { Desk } {
+    let n: u32 = match what { "back" => 0, "stops" => 1, "gone" => 2, "slow" => 3, _ => return false }
+    Desk.made_up(n)
+    true
+}
+
+/// What the window remembers of it from one look to the next.
+pub struct OwnCard { blocks: u64 = 0, still: u64 = 0, looked: u64 = 0, gone: bool = false }
+@derive(Copy, Eq)
+pub enum CardNews { Nothing, Gone, Back }
+
+/// A card that runs calls every few milliseconds, also while the song stands. After so long without a call it has stopped.
+const STILL_NS: u64 = 2000000000
+/// A round of the window that took longer counts as this: it hung, or the Mac slept.
+const ROUND_NS: u64 = 100000000
+
+/// Once a round, as long as the song belongs on the desk's own card. One that stopped or did not open is opened again, away
+/// from the window; meanwhile the song goes on here, unheard. While somebody records, or the song is on another card, nothing is opened.
+pub fn Player.own_card(mut p: Player, mut c: OwnCard, block: u32, silent: bool, now: u64) -> CardNews needs { Desk } {
+    let since = std.num.min(ROUND_NS, now - std.num.min(now, c.looked))
+    c.looked = now
+    if p.abroad { c.still = 0; return .Nothing }
+    if p.runs {
+        let blocks = p.counts().blocks
+        if blocks != c.blocks || p.take {
+            c.blocks = blocks
+            c.still = 0
+            p.stopped = false
+            let back = c.gone
+            c.gone = false
+            return if back { .Back } else { .Nothing }
+        }
+        c.still = c.still + since
+        if c.still < STILL_NS { return .Nothing }
+        // A changed song that is being made counts on this card, and is given back when nobody takes it. No other is made before.
+        p.stopped = true
+        if p.away { return .Nothing }
+        p.stopped = false
+        p.runs = false
+        c.still = 0
+    } else if !p.away {
+        if !p.take && p.opens(block, silent) {
+            c.gone = false
+            return .Back
+        }
+        if Desk.shut(p.desk) == 1 { p.pull(std.num.min(4096, since * 48 / 1000000)) }
+    }
+    if c.gone { return .Nothing }
+    c.gone = true
+    .Gone
+}
+
+// As `start`, but nobody waits: ask until it is true.
+fn Player.opens(mut p: Player, block: u32, silent: bool) -> bool needs { Desk } {
+    let fill = Option<std.ffi.CFn<FillShape>>.Some { value: Desk.fill_one_symbol() }
+    p.runs = Desk.opens(p.desk, p.side, fill, 48000, block, if silent { 1 } else { 0 }) != 0
+    p.runs
+}

@@ -1,0 +1,109 @@
+namespace app
+
+@target(os: "macos")
+pub shareable extern service Frame {
+    priv fn places(at: [f32]) = "pz_window_places"
+    priv fn buttons(shown: u64, mut out: [f32]) = "pz_window_buttons"
+    priv fn pointer(window: u64, kind: u64, file: [u8]) -> u64 = "pz_window_pointer"
+    priv fn number() -> u64 = "pz_window_number"
+    priv fn still() -> u64 = "pz_window_still"
+    fn menu_set(text: [u8]) = "pz_menu_set"
+    fn menu_side(ids: [u8]) = "pz_menu_side"
+    fn menu_take(mut out: [u8]) -> u64 = "pz_menu_take"
+    fn menu_ask(what: u64, name: [u8]) = "pz_menu_ask"
+    fn menu_says(text: [u8]) = "pz_menu_says"
+    fn menu_tracks(ms: u64) -> u64 = "pz_menu_tracks"
+    fn cannot_begin(text: [u8]) = "pz_menu_cannot_begin"
+    fn menu_opened(path: [u8]) = "pz_menu_opened"
+    fn menu_last(mut out: [u8]) -> u64 = "pz_menu_last"
+    fn report_machine(mut out: [u8]) -> u64 = "pz_menu_report_machine"
+    fn day_and_time(seconds: i64, mut out: [u8]) -> u64 = "pz_menu_day_and_time"
+    fn menu_show(path: [u8]) = "pz_menu_show"
+    fn awake(on: u64) = "pz_window_awake"
+    fn ends(code: u64) = "pz_window_ends"
+    fn takes_files() = "pz_window_takes_files"
+    priv fn seen() -> u64 = "pz_window_seen"
+    priv fn front() = "pz_window_front"
+    fn place(put: u64) = "pz_window_place"
+    fn song(text: [u8]) = "pz_window_song"
+    fn folded_keep(bits: u64) = "pz_window_folded_keep"
+    fn folded_kept() -> u64 = "pz_window_folded_kept"
+    priv fn look(chosen: u64) -> u64 = "pz_window_look"
+    priv fn bars(chosen: u64) -> u64 = "pz_settings_bars"
+    fn settings_chosen() = "pz_settings_chosen"
+    fn settings_lost(file: [u8]) -> u64 = "pz_settings_lost"
+}
+
+/// A window was opened for this song; `again`: in the place of the one before it.
+fn window_is_of(path: str, again: bool) needs { Frame } {
+    Frame.song(std.bytes.of_str("${folder_name(path)}\n${path}"))
+    Frame.takes_files()
+    if again { Frame.place(1u64) }
+    Frame.menu_opened(std.bytes.of_str(path))
+}
+
+/// The Mac's three buttons on the window; `shown` false: where they would be on a window that is not there.
+fn see_window_buttons(mut app: app_ui.StudioState, shown: bool) needs { Frame } {
+    let at: [f32; 10] = [0.0; 10]
+    Frame.buttons(if shown { 1u64 } else { 0u64 }, mut at[0..10])
+    app.set_window_buttons(at, !shown)
+}
+
+/// The controls in the bar at the top: over them a press is theirs and does not move the window.
+fn tell_places(mut w: ui.Scene<app_ui.StudioMsg>, app: app_ui.StudioState) needs { Frame } {
+    let at: [f32; 192] = [0.0; 192]
+    let n = app_ui.bar_places(mut w, app.window_buttons[9], mut at)
+    Frame.places(at[0..4u64 * n])
+}
+
+/// Said once; what was chosen holds until Studio closes.
+const SETTINGS_LOST: str = "Settings cannot be kept: next time they are as before"
+
+/// The Mac's Reduce Motion, which the toolkit does not ask for: everything is at its place at once. And light or dark, as the Mac or as chosen.
+fn heed_the_mac(mut w: ui.Scene<app_ui.StudioMsg>, mut app: app_ui.StudioState) needs { Frame } {
+    app.calm = Frame.still() != 0u64
+    w.prefer(if app.calm { .Reduced } else { .Full })
+    app.mac_is(Frame.look(app.look.to_u64() + 1u64) % 2u64 == 1u64)
+    if Frame.settings_lost(std.bytes.of_str("")) == 1u64 { app.notice_text = SETTINGS_LOST.clone() }
+    // The clicks before a take: asked once for each song that is opened, and kept when they are chosen.
+    if app.rec.bars_kept == .Some(app.rec.bars) { return }
+    let was = Frame.bars(if app.rec.bars_kept.is_none() { 0u64 } else { app.rec.bars + 1u64 })
+    if app.rec.bars_kept.is_none() && was > 0u64 { app.rec.bars = was - 1u64 }
+    app.rec.bars_kept = .Some(app.rec.bars)
+}
+
+/// How a new window begins: as was chosen last, so that it does not open in the other colour first.
+fn first_look() -> (u8, ui.tokens.Theme) needs { Frame } {
+    let now = Frame.look(0u64)
+    let look = now / 2u64
+    (look.to_u8(), if look == 2u64 || look == 0u64 && now % 2u64 == 1u64 { .Dark } else { .Light })
+}
+
+/// The pointer over one window, `window` its number and 0 as long as it is not known, counted as in app/c/pointer.m.
+/// `file`: where it is written when the Mac showed another one.
+fn show_pointer(mut window: u64, shape: app_ui.HandShape, file: str) needs { Frame } {
+    if window == 0 { window = Frame.number() }
+    if window == 0 { return }
+    let kind = match shape { .Arrow => 0u64, .Finger => 1u64, .Sideways => 2u64, .UpDown => 3u64, .Cross => 4u64, .Open => 5u64, .Closed => 6u64, .Plus => 7u64, .Pencil => 8u64, .Scissors => 9u64, .Eraser => 10u64 }
+    // The window is gone, as when another song is opened: asked again with the next picture.
+    if Frame.pointer(window, kind, std.bytes.of_str(file)) == 2 { window = 0 }
+}
+
+/// Whether a person can see the window; for a written hand as it says.
+@derive(Copy, Eq)
+enum Sight { Shown, Behind, Hidden }
+fn is_seen(by_hand: bool, sight: Sight) -> bool needs { Frame } { if by_hand { sight == .Shown } else { Frame.seen() != 0u64 } }
+/// Something has to be read before Studio closes: the window comes out of the Dock and to the front.
+fn comes_forward(by_hand: bool, mut sight: Sight) needs { Frame } { if by_hand { if sight == .Behind { sight = .Shown } } else { Frame.front() } }
+
+/// From here on nothing is owed that was not shown: whoever does not come back to the window does not hold Studio for ever. `over`: 1 when all came back.
+fn ends_late(over: AudioWay, most_ns: u64) needs { Frame, std.sys.Clock } {
+    let from = std.perf.now_ns()
+    while over.stopped.load(.Acquire) == 0u64 {
+        if std.perf.now_ns() - from > most_ns { Frame.ends(0u64) }
+        std.time.sleep(std.time.millis(20))
+    }
+}
+/// So long after a close, and so long where another song is to open: ending there means that it does not open.
+const END_NS: u64 = 10000000000
+const NEXT_NS: u64 = 30000000000

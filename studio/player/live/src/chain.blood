@@ -1,0 +1,281 @@
+namespace input
+
+// One's own cards while one sings or plays: the strip of the picked recording part (one/src/strip.blood), made beside the
+// window and played by the sound's thread, which alone touches it from then on.
+//
+//     wants, turns      whenever the song, the picked part or a knob is another
+//     job               in every round; make_chain on a thread of its own; comes
+//     goes              in every round, after Input.look
+//
+// Whatever cannot be heard leaves the bare sound, and `state` and `why` say so. The take is dry with all of it.
+
+/// None: no cards. GettingReady: a new one is made, and what was heard before still is.
+@derive(Copy)
+pub enum ChainState { None, GettingReady, On, TooLate, TooHeavy, Refused }
+
+/// So much of the card's time a chain may need: two play at once while one takes the place of another, and the song wants its part.
+priv const WORK_MOST: f64 = 0.3
+/// Later than this live.c takes none, in frames.
+priv const LATE_MOST: u64 = 240
+
+priv struct Knob { id: str, number: u32, low: f32, high: f32 }
+/// What the window hands to the maker. `song` is only what the strip is made of.
+pub struct ChainJob { priv stamp: u64, priv text: str }
+/// What comes back: a strip, or why there is none.
+pub struct ChainMade { priv stamp: u64, priv handle: u64, priv late: u32, priv knobs: Vec<Knob>, priv state: ChainState, priv why: str, priv without: Vec<str> }
+
+pub struct Chain {
+    // The text of the strip that is wanted, without its knobs, and these; "": the bare sound.
+    text: str, set: Vec<(str, f64)>,
+    stamp: u64, made: u64, asked: bool, out: bool,
+    // The one that was handed over, its knobs, and what became of it.
+    handle: u64, knobs: Vec<Knob>, is: ChainState, says: str, less: Vec<str>, comes_in: bool,
+    // Turned by hand since the song was told: by name, and whether the sound thread was told.
+    turned: Vec<(str, f32, bool)>,
+    waits: Option<ChainMade>,
+}
+pub fn Chain.new() -> Chain { Chain { text: "", set: [], stamp: 0, made: 0, asked: false, out: false, handle: 0, knobs: [], is: .None, says: "", less: [], comes_in: false, turned: [], waits: .None } }
+
+/// Once after Input.new, before a start: where the song is, and how the sound thread reaches a strip.
+pub fn with_chains(h: u64, where: Option<std.ffi.CFn<player.WhereShape>>) needs { Input } {
+    Input.plays(.Some(Input.chain_play_symbol()), .Some(Input.chain_free_symbol()))
+    Input.place(h, where, .Some(Input.chain_at_symbol()))
+    Input.follow(h, .Some(Input.chain_after_symbol()))
+    Input.turns(h, .Some(Input.chain_turn_symbol()))
+}
+
+/// Whenever the song is another or another row is picked. `part`: a recording part, or "" for none.
+pub fn Chain.wants(mut c: Chain, song: std.json.Value, part: str) {
+    let (text, set, why) = ("", Vec<(str, f64)>.new(), "")
+    if part != "" { try { let (t, s) = wanted(song, part)?; text = t.clone(); set = s.clone() } catch { one.Wrong { at, why: w } => { why = "$at $w" } } }
+    if why != "" { c.nothing(); c.is = .Refused; c.says = "The cards of $part cannot be heard live: $why"; return }
+    if text == c.text && (text != "" || !(c.is is .Refused)) {
+        // Only knobs, as after each turn by hand: the strip that plays goes there itself.
+        if same_set(set, c.set) { return }
+        if c.turns_to(set) { c.set = move set; return }
+    }
+    if text == "" { c.nothing(); return }
+    c.text = move text; c.set = move set; c.turned = []
+    c.again()
+}
+priv fn Chain.again(mut c: Chain) { c.stamp = c.stamp + 1; c.asked = true; c.unmakes() }
+priv fn Chain.nothing(mut c: Chain) { if c.text != "" { c.again() }; c.text = ""; c.set = []; c.turned = []; c.is = .None; c.says = ""; c.less = [] }
+priv fn same_set(a: Vec<(str, f64)>, b: Vec<(str, f64)>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false } }
+    true
+}
+// Whether all that is new in `set` can be turned while it plays; then it is. A large step, as by an undo, takes another strip: that
+// comes in softly, and a knob is there after 4 ms.
+priv fn Chain.turns_to(mut c: Chain, set: Vec<(str, f64)>) -> bool {
+    for (id, _) in c.set { let there = false; for (k, _) in set { if k == id { there = true } }; if !there { return false } }
+    // One that is being made has the old ones, and its knobs are not known yet.
+    if c.asked || c.out || c.waits.is_some() { return false }
+    // Not tried again for a knob.
+    if c.is is .TooHeavy || c.is is .TooLate { c.turned = []; return true }
+    for (id, x) in set { if !c.has_knob(id, x.to_f32()) { return false } }
+    c.turned = []
+    for (id, x) in set { c.turned.push((id.clone(), x.to_f32(), false)) }
+    true
+}
+priv fn Chain.has_knob(c: Chain, id: str, x: f32) -> bool { 
+    let is: Option<f32> = .None
+    for (k, v) in c.set { if k == id { is = .Some(v.to_f32()) } }
+    for (k, v, _) in c.turned { if k == id { is = .Some(v) } }
+    let .Some(now) = is else { return false }
+    for k in c.knobs { if k.id == id { return x >= k.low && x <= k.high && (x - now).abs() <= 0.1 * (k.high - k.low) } }
+    false
+}
+
+/// A knob while it is turned, by its name in the song. The song says it again when the hand is off.
+pub fn Chain.turns(mut c: Chain, knob: str, value: f32) {
+    if c.text == "" || !(value - value == 0.0) { return }
+    for i in 0..c.turned.len() { if c.turned[i].0 == knob { c.turned[i] = (knob.clone(), value, false); return } }
+    c.turned.push((knob.clone(), value, false))
+}
+/// What was turned is not in the song after all.
+pub fn Chain.lets_go(mut c: Chain) { if c.text != "" && !c.turned.is_empty() { c.turned = []; c.again() } }
+
+/// What there is to make, one at a time and always the newest.
+pub fn Chain.job(mut c: Chain) -> Option<ChainJob> {
+    if !c.asked || c.out { return .None }
+    c.asked = false; c.out = true
+    .Some(ChainJob { stamp: c.stamp, text: if c.text == "" { "" } else { with_set(c.text, c.set) } })
+}
+
+/// The strip for this. Takes some tens of ms; not on the window's thread and never on the sound's.
+pub fn make_chain(job: ChainJob) -> ChainMade needs { Input } {
+    let m = ChainMade { stamp: job.stamp, handle: 0, late: 0, knobs: [], state: .On, why: "", without: [] }
+    let of = job.text.clone()
+    if of != "" {
+        try {
+            let v = std.json.Value.parse(of) catch { _ => fail one.Wrong { at: "", why: "is not readable JSON" } }
+            // Once for the work, and once more for the ear: the first has heard the trial.
+            let first = one.strip_of(v)?
+            m.without = first.without.clone()
+            if first.late > LATE_MOST { m.state = .TooLate; m.why = "These cards together come too late to sing or play to" }
+            else {
+                let try_it = std.hot.box_new_shared<Played>(Played { s: move first, at: .None })
+                let cost = Input.chain_cost(try_it)
+                let _ = std.hot.try_box_drop<Played>(try_it)
+                if !(cost <= WORK_MOST) { m.state = .TooHeavy; m.why = HEAVY.clone() }
+                else {
+                    let s = one.strip_of(v)?
+                    m.late = s.late.to_u32()
+                    for (id, number, low, high) in one.strip_hands(s) { m.knobs.push(Knob { id: id.clone(), number: number.to_u32(), low, high }) }
+                    m.handle = std.hot.box_new_shared<Played>(Played { s: move s, at: .None })
+                }
+            }
+        } catch { one.Wrong { at, why } => { m.state = .Refused; m.why = "These cards cannot be heard live: $at $why" } }
+    } else { m.state = .None }
+    // The bare sound is a strip without cards, so that every change goes the same soft way.
+    if m.handle == 0 { try { m.handle = std.hot.box_new_shared<Played>(Played { s: one.strip_of(std.json.Value.parse(BARE) catch { _ => fail one.Wrong { at: "", why: "" } })?, at: .None }) } catch { one.Wrong { .. } => {} } }
+    move m
+}
+priv const HEAVY: str = "These cards are too much work for this Mac while you play. The take keeps them"
+priv const BARE: str = "{\"bpm\":120,\"sound\":{\"title\":\"Bare\",\"knobs\":{},\"after\":[]}}"
+/// One nobody can take any more.
+pub fn unmake_chain(move m: ChainMade) { if m.handle != 0 { let _ = std.hot.try_box_drop<Played>(m.handle) } }
+priv fn Chain.unmakes(mut c: Chain) { if std.mem.replace(mut c.waits, .None) is .Some(m) { unmake_chain(move m) } }
+
+/// It is made. Handed over in `goes`.
+pub fn Chain.comes(mut c: Chain, move m: ChainMade) {
+    c.out = false
+    if m.stamp != c.stamp { unmake_chain(move m); return }
+    c.unmakes()
+    c.waits = .Some(move m)
+}
+
+/// In every round. `h`: of Input.new, or 0.
+pub fn Chain.goes(mut c: Chain, h: u64) needs { Input } {
+    let is = if h == 0 { 4u32 } else { Input.chained(h) }
+    if is == 4 {
+        // Closed, and the strip put away with it. The next one that is opened wants a new one.
+        if c.handle != 0 { c.handle = 0; c.knobs = []; if c.text != "" && c.waits.is_none() && !c.out { c.again() } }
+        return
+    }
+    c.comes_in = is == 1
+    if std.mem.replace(mut c.waits, .None) is .Some(m) {
+        let ChainMade { handle, late, knobs, state, why, without, .. } = move m
+        if handle != 0 && Input.chain(h, handle, late) == 1 { c.handle = handle } else { c.handle = 0 }
+        c.comes_in = c.handle != 0
+        c.knobs = move knobs
+        // The bare sound that follows a refusal does not take the reason with it.
+        if !(c.text == "" && c.is is .Refused) { c.is = state; c.says = move why; c.less = move without }
+        // What was turned while it was made.
+        for i in 0..c.turned.len() { c.turned[i].2 = false }
+    } else if is == 3 && c.is is .On { c.is = .TooHeavy; c.says = HEAVY.clone() }
+    // Closed and opened again since the last round: the strip is gone.
+    else if is == 0 && c.handle != 0 { c.handle = 0; c.knobs = []; if c.text != "" && !c.out && !c.asked { c.again() } }
+    if c.handle == 0 || !(c.is is .On) { return }
+    for i in 0..c.turned.len() {
+        if c.turned[i].2 { continue }
+        for k in c.knobs { if k.id == c.turned[i].0 { if Input.chain_turn(h, c.handle, k.number, std.f32.max(k.low, std.f32.min(k.high, c.turned[i].1))) == 0 { return } } }
+        c.turned[i].2 = true
+    }
+}
+/// Before the handle of the input goes.
+pub fn Chain.shuts(mut c: Chain) { c.unmakes(); c.handle = 0; c.nothing() }
+
+pub fn Chain.state(c: Chain) -> ChainState {
+    if c.text == "" { return if c.is is .Refused { .Refused } else { .None } }
+    if c.asked || c.out || c.waits.is_some() || (c.is is .On && (c.handle == 0 || c.comes_in)) { .GettingReady } else { c.is }
+}
+/// A sentence for TooLate, TooHeavy and Refused; else "".
+pub fn Chain.why(c: Chain) -> str { match c.state() { .TooLate | .TooHeavy | .Refused => c.says.clone(), _ => "" } }
+/// The cards that are left out while live, since they come too late.
+pub fn Chain.without(c: Chain) -> Vec<str> { if c.state() is .On { c.less.clone() } else { [] } }
+
+// ---- what the strip is made of
+
+// The text without `set`, and `set` in the order of the song. ("", []): the part has no cards.
+priv fn wanted(song: std.json.Value, part: str) -> (str, Vec<(str, f64)>) fails { one.Wrong } {
+    let whole = one.strip_text(song, part, "")?
+    let v = std.json.Value.parse(whole) catch { _ => fail one.Wrong { at: "", why: "is not readable JSON" } }
+    let cards = if v.get_view("sound") is .Some(s) { match s.get_view("after") { .Some(a) => match a { .List { items } => items.len(), _ => 0u64 }, .None => 0u64 } } else { 0u64 }
+    if cards == 0 { return ("", []) }
+    let set: Vec<(str, f64)> = []
+    let text = "{"
+    if v is .Object { keys, values } { for i in 0..keys.len() {
+        if keys[i] == "set" { if values[i] is .Object { keys: ids, values: xs } { for k in 0..ids.len() { set.push((ids[k].clone(), xs[k].as_f64() ?? 0.0)) } }; continue }
+        if text != "{" { text.push(",") }
+        text.push("${std.json.encode(keys[i])}:${values[i].encode()}")
+    } }
+    let (gain, level) = last_take(song, part)
+    if gain != 1.0 { text.push(",\"gain\":$gain") }
+    if level is .Some(x) { text.push(",\"level\":$x") }
+    text.push("}")
+    (move text, move set)
+}
+priv fn with_set(text: str, set: Vec<(str, f64)>) -> str {
+    if set.is_empty() { return text.clone() }
+    let t = "${text[0..text.len() - 1]},\"set\":{"
+    for i in 0..set.len() { if i > 0 { t.push(",") }; t.push("${std.json.encode(set[i].0)}:${set[i].1}") }
+    t.push("}}")
+    t
+}
+// How loud the newest take of this part goes into its cards: the gain of its piece, and the level of its session. An amp that
+// hears a take louder than the player bends it more, so one has to hear oneself through it as loud as the last take was.
+priv fn last_take(song: std.json.Value, part: str) -> (f64, Option<f64>) {
+    let (.Some(parts), .Some(lines), .Some(takes)) = (song.get_view("parts"), song.get_view("lines"), song.get_view("takes")) else { return (1.0, .None) }
+    let .Some(one_) = parts.get_view(part) else { return (1.0, .None) }
+    let .Some(name) = one_.get_view("line") else { return (1.0, .None) }
+    let .Some(line) = lines.get_view(name.as_str() ?? "") else { return (1.0, .None) }
+    let .List { items } = line else { return (1.0, .None) }
+    let .Object { keys, values } = takes else { return (1.0, .None) }
+    let i = keys.len()
+    while i > 0 {
+        i = i - 1
+        for j in 0..items.len() {
+            let p = items[j]
+            let .Some(of) = p.get_view("of") else { continue }
+            if (of.as_str() ?? "") != keys[i] { continue }
+            let gain = match p.get_view("gain") { .Some(x) => x.as_f64() ?? 1.0, .None => 1.0 }
+            let level: Option<f64> = .None
+            if values[i].get_view("session") is .Some(s) { if song.get_view("sessions") is .Some(all) { if all.get_view(s.as_str() ?? "") is .Some(is) { if is.get_view("level") is .Some(x) { level = x.as_f64() } } } }
+            return (gain, level)
+        }
+    }
+    (1.0, .None)
+}
+
+// ---- for the sound's thread; live.c calls them. None waits or takes memory.
+
+priv struct Played { s: one.Strip, at: Option<u64> }
+@c_fn("pz_chain_play")
+pub fn pz_chain_play(handle: u64, sound: [f32], mut left: [f32], mut right: [f32]) -> bool {
+    let .Some(d) = std.hot.try_box_take<Played>(handle) else { return false }
+    defer { std.hot.box_put<Played>(handle, move d) }
+    if sound.len != 16 || left.len != 16 || right.len != 16 { return false }
+    let (x, l, r) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
+    for n in 0..16u64 { x[n] = sound[n] }
+    one.strip_row(mut d.s, x, d.at, mut l, mut r)
+    if d.at is .Some(f) { d.at = .Some(f + 16) }
+    for n in 0..16u64 { left[n] = l[n]; right[n] = r[n] }
+    true
+}
+@c_fn("pz_chain_free")
+pub fn pz_chain_free(handle: u64) -> bool { std.hot.try_box_drop<Played>(handle) }
+@c_fn("pz_chain_at")
+pub fn pz_chain_at(handle: u64, frame: i64) -> bool {
+    let .Some(d) = std.hot.try_box_take<Played>(handle) else { return false }
+    defer { std.hot.box_put<Played>(handle, move d) }
+    d.at = if frame < 0 { .None } else { .Some(frame.to_u64()) }
+    true
+}
+@c_fn("pz_chain_after")
+pub fn pz_chain_after(handle: u64, before: u64) -> bool {
+    if handle == before { return false }
+    let .Some(d) = std.hot.try_box_take<Played>(handle) else { return false }
+    defer { std.hot.box_put<Played>(handle, move d) }
+    let .Some(old) = std.hot.try_box_take<Played>(before) else { return false }
+    defer { std.hot.box_put<Played>(before, move old) }
+    one.strip_follows(mut d.s, old.s)
+    true
+}
+@c_fn("pz_chain_turn")
+pub fn pz_chain_turn(handle: u64, knob: u32, value: f32) -> bool {
+    let .Some(d) = std.hot.try_box_take<Played>(handle) else { return false }
+    defer { std.hot.box_put<Played>(handle, move d) }
+    try { one.strip_turn(mut d.s, knob.to_u64(), value)?; true } catch { _ => false }
+}

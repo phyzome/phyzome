@@ -1,0 +1,129 @@
+namespace app_ui
+
+// Where the song ends, and how. Longer or shorter by a few bars at its end, or an end where the light line stands; and one
+// fade over the last bars, on the Master, in or out as one step.
+
+/// `beats|N` or `fade|1`, `fade|0`.
+pub const SONG_EDIT_KEY: str = "__song__"
+/// As many bars at a time.
+const END_STEP: u64 = 4
+const BARS_MOST: u64 = 1024
+/// The last bars of the song, over which it fades; of a short song half.
+pub const FADE_BARS: f64 = 8.0
+
+pub enum SongStep { Longer, Shorter, EndHere, Fade }
+
+/// The bars of the song, a begun one counted whole.
+fn song_bars(s: StudioState) -> u64 { std.num.max(1u64, (s.song.beats / BAR_BEATS - 0.0001).ceil().to_u64()) }
+
+/// How many bars the song would have after this step. None: it cannot be done.
+fn bars_after(s: StudioState, step: SongStep) -> Option<u64> {
+    let now = song_bars(s)
+    let to = match step {
+        .Longer => std.num.min(BARS_MOST, now + END_STEP),
+        .Shorter => if now > END_STEP { now - END_STEP } else { 1u64 },
+        // The line within a bar: that bar is still played.
+        .EndHere => (s.head_beat / BAR_BEATS - 0.01).ceil().to_u64(),
+        .Fade => now,
+    }
+    if to == 0u64 || (to == now && !(step is .Fade)) { .None } else { .Some(to) }
+}
+
+fn song_step(mut s: StudioState, step: SongStep) {
+    let word = if step is .Fade {
+        if s.song.master_gain.is_none() { s.notice_text = "This song can have no Master, and so no fade"; return }
+        "fade|${if s.song.fades { 0u64 } else { 1u64 }}"
+    } else {
+        let .Some(bars) = bars_after(s, step) else { return }
+        "beats|${bars * BAR_BEATS.to_u64()}"
+    }
+    let called = if step is .Fade { if s.song.fades { "Fade away" } else { "Fade out at the end" } } else { "Song ${song_bars(s)} to ${bars_after(s, step) ?? 0u64} bars" }
+    s.pending_commits.push(PendingFileEdit { part_idx: std.u64.MAX, part_id: "", param_key: SONG_EDIT_KEY, is_word: true, num_val: 0.0, word_val: move word, off_mask: 0u32, called: move called })
+}
+
+fn song_rows(s: StudioState, free: bool, mut out: Vec<MenuRow>) {
+    for (id, name, to) in [(60u64, "Make Song Longer", bars_after(s, .Longer)), (61u64, "Make Song Shorter", bars_after(s, .Shorter)), (62u64, "End Song at Playhead", bars_after(s, .EndHere))] {
+        out.push(MenuRow { menu: "Song", id, title: match to { .Some(1) => "$name (1 Bar)", .Some(n) => "$name ($n Bars)", .None => name.clone() }, key: "", mods: "", on: free && to.is_some(), tick: false })
+    }
+    out.push(MenuRow { menu: "Song", id: 0u64, title: "", key: "", mods: "", on: false, tick: false })
+    out.push(MenuRow { menu: "Song", id: 63u64, title: "Fade Out", key: "", mods: "", on: free && s.song.master_gain.is_some(), tick: s.song.fades })
+    loud_rows(s, free, mut out)
+}
+
+// ---------------------------------------------------------------- a take in two
+
+/// The picked take and the beat at which the light line cuts it. None: there is nothing to cut there.
+fn cuts_piece(s: StudioState) -> Option<(u64, f64)> {
+    let .Some(n) = s.picked_piece() else { return .None }
+    let x = s.song.parts[selected_index(s)].pieces[n]
+    let at = (s.head_beat * 1000.0).round() / 1000.0
+    if at < x.at + CUT_LEAST || at > x.at + x.beats - CUT_LEAST { .None } else { .Some((n, at)) }
+}
+const CUT_LEAST: f64 = 0.05
+
+/// Whether notes may be cut at all: some are picked or on show, or the track was clicked. The track in the panel alone was not chosen for it.
+fn cut_is_meant(s: StudioState) -> bool { s.notes.open || s.picked_track().is_some() || s.picked_block().is_some() || s.picked_notes() > 0u64 }
+
+/// The bars of the picked track that the light line cuts: the picked ones, or those under it. Not on the edge of them.
+fn cuts_bars(s: StudioState) -> Option<(f64, f64, f64)> {
+    let i = selected_index(s)
+    let at = (s.head_beat * 1000.0).round() / 1000.0
+    if i >= s.song.parts.len() || s.song.parts[i].records || s.song.parts[i].is_group || !cut_is_meant(s) { return .None }
+    let .Some((from, to)) = (if s.picked_block().is_some() { s.picked_block() } else { s.block_at(i, at) }) else { return .None }
+    if at < from + HALF_LEAST || at > to - HALF_LEAST { .None } else { .Some((from, to, at)) }
+}
+/// Neither half of a note is shorter than this, in beats: one that only touches the line stays whole.
+pub const HALF_LEAST: f64 = 0.02
+
+/// Cmd T: the take or the notes of the picked track under the light line. What lies behind the line is picked afterwards.
+fn cut_at_line(mut s: StudioState) {
+    let i = selected_index(s)
+    if i >= s.song.parts.len() || s.piece_held() || s.block_held() || s.notes_held() { return }
+    if !s.song.parts[i].records { cut_bars(mut s); return }
+    // The take under the line, whichever is picked: there one looks. Of two that lie over each other the picked one.
+    if cuts_piece(s).is_none() { if piece_under(s) is .Some(n) {
+        s.piece_pick = .Some(PiecePick { part: s.song.parts[i].id.clone(), id: s.song.parts[i].pieces[n].id.clone() })
+        s.last_pick = .Take
+    } }
+    cut_piece(mut s)
+}
+
+// The take of the picked track that lies under the light line, with something of it on both sides.
+fn piece_under(s: StudioState) -> Option<u64> {
+    let i = selected_index(s)
+    if i >= s.song.parts.len() || !s.song.parts[i].records { return .None }
+    for n in 0..s.song.parts[i].pieces.len() {
+        let x = s.song.parts[i].pieces[n]
+        if s.head_beat >= x.at + CUT_LEAST && s.head_beat <= x.at + x.beats - CUT_LEAST { return .Some(n) }
+    }
+    .None
+}
+
+fn cut_bars(mut s: StudioState) {
+    let i = selected_index(s)
+    if refuse_notes(mut s, i) { return }
+    if !cut_is_meant(s) { s.notice_text = "Click a track or its notes first, then split"; return }
+    let .Some((from, to, at)) = cuts_bars(s) else { s.notice_text = "Put the light line inside the notes first: click over the song"; return }
+    let crossed = false
+    for k in 0..s.song.parts[i].notes.len() {
+        let n = s.song.parts[i].notes[k]
+        if at >= n.beat.to_f64() + HALF_LEAST && at <= n.beat.to_f64() + n.len.to_f64() - HALF_LEAST { crossed = true }
+    }
+    let behind = begins_in(s.song.parts[i], at, to)
+    if !crossed && !behind { s.notice_text = "Nothing to cut: no note crosses the line, and none begins behind it"; return }
+    // What lies behind the line is in the hand now, to be moved, copied or taken away.
+    s.block_pick = .Some(BlockPick { id: s.song.parts[i].id.clone(), from: at, to })
+    s.last_pick = .Bars
+    if !crossed { s.notice_text = "No note crosses the line. The notes behind it are picked"; return }
+    ask_block(mut s, i, "cut|$from|$to|$at", "Cut notes in two")
+}
+
+fn cut_piece(mut s: StudioState) {
+    let i = selected_index(s)
+    let .Some((n, at)) = cuts_piece(s) else {
+        s.notice_text = if s.song.parts[i].pieces.is_empty() { "There is no take on this track yet" } else { "Put the light line inside a take first: click over the song" }
+        return
+    }
+    if s.piece_held() || refuse_locked(mut s, i) { return }
+    ask_piece(mut s, i, "cut|${s.song.parts[i].pieces[n].id}|$at", "Cut take in two")
+}

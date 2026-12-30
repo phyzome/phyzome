@@ -1,0 +1,177 @@
+namespace app
+
+// How loud a take is and its fades, from the step to the file, to the next opening and to the sound.
+
+priv fn shape_step(word: str) -> app_ui.PendingFileEdit { app_ui.PendingFileEdit { part_idx: 0, part_id: "sings", param_key: app_ui.PIECE_EDIT_KEY, is_word: true, num_val: 0.0, word_val: word.clone(), off_mask: 0u32, called: "x", tells: "" } }
+priv fn shape_piece(says: str) -> str { "[{\"as\":\"p1\",\"at\":4,\"of\":\"low\",\"from\":0.5,\"to\":2.5$says}]" }
+// A small song, or this one, with one plain take of 2 s on "sings", from beat 4.
+priv fn shape_song(folder: str, song: str = "") -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError, std.json.Bad, one.Wrong } {
+    let path = saved_as(folder, if song == "" { el_song(48u64, "9", "") } else { song.clone() })?
+    atomic_write_text(path, sw_after(sw_song(path, 4u64)?, ["{\"set\":\"lines.sung\",\"to\":${shape_piece("")}}"])?)?
+    path
+}
+
+test "level and fades are one Undo each, are there when the song is opened again, and at their usual worth leave no trace" {
+    provide { std.sys.Host } {
+        let path = shape_song("shape-steps")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let first = read_song_file(path)?
+        assert put(mut sess, shape_step("level|p1|0.5")) == "" && tc_line(path)? == shape_piece(",\"gain\":0.5")
+        assert put(mut sess, shape_step("fade|p1|250|1000")) == "" && tc_line(path)? == shape_piece(",\"gain\":0.5,\"fades\":[250,1000]")
+        let again = SongSession.open(path, .None)?
+        let told = false
+        for p in again.current_info.parts { if p.id == "sings" { let x = p.pieces[0]; told = x.gain == 0.5 && x.comes == 250.0 && x.goes == 1000.0 && x.same().goes == 1000.0 } }
+        assert told && piece_back(again.current_info, sess.current_info).is_none()
+        let both = read_song_file(path)?
+        // Moved, trimmed and copied, it keeps them; cut, the halves meet in the shortest.
+        assert put(mut sess, shape_step("copy|p1|behind")) == "" && tc_line(path)?.contains("\"as\":\"p1_2\",\"at\":") && tc_line(path)?.ends_with(",\"gain\":0.5,\"fades\":[250,1000]}]")
+        assert sess.undo().is_some() && put(mut sess, shape_step("cut|p1|6")) == "" && tc_line(path)?.contains("\"fades\":[250,3]") && tc_line(path)?.contains("\"fades\":[3,1000]")
+        assert sess.undo().is_some() && read_song_file(path)? == both
+        let was = clone_song_info(sess.current_info)
+        assert sess.undo().is_some() && piece_back(was, sess.current_info) == Option<(str, str)>.Some(("sings", "p1")) && sess.redo().is_some()
+        assert put(mut sess, shape_step("fade|p1|3|3")) == "" && put(mut sess, shape_step("level|p1|1")) == "" && one_line(read_song_file(path)?) == one_line(first)
+        for i in 0..4u64 { assert sess.undo().is_some() }
+        assert read_song_file(path)? == first && !sess.can_undo()
+        assert keys_at(std.json.Value.parse(first)?, "recordings").len() == 2u64
+    }
+}
+
+test "what cannot be is refused in words, and the file stays" {
+    provide { std.sys.Host } {
+        let path = shape_song("shape-no")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let first = read_song_file(path)?
+        for (word, why) in [("level|p1|4.1", "a take can be at most 4 times as loud (12 dB)"), ("level|p1|-1", "a take can be at most 4 times as loud (12 dB)"), ("fade|p1|0|3", "a fade is 3 ms at least and 60 s at most"), ("fade|p1|1500|600", "the two fades are longer than the take"), ("level|gone|1", "this take is no longer there"), ("level|p1", "a take that cannot be read"), ("fade|p1|x|3", "a take that cannot be read")] {
+            std.test.assert_eq(word, put(mut sess, shape_step(word)), why)
+        }
+        assert read_song_file(path)? == first && !sess.can_undo()
+        assert app_ui.fades_that_fit(1500.0, 800.0, 2.0, true) == (1200.0, 800.0) && app_ui.fades_that_fit(1500.0, 800.0, 2.0, false) == (1500.0, 500.0)
+        assert app_ui.fades_that_fit(0.0, 0.0, 2.0, true) == (3.0, 3.0) && app_ui.fades_that_fit(5000.0, 3.0, 2.0, true) == (1997.0, 3.0) && app_ui.fades_that_fit(9.0, 9.0, 0.001, true) == (3.0, 3.0)
+    }
+}
+
+// The whole song with only "sings" heard, in blocks of this size, as the bytes of a file.
+priv fn shape_heard(text: str, path: str, size: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { live.LiveError } {
+    let lacks = ""
+    let band = band_of(text, path, mut lacks)?
+    defer band.unmake()
+    band.alone(["sings"])
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(size, 0.0f32), Vec.filled(size, 0.0f32))
+    let at = 0u64
+    while at < band.frames() {
+        let n = std.num.min(size, band.frames() - at)
+        band.fill(mut l[0..n], mut r[0..n])
+        one.audio_frames(mut out, l[0..n], r[0..n])
+        at = at + n
+    }
+    if lacks != "" { fail live.LiveError { why: lacks } }
+    move out
+}
+
+test "a fade is the plain take times a straight line, without a click at its ends, and the same to the byte in every block size and in the export" {
+    provide { std.sys.Host, player.Desk } {
+        let path = shape_song("shape-sound")?
+        defer away(path)
+        let plain = read_song_file(path)?
+        let faded = sw_after(plain, ["{\"set\":\"lines.sung\",\"to\":${shape_piece(",\"gain\":0.5,\"fades\":[250,1000]")}}"])?
+        let (a, b) = (shape_heard(plain, path, 4096u64)?, shape_heard(faded, path, 4096u64)?)
+        for size in [1u64, 97u64, 256u64, 480u64, 16384u64] { let c = shape_heard(faded, path, size)?; assert c.view_of() == b.view_of() }
+        let way = audio_way()
+        let job = AudioJob { number: 1u64, text: faded.clone(), song: path.clone(), to: "${path[0..path.len() - 10]}/out.wav", told: "", solo: ["sings"], keeps: true }
+        assert sa_why(save_audio(job, way)) == "whole"
+        let file = std.sys.Fs.read(job.to)?
+        assert file.view_of()[44..file.len()] == b.view_of()
+        // Every sample against the line it should have.
+        let from = one.frame_of(4.0, read_song(plain)?.bpm)
+        let (far, step, most, top) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        let before = 0.0f64
+        for i in 0..b.len() / 6u64 {
+            let (x, y) = (sa_word(a.view_of(), i * 6u64).to_f64(), sa_word(b.view_of(), i * 6u64).to_f64())
+            top = std.f64.max(top, y.abs())
+            let inside = i >= from && i < from + 96000u64
+            if !inside { assert y == 0.0; before = y; continue }
+            let k = (i - from).to_f64() + 0.5
+            // Away from the 3 ms of the plain one.
+            if k > 144.0 && k < 95856.0 { far = std.f64.max(far, (y - x * 0.5 * std.f64.min(1.0, k / 12000.0) * std.f64.min(1.0, (96000.0 - k) / 48000.0)).abs()) }
+            // The greatest step from one sample to the next, at the ends and anywhere.
+            most = std.f64.max(most, (y - before).abs())
+            if k < 144.0 || k > 95856.0 { step = std.f64.max(step, (y - before).abs()) }
+            before = y
+        }
+        std.sys.Stdio.eprintln("loudest $top, farthest from the line $far, greatest step at the ends $step and anywhere $most")
+        assert top > 0.05 && far < 0.000001 && step < most / 20.0
+        // What the window's player gives, block by block: nowhere more than one step of 24 bits from the file.
+        let missing = ""
+        let info = read_song(faded)?
+        let tapes = tapes_new()
+        defer { let _ = tapes_close(move tapes) }
+        {
+            let p = open_whole(faded, info, tapes, path, mut missing)?
+            defer p.close()
+            let (st, mx) = (live.SettingsBus.new(), live.MixerBus.new())
+            for i in 0..info.parts.len() { if info.parts[i].id == "sings" { mx.set_solo(i, true) } }
+            p.follow(st, mx)
+            p.pull(2048u64)
+            p.play(true)
+            let (at, worst) = (0u64, 0.0f32)
+            while at + 256u64 <= b.len() / 6u64 {
+                p.pull(256u64)
+                for i in 0..512u64 { worst = std.f32.max(worst, (p.out[i] / 0.25118864 - sa_word(b.view_of(), at * 6u64 + i * 3u64)).abs()) }
+                at = at + 256u64
+            }
+            std.sys.Stdio.eprintln("the player and the file are $worst apart at most")
+            assert worst < 0.0000002
+        }
+        assert missing == ""
+    }
+}
+
+test "a take cut in two sounds as it did, also inside a fade without a click; parted, the halves give the 3 ms back; short ones shorten their fades" {
+    provide { std.sys.Host } {
+        let path = shape_song("shape-cut")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let whole = shape_heard(read_song_file(path)?, path, 4096u64)?
+        // A beat on no whole frame, and a second cut in the second half.
+        assert put(mut sess, shape_step("cut|p1|5.2371")) == "" && put(mut sess, shape_step("cut|p1_2|6.0113")) == ""
+        let both = read_song_file(path)?
+        let cut = shape_heard(both, path, 4096u64)?
+        let far = 0.0f32
+        for i in 0..whole.len() / 3u64 { far = std.f32.max(far, (sa_word(whole.view_of(), i * 3u64) - sa_word(cut.view_of(), i * 3u64)).abs()) }
+        std.sys.Stdio.eprintln("cut twice, and whole: $far apart at most")
+        assert whole.len() == cut.len() && far < 0.0000003
+        // The window is told halves that touch.
+        for p in sess.current_info.parts { if p.id == "sings" { assert p.pieces.len() == 3u64; for k in 0..2u64 { assert (p.pieces[k].at + p.pieces[k].beats - p.pieces[k + 1u64].at).abs() < 0.0001 } } }
+        // Moved away, the first ends where the cut was; a copy of it too.
+        assert put(mut sess, shape_step("move|p1_2|40")) == ""
+        let line = tc_line(path)?
+        let v = std.json.Value.parse(line)?
+        if v is .List { items } { for i in 0..items.len() { assert seam_of(items, i, sess.current_info.bpm).is_none(); if word_in(items[i], "as") == "p1" { assert (number_in(items[i], "to") ?? 0.0) == second_at(4.0, 0.5, sess.current_info.bpm, 5.2371) } } }
+        assert sess.undo().is_some() && read_song_file(path)? == both
+        // Trimmed at its other side, it keeps the seam.
+        assert put(mut sess, shape_step("trim|p1|4.5|${second_at(4.0, 0.5, sess.current_info.bpm, 4.5)}|${second_at(4.0, 0.5, sess.current_info.bpm, 5.2371)}")) == ""
+        let v = std.json.Value.parse(tc_line(path)?)?
+        let seams = 0u64
+        if v is .List { items } { for i in 0..items.len() { if seam_of(items, i, sess.current_info.bpm).is_some() { seams = seams + 1u64 } } }
+        assert seams == 2u64
+        for i in 0..3u64 { assert sess.undo().is_some() }
+        // In the middle of a fade: the fade ends with its half, and no step is greater than the tone itself makes.
+        assert put(mut sess, shape_step("fade|p1|1500|3")) == "" && put(mut sess, shape_step("cut|p1|5")) == ""
+        let heard = shape_heard(read_song_file(path)?, path, 4096u64)?
+        let (most, before) = (0.0f32, 0.0f32)
+        for i in 0..heard.len() / 6u64 { let x = sa_word(heard.view_of(), i * 6u64); most = std.f32.max(most, (x - before).abs()); before = x }
+        let (plain, before) = (0.0f32, 0.0f32)
+        for i in 0..whole.len() / 6u64 { let x = sa_word(whole.view_of(), i * 6u64); plain = std.f32.max(plain, (x - before).abs()); before = x }
+        std.sys.Stdio.eprintln("greatest step of the tone $plain, cut in a fade $most")
+        assert most < plain * 1.05
+        assert sess.undo().is_some() && sess.undo().is_some()
+        // 2 s with fades of 0.5 and 1 s, trimmed to 0.6 s: 0.2 and 0.4.
+        assert put(mut sess, shape_step("fade|p1|500|1000")) == "" && put(mut sess, shape_step("trim|p1|4|0.5|1.1")) == ""
+        let line = tc_line(path)?
+        std.test.assert_eq(line, line.contains("\"fades\":[200,400]") || line.contains("\"fades\":[200,399.999]") || line.contains("\"fades\":[199.999,400]") || line.contains("\"fades\":[199.999,399.999]"), true)
+    }
+}
+

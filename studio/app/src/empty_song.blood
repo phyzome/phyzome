@@ -1,0 +1,42 @@
+namespace app
+
+// A song without a part. The form wants at least one, so the file holds a group in which nothing is: no voice, no knob,
+// no effect. The window leaves it out, but only while it is to the last field what is written here. A group that a
+// hand has made or changed is shown like every other.
+
+priv const NOTHING: str = "empty"
+
+priv fn empty_sound(rules: str) -> str { "{\"title\":\"Empty\",\"rules\":$rules,\"knobs\":{},\"after\":[]}" }
+
+/// The name of the silent part, if this song has nothing else.
+fn empty_part(song: std.json.Value) -> Option<str> {
+    // The Master stays where it is, also in a song without a part.
+    let ids: Vec<str> = []
+    for id in keys_at(song, "parts") { if word_at(song, ["parts", id.clone(), "sum"]) == "" { ids.push(id.clone()) } }
+    if ids.len() != 1 || !ids[0].starts_with(NOTHING) { return .None }
+    // A number behind the name only where the plain one was taken.
+    let n = std.num.parse_u64(ids[0][NOTHING.len()..ids[0].len()]) ?? 0u64
+    if ids[0] != NOTHING && (n < 2 || ids[0] != "$NOTHING$n") { return .None }
+    if word_at(song, ["parts", ids[0].clone()]) != "{\"sound\":\"${ids[0]}\"}" { return .None }
+    // The number of the sound rules says when it was written, not what it is.
+    let sound = word_at(song, ["sounds", ids[0].clone()])
+    if sound != empty_sound(word_at(song, ["sounds", ids[0].clone(), "rules"])) { return .None }
+    .Some(ids[0].clone())
+}
+
+/// What makes a song an empty one, after its last part was taken out.
+fn empty_changes(song: std.json.Value) -> Vec<str> fails { live.LiveError } {
+    for n in 1..1000u64 {
+        let id = if n == 1 { NOTHING.clone() } else { "$NOTHING$n" }
+        if !name_free(song, id) || word_at(song, ["sounds", id.clone()]) != "" { continue }
+        return ["{\"set\":\"=sounds.$id\",\"to\":${empty_sound("${one.RULES}")}}", "{\"set\":\"=parts.$id\",\"to\":{\"sound\":\"$id\"}}"]
+    }
+    fail live.LiveError { why: "no name is free" }
+}
+
+/// A song to begin with: this title, 64 bars at 120, and no part.
+const NEW_BEATS: f64 = 256.0
+fn new_song(title: str) -> str {
+    let line = "{\"one\":1,\"title\":${std.json.encode(title)},\"bpm\":120,\"beats\":256,\"sounds\":{\"$NOTHING\":${empty_sound("${one.RULES}")}},\"lines\":{},\"parts\":{\"$NOTHING\":{\"sound\":\"$NOTHING\"}}}"
+    one.song_text(std.json.Value.parse(line) catch { _ => return line })
+}

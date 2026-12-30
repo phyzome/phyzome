@@ -1,0 +1,613 @@
+namespace app
+
+// The window is ahead of the disk. A step stands in the window, in the sound and in what the versions will say as soon as the hand has made it, and waits
+// here until the one who writes (keeper.blood) says that it is there for good. Nothing here touches the disk or waits for it.
+
+/// What made a step.
+enum How {
+    Hand { edit: app_ui.PendingFileEdit },
+    /// Undo or Redo.
+    Back,
+    /// The whole song at once. `lost`: what to say if another program was faster; "": nothing.
+    Whole { lost: str },
+    /// The song stays, its version gets a name; `quiet`: not one that a person gave.
+    Mark { called: str, quiet: bool },
+}
+
+/// A step that is on its way, and how everything stood before it.
+/// `first`: what it was called when the hand made it; it is made anew on each song of another program.
+struct Step { id: u64, first: u64, n: u64, how: How, was: str, next: str, made: str, kept: versions.Edit, to: u64, hand: u64, before: Stand,
+    /// What the bar said of it when it was made.
+    notice: str }
+
+fn Step.is_take(s: Step) -> bool { if s.how is .Hand { edit } { edit.param_key == app_ui.TAKE_EDIT_KEY } else { false } }
+
+/// The song and the question about another program's change, as they were at a moment. The song is the step's `was`; only where the file held its older
+/// sounds it is `json`. `base`: None where it is the one of the step before: a hundred steps that wait hold it once.
+struct Stand { json: Option<str>, base: Option<Base>, asked: bool, brought_from: str }
+struct Base { json: str, info: live.SongInfo, question: Option<Question> }
+
+struct KeepDesk {
+    beside: bool = false,
+    /// To be sent; and so many were sent and have no answer yet.
+    out: Vec<KeepJob> = [],
+    owed: u64 = 0u64,
+    waiting: Vec<Step> = [],
+    /// The texts of versions this window had, by their numbers. Undo over them needs no disk.
+    texts: Vec<(u64, str)> = [],
+    ids: u64 = 0u64,
+    turn: u64 = 1u64,
+    /// Why the first of those that wait could not be written; so often it was tried, and when it is tried again.
+    failed: str = "",
+    tries: u64 = 0u64,
+    again_at: u64 = 0u64,
+    /// Another song is in the file: it is taken in when the hand holds nothing.
+    other: Option<(Seen, versions.Versions)> = .None,
+    looking: bool = false,
+    look_at: u64 = 0u64,
+    /// Somebody looks where Undo leads.
+    asking: bool = false,
+    ask_at: u64 = 0u64,
+    /// A version that is being fetched, and one that cannot be read.
+    wants: u64 = 0u64,
+    lacks: u64 = 0u64,
+    lacks_at: u64 = 0u64,
+    /// Since when nothing came back though something waits; and that it was said.
+    since: u64 = 0u64,
+    slow: bool = false,
+    /// Since when another program is faster each time than the steps that wait.
+    passed_from: u64 = 0u64,
+    /// What the song's file holds for sure.
+    saved: str = "",
+    /// The song as it was found when it had no versions.
+    first: Option<str> = .None,
+    /// So often a step was lost for good.
+    gone_n: u64 = 0u64,
+    /// Said for so many steps; and when the newest was made.
+    said_of: u64 = 0u64,
+    made_at: u64 = 0u64,
+    /// So many steps gave way to another program and are not kept as versions yet, for the disk refused them; whether it is being tried, and when it is
+    /// tried again.
+    aside: u64 = 0u64,
+    asiding: bool = false,
+    aside_at: u64 = 0u64,
+    /// The copies and new songs on their way, in their order: since when, and whether it is opened then. So many there were, and one more is asked for.
+    /// That they are still being made was said.
+    copies: Vec<(u64, bool)> = [],
+    copy_ids: u64 = 0u64,
+    copy_wanted: bool = false,
+    copy_said: bool = false,
+    /// Somebody wanted to go and waited for it.
+    copy_held: bool = false,
+    /// So the bar said that steps are not saved, and nothing said since that they are.
+    refused: str = "",
+    /// Another song is to open, or this one gets another name: nothing more is asked, and since when.
+    leaving: Option<u64> = .None,
+}
+
+priv const TEXTS_MOST: u64 = 33554432
+priv const LOOK_NS: u64 = 100000000
+/// After so long without an answer the window says so.
+const SLOW_NS: u64 = 3000000000
+/// A step that was refused is tried again after 1, 2, 4, 8 and 16 seconds, and then for as long as Studio runs.
+priv const AGAIN_MOST_NS: u64 = 30000000000
+/// A version that could not be read is asked for again after so long.
+priv const LACKS_NS: u64 = 5000000000
+/// Kept beside the song and not in it.
+const NOT_KEPT: str = "Not kept as versions: the disk refuses what gave way"
+const SAVING: str = "Saving"
+
+/// From here on somebody writes beside the window.
+fn SongSession.begins_beside(mut sess: SongSession) needs { std.sys.Fs } {
+    let first: Option<str> = .None
+    if sess.log is .Some(v) { for e in v.list() { if e.n == 1u64 && e.made == "first" { first = v.text(1u64) catch { std.sys.IoError { .. } => .None } } } }
+    let known = sess.known_text()
+    sess.desk = KeepDesk { beside: true, saved: known.clone(), first: move first }
+    if sess.says.at != 0u64 && sess.brought_from == "" { sess.desk.texts.push((sess.says.at, sess.history.current_json())) }
+    let log = if sess.log is .Some(v) { v.clone() } else { versions.Versions.of(sess.path) }
+    if sess.log.is_none() { sess.log = .Some(log.clone()) }
+    sess.desk.out.push(KeepJob.Begins { keeper: Keeper { path: sess.path.clone(), log: .Some(move log), stands: move known } })
+}
+/// Nobody writes beside it any more: what is still to be done is done here, with the versions as they are on the disk.
+fn SongSession.ends_beside(mut sess: SongSession) needs { std.sys.Fs } {
+    // Steps that could not be written and were given up do not stand in the way of a take that still goes into the song.
+    if !sess.desk.waiting.is_empty() { let was = std.mem.replace(mut sess.desk.waiting, []); sess.stands_back(was[0]) }
+    sess.desk = KeepDesk {}
+    sess.log = .Some(versions.Versions.of(sess.path))
+}
+
+fn SongSession.sends(mut sess: SongSession, jobs: std.sync.Channel<KeepJob>) {
+    let all = std.mem.replace(mut sess.desk.out, [])
+    for j in move all { if j is .Copy { opens, .. } { sess.desk.copies.push((std.perf.now_ns(), opens)); sess.desk.copy_ids = sess.desk.copy_ids + 1u64; sess.desk.copy_said = false; sess.desk.copy_wanted = false; if sess.desk.copies.len() == 1u64 { sess.desk.copy_held = false } }; if jobs.try_send(move j) is .Ok(_) { sess.desk.owed = sess.desk.owed + 1u64 } }
+}
+/// For a written hand, whose steps are to find the same each time: waits until all that was sent has its answer. A new song to be opened, or "".
+fn SongSession.waits_for_it(mut sess: SongSession, mut app: app_ui.StudioState, jobs: std.sync.Channel<KeepJob>, back: std.sync.Channel<KeepBack>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let opens = ""
+    sess.sends(jobs)
+    while sess.desk.owed > 0u64 {
+        if back.try_recv() is .Ok(b) {
+            let new = sess.hears(mut app, move b, std.perf.now_ns())
+            if new != "" { opens = new }
+            sess.sends(jobs)
+        } else { std.time.sleep(std.time.nanos(200000u64)) }
+    }
+    opens
+}
+/// The window is gone from the song, and nothing of it is owed. What else is on its way comes back first, but a disk that does not answer is not waited
+/// for: then nobody can be waited for either, and this is false. Else nobody writes any more.
+fn SongSession.ends_writing(mut sess: SongSession, mut app: app_ui.StudioState, jobs: std.sync.Channel<KeepJob>, back: std.sync.Channel<KeepBack>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    sess.sends(jobs)
+    let since = std.perf.now_ns()
+    while sess.desk.owed > 0u64 {
+        if back.try_recv() is .Ok(b) { let _ = sess.hears(mut app, move b, std.perf.now_ns()); sess.sends(jobs); since = std.perf.now_ns() }
+        else if std.perf.now_ns() - since > SLOW_NS { return false }
+        else { std.time.sleep(std.time.millis(1)) }
+    }
+    std.sync.Channel.close(jobs)
+    true
+}
+
+/// Steps wait to be written, and nobody has said yet that they cannot be.
+fn SongSession.writes_on(sess: SongSession) -> bool { !sess.desk.waiting.is_empty() && sess.desk.failed == "" }
+
+priv fn SongSession.stand(sess: SongSession) -> Stand {
+    let same = false
+    for k in 0..sess.desk.waiting.len() {
+        let i = sess.desk.waiting.len() - 1u64 - k
+        if sess.desk.waiting[i].before.base is .Some(b) { same = b.json == sess.baseline_json && is_question(b.question, sess.question); break }
+    }
+    Stand {
+        json: if sess.brought_from == "" { Option<str>.None } else { .Some(sess.history.current_json()) },
+        base: if same { Option<Base>.None } else { .Some(Base { json: sess.baseline_json.clone(), info: clone_song_info(sess.baseline_info), question: same_question(sess.question) }) },
+        asked: sess.has_external_changes, brought_from: sess.brought_from.clone(),
+    }
+}
+priv fn is_question(a: Option<Question>, b: Option<Question>) -> bool {
+    match (a, b) { (.Some(x), .Some(y)) => x.base == y.base && x.changed == y.changed, (.None, .None) => true, _ => false }
+}
+/// The first of those that wait is there: the next one is the first now.
+priv fn KeepDesk.first_goes(mut d: KeepDesk) -> Option<Step> {
+    let s = d.waiting.remove(0u64) catch { _ => return .None }
+    if !d.waiting.is_empty() && d.waiting[0].before.base.is_none() { d.waiting[0].before.base = std.mem.replace(mut s.before.base, .None) }
+    .Some(move s)
+}
+priv fn same_question(q: Option<Question>) -> Option<Question> {
+    match q { .Some(x) => .Some(Question { base: x.base.clone(), base_info: clone_song_info(x.base_info), changed: x.changed.clone() }), .None => .None }
+}
+// Before `step`, the first of those that waited.
+priv fn SongSession.stands_back(mut sess: SongSession, step: Step) {
+    let s = step.before
+    let json = if s.json is .Some(j) { j.clone() } else { step.was.clone() }
+    sess.history = live.EditHistory.new(json.clone())
+    sess.last_written_rev = sess.history.current_revision()
+    // It was played, so it can be read.
+    sess.current_info = read_song(json) catch { live.LiveError { .. } => clone_song_info(sess.current_info) }
+    if s.base is .Some(b) {
+        sess.baseline_json = b.json.clone()
+        sess.baseline_info = clone_song_info(b.info)
+        sess.question = same_question(b.question)
+    }
+    sess.has_external_changes = s.asked
+    sess.brought_from = s.brought_from.clone()
+    sess.took_it_in = false
+    sess.block_was = .None
+}
+
+/// A step is on its way. Said before the window takes it in, for how all stands now is remembered.
+fn SongSession.goes_ahead(mut sess: SongSession, move how: How, was: str, next: str, made: str, kept: versions.Edit, to: u64) needs { std.sys.Clock } {
+    let .Some(log) = sess.take_log() else { return }
+    if log.list().is_empty() { sess.desk.first = .Some(was.clone()); sess.desk.knows(1u64, was) }
+    else if sess.says.at != 0u64 && sess.brought_from == "" { sess.desk.knows(sess.says.at, was) }
+    let n = log.foresees(was, next, made, kept, to, std.time.format_rfc3339(std.sys.Clock.wall()))
+    sess.log = .Some(move log)
+    sess.desk.knows(n, next)
+    sess.desk.ids = sess.desk.ids + 1u64
+    let step = Step { id: sess.desk.ids, first: sess.desk.ids, n, how: move how, was: was.clone(), next: next.clone(), made: made.clone(), kept: kept.clone(), to, hand: sess.hand, before: sess.stand(), notice: "" }
+    sess.desk.tries = 0u64
+    sess.desk.made_at = std.perf.now_ns()
+    if sess.desk.waiting.is_empty() { sess.desk.since = sess.desk.made_at }
+    if sess.desk.failed == "" && sess.desk.other.is_none() { sess.desk.out.push(job_of(step, sess.desk.turn)) }
+    sess.desk.waiting.push(move step)
+    // One that could not be written goes first, and is tried with this one.
+    if sess.desk.failed != "" { sess.sends_again() }
+}
+priv fn job_of(s: Step, turn: u64) -> KeepJob {
+    if s.how is .Mark { .. } { KeepJob.Mark { id: s.id, turn, n: s.n, was: s.was.clone(), what: s.kept.what.clone() } }
+    else { KeepJob.Save { id: s.id, turn, n: s.n, was: s.was.clone(), next: s.next.clone(), made: s.made.clone(), edit: s.kept.clone(), to: s.to } }
+}
+/// All that waits is sent once more, in its order.
+fn SongSession.sends_again(mut sess: SongSession) {
+    sess.desk.turn = sess.desk.turn + 1u64
+    sess.desk.failed = ""
+    sess.desk.looking = false
+    sess.desk.since = std.perf.now_ns()
+    for s in sess.desk.waiting { sess.desk.out.push(job_of(s, sess.desk.turn)) }
+}
+
+priv fn KeepDesk.knows(mut d: KeepDesk, n: u64, text: str) {
+    if d.text_of(n).is_some() { return }
+    d.texts.push((n, text.clone()))
+    let all = 0u64
+    for (_, t) in d.texts { all = all + t.len() }
+    while all > TEXTS_MOST && d.texts.len() > 2u64 { let (_, t) = d.texts.remove(0u64) ?? (0u64, ""); all = all - t.len() }
+}
+priv fn KeepDesk.text_of(d: KeepDesk, n: u64) -> Option<str> { for (k, t) in d.texts { if k == n { return .Some(t.clone()) } }; .None }
+
+/// What the bar says now belongs to the newest step: "Saving" becomes "Saved" with its answer.
+fn SongSession.said_of_it(mut sess: SongSession, notice: str) {
+    let n = sess.desk.waiting.len()
+    if n > 0u64 && notice.starts_with(SAVING) { sess.desk.waiting[n - 1u64].notice = notice.clone() }
+}
+
+/// The song as it stands gets a version with these words. What the bar says.
+fn SongSession.mark_ahead(mut sess: SongSession, what: str, called: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let now = sess.history.current_json()
+    let says = if called == "" { SAVING.clone() } else { "$SAVING: $called" }
+    sess.goes_ahead(.Mark { called: called.clone(), quiet: what == KEPT_OUTSIDE }, now, now, "saved", versions.Edit { who: HERE, what: what.clone(), changes: [], hand: 0u64 }, 0u64)
+    sess.said_of_it(says)
+    sess.look_ahead()
+    says
+}
+
+/// Where Undo, or Redo, leads has to be fetched from the disk first: it is done as soon as that is there.
+fn SongSession.fetches(sess: SongSession, back: bool) -> bool {
+    if !sess.desk.beside { return false }
+    let to = if back { sess.says.to_back } else { sess.says.to_forth }
+    to != 0u64 && sess.desk.lacks != to && sess.desk.text_of(to).is_none()
+}
+/// The text of version `n`, if it is here. Else it is asked for; `lacks` says when it cannot be had.
+fn SongSession.text_ahead(mut sess: SongSession, n: u64) -> Option<str> {
+    let t = sess.desk.text_of(n)
+    if t.is_none() && sess.desk.lacks != n && sess.desk.wants != n { sess.desk.wants = n; sess.desk.out.push(KeepJob.Text { n }) }
+    t
+}
+
+/// Undo and Redo ahead of the disk.
+fn SongSession.step_ahead(mut sess: SongSession, back: bool) -> Option<UndoRedoOutcome> needs { std.sys.Fs, std.sys.Clock } {
+    sess.look_ahead()
+    if !(if back { sess.says.back } else { sess.says.forth }) { sess.not_written = sess.nowhere(back); return .None }
+    sess.writes_brought() catch { _ => return .None }
+    let to = if back { sess.says.to_back } else { sess.says.to_forth }
+    let .Some(text) = sess.desk.text_of(to) else { sess.not_written = "Not done: this version cannot be read now"; return .None }
+    let info = read_song(text) catch { live.LiveError { .. } => { sess.not_written = "Not done: what was there cannot be played"; return .None } }
+    let (label, at, was) = (if back { sess.says.undo.clone() } else { sess.says.redo.clone() }, sess.says.at, sess.history.current_json())
+    let passed = 0u64
+    if sess.log is .Some(v) { for n in v.all_ahead(back) { if n == to { break }; passed = passed + 1u64 } }
+    sess.goes_ahead(.Back, was, text, if back { "undo" } else { "redo" }, versions.Edit { who: HERE, what: label.clone(), changes: [], hand: 0u64 }, to)
+    let diff = new_song_diff(sess.current_info, info)
+    sess.steps_over = true
+    stands_now(mut sess, text, info)
+    sess.steps_over = false
+    sess.step_over = if back { at } else { sess.says.at }
+    sess.adds = if passed > 0 { "$passed ${if passed == 1 { "version" } else { "versions" }} passed over" } else { "" }
+    .Some(UndoRedoOutcome { json: text, info: move info, diff: move diff, label })
+}
+
+/// An answer. Not "": a new song that is there now, to be opened.
+fn SongSession.hears(mut sess: SongSession, mut app: app_ui.StudioState, move b: KeepBack, now: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if !(b is .Held) && sess.desk.owed > 0u64 { sess.desk.owed = sess.desk.owed - 1u64 }
+    match move b {
+        .Done => {},
+        .Saved { id, n, unsure, log } => {
+            if sess.desk.waiting.is_empty() || sess.desk.waiting[0].id != id { return "" }
+            let .Some(step) = sess.desk.first_goes() else { return "" }
+            sess.desk.saved = step.next.clone()
+            sess.desk.since = now
+            sess.desk.passed_from = 0u64
+            sess.desk.tries = 0u64
+            // What gave way is kept before any step.
+            sess.desk.aside = 0u64
+            let quiet = if step.how is .Mark { quiet, .. } { quiet } else { false }
+            let says = if step.how is .Mark { called, .. } { if called == "" { "Saved as version $n" } else { "Saved as version $n: $called" } }
+                else if step.notice == "" { "" } else { "Saved${step.notice[SAVING.len()..step.notice.len()]}" }
+            if !quiet && step.notice != "" && app.notice_text == step.notice { app.notice_text = if unsure { fits("$says, $NOT_SURE", NOTICE_MOST) } else { fits(says, NOTICE_MOST) } }
+            else if unsure { app.notice_text = "Saved, $NOT_SURE" }
+            else if app.notice_text == WAITS_FOR_IT || (sess.desk.waiting.is_empty() && app.notice_text.starts_with(NO_ANSWER)) { app.notice_text = if sess.desk.slow && sess.desk.waiting.is_empty() { "The disk answers again. All steps are saved" } else { "" } }
+            if sess.desk.waiting.is_empty() {
+                sess.all_there(mut app)
+                sess.desk.slow = false
+                sess.unsaved = ""
+            }
+            if log is .Some(v) { sess.adopts(v, step, n) }
+        },
+        .Not { turn, why } => {
+            if turn != sess.desk.turn { return "" }
+            sess.desk.failed = why.clone()
+            sess.desk.slow = false
+            sess.desk.again_at = now + std.num.min(AGAIN_MOST_NS, 1000000000u64 << std.num.min(sess.desk.tries, 5u64).to_u32())
+            sess.desk.tries = sess.desk.tries + 1u64
+            // Said once; that it was tried again in vain is no news.
+            if sess.desk.tries == 1u64 && !app.notice_text.contains(WARNS) { app.notice_text = why }
+            if sess.desk.refused == "" { sess.desk.refused = sess.desk.failed.clone() }
+        },
+        .Kept { owes } => {
+            sess.desk.asiding = false
+            if owes > 0u64 && sess.desk.aside == 0u64 { app.notice_text = NOT_KEPT.clone() }
+            if owes > 0u64 { sess.desk.refused = NOT_KEPT.clone() }
+            sess.desk.aside = owes
+            sess.all_there(mut app)
+            sess.desk.aside_at = now + AGAIN_MOST_NS
+            if sess.desk.waiting.is_empty() { sess.desk.since = now }
+        },
+        .Held => { if !app.tells_of_take() && !app.notice_text.contains(WARNS) { app.notice_text = WAITS_FOR_IT.clone() } },
+        .Other { turn, seen, log } => {
+            if turn < sess.desk.turn { return "" }
+            sess.desk.turn = turn
+            sess.desk.looking = false
+            sess.desk.other = .Some((move seen, move log))
+        },
+        .Looked { seen, says } => {
+            sess.desk.looking = false
+            if says != "" { sess.trouble = says.clone() }
+            let _ = sess.takes_seen(move seen, now)
+        },
+        .Ahead { says, texts } => {
+            sess.desk.asking = false
+            // Of an earlier moment: it is asked again.
+            if says.at != sess.says.at || says.newest != sess.says.newest || says.newest_is != sess.says.newest_is { return "" }
+            for (n, t) in texts { sess.desk.knows(n, t) }
+            for to in [says.to_back, says.to_forth] { if to != 0u64 && sess.desk.text_of(to).is_none() { sess.desk.lacks = to; sess.desk.lacks_at = now } }
+            sess.says = move says
+            app.can_undo = sess.can_undo()
+            app.can_redo = sess.can_redo()
+        },
+        .Text { n, text } => {
+            sess.desk.wants = 0u64
+            if text is .Some(t) { sess.desk.knows(n, t) } else { sess.desk.lacks = n; sess.desk.lacks_at = now }
+        },
+        .PutBack { good, says } => {
+            app.notice_text = says.clone()
+            if good { all_right(mut sess); if !sess.desk.waiting.is_empty() { sess.sends_again() } }
+        },
+        .Copied { made, opens, unsure } => {
+            // They come back in their order. The next one begins only now.
+            let _ = try { sess.desk.copies.remove(0u64)?; true } catch { std.NotFound { .. } => false }
+            if !sess.desk.copies.is_empty() { sess.desk.copies[0].0 = now }
+            match made {
+            .Ok(path) => { if opens { return path.clone() }; app.notice_text = fits("Copied to ${folder_name(path)}${if unsure { ", $NOT_SURE" } else { "" }}", NOTICE_MOST) },
+            .Err(why) => {
+                app.notice_text = fits(if opens { "No new song: $why" } else { "Not copied: $why" }, NOTICE_MOST)
+                // Somebody waited for it to go: held once, with this.
+                if sess.desk.copy_held { sess.unsaved = app.notice_text.clone(); sess.desk.gone_n = sess.desk.gone_n + 1u64 }
+            },
+            }
+        },
+    }
+    ""
+}
+/// "the copy", "2 copies", "the copy and the new song"
+fn KeepDesk.copies_named(d: KeepDesk) -> str {
+    let (songs, copies) = (0u64, if d.copy_wanted { 1u64 } else { 0u64 })
+    for (_, opens) in d.copies { if opens { songs = songs + 1u64 } else { copies = copies + 1u64 } }
+    let all: Vec<str> = []
+    if copies > 0u64 { all.push(if copies == 1u64 { "the copy" } else { "$copies copies" }) }
+    if songs > 0u64 { all.push(if songs == 1u64 { "the new song" } else { "$songs new songs" }) }
+    listed(all)
+}
+/// What was refused is on the disk by now: neither the refusal nor what closing would have lost stands there any longer. What gave way to another
+/// program, or went wrong with a take, is not that.
+priv fn SongSession.all_there(mut sess: SongSession, mut app: app_ui.StudioState) {
+    if sess.desk.refused == "" || !sess.desk.waiting.is_empty() || sess.desk.aside > 0u64 { return }
+    let was = std.mem.replace(mut sess.desk.refused, "")
+    let t = app.notice_text.clone()
+    if sess.unsaved != "" || t.contains("take") || t.contains("another program changed the song") { return }
+    for q in [was, NOT_KEPT, NO_ANSWER] { if t.starts_with(q) { app.notice_text = ALL_SAVED.clone(); return } }
+    if t.contains(WARNS) { app.notice_text = ALL_SAVED.clone() }
+}
+priv const ALL_SAVED: str = "All steps are saved"
+/// Part of every sentence that says how to go all the same.
+const WARNS: str = " again to "
+
+// The numbers of the log are others than was foretold. This is how it stands; what waits is told anew from there. `there`: the step that was just
+// written, with the number it was to have, and `is_n` the one it has: an Undo behind it leads to that one.
+priv fn SongSession.adopts(mut sess: SongSession, log: versions.Versions, there: Step, is_n: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let v = log.clone()
+    let time = std.time.format_rfc3339(std.sys.Clock.wall())
+    sess.desk.texts = []
+    let known: Vec<(u64, u64)> = [(there.n, is_n)]
+    sess.desk.lacks = 0u64
+    sess.desk.knows(is_n, there.next)
+    for i in 0..sess.desk.waiting.len() {
+        let s = sess.desk.waiting[i].to
+        for (old, new) in known { if old == sess.desk.waiting[i].to { s = new } }
+        sess.desk.waiting[i].to = s
+        let w = sess.desk.waiting[i]
+        let n = v.foresees(w.was, w.next, w.made, w.kept, s, time)
+        known.push((w.n, n))
+        sess.desk.knows(n, w.next)
+        sess.desk.waiting[i].n = n
+    }
+    sess.log = .Some(move v)
+    sess.sends_again()
+    sess.look_ahead()
+}
+
+// Of steps that were made on a song that is not there any more: those that hold, those that were taken back meanwhile, and what is lost.
+priv struct Living { hold: Vec<Step>, aside: Vec<(str, versions.Edit)>, lost: str }
+priv fn living(steps: Vec<Step>) -> Living {
+    let (row, gone): (Vec<u64>, Vec<u64>) = ([], [])
+    let lost = ""
+    let base = if steps.is_empty() { "" } else { steps[0].was.clone() }
+    for i in 0..steps.len() {
+        let s = steps[i]
+        match s.how {
+            .Hand { .. } => { row.push(i); gone = [] },
+            .Back => {
+                let back = s.made == "undo"
+                loop {
+                    let here = if row.is_empty() { base.clone() } else { steps[row[row.len() - 1u64]].next.clone() }
+                    if here == s.next { break }
+                    let from = if back { row.pop() ?? std.u64.MAX } else { gone.pop() ?? std.u64.MAX }
+                    if from == std.u64.MAX { lost = if back { "Not undone: another program changed the song" } else { "Not done again: another program changed the song" }; break }
+                    if back { gone.push(from) } else { row.push(from) }
+                }
+            },
+            .Whole { lost: says } => { if says != "" { lost = says.clone() } },
+            .Mark { quiet, .. } => { if !quiet { lost = "Not saved as a version: another program has changed the song" } },
+        }
+    }
+    let out = Living { hold: [], aside: [], lost }
+    for i in 0..steps.len() {
+        if !(steps[i].how is .Hand { .. }) { continue }
+        if row.contains(i) { out.hold.push(steps[i].clone()) } else { out.aside.push((steps[i].next.clone(), steps[i].kept.clone())) }
+    }
+    out
+}
+
+/// Once a round, after all that the hand did. What another program did comes in, and what waits is made again on it. The song to show,
+/// and what to say; "": what is always said.
+fn SongSession.from_outside(mut sess: SongSession, mut app: app_ui.StudioState, now: u64) -> (Option<ExternalReload>, str) needs { std.sys.Fs, std.sys.Clock } {
+    sess.asks_on(mut app, now)
+    if sess.desk.other.is_none() || sess.together.waits(now) { return (.None, "") }
+    let .Some((seen, log)) = std.mem.replace(mut sess.desk.other, .None) else { return (.None, "") }
+    let steps = std.mem.replace(mut sess.desk.waiting, [])
+    let shown = clone_song_info(sess.current_info)
+    if steps.is_empty() { sess.desk.passed_from = 0u64 } else if sess.desk.passed_from == 0u64 { sess.desk.passed_from = std.num.max(now, 1u64) }
+    if !steps.is_empty() { sess.stands_back(steps[0]) }
+    let all = living(steps)
+    let v = move log
+    if !all.aside.is_empty() {
+        let song = if seen is .New { json, from, .. } { if from != "" { from.clone() } else { json.clone() } } else { "" }
+        v.foresees_aside(all.aside, song, std.time.format_rfc3339(std.sys.Clock.wall()))
+        sess.keeps_aside(all.aside.clone())
+    }
+    if seen is .New { json, from, .. } { sess.desk.saved = if from != "" { from.clone() } else { json.clone() } }
+    sess.log = .Some(move v)
+    sess.desk.texts = []
+    sess.desk.lacks = 0u64
+    sess.desk.failed = ""
+    sess.unsaved = ""
+    sess.desk.turn = sess.desk.turn + 1u64
+    let ext = sess.takes_seen(move seen, now)
+    let (lost, made, gave) = (all.lost.clone(), 0u64, 0u64)
+    let hand = sess.hand
+    for s in all.hold {
+        let .Hand { edit } = s.how else { continue }
+        sess.hand = s.hand
+        let ids = sess.desk.ids
+        let good = sess.holds_there(s, edit)
+        if good && sess.desk.ids > ids { let last = sess.desk.waiting.len() - 1u64; sess.desk.waiting[last].first = s.first }
+        if good { made = made + 1u64; continue }
+        // Its place is not in the song any more: it can be opened from the versions.
+        gave = gave + 1u64
+        let one: Vec<(str, versions.Edit)> = [(s.next.clone(), s.kept.clone())]
+        if sess.take_log() is .Some(v) { v.foresees_aside(one, sess.known_text(), std.time.format_rfc3339(std.sys.Clock.wall())); sess.log = .Some(move v) }
+        sess.keeps_aside(move one)
+    }
+    if gave > 0u64 { lost = gave_way_words(gave); sess.look_ahead() }
+    sess.hand = hand
+    let .Some(e) = move ext else { return (.None, lost) }
+    if steps.is_empty() { return (.Some(move e), "") }
+    // The window has the steps already: what is new to it is counted from there.
+    let info = clone_song_info(sess.current_info)
+    let ui = new_song_diff(sess.baseline_info, info)
+    (.Some(ExternalReload { json: sess.history.current_json(), info: move info, ui_diff: move ui, cleared: !sess.has_external_changes }),
+        if lost != "" { lost } else if made > 0u64 { "Changed by another program. Your last steps stay" } else { "" })
+}
+
+/// What another program did, shown and played.
+fn SongSession.brings_in(mut sess: SongSession, mut app: app_ui.StudioState, mut settings: live.SettingsBus, mut p: player.Player) needs { std.sys.Fs, std.sys.Clock } {
+    let (outside, lost) = sess.from_outside(mut app, std.perf.now_ns())
+    if outside.is_none() && lost != "" { app.notice_text = lost.clone() }
+    // Closing right after it is held once, with this.
+    let gave_way = lost.contains("another program changed the song") && lost.contains("not saved")
+    if gave_way || lost.starts_with("Not ") { sess.unsaved = lost.clone(); sess.desk.gone_n = sess.desk.gone_n + 1u64 }
+    sess.tells_broken(mut app)
+    if sess.outside_why != "" && !app.notice_text.contains(WARNS) {
+        app.notice_text = fits(sess.outside_why, NOTICE_MOST)
+        sess.outside_why = ""
+    }
+    let .Some(ext) = move outside else { return }
+    // Where a take went stays said, and how to go in spite of a step that is not saved: the song that is read again empties the line.
+    let told = if app.tells_of_take() || app.notice_text.contains(WARNS) { app.notice_text.clone() } else { "" }
+    bus_after(mut settings, mut p)
+    if ext.cleared {
+        apply_session_reload_to_app(mut app, sess, move ext.info, [false; 32], Vec.new(), Vec.new(), "", "")
+    } else {
+        let (fresh, removed) = diff_to_fresh_marks(ext.ui_diff)
+        // A step of the hand gave way: the bar with the change says so.
+        let summary = "${if gave_way { "${lost.split(":")[0]}: " } else { "" }}${bar_words(sess.wish(), format_diff_summary(ext.ui_diff))}"
+        apply_session_reload_to_app(mut app, sess, move ext.info, ext.ui_diff.changed_parts, move fresh, move removed, summary, "")
+    }
+    app.has_external_changes = !ext.cleared; app.forget_turns()
+    app.can_undo = sess.can_undo()
+    app.can_redo = sess.can_redo()
+    app.notice_text = if sess.adds != "" && !told.contains(WARNS) { sess.adds.clone() } else if told != "" { told } else if lost != "" { lost } else { outside_words(false, sess.can_undo()) }
+}
+
+// The step once more, on the other's song, if it comes to the same there.
+priv fn SongSession.holds_there(mut sess: SongSession, s: Step, edit: app_ui.PendingFileEdit) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let had = false
+    let before = read_song(s.was) catch { live.LiveError { .. } => return false }
+    for p in before.parts { if p.id == edit.part_id { had = true } }
+    let e = edit.clone()
+    if had {
+        // Tracks may stand in other places there.
+        let there = false
+        for i in 0..sess.current_info.parts.len() { if sess.current_info.parts[i].id == edit.part_id { e.part_idx = i; there = true } }
+        if !there { return false }
+    }
+    let theirs = sess.history.current_json()
+    sess.together.mine = .None
+    sess.together.other = false
+    let good = fits_on(mut sess.together, s.was, before, theirs, edit)
+        && (try { let r = sess.commit_edit(e)?; r is .Saved { .. } || r is .Unchanged } catch { _ => false })
+    sess.together.mine = .None
+    sess.together.other = false
+    good
+}
+
+/// Steps that gave way become versions of their own.
+priv fn SongSession.keeps_aside(mut sess: SongSession, move steps: Vec<(str, versions.Edit)>) {
+    sess.desk.asiding = true
+    if sess.desk.waiting.is_empty() { sess.desk.since = std.perf.now_ns() }
+    sess.desk.out.push(KeepJob.Aside { steps })
+}
+/// All that the disk refused is tried once more, at once.
+fn SongSession.tries_all(mut sess: SongSession) {
+    if sess.desk.failed != "" && sess.desk.other.is_none() { sess.sends_again() }
+    if sess.desk.aside > 0u64 && !sess.desk.asiding { sess.keeps_aside([]) }
+}
+
+// What is asked of the one who writes when nothing else is on its way, and what is tried again.
+priv fn SongSession.asks_on(mut sess: SongSession, mut app: app_ui.StudioState, now: u64) {
+    if !sess.desk.beside { return }
+    let stays = sess.desk.leaving.is_none()
+    if stays && sess.desk.failed != "" && now >= sess.desk.again_at && sess.desk.other.is_none() { sess.sends_again() }
+    if stays && sess.desk.aside > 0u64 && !sess.desk.asiding && now >= sess.desk.aside_at { sess.keeps_aside([]) }
+    if sess.desk.lacks != 0u64 && now > sess.desk.lacks_at + LACKS_NS { sess.desk.lacks = 0u64 }
+    let undoes = (app.undo_requested && sess.fetches(true)) || (app.redo_requested && sess.fetches(false))
+    if (sess.writes_on() || undoes) && now > sess.desk.since && now - sess.desk.since > SLOW_NS {
+        let n = sess.desk.waiting.len()
+        if n == 0u64 && !sess.desk.asking && !sess.desk.slow { sess.desk.since = now }
+        // Said again for the steps that came to it, a moment after the last of them.
+        else if !sess.desk.slow || (n != sess.desk.said_of && now > sess.desk.made_at + SAID_AGAIN_NS) { sess.desk.slow = true; sess.desk.said_of = n; app.notice_text = if !sess.desk.copies.is_empty() && n > 0u64 { "${upper_first(sess.desk.copies_named())} ${if sess.desk.copies.len() > 1u64 { "are" } else { "is" }} still being made. After that ${steps_word(n)} ${if n == 1u64 { "is" } else { "are" }} saved" } else { no_answer(n) } }
+    }
+    if !sess.desk.copies.is_empty() && !sess.desk.copy_said && now > sess.desk.copies[0].0 && now - sess.desk.copies[0].0 > SLOW_NS {
+        sess.desk.copy_said = true
+        // It may be long, or the disk slow: that it is still being made is true of both.
+        if !app.notice_text.contains(WARNS) { app.notice_text = "${upper_first(sess.desk.copies_named())} ${if sess.desk.copies.len() > 1u64 { "are" } else { "is" }} still being made" }
+    }
+    if sess.desk.other.is_some() { return }
+    if stays && !sess.desk.looking && now >= sess.desk.look_at && !sess.writes_on() && !sess.together.waits(now) {
+        sess.desk.looking = true
+        sess.desk.look_at = now + LOOK_NS
+        // A song with older sounds that could not be written: the file holds another text than the window.
+        let here = if sess.brought_from == "" { "" } else { sess.history.current_json() }
+        sess.desk.out.push(KeepJob.Look { turn: if sess.desk.failed != "" { sess.desk.turn + 1u64 } else { sess.desk.turn }, refused: sess.refused_rev.clone(), here })
+    }
+    if (stays || undoes) && !sess.desk.asking && now >= sess.desk.ask_at && sess.desk.failed == "" && (sess.says.asks || sess.fetches(true) || sess.fetches(false)) {
+        sess.desk.asking = true
+        sess.desk.ask_at = now + LOOK_NS
+        if sess.desk.waiting.is_empty() { sess.desk.since = now }
+        sess.desk.out.push(KeepJob.Ahead { says: sess.says.clone(), stands: sess.brought_from == "" })
+    }
+}
+priv const SAID_AGAIN_NS: u64 = 1000000000
+
+const NO_ANSWER: str = "The disk does not answer."
+fn steps_word(n: u64) -> str { if n == 1u64 { "1 step" } else { "$n steps" } }
+priv fn no_answer(n: u64) -> str { if n == 0u64 { "$NO_ANSWER Undo waits for it" } else { "$NO_ANSWER ${steps_word(n)} ${if n == 1u64 { "waits" } else { "wait" }} to be saved" } }
+/// Steps on the very thing another program changed.
+fn gave_way_words(n: u64) -> str { "${steps_word(n)} not saved: another program changed the song. See File, Versions" }
+const CLOSES_SAVED: str = "Studio closes when the song is saved"

@@ -1,0 +1,127 @@
+namespace app
+
+// The small file: AAC in .m4a, made by the Mac's own coder. First the same WAV is made as ever, under a hidden name beside the
+// target, and then that is made small; so all that is true of the WAV is true of it, the loop, Solo and the ring at the end too.
+
+/// Files only; see app/c/sound_file.c.
+@target(os: "macos")
+pub shareable extern service Coder {
+    fn new(path: [u8], bits: u32) -> u64 = "pz_sound_new"
+    fn write(h: u64, x: [f32]) -> u32 = "pz_sound_write"
+    fn open(path: [u8]) -> u64 = "pz_sound_open"
+    fn channels(h: u64) -> u32 = "pz_sound_channels"
+    fn rate(h: u64) -> f64 = "pz_sound_rate"
+    fn frames(h: u64) -> u64 = "pz_sound_frames"
+    fn read(h: u64, mut out: [f32]) -> u64 = "pz_sound_read"
+    fn end(h: u64) -> u32 = "pz_sound_end"
+    fn runs(pid: u64) -> u32 = "pz_sound_maker_runs"
+    fn seconds_old(path: [u8]) -> u64 = "pz_sound_seconds_old"
+}
+
+/// Bits in a second, both sides together: about two megabytes a minute, a ninth of the WAV.
+const SMALL_BITS: u32 = 256000
+
+/// The highest a small file may come out, between its samples too, in dB of full level.
+const SMALL_TOP: f64 = -0.1
+
+/// That height of a file with two channels at 48 kHz, as the Mac plays it.
+fn small_top(path: str) -> Option<f64> needs { Coder } {
+    let h = Coder.open(std.bytes.of_str(path))
+    if h < 16 { return .None }
+    let (x, m, more): (Vec<f32>, one.Loudness, bool) = (Vec.filled(16384, 0.0f32), one.loudness_new(), Coder.channels(h) == 2u32)
+    while more {
+        let n = Coder.read(h, mut x[..])
+        if n == 0 || n == std.u64.MAX { more = false; continue }
+        let (l, r): (Vec<f32>, Vec<f32>) = ([], [])
+        for i in 0..n { l.push(x[2 * i]); r.push(x[2 * i + 1]) }
+        one.loudness_hears(mut m, l[..], r[..])
+    }
+    let _ = Coder.end(h)
+    one.loudness_ends(mut m)
+    if one.highest_point(m) is .Some((top, _)) { .Some(top) } else { .None }
+}
+
+fn is_small(to: str) -> bool { to.lower().ends_with(".m4a") }
+
+/// The helper of `save_audio.blood` for both kinds: a name that ends in .m4a makes the small file, any other the WAV.
+fn export_helper(jobs: std.sync.Channel<AudioJob>, news: std.sync.Channel<AudioNews>, way: AudioWay) needs { std.sys.Fs, Coder } {
+    let more = true
+    while more {
+        match try { Result<AudioJob, bool>.Ok(jobs.recv()?) } catch { _ => Result<AudioJob, bool>.Err(false) } {
+            .Ok(job) => { let number = job.number; let _ = news.try_send(AudioNews { number, end: export_audio(job, way) }) },
+            .Err(_) => { more = false },
+        }
+    }
+}
+fn export_audio(job: AudioJob, way: AudioWay) -> AudioEnd needs { std.sys.Fs, Coder } {
+    if job.to != "" { clears_left(job.to) }
+    if !is_small(job.to) { return save_audio(job, way) }
+    way.done.store(0, .Release)
+    way.all.store(1, .Release)
+    try { write_small(job, way)? } catch {
+        live.LiveError { why } => AudioEnd.No { why: why.clone() },
+        std.sys.IoError { kind, .. } => AudioEnd.No { why: why_no_file(kind) },
+    }
+}
+
+priv fn write_small(job: AudioJob, way: AudioWay) -> AudioEnd needs { std.sys.Fs, Coder } fails { live.LiveError, std.sys.IoError } {
+    may_be_audio(job)?
+    let (pid, seed) = std.sys.Fs.temp_seed("small")
+    let beside = file_beside(job.to, "${small_beside(job.to)}$pid-$seed")
+    let (wav, small) = ("$beside.wav", "$beside.m4a")
+    defer { gone(wav); gone(small) }
+    let first = AudioJob { number: job.number, text: job.text.clone(), song: job.song.clone(), to: wav.clone(), told: job.told.clone(), solo: job.solo.clone(), keeps: job.keeps, part: job.part }
+    let end = write_any(first, way)?
+    if !(end is .Whole { .. }) { return end }
+    // Coding moves the tops a little. If one comes out over full level, all is made softer by just that much and coded once more.
+    let (gain, tries) = (1.0f64, 0u64)
+    while tries < 4 {
+        if !makes_small(wav, small, job.number, way, gain.to_f32())? { return .Stopped }
+        let top = small_top(small) ?? -300.0
+        if top <= SMALL_TOP { break }
+        gain = gain * std.f64.pow(10.0, (SMALL_TOP - top - 0.02) / 20.0)
+        gone(small)
+        tries = tries + 1
+    }
+    if tries == 4 { fail live.LiveError { why: "this Mac could not make the small file" } }
+    let fd = std.sys.Fs.open(small, .ReadWrite)?
+    let kept: Option<std.sys.IoError> = try { std.sys.Fs.sync(fd, .Stable)?; .None } catch { std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }) }
+    std.sys.Fs.close_quiet(move fd)
+    if kept is .Some(e) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+    try { std.sys.Fs.rename(small, job.to)? } catch { std.sys.IoError { kind, path } => { if kind == .Denied { fail live.LiveError { why: "the old file with this name is locked" } }; fail std.sys.IoError { kind, path } } }
+    end
+}
+
+fn gone(path: str) needs { std.sys.Fs } { let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} } }
+
+// False: it was stopped.
+priv fn makes_small(wav: str, small: str, number: u64, way: AudioWay, gain: f32) -> bool needs { std.sys.Fs, Coder } fails { live.LiveError, std.sys.IoError } {
+    let fd = std.sys.Fs.open(wav, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let h = Coder.new(std.bytes.of_str(small), SMALL_BITS)
+    if h == 0 { fail live.LiveError { why: "this Mac could not make the small file" } }
+    let (at, good, stopped) = (44u64, true, false)
+    let wrong: Option<std.sys.IoError> = .None
+    while at < size && good && !stopped {
+        let n = std.num.min(PIECE * 6u64, size - at)
+        let x: Vec<f32> = Vec.with_capacity(n / 3u64)
+        try {
+            let b = std.sys.Fs.read_exact_at(fd, at, n)?
+            let v = b.view_of()
+            for i in 0..n / 3u64 { x.push(gain * from_24(v[3 * i], v[3 * i + 1], v[3 * i + 2])) }
+        } catch { std.sys.IoError { kind, path } => { wrong = .Some(std.sys.IoError { kind, path }); good = false } }
+        if good { good = Coder.write(h, x[..]) != 0 }
+        at = at + n
+        stopped = way.stopped.load(.Acquire) >= number
+    }
+    let whole = Coder.end(h) != 0
+    if wrong is .Some(e) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+    if stopped { return false }
+    if !good || !whole { fail live.LiveError { why: "the small file could not be written; the disk may be full" } }
+    true
+}
+fn from_24(a: u8, b: u8, c: u8) -> f32 {
+    let u = a.to_i32() + b.to_i32() * 256 + c.to_i32() * 65536;
+    (if u >= 8388608 { u - 16777216 } else { u }).to_f32() / 8388608.0
+}

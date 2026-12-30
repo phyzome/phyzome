@@ -1,0 +1,352 @@
+namespace stage
+
+// The way of a song with recordings between the hand and the playing thread. A new song takes over
+// from the one before on the playing side: what rings, rings on. The old one is used up by that and
+// goes back at once. The playing side never lets a song go; one that finds no room on the way back
+// waits, and as long as it does the next one waits too. None is dropped.
+// A jump and a loop count in the frames of one song. So as soon as another song is sent, they travel with it.
+
+/// What both sides see. A box number (0: none) belongs to whoever swapped it out.
+pub struct Door {
+    pub to: std.sync.Atomic<u64>,
+    pub back: std.sync.Atomic<u64>,
+    /// A place to go to, plus one; 0: none. It is meant for the song that plays: `send` takes it along,
+    /// and while a song waits, that one is told.
+    pub place: std.sync.Atomic<u64>,
+    /// A loop to play: its first frame in the upper half, its end in the lower. 0: none is asked for;
+    /// 1: no loop any more.
+    pub round: std.sync.Atomic<u64>,
+    /// For a take: the frame of the song with which the singing begins, how many frames of clicks come before, and
+    /// how many of them a beat has (the bits of an f64).
+    pub from: std.sync.Atomic<u64>,
+    pub count: std.sync.Atomic<u64>,
+    pub beat: std.sync.Atomic<u64>,
+    pub closed: std.sync.Atomic<bool>,
+    /// Numbers behind which no song was found; songs let go, and of these inside the playing call.
+    pub lost: std.sync.Atomic<u64>,
+    pub songs: std.sync.Atomic<u64>,
+    pub songs_inside: std.sync.Atomic<u64>,
+    pub watch: takes.Watch,
+}
+/// One for each player.
+pub fn Door.new() -> Door {
+    Door { to: std.sync.Atomic.new<u64>(0), back: std.sync.Atomic.new<u64>(0), place: std.sync.Atomic.new<u64>(0), round: std.sync.Atomic.new<u64>(0), closed: std.sync.Atomic.new<bool>(false),
+        from: std.sync.Atomic.new<u64>(0), count: std.sync.Atomic.new<u64>(0), beat: std.sync.Atomic.new<u64>(0),
+        lost: std.sync.Atomic.new<u64>(0), songs: std.sync.Atomic.new<u64>(0), songs_inside: std.sync.Atomic.new<u64>(0), watch: takes.Watch.new() }
+}
+
+// ---- the hand
+
+/// Where to go, plus one, and a loop, as in the door; 0: neither.
+@derive(Copy)
+priv struct Asked { place: u64, round: u64 }
+priv const NONE: Asked = Asked { place: 0, round: 0 }
+/// What lies in a box: a song; what was still asked of the one before it, to be done before it takes over;
+/// and what was asked of itself.
+priv linear struct Sent { song: one.Song, before: Asked, own: Asked }
+
+pub fn unmake(move s: one.Song, door: Door) {
+    s.unmake(door.watch)
+    let _ = door.songs.fetch_add(1, .Relaxed)
+    if door.watch.inside.load(.Relaxed) == std.perf.thread_id() { let _ = door.songs_inside.fetch_add(1, .Relaxed) }
+}
+priv fn open(raw: u64, door: Door) -> bool {
+    if raw == 0 { return false }
+    match std.hot.try_box_into_inner<Sent>(raw) {
+        .Some(s) => { let Sent { song, .. } = move s; unmake(move song, door) },
+        .None => { let _ = door.lost.fetch_add(1, .Relaxed) },
+    }
+    true
+}
+/// Sends a song. One the player has not looked at yet comes out again and is let go here. False: nobody
+/// took it, and it is let go; whoever sent it has to say so.
+pub fn send(door: Door, move s: one.Song) -> bool {
+    let sent = Sent { song: move s, before: NONE, own: NONE }
+    let waits = door.to.swap(0, .SeqCst)
+    if waits != 0 {
+        // What was asked of the one that waited is meant for this one now, on the same beat.
+        let w = std.hot.try_with_box<Sent, (Asked, Asked)>(waits) { w => (w.before, moved(w.own, w.song, sent.song)) } ?? (NONE, NONE)
+        sent.before = w.0
+        sent.own = w.1
+        let _ = open(waits, door)
+    } else { sent.before = Asked { round: door.round.swap(0, .AcqRel), place: door.place.swap(0, .AcqRel) } }
+    match std.hot.try_box_new_shared<Sent>(move sent) {
+        .Ok(raw) => put(door, raw),
+        .Err(s) => { let Sent { song, .. } = move s; unmake(move song, door); false },
+    }
+}
+priv fn put(door: Door, raw: u64) -> bool {
+    door.to.store(raw, .SeqCst)
+    // First the song, then the question; `close` the other way round. It must stay so.
+    if !door.closed.load(.SeqCst) { return true }
+    let _ = open(door.to.swap(0, .SeqCst), door)
+    false
+}
+priv fn moved(a: Asked, was: one.Song, now: one.Song) -> Asked {
+    let b = a
+    if a.place != 0 { b.place = now.same_beat(a.place - 1, was) + 1 }
+    if a.round > 1 { b.round = (now.same_beat(a.round >> 32, was) << 32) | (now.same_beat(a.round & 0xffffffff, was) & 0xffffffff) }
+    b
+}
+// To the song that waits, or else to the one that plays.
+priv fn ask(door: Door, a: Asked) {
+    let waits = door.to.swap(0, .SeqCst)
+    if waits != 0 {
+        let _ = std.hot.try_with_box_mut<Sent, ()>(waits) { mut w => if a.place != 0 { w.own.place = a.place }; if a.round != 0 { w.own.round = a.round } }
+        let _ = put(door, waits)
+        return
+    }
+    if a.round != 0 { door.round.store(a.round, .Release) }
+    if a.place != 0 { door.place.store(a.place, .Release) }
+}
+/// Lets go what the player has done with. True if there was something: more may follow after the next block.
+pub fn fetch(door: Door) -> bool { open(door.back.swap(0, .AcqRel), door) }
+/// Both count in the frames of the song sent last, whether it plays yet or not.
+pub fn seek(door: Door, frame: u64) { ask(door, Asked { place: frame + 1, round: 0 }) }
+/// Frames below 2^32: 24 hours.
+pub fn go_round(door: Door, on: bool, from: u64, to: u64) { ask(door, Asked { place: 0, round: if on { (from << 32) | (to & 0xffffffff) } else { 1 } }) }
+
+/// `from` counts in the frames of the song, at 48 kHz, and `count` in those of the card.
+/// Begins a take with the next call of the card: first the clicks, then the song from `from` on, without its loop. The
+/// answer is the number of the run. A song with late parts needs a moment to get to `from`; until then it is quiet, the
+/// clicks have not begun, and nothing that comes in is of the take. Until it has ended, the song stands still for whoever sings: another song, a jump
+/// and a loop wait in the door, and are done with the first block after it. A loop from before does not come back.
+pub fn start(door: Door, q: record.Queue, from: u64, count: u64, bpm: f64) -> u64 {
+    door.from.store(from, .Relaxed)
+    door.count.store(count, .Relaxed)
+    door.beat.store((60.0 * q.rate.to_f64() / bpm).to_bits(), .Relaxed)
+    q.start()
+}
+
+/// Takes the player away between two blocks, and lets go all it had. None: there was none.
+pub fn close(side: u64, door: Door) -> Option<Count> needs { std.sys.Clock } {
+    door.closed.store(true, .SeqCst)
+    let count: Option<Count> = .None
+    loop {
+        if std.hot.try_box_into_inner<Side>(side) is .Some(s) {
+            let Side { song, old, count: c, .. } = move s
+            let _ = open(song, door)
+            let _ = open(old, door)
+            count = .Some(c)
+            break
+        }
+        match std.hot.try_box_claim<Side>(side) {
+            .Invalid => { break },
+            .Claimed { value } => std.hot.box_put<Side>(side, move value),
+            .Busy => std.time.sleep(std.time.Duration { ns: 20000 }),
+        }
+    }
+    let _ = open(door.to.swap(0, .SeqCst), door)
+    let _ = open(door.back.swap(0, .AcqRel), door)
+    count
+}
+
+// ---- the playing side
+
+@derive(Copy)
+pub struct Count { pub songs: u64, pub waited: u64, pub kept: u64, pub lost: u64 }
+/// All the player has: the number of the song that plays, and of one that is to go back. They stay in the
+/// boxes they came in. Linear, so that a player with songs is not just forgotten.
+pub linear struct Side { priv song: u64, priv old: u64, count: Count, fault: bool, run: u64, clicks: u64, ahead: takes.Ahead, goes: u64, way: Way, waited: u64, tries: u64, came: u64, kept: Option<(f32, f32)> }
+// On the way to the beginning of a take. `Leaves`: the old place plays on, because parts with a late effect have to get
+// there first. `There`: the first frame from the new one was fetched already and lies in `kept`, for nobody can tell before.
+@derive(Copy, Eq)
+priv enum Way { Leaves, There }
+
+/// A player without a song. 0: there is no box to be had. With `fault` it lets old songs go itself, only
+/// to show that this is noticed.
+pub fn side_new(fault: bool) -> u64 {
+    match std.hot.try_box_new_shared<Side>(Side { song: 0, old: 0, count: Count { songs: 0, waited: 0, kept: 0, lost: 0 }, fault, run: 0, clicks: 0, ahead: takes.Ahead.new(), goes: 0, way: .Leaves, waited: 0, tries: 0, came: 0, kept: .None }) {
+        .Ok(raw) => raw,
+        .Err(s) => { let Side { .. } = move s; 0 },
+    }
+}
+
+/// One block, of any length. False: the player was closed, and there is silence.
+pub fn fill(side: u64, door: Door, mut l: [f32], mut r: [f32]) -> bool {
+    for i in 0..l.len { l[i] = 0.0; r[i] = 0.0 }
+    let .Some(s) = std.hot.try_box_take<Side>(side) else { return false }
+    door.watch.inside.store(std.perf.thread_id(), .Relaxed)
+    changes(mut s, door)
+    plays(s.song, mut l, mut r)
+    door.watch.inside.store(0, .Relaxed)
+    std.hot.box_put<Side>(side, move s)
+    true
+}
+/// The same for a card with an input. What was heard with this block, whose first frame is `frame` in the card's own
+/// count, goes into the queue while a run goes on. What goes out is the song and the clicks, never what was heard:
+/// nobody hears themselves through here. The card's rate is that of the queue; the song comes to it on the way out.
+pub fn fill_and_hear(side: u64, door: Door, q: record.Queue, heard_l: [f32], heard_r: [f32], frame: u64, mut l: [f32], mut r: [f32]) -> bool {
+    let n = q.runs()
+    if n == 0 && q.rate == 48000 { return fill(side, door, mut l, mut r) }
+    for i in 0..l.len { l[i] = 0.0; r[i] = 0.0 }
+    let .Some(s) = std.hot.try_box_take<Side>(side) else { if door.closed.load(.Acquire) { q.ends(n, record.CLOSED) }; return false }
+    door.watch.inside.store(std.perf.thread_id(), .Relaxed)
+    if n == 0 { changes(mut s, door) } else if s.run != n {
+        let from = door.from.load(.Relaxed)
+        let first = s.goes != n
+        if first {
+            changes(mut s, door)
+            if s.song == 0 && door.to.load(.Acquire) == 0 { q.ends(n, record.NO_SONG) }
+            // It begins with the newest song. One that still waits for the 4 ms of the one before comes first.
+            if s.song != 0 && door.to.load(.Acquire) == 0 { s.goes = n; s.tries = 0; sets_out(mut s, from) }
+        } else { hands_back(mut s, door) }
+        // As long as the song is not there, it is quiet, and nothing that comes in belongs to the take yet.
+        if s.goes == n {
+            if !comes_there(mut s, from, if first { ROW } else { l.len }) { q.ends(n, record.NOT_THERE) }
+            // One that was on its way for a whole block begins with the next, so that no call works for two.
+            if s.way == .There && (first || s.waited == 0) {
+                s.run = n
+                s.clicks = 0
+                s.ahead.begins(q.ways)
+                if q.rate != 48000 { if s.kept is .Some(x) { s.ahead.l[s.ahead.have] = x.0; s.ahead.r[s.ahead.have] = x.1; s.ahead.have = s.ahead.have + 1; s.kept = .None } }
+            }
+        }
+    } else { hands_back(mut s, door) }
+    let first = 0u64
+    if n != 0 && s.run == n {
+        let _ = q.hears(heard_l, heard_r, frame)
+        let count = door.count.load(.Relaxed)
+        let beat = std.f64.from_bits(door.beat.load(.Relaxed))
+        while first < l.len && s.clicks < count {
+            l[first] = click(s.clicks, beat, q.rate)
+            r[first] = l[first]
+            first = first + 1
+            s.clicks = s.clicks + 1
+        }
+    }
+    let all = l.len
+    if n != 0 && s.run == n && first < all { if s.kept is .Some(x) { l[first] = x.0; r[first] = x.1; first = first + 1; s.kept = .None } }
+    if n != 0 && s.run != n && s.goes == n { first = all }
+    if first < all { if q.rate == 48000 { plays(s.song, mut l[first..all], mut r[first..all]) } else { plays_for(mut s, q.ways, mut l[first..all], mut r[first..all]) } }
+    door.watch.inside.store(0, .Relaxed)
+    std.hot.box_put<Side>(side, move s)
+    true
+}
+// The engine works out so many frames at a time, and what is left of them is still heard after a jump.
+priv const ROW: u64 = 16
+// Half a second for one try: a song with many late parts needs some 100 ms.
+priv const LONGEST: u64 = 24000
+// One frame that goes nowhere.
+priv fn steps(mut now: one.Song, mut a: takes.Ahead) { now.fill(mut a.l[0..1], mut a.r[0..1]) }
+// Asks the song to go to the beginning of the take, and sees whether it went at once.
+priv fn sets_out(mut s: Side, from: u64) {
+    s.kept = .None
+    s.waited = 0
+    s.way = .Leaves
+    if std.hot.try_box_take<Sent>(s.song) is .Some(x) {
+        let now = move x
+        let _ = now.song.go_round(false, 0, 0)
+        // One that plays just there could not be told from one that has arrived.
+        for _ in 0..2 * ROW + 2 { let p = now.song.place(); if p < from || p > from + ROW { break }; steps(mut now.song, mut s.ahead) }
+        let was = now.song.place()
+        // What is left of 16 frames goes nowhere, or the song would begin up to 15 frames after its beat. A little further
+        // on first, for near the beginning of the song it cannot say how much is left.
+        now.song.seek(from + ROW)
+        let is = now.song.place()
+        if is != was && is < from + ROW && from + ROW - is < ROW { for _ in is..from + ROW { steps(mut now.song, mut s.ahead) } }
+        now.song.seek(from)
+        s.came = now.song.arrives()
+        std.hot.box_put<Sent>(s.song, move now)
+    }
+}
+// At most so many frames of the way. It is asked frame by frame where the song is: at the first one from the new place it
+// is there. False: it does not get there.
+priv fn comes_there(mut s: Side, from: u64, most: u64) -> bool {
+    if s.way == .There { s.waited = 0; return true }
+    let again = false
+    if std.hot.try_box_take<Sent>(s.song) is .Some(x) {
+        let now = move x
+        for _ in 0..most {
+            steps(mut now.song, mut s.ahead)
+            s.waited = s.waited + 1
+            let is = now.song.place()
+            // The engine counts the jumps that were heard. The place alone does not say it: with a ceiling it names the new
+            // one a frame earlier, for it is the place of the next.
+            // Others from before may arrive first.
+            if now.song.arrived() < s.came { if s.waited >= LONGEST { again = true; break }; continue }
+            // Behind the end of the song there is no other place.
+            if is != from + 1 && s.tries == 0 { again = true; break }
+            s.way = .There
+            s.kept = .Some((s.ahead.l[0], s.ahead.r[0]))
+            break
+        }
+        std.hot.box_put<Sent>(s.song, move now)
+    }
+    if !again { return true }
+    s.tries = s.tries + 1
+    if s.tries > 2 { return false }
+    sets_out(mut s, from)
+    true
+}
+// 20 ms of a tone at the beginning of each beat, the first one higher.
+fn click(at: u64, beat: f64, rate: u64) -> f32 {
+    let which = (at.to_f64() / beat).floor()
+    let t = (at.to_f64() - which * beat) / rate.to_f64()
+    if t >= 0.02 { return 0.0 }
+    let tone = if which == 0.0 { 1500.0f64 } else { 1000.0 }
+    (0.25 * (1.0 - t / 0.02) * std.f64.sin(6.283185307179586 * tone * t)).to_f32()
+}
+priv fn changes(mut s: Side, door: Door) {
+    hands_back(mut s, door)
+    // What lies in the door is meant for the song that plays, so before the next one comes.
+    if s.song != 0 { does(s.song, Asked { round: door.round.swap(0, .AcqRel), place: door.place.swap(0, .AcqRel) }) }
+    comes(mut s, door)
+    hands_back(mut s, door)
+}
+priv fn plays(raw: u64, mut l: [f32], mut r: [f32]) {
+    if std.hot.try_box_take<Sent>(raw) is .Some(x) { let now = move x; now.song.fill(mut l, mut r); std.hot.box_put<Sent>(raw, move now) }
+}
+// At the rate of the card: as much of the song as these frames need, and what comes of it.
+priv fn plays_for(mut s: Side, w: takes.Ways, mut l: [f32], mut r: [f32]) {
+    let (done, all) = (0u64, l.len)
+    while done < all {
+        let more = s.ahead.wants(w, all - done)
+        let from = s.ahead.have
+        let to = from + more
+        for i in from..to { s.ahead.l[i] = 0.0; s.ahead.r[i] = 0.0 }
+        if more > 0 { plays(s.song, mut s.ahead.l[from..to], mut s.ahead.r[from..to]) }
+        s.ahead.have = to
+        let got = s.ahead.gives(w, mut l[done..all], mut r[done..all])
+        if got == 0 { return }
+        done = done + got
+    }
+}
+
+// If the way is empty. If not, it stays where it is.
+priv fn hands_back(mut s: Side, door: Door) {
+    if s.old == 0 { return }
+    if door.back.load(.Acquire) != 0 { s.count.kept = s.count.kept + 1; return }
+    if s.fault { let _ = open(s.old, door) } else { door.back.store(s.old, .Release) }
+    s.old = 0
+}
+
+priv fn comes(mut s: Side, door: Door) {
+    if door.to.load(.Relaxed) == 0 { return }
+    let ready = s.old == 0 && (s.song == 0 || (std.hot.try_with_box<Sent, bool>(s.song) { now => now.song.may_go() } ?? true))
+    if !ready { s.count.waited = s.count.waited + 1; return }
+    let raw = door.to.swap(0, .AcqRel)
+    if raw == 0 { return }
+    let .Some(new) = std.hot.try_box_take<Sent>(raw) else { s.count.lost = s.count.lost + 1; return }
+    let (before, own) = (new.before, new.own)
+    if s.song != 0 {
+        does(s.song, before)
+        before = NONE
+        if std.hot.try_box_take<Sent>(s.song) is .Some(old) { let was = move old; new.song.takes_over(mut was.song); std.hot.box_put<Sent>(s.song, move was) } else { s.count.lost = s.count.lost + 1 }
+    }
+    std.hot.box_put<Sent>(raw, move new)
+    // The first song of all does what was asked before there was one.
+    does(raw, before)
+    does(raw, own)
+    s.old = s.song
+    s.song = raw
+    s.count.songs = s.count.songs + 1
+}
+
+priv fn does(raw: u64, a: Asked) {
+    if a.round == 0 && a.place == 0 { return }
+    let _ = std.hot.try_with_box_mut<Sent, ()>(raw) { mut now =>
+        if a.round != 0 { let _ = now.song.go_round(a.round != 1, a.round >> 32, a.round & 0xffffffff) }
+        if a.place != 0 { now.song.seek(a.place - 1) }
+    }
+}

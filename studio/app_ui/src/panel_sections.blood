@@ -1,0 +1,332 @@
+namespace app_ui
+
+// The sections of the panel, each a function of its own. They only show what is there and send the messages the cards at the
+// foot send too; what a control does, and what it refuses, is decided where it always was.
+
+/// The band over a section: its word, and what the section adds at the right.
+fn band_look(mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) -> ui.StyleId { v.style(ui.Style { bg: .Some(panel_band(th)), pad: ui.Insets { left: SIDE, top: 0.0, right: SIDE - 4.0, bottom: 0.0 } }) }
+fn band_word(mut v: ui.View<StudioMsg>, word: str, th: ui.tokens.Theme) {
+    v.text("word", word, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(track_ink(th)) }))
+    v.space()
+}
+fn panel_word(mut v: ui.View<StudioMsg>, key: str, word: str, w: f32, right: bool, soft: bool, size: f32, th: ui.tokens.Theme) {
+    let st = v.style(ui.Style { blocks_input: false, font: ui.Font.aligned(size, ui.FACE_REGULAR, if right { .Right } else { .Left }), color: .Some(if soft { track_soft(th) } else { track_ink(th) }) })
+    v.text_box(key, word, .Fixed(w), .Fixed(size * 1.35), st)
+}
+fn line_edge(mut v: ui.View<StudioMsg>) -> ui.StyleId { v.style(ui.Style { pad: ui.Insets { left: SIDE, top: 0.0, right: SIDE, bottom: 0.0 } }) }
+fn panel_air(mut v: ui.View<StudioMsg>, key: str, h: f32) { v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fixed(h) }) }
+
+// ---------------------------------------------------------------- the input
+
+/// What comes in and how one hears oneself: the choice of the input opens its window, as its card does.
+fn panel_input(s: StudioState, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let on = s.rec.way is .Through
+    v.col("input", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("band", ui.Box { style: band_look(mut v, th), w: .Fill, h: .Fixed(BAND_H), align: .Center, gap: 4.0 }) { mut v => band_word(mut v, "Input", th)
+            let font = ui.Font.aligned(13.0, ui.FACE_REGULAR, .Right)
+            let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(track_bed(th)), pressed_bg: .Some(track_bed(th)), radius: 5.0, corners: .Rounded, pad: ui.Insets { left: 4.0, top: 3.0, right: 16.0, bottom: 0.0 }, font, color: .Some(track_ink(th)) })
+            v.stack("choice", ui.Box { w: .Fixed(140.0), h: .Fixed(24.0) }) { mut v =>
+                v.button_box("card", input_name(s.rec), .Fixed(140.0), .Fixed(24.0), st, StudioMsg.Chain { step: ChainStep.Input })
+                v.describe(if s.input_open { ui.SELECTED } else { 0u8 }, "choose the input and the headphones. ${level_says(s.rec)}, you hear yourself: ${way_word(s.rec.way)}${if on { ". ${hears_says(s)}" } else { "" }}")
+                v.canvas("sign", ui.Size { w: 140.0, h: 24.0 }) { mut c, _t => draw_updown(mut c, 132.0, 12.0, track_soft(th)) }
+                v.decorative()
+            }
+        }
+        panel_air(mut v, "a1", 6.0)
+        v.row("coming", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(28.0), align: .Center }) { mut v =>
+            panel_word(mut v, "word", "Coming in", 78.0, false, false, 13.0, th)
+            v.canvas("meter", ui.Size { w: INNER - 78.0 - 62.0, h: 20.0 }) { mut c, _t => draw_meter(s.rec, mut c, 0.0, 10.0, c.bounds.w, 4.0, th) }
+            v.describe(0u8, "what comes in: ${level_says(s.rec)}")
+            if s.rec.too_loud { word_key(mut v, "seen", "too loud", .None, .Clear, 62.0, 20.0, 11.0, th, StudioMsg.Record { step: RecStep.Seen }) }
+            else { panel_word(mut v, "says", level_says(s.rec), 62.0, true, true, 11.0, th) }
+        }
+        v.row("hear", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(24.0), align: .Center }) { mut v =>
+            panel_word(mut v, "word", "Hear yourself", 90.0, false, false, 13.0, th)
+            panel_word(mut v, "through", if s.rec.speaker { "needs headphones" } else if on { hears_short(s) } else if s.rec.way is .Card { "turn it on at your card" } else { "" }, INNER - 90.0, true, true, 11.0, th)
+        }
+        v.row("ways", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v => draw_short_ways(s, mut v, th) }
+        v.row("loud", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
+            panel_word(mut v, "word", "How loud", 60.0, false, !on, 13.0, th)
+            v.canvas("slider", ui.Size { w: 82.0, h: 24.0 }) { mut c, _t => draw_slider(mut c, hear_at(s.rec.db), 0.0, !on, th) }
+            v.describe(0u8, "how loud I hear myself: ${hear_words(s.rec.db)}")
+            v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+                let at = if ev.rect.w > 12.0 { ((ev.x - 4.0) / (ev.rect.w - 8.0)).clamp(0.0, 1.0) } else { 0.0 }
+                match ev.kind {
+                    .Down { button: .Left, .. } => ui.Reply.Send(StudioMsg.Record { step: RecStep.Slide { phase: 0u8, at } }),
+                    .Move => ui.Reply.Send(StudioMsg.Record { step: RecStep.Slide { phase: 1u8, at } }),
+                    .Up { .. } => ui.Reply.Send(StudioMsg.Record { step: RecStep.Slide { phase: 2u8, at } }),
+                    .Cancel => ui.Reply.Send(StudioMsg.Record { step: RecStep.Slide { phase: 3u8, at } }),
+                    _ => ui.Reply.Pass,
+                }
+            })
+            panel_word(mut v, "db", hear_words(s.rec.db), INNER - 142.0, true, !on, 12.0, th)
+        }
+        panel_air(mut v, "a2", 8.0)
+    }
+}
+
+// The three ways, with short words; what each does and when it is locked is the same as in the window of the input.
+priv fn draw_short_ways(s: StudioState, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let ground = v.style(ui.Style { bg: .Some(track_bed(th)), radius: 6.0, corners: .Rounded })
+    let font = ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center)
+    let wides = [48.0f32, 60.0, INNER - 108.0]
+    v.row("three", ui.Box { style: ground, w: .Fixed(INNER), h: .Fixed(24.0) }) { mut v =>
+        for i in 0..WAYS.len() {
+            let (way, word) = WAYS[i]
+            let chosen = way_word(s.rec.way) == way_word(way)
+            let (rest, ink) = if chosen { (track_ink(th), head_ground(th, true)) } else { (ui.Color.clear(), track_ink(th)) }
+            let st = v.style(ui.Style { opacity: if !(way is .Off) && s.rec.speaker { 0.45 } else { 1.0 }, bg: .Some(rest), hover_bg: .Some(if chosen { rest } else { panel_band(th) }), pressed_bg: .Some(if chosen { rest } else { panel_band(th) }), radius: 6.0, corners: .Rounded, font, color: .Some(ink), pad: ui.Insets.xy(2.0, 3.0) })
+            v.button_box("way$i", match way { .Off => "Off", .Card => "Direct", .Through => "With effects" }, .Fixed(wides[i]), .Fixed(24.0), st, StudioMsg.Record { step: RecStep.Hear { way } })
+            v.describe(if chosen { ui.SELECTED } else { 0u8 }, "${word}: ${if !(way is .Off) && s.rec.speaker { "how I hear myself, needs headphones" } else { "how I hear myself" }}")
+        }
+    }
+}
+
+fn draw_updown(mut c: ui.canvas.Ctx, x: f32, y: f32, ink: ui.Color) {
+    let pen = ui.canvas.StrokeStyle { width: 1.3, ink, caps: ui.CAP_ROUND }
+    for d in [-1.0f32, 1.0] {
+        c.line(ui.canvas.Pt.new(x - 3.0, y + 2.5 * d), ui.canvas.Pt.new(x, y + 5.5 * d), pen)
+        c.line(ui.canvas.Pt.new(x, y + 5.5 * d), ui.canvas.Pt.new(x + 3.0, y + 2.5 * d), pen)
+    }
+}
+
+/// A line with an upright handle; `loud` runs inside it.
+fn draw_slider(mut c: ui.canvas.Ctx, turn: f32, loud: f32, faint: bool, th: ui.tokens.Theme) {
+    let (w, mid) = (c.bounds.w, c.bounds.h * 0.5)
+    let x = 4.0 + turn.clamp(0.0, 1.0) * (w - 8.0)
+    c.line(ui.canvas.Pt.new(1.5, mid), ui.canvas.Pt.new(w - 1.5, mid), ui.canvas.StrokeStyle { width: 3.0, ink: track_bed(th), caps: ui.CAP_ROUND })
+    if loud > 0.01 { c.line(ui.canvas.Pt.new(1.5, mid), ui.canvas.Pt.new(1.5 + std.f32.min(1.0, loud) * (w - 3.0), mid), ui.canvas.StrokeStyle { width: 3.0, ink: track_level(th), caps: ui.CAP_ROUND }) }
+    c.line(ui.canvas.Pt.new(x, mid - 6.0), ui.canvas.Pt.new(x, mid + 6.0), ui.canvas.StrokeStyle { width: 5.0, ink: if faint { track_level(th) } else { track_ink(th) } })
+}
+
+// ---------------------------------------------------------------- one line with a picture
+
+const PIC_W: f32 = 44.0
+const PIC_H: f32 = 24.0
+const PIC_X: f32 = 122.0
+
+/// The ink on a line, and its ground: the open one is ink with its words cut out.
+priv fn line_inks(open: bool, faint: bool, th: ui.tokens.Theme) -> (ui.Color, ui.Color, u32) {
+    let (day, night): (u32, u32) = if open { (0xfffdf7u32, 0x1b1b20u32) } else if faint { (0x7d776cu32, 0x8f897eu32) } else { (0x1b1b20u32, 0xf1eadcu32) }
+    let rgb = if th is .Dark { night } else { day }
+    (if open { track_ink(th) } else { ui.Color.clear() }, ui.Color.from_rgb(rgb, 1.0), rgb)
+}
+
+// The name, the picture and the value; `left` is where the name begins.
+priv fn line_words(mut v: ui.View<StudioMsg>, name: str, value: str, left: f32, ink: ui.Color) {
+    // Smaller before it is cut.
+    let room = PIC_X - left - 4.0
+    let size: f32 = if name.len().to_f32() * 6.9 <= room { 13.0 } else { 11.5 }
+    let small: f32 = if value.len().to_f32() * 6.9 <= PANEL_W - SIDE - PIC_X - PIC_W - 4.0 { 13.0 } else { 11.0 }
+    let still = v.style(ui.Style { blocks_input: false })
+    let first = v.style(ui.Style { blocks_input: false, font: ui.Font.aligned(size, ui.FACE_REGULAR, .Left), color: .Some(ink) })
+    let last = v.style(ui.Style { blocks_input: false, font: ui.Font.aligned(small, ui.FACE_REGULAR, .Right), color: .Some(ink) })
+    v.row("words", ui.Box { style: still, w: .Fixed(PANEL_W), h: .Fixed(LINE_H), align: .Center }) { mut v =>
+        v.rect("before", ui.Box { style: still, w: .Fixed(left), h: .Fixed(1.0) })
+        v.text_box("name", name, .Fixed(PIC_X - left), .Fixed(18.0), first)
+        v.rect("between", ui.Box { style: still, w: .Fixed(PIC_W + 2.0), h: .Fixed(1.0) })
+        v.text_box("value", value, .Fixed(PANEL_W - SIDE - PIC_X - PIC_W - 2.0), .Fixed(18.0), last)
+    }
+}
+priv fn small_frame(rgb: u32) -> Frame { Frame { x: 0.0, y: 0.0, w: PIC_W, h: PIC_H, ink: ui.Color.from_rgb(rgb, 1.0), soft: ui.Color.from_rgb(rgb, 0.4), ground: ui.Color.from_rgb(rgb, 0.12) } }
+priv fn draw_line_picture(mut v: ui.View<StudioMsg>, draws: |mut ui.canvas.Ctx| -> ()) {
+    let place = v.style(ui.Style { blocks_input: false, pad: ui.Insets { left: PIC_X, top: (LINE_H - PIC_H) * 0.5, right: 0.0, bottom: 0.0 } })
+    v.stack("pic", ui.Box { style: place, w: .Fixed(PANEL_W), h: .Fixed(LINE_H) }) { mut v =>
+        let clear = v.style(ui.Style { clip_children: true, blocks_input: false })
+        v.canvas_styled("picture", ui.Size { w: PIC_W, h: PIC_H }, clear) { mut c, _t => draws(mut c) }
+        v.decorative()
+    }
+}
+priv fn draw_check(mut c: ui.canvas.Ctx, x: f32, y: f32, on: bool, open: bool, th: ui.tokens.Theme) {
+    let r: f32 = 8.0
+    let ink = if open { head_ground(th, true) } else { track_ink(th) }
+    let (a, z) = (x - r, x + r)
+    // Rounded: a square with a pen as wide as twice its corner.
+    let dot = ui.canvas.StrokeStyle { width: 6.0, ink: if on { ink } else { check_off(th) }, caps: ui.CAP_ROUND }
+    fill_rect_seamless(mut c, a + 3.0, y - r, z - 3.0, y + r, dot.ink)
+    fill_rect_seamless(mut c, a, y - r + 3.0, z, y + r - 3.0, dot.ink)
+    for px in [a + 3.0, z - 3.0] { for py in [y - r + 3.0, y + r - 3.0] { c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(px + 0.01, py), dot) } }
+    if on {
+        let pen = ui.canvas.StrokeStyle { width: 1.9, ink: if open { track_ink(th) } else { head_ground(th, true) }, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(x - 3.8, y + 0.2), ui.canvas.Pt.new(x - 1.2, y + 3.0), pen)
+        c.line(ui.canvas.Pt.new(x - 1.2, y + 3.0), ui.canvas.Pt.new(x + 4.0, y - 3.2), pen)
+    }
+}
+
+// ---------------------------------------------------------------- the sound, the effects
+
+/// In the order in which the sound runs through them. The mark switches, the name opens, pulled up or down it changes its place.
+fn panel_effects(s: StudioState, p: live.PartInfo, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let n = p.effects.len()
+    let held = s.chain.on && s.chain.moved && s.chain.from < n
+    let order = if held { chain_order(n, s.chain.from, s.chain.to) } else { chain_order(n, 0u64, 0u64) }
+    v.col("effects", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("band", ui.Box { style: band_look(mut v, th), w: .Fill, h: .Fixed(BAND_H), align: .Center, gap: 4.0 }) { mut v => fold_word(s, mut v, "Effects", FOLD_EFFECTS, th)
+            if p.locked || n >= 24u64 { return }
+            v.stack("plus", ui.Box { w: .Fixed(26.0), h: .Fixed(24.0) }) { mut v =>
+                v.button_box("key", "Put an effect in", .Fixed(26.0), .Fixed(24.0), clear_key(mut v, th), StudioMsg.Chain { step: ChainStep.Plus { place: n } })
+                v.canvas("sign", ui.Size { w: 26.0, h: 24.0 }) { mut c, _t => draw_plus_sign(mut c, 13.0, 12.0, track_ink(th)) }
+                v.decorative()
+            }
+        }
+        if s.panel_folded(FOLD_EFFECTS) { return }
+        panel_air(mut v, "a1", 4.0)
+        if n == 0u64 { v.row("none", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(LINE_H), align: .Center }) { mut v => panel_word(mut v, "word", "None yet. The plus puts one in.", INNER, false, true, 12.0, th) } }
+        for at in 0..n { draw_effect_line(s, p, order[at], held && order[at] == s.chain.from, mut v, th) }
+        panel_air(mut v, "a2", 4.0)
+    }
+}
+
+fn draw_plus_sign(mut c: ui.canvas.Ctx, x: f32, y: f32, ink: ui.Color) {
+    let pen = ui.canvas.StrokeStyle { width: 1.6, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(x - 5.5, y), ui.canvas.Pt.new(x + 5.5, y), pen)
+    c.line(ui.canvas.Pt.new(x, y - 5.5), ui.canvas.Pt.new(x, y + 5.5), pen)
+}
+
+priv fn draw_effect_line(s: StudioState, p: live.PartInfo, k: u64, in_hand: bool, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let e = p.effects[k]
+    let off = effect_is_off(s, p.index, k)
+    let picked = s.picked_card() == .Some(k)
+    let open = s.instrument_open && s.other_part().is_none() && canon_stage_name(s.active_stage) == e.side && !e.knobs.is_empty() && (picked || s.picked_card().is_none())
+    let (ground, ink, rgb) = line_inks(open, off && !open, th)
+    let hears = hears_words(e)
+    v.stack("effect$k", ui.Box { w: .Fill, h: .Fixed(LINE_H) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(if in_hand { track_bed(th) } else { ground }), hover_bg: .Some(if open || in_hand { ground } else { panel_band(th) }), border_w: if picked && !open { 1.0 } else { 0.0 }, border: .Some(track_ink(th)), corners: .Sharp })
+        v.rect("ground", ui.Box { style: st, w: .Fixed(PANEL_W), h: .Fixed(LINE_H) })
+        line_words(mut v, if e.title.len() > 11u64 { e.short } else { e.title }, if off { "off" } else { effect_value(s, p, e) }, 40.0, ink)
+        draw_line_picture(mut v, |mut c: ui.canvas.Ctx| -> () {
+            let f = small_frame(rgb)
+            if e.piece != "" { draw_small_dials(s, p, e, rgb, mut c) }
+            else if e.drawn { draw_effect_picture(s, p, e, f, Pens { ink: f.ink, soft: f.soft, faint: f.soft, ground: f.ground, lit: f.ink, big: false }, mut c) }
+            else { draw_side(s, p, e.look, e.tab, f, mut c) }
+        })
+        v.canvas("mark", ui.Size { w: 40.0, h: LINE_H }) { mut c, _t =>
+            draw_check(mut c, SIDE + 8.0, LINE_H * 0.5, !off, open, th)
+        }
+        v.decorative()
+    }
+    v.describe(if open { ui.SELECTED } else { 0u8 }, "${e.title}, ${if off { "off" } else { effect_value(s, p, e) }}${if hears == "" { "" } else { ", ${hears}" }}")
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        let (x, y) = (ev.rect.x + ev.x, ev.rect.y + ev.y)
+        match ev.kind {
+            .Down { button: .Left, clicks } => if ev.x < 38.0 { ui.Reply.Send(StudioMsg.Panel { step: PanelStep.Switch { k } }) } else { ui.Reply.Send(StudioMsg.Panel { step: PanelStep.Row { k, phase: 0u8, x, y, twice: clicks == 2u32 } }) },
+            .Move => ui.Reply.Send(StudioMsg.Panel { step: PanelStep.Row { k, phase: 1u8, x, y } }),
+            .Up { .. } => ui.Reply.Send(StudioMsg.Panel { step: PanelStep.Row { k, phase: 2u8, x, y } }),
+            .Cancel => ui.Reply.Send(StudioMsg.Panel { step: PanelStep.Row { k, phase: 3u8, x, y } }),
+            _ => ui.Reply.Pass,
+        }
+    })
+}
+
+// An amp or a pedal: its first three knobs as they stand.
+priv fn draw_small_dials(s: StudioState, p: live.PartInfo, e: live.EffectInfo, rgb: u32, mut c: ui.canvas.Ctx) {
+    let n = std.num.min(3u64, e.main.len())
+    for i in 0..n {
+        let spec = own_spec(p, e.main[i], .None)
+        let turn = scale_turn(spec.scale, own_value(s, p.index, "${OWN}${e.main[i]}")).to_f32()
+        let mid = ui.canvas.Pt.new(PIC_W * 0.5 + (i.to_f32() - (n - 1u64).to_f32() * 0.5) * 15.0, PIC_H * 0.5 + 1.0)
+        c.arc(mid, 5.5, KNOB_A0, KNOB_A1, ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(rgb, 0.35), caps: ui.CAP_ROUND })
+        c.arc(mid, 5.5, KNOB_A0, KNOB_A0 + (KNOB_A1 - KNOB_A0) * turn.clamp(0.02, 1.0), ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(rgb, 1.0), caps: ui.CAP_ROUND })
+    }
+}
+
+// ---------------------------------------------------------------- level
+
+const SLIDER_W: f32 = 76.0
+priv fn level_line(s: StudioState, i: u64, is_pan: bool, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    v.row(if is_pan { "pan" } else { "volume" }, ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
+        panel_word(mut v, "word", if is_pan { "Pan" } else { "Volume" }, 60.0, false, false, 13.0, th)
+        v.canvas("slider", ui.Size { w: SLIDER_W, h: 24.0 }) { mut c, _t =>
+            if is_pan { draw_slider(mut c, (s.part_pan[i] + 1.0) * 0.5, 0.0, false, th) } else { draw_slider(mut c, gain_to_turn(s.part_gain[i].to_f64()).to_f32(), s.loud[i], false, th) }
+        }
+        v.describe(0u8, if is_pan { "pan" } else { "volume" })
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+            // Pan goes from -1 to 1: half the line is one whole step.
+            let width = if is_pan { (SLIDER_W - 8.0) * 0.5 } else { SLIDER_W }
+            match ev.kind {
+                .Down { button: .Left, clicks } => if ev.mods.opt || clicks >= 2u32 { ui.Reply.Send(StudioMsg.MixReset { index: i, is_pan }) } else { ui.Reply.Send(StudioMsg.MixDrag { index: i, is_pan, phase: 0u8, x: ev.x, width, fine: ev.mods.shift }) },
+                .Move => ui.Reply.Send(StudioMsg.MixDrag { index: i, is_pan, phase: 1u8, x: ev.x, width, fine: ev.mods.shift }),
+                .Up { .. } => ui.Reply.Send(StudioMsg.MixDrag { index: i, is_pan, phase: 2u8, x: ev.x, width, fine: false }),
+                .Cancel => ui.Reply.Send(StudioMsg.MixDrag { index: i, is_pan, phase: 3u8, x: ev.x, width, fine: false }),
+                _ => ui.Reply.Pass,
+            }
+        })
+        let gain = format_decibels(s.part_gain[i].to_f64())
+        panel_word(mut v, "says", if is_pan { pan_words(s.part_pan[i]) } else if gain == "−∞" { "silent" } else { "$gain dB" }, INNER - 60.0 - SLIDER_W, true, false, 13.0, th)
+    }
+}
+/// The volume stands in the row of the track too; here with its number, and the pan.
+fn panel_level(s: StudioState, i: u64, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    if i >= 32u64 { return }
+    v.col("level", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        let open = s.instrument_open && s.other_part().is_none() && canon_stage_name(s.active_stage) == "Level"
+        v.row("band", ui.Box { style: band_look(mut v, th), w: .Fill, h: .Fixed(BAND_H), align: .Center, gap: 4.0 }) { mut v => fold_word(s, mut v, "Level", FOLD_LEVEL, th); word_key(mut v, "more", if open { "Less" } else { "More" }, .None, .Clear, 0.0, 22.0, 12.0, th, StudioMsg.OpenCard { stage: "Level" }) }
+        if s.panel_folded(FOLD_LEVEL) { return }
+        panel_air(mut v, "a1", 6.0)
+        level_line(s, i, true, mut v, th)
+        level_line(s, i, false, mut v, th)
+        panel_air(mut v, "a2", 10.0)
+    }
+}
+
+// ---------------------------------------------------------------- the Master
+
+/// How loud the song is, and the button that finishes it.
+fn panel_loudness(s: StudioState, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let runs = s.loudness.finds.is_some() || s.loudness.asks.is_some()
+    let made = s.song.master_loud.is_some() && !runs
+    v.col("loudness", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("band", ui.Box { style: band_look(mut v, th), w: .Fill, h: .Fixed(BAND_H), align: .Center, gap: 4.0 }) { mut v => band_word(mut v, "How loud", th); panel_word(mut v, "lufs", match s.loudness.lufs { .Some(x) => "${lufs_words(x)} LUFS", .None => "listening…" }, 110.0, true, false, 13.0, th) }
+        panel_air(mut v, "a1", 10.0)
+        if made {
+            let chosen = loud_word(s)
+            v.row("three", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v => for i in 0..LOUD_WORDS.len() { let (name, _) = LOUD_WORDS[i]; word_key(mut v, "w$i", name, .None, if chosen == Option<u64>.Some(i) { .On } else { .Pale }, 66.0, 26.0, 12.0, th, StudioMsg.Loudness { step: .Word { which: i } }) } }
+            v.row("both", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
+                word_key(mut v, "before", "Before", .None, if s.loudness.before { .On } else { .Clear }, 66.0, 26.0, 12.0, th, StudioMsg.Loudness { step: .Before { on: true } })
+                word_key(mut v, "after", "After", .None, if s.loudness.before { .Clear } else { .On }, 66.0, 26.0, 12.0, th, StudioMsg.Loudness { step: .Before { on: false } })
+                word_key(mut v, "undo", "Undo", .None, .Clear, 66.0, 26.0, 12.0, th, StudioMsg.Undo)
+            }
+            v.row("even", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(28.0), align: .Center }) { mut v => even_key(s, mut v, INNER, 20.0, th) }
+            let gain = s.song.master_loud ?? 0.0
+            v.row("was", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(22.0), align: .Center }) { mut v => panel_word(mut v, "word", match s.loudness.was { .Some(w) => "was ${lufs_words(w)} LUFS", .None => "" }, INNER, false, true, 12.0, th) }
+            v.row("stands", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(22.0), align: .Center }) { mut v => panel_word(mut v, "word", "Low cut, compressor,", INNER, false, true, 12.0, th) }
+            v.row("stands2", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(22.0), align: .Center }) { mut v => panel_word(mut v, "word", "gain ${if gain >= 0.0 { "+" } else { "" }}${format_db_words(gain)}, limiter", INNER, false, true, 12.0, th) }
+        } else {
+            v.row("finish", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(34.0), align: .Center }) { mut v =>
+                word_key(mut v, "key", if runs { "Listening… ${(s.loudness.done * 100.0).round().to_u64()} %" } else { FINISH_NAME }, .None, if runs { .Pale } else { .On }, INNER, 32.0, 13.0, th, StudioMsg.Loudness { step: .Finish })
+                v.describe(0u8, if runs { "listening to the song; a press gives it up" } else { "makes the whole song as loud as a finished one" })
+            }
+            v.row("says", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(24.0), align: .Center }) { mut v => panel_word(mut v, "word", if s.loudness.lufs is .Some(x) { loud_said(x) } else { "" }, INNER, false, true, 12.0, th) }
+        }
+        panel_air(mut v, "a2", 8.0)
+    }
+}
+fn panel_master_level(s: StudioState, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    if s.master_gain().is_none() { return }
+    v.col("level", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("band", ui.Box { style: band_look(mut v, th), w: .Fill, h: .Fixed(BAND_H), align: .Center, gap: 4.0 }) { mut v => band_word(mut v, "Level", th); panel_air(mut v, "none", 1.0) }
+        panel_air(mut v, "a1", 6.0)
+        master_volume_line(s, mut v, th)
+        panel_air(mut v, "a2", 10.0)
+    }
+}
+priv fn master_volume_line(s: StudioState, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let gain = s.master_gain() ?? 1.0
+    v.row("volume", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
+        panel_word(mut v, "word", "Volume", 60.0, false, false, 13.0, th)
+        v.canvas("slider", ui.Size { w: SLIDER_W, h: 24.0 }) { mut c, _t => draw_slider(mut c, gain_to_turn(gain.to_f64()).to_f32(), master_loud_at(s), false, th) }
+        v.describe(0u8, "volume of the whole song")
+        master_input(mut v, SLIDER_W)
+        panel_word(mut v, "says", gain_words(gain.to_f64()), INNER - 60.0 - SLIDER_W, true, false, 13.0, th)
+    }
+}
+/// The last thing: the finished song as a file.
+fn panel_export(s: StudioState, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    v.col("export", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        let seam = v.style(ui.Style { bg: .Some(track_bed(th)) })
+        v.rect("seam", ui.Box { style: seam, w: .Fill, h: .Fixed(1.0) })
+        panel_air(mut v, "a1", 14.0)
+        v.row("line", ui.Box { style: line_edge(mut v), w: .Fill, h: .Fixed(34.0), align: .Center }) { mut v => word_key(mut v, "key", "Export Song\u{2026}", .None, if s.song.master_loud.is_some() { .On } else { .Pale }, INNER, 32.0, 13.0, th, StudioMsg.Panel { step: .Export }) }
+        panel_air(mut v, "a2", 14.0)
+    }
+}

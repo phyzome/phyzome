@@ -1,0 +1,376 @@
+namespace one
+
+priv const ZZ_ONE: str = "[[0,1,45,127]]"
+priv fn zz_group(first: str, more: [str]) -> std.json.Value fails { Wrong } {
+    after(after(song(), ["{\"drop\":\"sounds.growl.after.tape\"}", LATE_TONE, late_low(ZZ_ONE), "{\"set\":\"sounds.sum\",\"to\":{\"title\":\"Sum\",\"knobs\":{},\"after\":[$first]}}", GROUP, "{\"set\":\"parts.bass.into\",\"to\":\"all\"}"])?, more)?
+}
+// In ten thousandths.
+priv fn zz(x: f32) -> u64 { (x * 10000.0).round().to_u64() }
+priv const ZZ_NOTE: str = "{\"add\":\"low\",\"note\":[3.98,0.01,45,1]}"
+priv const ZZ_BEAT: str = "{\"add\":\"beat\",\"note\":[3.98,0.01,33,1]}"
+priv const ZZ_GROUP: str = "{\"add\":\"sounds.sum.after\",\"item\":{\"as\":\"more\",\"do\":\"lift\",\"db\":0}}"
+priv fn zz_over(mut a: Player, v: std.json.Value, text: str) -> (Player, Plan) fails { Wrong } {
+    let p = plan(v)?
+    let (_, _, q) = changed(v, change(text))?
+    let b = player_bare(q, false)
+    take_over(mut b, q, mut a, p)
+    (move b, move q)
+}
+
+test "another loop, then two clicks close together" {
+    let t = twins(true, true, [], [])?
+    let p = plan(t.late)?
+    let a = player_new(p, false)
+    let _ = go_round(mut a, p, true, 24000, 48000)
+    let _ = play(mut a, p, 47040, 256)
+    let _ = go_round(mut a, p, false, 0, 0)
+    let _ = play(mut a, p, 16, 16)
+    std.test.assert_eq("on, since ${a.jump.since} clock ${a.clock}", a.jump.on && a.jump.here, true)
+    seek(mut a, p, 60000)
+    let _ = play(mut a, p, 16, 16)
+    std.test.assert_eq("on, since ${a.jump.since} clock ${a.clock} step ${a.jump.step}", a.jump.on, true)
+    seek(mut a, p, 30000)
+    let _ = play(mut a, p, 4000, 16)
+    std.test.assert_eq("there", place(a) >= 30000 && place(a) < 34100, true)
+}
+
+priv fn zz_silent(hushed: bool, late: bool, text: str) -> (bool, u64, f32) fails { Wrong } {
+    let t = twins(true, true, [], [])?
+    let v = if late { t.late.clone() } else { t.plain.clone() }
+    let p = plan(v)?
+    let a = player_new(p, false)
+    if hushed { let _ = play(mut a, p, 20000, 256); hush(mut a) }
+    seek(mut a, p, 48000)
+    if hushed { let _ = play(mut a, p, 16, 16) }
+    let (b, q) = zz_over(mut a, v, text)?
+    let out = play(mut b, q, 96000, 256);
+    (on_its_way(b), place(b), loudest_of(out))
+}
+test "a song changed while a silent jump waits: it still arrives" {
+    let text = ""
+    let bad = false
+    for hushed in [false, true] { for late in [true, false] { for edit in [ZZ_NOTE, ZZ_BEAT] {
+        let (on, at, loud) = zz_silent(hushed, late, edit)?
+        text = "$text H$hushed L$late on $on at $at ${zz(loud)};"
+        if on || loud < 0.01 { bad = true }
+    } } }
+    std.test.assert_eq(text, bad, false)
+}
+
+test "a muted late group changed within 4 ms after a jump stays silent" {
+    let text = ""
+    let bad = false
+    for how in [0u64, 1] { for first in [LATE_PUSH, FIRST, NOTHING] {
+        let v = zz_group(first, if how == 0 { [LATE_NOKICK] } else { ["{\"set\":\"lines.beat\",\"to\":[]}"] })?
+        let p = plan(v)?
+        let a = player_new(p, false)
+        let _ = play(mut a, p, 10000, 256)
+        if how == 0 { let g = 0u64; for i in 0..p.parts.len() { if p.parts[i].group && i != p.sum { g = i } }; mute(mut a, g, true) } else { for i in 0..p.parts.len() { if p.parts[i].id == "kick" { solo(mut a, p, i, true) } } }
+        let _ = play(mut a, p, 9984, 256)
+        let before = loudest_of(play(mut a, p, 16, 16))
+        seek(mut a, p, 60000)
+        while on_its_way(a) { let _ = play(mut a, p, 16, 16) }
+        let _ = play(mut a, p, 16, 16)
+        let (b, q) = zz_over(mut a, v, ZZ_GROUP)?
+        let loud = loudest_of(play(mut b, q, 1000, 16))
+        text = "$text $how: ${zz(before)} then ${zz(loud)};"
+        if loud > 0.001 { bad = true }
+    } }
+    std.test.assert_eq(text, bad, false)
+}
+
+test "a held key with glide goes through a jump without a click" {
+    let text = ""
+    let bad = false
+    for glide in [true, false] { for first in [FIRST, LATE_PUSH] {
+        let got: Vec<f32> = []
+        for v in late_two(first, "", [LATE_NOKICK, LATE_TONE, late_low("[]")])? {
+            let w = if glide { after(v, ["{\"set\":\"sounds.growl.glide\",\"to\":40}"])? } else { v.clone() }
+            let p = plan(w)?
+            let (most, loud) = (0.0f32, 0.0f32)
+            for from in [20000u64, 20130, 20260, 20390] {
+                let a = player_new(p, false)
+                assert(press(mut a, p, 0, 45.0, 127.0))
+                let _ = play(mut a, p, from, 256)
+                seek(mut a, p, 60000)
+                let out = play(mut a, p, 4000, 16)
+                most = std.f32.max(most, step(out))
+                loud = std.f32.max(loud, loudest_of(out))
+            }
+            got.push(most); got.push(loud)
+        }
+        text = "$text G$glide ${zz(got[0])} of ${zz(got[1])} plain ${zz(got[2])} of ${zz(got[3])};"
+        if got[0] > 2.0 * got[2] + 0.002 { bad = true }
+    } }
+    std.test.assert_eq(text, bad, false)
+}
+
+test "a room before an echo: no click in the echo after a jump" {
+    let text = ""
+    let bad = false
+    for more in [",{\"as\":\"hall\",\"do\":\"room\",\"add\":1,\"time\":3},{\"as\":\"back\",\"do\":\"echo\",\"add\":1,\"beats\":0.25,\"again\":0,\"cutoff\":16000}", ",{\"as\":\"one\",\"do\":\"echo\",\"add\":1,\"beats\":0.25,\"again\":0.5,\"cutoff\":16000},{\"as\":\"back\",\"do\":\"echo\",\"add\":1,\"beats\":0.3,\"again\":0,\"cutoff\":16000}"] {
+        let got: Vec<f32> = []
+        for v in late_two(FIRST, more, [LATE_NOKICK, LATE_TONE, late_low(ZZ_ONE)])? {
+            let p = plan(v)?
+            let (most, where) = (0.0f32, 0u64)
+            for from in [18000u64, 18130, 18260] {
+                let a = player_new(p, false)
+                let _ = play(mut a, p, from, 256)
+                seek(mut a, p, 60000)
+                let out = play(mut a, p, 12000, 16)
+                for n in 1..out.len() / 2 { let d = (out[2 * n] - out[2 * n - 2]).abs(); if d > most { most = d; where = n } }
+            }
+            text = "$text ${zz(most)} at $where;"
+            got.push(most)
+        }
+        if got[0] > 2.0 * got[1] + 0.002 { bad = true }
+    }
+    std.test.assert_eq(text, bad, false)
+}
+
+test "the repeat of an echo comes when it should after a jump" {
+    let text = ""
+    let bad = false
+    for from in [3008u64, 4800] {
+        let got: Vec<u64> = []
+        let loud: Vec<f32> = []
+        for late in [true, false] {
+            let it = if late { FIRST } else { NOTHING }
+            let v = after(song(), ["{\"drop\":\"parts.bass\"}", "{\"set\":\"lines.beat\",\"to\":[[0,0.1,45,127]]}", "{\"set\":\"sounds.drum.knobs.length.start\",\"to\":30}", "{\"set\":\"sounds.drum.after\",\"to\":[$it,{\"as\":\"back\",\"do\":\"echo\",\"add\":1,\"beats\":0.25,\"again\":0,\"cutoff\":16000}]}"])?
+            let p = plan(v)?
+            let a = player_new(p, false)
+            let _ = play(mut a, p, from, 16)
+            let old = loudest_of(play(mut a, p, 16, 16))
+            seek(mut a, p, 60000)
+            let out = play(mut a, p, 9000, 16)
+            let first = 9000u64
+            for n in 0..9000u64 { if first == 9000 && out[2 * n].abs() > 0.1 { first = n } }
+            got.push(from + 16 + first)
+            loud.push(loudest_of(out))
+            text = "$text $from L$late: ${zz(old)} at ${from + 16 + first} ${zz(loudest_of(out))};"
+        }
+        if got[0] + 200 < got[1] || got[0] > got[1] + 200 || loud[0] < 0.5 * loud[1] { bad = true }
+    }
+    std.test.assert_eq(text, bad, false)
+}
+
+test "a part of a late group that gave way does not jump up in the 4 ms of a jump" {
+    let text = ""
+    let bad = false
+    for first in [FIRST, NOTHING] {
+        let v = zz_group(first, ["{\"set\":\"lines.beat\",\"to\":[[0.5,0.1,33,120]]}", "{\"set\":\"parts.bass.duck\",\"to\":{\"by\":\"kick\",\"down\":24,\"attack\":1,\"release\":10}}"])?
+        let p = plan(v)?
+        let (was, then) = (0.0f32, 0.0f32)
+        for from in [14000u64, 14130, 14260, 14400] {
+            let a = player_new(p, false)
+            for i in 0..p.parts.len() { if p.parts[i].id == "bass" { solo(mut a, p, i, true) } }
+            let _ = play(mut a, p, from - 1000, 8)
+            was = std.f32.max(was, loudest_of(play(mut a, p, 1000, 16)))
+            seek(mut a, p, 60000)
+            then = std.f32.max(then, loudest_of(play(mut a, p, 2000, 16)))
+        }
+        text = "$text ${zz(was)} then ${zz(then)};"
+        if then > 1.3 * was + 0.001 { bad = true }
+    }
+    std.test.assert_eq(text, bad, false)
+}
+
+test "a key pressed and let go while a jump is on its way" {
+    let text = ""
+    let got: Vec<f32> = []
+    for late in [true, false] { for jumps in [true, false] {
+        let v = late_two(FIRST, "", [LATE_NOKICK, LATE_TONE, late_low("[]"), "{\"set\":\"sounds.growl.voice.amp.attack\",\"to\":15}"])?[if late { 0 } else { 1 }].clone()
+        for n in 0..15u64 { v = after(v, ["{\"set\":\"parts.p$n\",\"to\":{\"sound\":\"growl\",\"line\":\"low\"}}"])? }
+        let p = plan(v)?
+        let a = player_new(p, false)
+        assert(press(mut a, p, 15, 33.0, 1.0))
+        let _ = play(mut a, p, 20000, 256)
+        if jumps { seek(mut a, p, 60000) }
+        let _ = play(mut a, p, 128, 16)
+        assert(press(mut a, p, 0, 69.0, 127.0))
+        let out = play(mut a, p, 480, 16)
+        let on = on_its_way(a)
+        let age = late_hand_age(a.parts[0])
+        release(mut a, 0, 69.0)
+        for x in play(mut a, p, 6000, 16) { out.push(x) }
+        text = "$text L$late J$jumps on $on age $age ${zz(loudest_of(out))};"
+        got.push(loudest_of(out))
+    } }
+    std.test.assert_eq(text, got[0] > 0.9 * got[1], true)
+}
+
+test "the same in blocks of any size, with changes in the 4 ms of a jump and on the way" {
+    let v = zz_group(FIRST, [DUCKS])?
+    let p = plan(v)?
+    let all: Vec<Vec<f32>> = []
+    for block in [256u64, 16, 7, 100] {
+        let a = player_new(p, false)
+        let out = play(mut a, p, 20005, block)
+        seek(mut a, p, 50003)
+        for x in play(mut a, p, 203, block) { out.push(x) }
+        let (b, q) = zz_over(mut a, v, ZZ_NOTE)?
+        for x in play(mut b, q, 5000, block) { out.push(x) }
+        seek(mut b, q, 12001)
+        for x in play(mut b, q, 33, block) { out.push(x) }
+        let c = player_bare(p, false)
+        take_over(mut c, p, mut b, q)
+        for x in play(mut c, p, 9000, block) { out.push(x) }
+        all.push(move out)
+    }
+    for n in 1..4u64 { std.test.assert_eq("$n: ${far(all[0], all[n])}", all[0] == all[n], true) }
+}
+
+test "several late effects and effects that hear an earlier point: a jump is as a fresh start there" {
+    let text = ""
+    let bad = false
+    for more in [",{\"as\":\"p\",\"do\":\"push\",\"amount\":0.4}", ",{\"as\":\"p\",\"do\":\"push\",\"amount\":0.4},{\"as\":\"t2\",\"do\":\"retune\",\"to\":0},{\"as\":\"hold\",\"do\":\"press\"}", ",{\"as\":\"cut\",\"do\":\"lift\",\"db\":-6},{\"as\":\"back\",\"do\":\"echo\",\"add\":0.5,\"beats\":0.1,\"again\":0,\"hears\":\"tunes\"},{\"as\":\"b2\",\"do\":\"echo\",\"add\":0.5,\"beats\":0.1,\"again\":0,\"hears\":\"dry\"}"] {
+        let p = plan(late_two(FIRST, more, [LATE_NOKICK, late_low("[[0,0.2,45,127],[2,1,33,100],[2.5,1,40,100]]")])?[0])?
+        for to in [48000u64, 53003, 61000] {
+            let a = player_new(p, false)
+            let _ = play(mut a, p, 40000, 256)
+            seek(mut a, p, to); ready(mut a, p)
+            let b = player_new(p, false)
+            seek(mut b, p, to); ready(mut b, p)
+            let (off, loud) = apart(mut a, p, mut b, p, 20000, 0)
+            text = "$text $to ${zz(off)}/${zz(loud)};"
+            if off > 0.02 * loud { bad = true }
+        }
+    }
+    std.test.assert_eq(text, bad, false)
+}
+
+// Clicks, edits, loops, keys and pauses in any order: at the end it arrives and every clock is right.
+test "any order of what a hand does, and it arrives" {
+    let v = zz_group(FIRST, [DUCKS, "{\"set\":\"sounds.drum.after\",\"to\":[$LATE_PUSH]}"])?
+    let (_, _, q) = changed(v, change(ZZ_NOTE))?
+    let both_ = [plan(v)?, move q]
+    let text = ""
+    let bad = false
+    for seed in 0..12u64 {
+        let (x, now) = (seed * 7919 + 12345, 0u64)
+        let a = player_new(both_[0], false)
+        let _ = play(mut a, both_[0], 5000, 256)
+        for _ in 0..30u64 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            let (what, much) = (x / 65536 % 7, x / 1024 % 60000)
+            if what == 0 || what == 1 { if !(a.jump.on && a.jump.since > a.clock) { seek(mut a, both_[now], much) } }
+            else if what == 2 { if !a.jump.silent { let b = player_bare(both_[1 - now], false); take_over(mut b, both_[1 - now], mut a, both_[now]); a = move b; now = 1 - now } }
+            else if what == 3 { if !a.jump.on { let _ = go_round(mut a, both_[now], much % 3 > 0, much, much + 3000) } }
+            else if what == 4 { let _ = press(mut a, both_[now], 0, 60.0, 100.0) }
+            else if what == 5 { let_go(mut a) }
+            else { if a.stands { go(mut a, both_[now]) } else { stand(mut a) } }
+            let _ = play(mut a, both_[now], 16 + much % 700, 64)
+        }
+        if a.stands { go(mut a, both_[now]) }
+        let _ = play(mut a, both_[now], 6000, 64)
+        let on = on_its_way(a)
+        let r = round_of(a)
+        for i in 0..a.parts.len() { if !a.parts[i].ahead.is_empty() {
+            let (is, should) = (a.parts[i].ahead[0].clock, walked(r, a.frame, a.parts[i].ahead[0].early))
+            if is != should || on { bad = true; text = "$text seed $seed part $i on $on is $is should $should;" }
+        } }
+    }
+    std.test.assert_eq(text, bad, false)
+}
+
+test "a song without a late part has nothing of all this" {
+    let v = zz_group(NOTHING, [DUCKS])?
+    let p = plan(v)?
+    let a = player_new(p, false)
+    let _ = play(mut a, p, 20000, 256)
+    seek(mut a, p, 50003)
+    std.test.assert_eq("at once", place(a), 50003u64)
+    let _ = play(mut a, p, 100, 64)
+    let (b, q) = zz_over(mut a, v, ZZ_NOTE)?
+    let _ = go_round(mut b, q, true, 24000, 48000)
+    seek(mut b, q, 30000)
+    let _ = play(mut b, q, 100, 64)
+    stand(mut b); go(mut b, q)
+    assert(b.order.is_empty() && b.others.is_empty() && !b.jump.on && b.fades == 0)
+    for x in b.parts { assert(x.ahead.is_empty()) }
+}
+
+test "a change just after a jump: a part of a late group that gave way" {
+    let text = ""
+    let bad = false
+    for first in [FIRST, NOTHING] {
+        let v = zz_group(first, ["{\"set\":\"lines.beat\",\"to\":[[0.5,0.1,33,120]]}", "{\"set\":\"parts.bass.duck\",\"to\":{\"by\":\"kick\",\"down\":24,\"attack\":1,\"release\":10}}"])?
+        let p = plan(v)?
+        let then = 0.0f32
+        for from in [14000u64, 14130, 14260, 14400] {
+            let a = player_new(p, false)
+            for i in 0..p.parts.len() { if p.parts[i].id == "bass" { solo(mut a, p, i, true) } }
+            let _ = play(mut a, p, from, 8)
+            seek(mut a, p, 60000)
+            while on_its_way(a) { let _ = play(mut a, p, 16, 16) }
+            let (b, q) = zz_over(mut a, v, ZZ_NOTE)?
+            then = std.f32.max(then, loudest_of(play(mut b, q, 2000, 16)))
+        }
+        if then > 0.03 { bad = true }
+        text = "$text ${zz(then)};"
+    }
+    std.test.assert_eq(text, bad, false)
+}
+
+test "a held key with glide and another tempo: no click" {
+    let text = ""
+    let bad = false
+    for first in [FIRST, NOTHING] {
+        let v = after(late_two(first, "", [LATE_NOKICK, LATE_TONE, late_low("[]")])?[0], ["{\"set\":\"sounds.growl.glide\",\"to\":40}"])?
+        let p = plan(v)?
+        let most = 0.0f32
+        for from in [20000u64, 20130, 20260, 20390] {
+            let a = player_new(p, false)
+            assert(press(mut a, p, 0, 45.0, 127.0))
+            let _ = play(mut a, p, from - 1000, 256)
+            let out = play(mut a, p, 1000, 256)
+            let (b, q) = zz_over(mut a, v, "{\"set\":\"bpm\",\"to\":100}")?
+            for x in play(mut b, q, 4000, 16) { out.push(x) }
+            most = std.f32.max(most, step(out))
+        }
+        if most > 0.01 { bad = true }
+        text = "$text ${zz(most)};"
+    }
+    std.test.assert_eq(text, bad, false)
+}
+
+test "another loop again and again while a click is on its way" {
+    let text = ""
+    let bad = false
+    for many in [0u64, 15, 30] {
+        let v = late_two(FIRST, "", [LATE_NOKICK, LATE_TONE])?[0].clone()
+        for n in 0..many { v = after(v, ["{\"set\":\"parts.p$n\",\"to\":{\"sound\":\"growl\",\"line\":\"low\"}}"])? }
+        let p = plan(v)?
+        let a = player_new(p, false)
+        let _ = play(mut a, p, 10000, 256)
+        seek(mut a, p, 60000)
+        let waited = 0u64
+        for n in 0..60u64 { if on_its_way(a) { let _ = go_round(mut a, p, true, 24000, 90000 + 16 * n); let _ = play(mut a, p, 400, 16); waited = waited + 400 } }
+        if on_its_way(a) { bad = true }
+        text = "$text $many: on ${on_its_way(a)} after $waited;"
+    }
+    std.test.assert_eq(text, bad, false)
+}
+
+test "a room before a worn echo: no click in the echo after a jump" {
+    let text = ""
+    let bad = false
+    for hall in ["", "{\"as\":\"hall\",\"do\":\"room\",\"add\":1,\"time\":3},", "{\"as\":\"one\",\"do\":\"echo\",\"add\":1,\"beats\":0.25,\"again\":0.5},"] {
+        let got: Vec<f32> = []
+        for v in late_two(FIRST, ",$hall{\"as\":\"we\",\"do\":\"worn_echo\",\"add\":1,\"seconds\":0.1,\"again\":0,\"wobble\":0}", [LATE_NOKICK, LATE_TONE, late_low(ZZ_ONE)])? {
+            let p = plan(v)?
+            let (most, where) = (0.0f32, 0u64)
+            for from in [18000u64, 18130, 18260] {
+                let a = player_new(p, false)
+                let _ = play(mut a, p, from, 256)
+                seek(mut a, p, 60000)
+                let out = play(mut a, p, 12000, 16)
+                for n in 1..out.len() / 2 { let d = (out[2 * n] - out[2 * n - 2]).abs(); if d > most { most = d; where = n } }
+            }
+            text = "$text ${zz(most)} at $where;"
+            got.push(most)
+        }
+        if got[0] > 2.0 * got[1] + 0.002 { bad = true }
+    }
+    std.test.assert_eq(text, bad, false)
+}

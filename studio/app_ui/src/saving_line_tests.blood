@@ -1,0 +1,43 @@
+namespace app_ui
+
+priv fn sl_line(name: str, runs: bool, why: str, word: str) -> SavingLine { SavingLine { name: name.clone(), runs, part: 40, why: why.clone(), word: word.clone(), sentence: "", over: "", asked: .None } }
+
+test "the line about a sound file: its words, its buttons, and one file at a time" {
+    provide { std.sys.Host } {
+        assert no_saving().text() == ""
+        assert sl_line("My Song.wav", true, "", "").text() == "Saving My Song.wav, 40 %"
+        assert sl_line("My Song.wav", false, "", "").text() == "Saved: My Song.wav"
+        assert sl_line("My Song.wav", false, "", "2.1 dB too loud").text() == "Saved, 2.1 dB too loud: My Song.wav"
+        assert sl_line("My Song.wav", false, "the disk is full", "").text() == "Not saved: the disk is full"
+        // The way out first; what is wrong stands in the line above.
+        assert sl_line("My Song.wav", false, "voice.wav is another file", "Save once more to leave it out").text() == "Not saved. Save once more to leave it out"
+        let long = "Äußerst long name of a song that nobody would ever want to read in one go 2.wav"
+        let short = sl_line(long, true, "", "").text()
+        assert short.ends_with(" in one go 2.wav, 40 %") == false && short.ends_with("one go 2.wav, 40 %") && short.len() < 70
+
+        let app = new_window(.Light)?
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 900.0, 600.0)
+        w.prefer(.Instant)
+        for runs in [true, false] {
+            app.saving = sl_line("My Song.wav", runs, "", "")
+            w.invalidate()
+            let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+            let said = ""
+            for t in button_lines(w) { let f: Vec<str> = t.split("\t"); said = "$said|${f[1]}" }
+            assert said.contains("|Cancel") == runs && said.contains("|Show in Finder") == !runs
+            assert menu_find(menu_rows(app, "", ""), "Export Song") is .Some(r) && r.on == !runs
+        }
+        let cmds = ui.Cmds.new<StudioMsg>()
+        // Nothing to cancel any more; and what is running is not closed.
+        ui.App.on(mut app, StudioMsg.Saving { step: .Cancel }, mut cmds)
+        assert app.saving.asked is .None
+        ui.App.on(mut app, StudioMsg.Saving { step: .Close }, mut cmds)
+        assert app.saving.asked is .Some(.Close)
+        app.saving = sl_line("My Song.wav", true, "", "")
+        ui.App.on(mut app, StudioMsg.Saving { step: .Close }, mut cmds)
+        assert app.saving.asked is .None
+        ui.App.on(mut app, StudioMsg.Saving { step: .Cancel }, mut cmds)
+        assert app.saving.asked is .Some(.Cancel)
+    }
+}

@@ -1,0 +1,96 @@
+namespace app
+
+// A pedal, an amp or a voice chain that comes, goes, moves or is switched leaves its part as loud as it was. The engine
+// plays both for that, unheard. This can take half a second, so it is done beside the window: the step waits for it, and
+// what waits behind it keeps its place. If the song is another one by then, it is worked out anew.
+
+const EVENS: bool = true
+/// In front of the reason why a step cannot be made. Where only the measure fails, the engine does not say so: the step is
+/// made, and the line says that its part may be louder.
+const EVEN_NOT: str = "?"
+
+/// With `says` the step is made already, or a take has come: whether its part is louder than without its cards all the same.
+struct EvenJob { json: str, edit: app_ui.PendingFileEdit, says: bool = false, file: str = "", share: str = "", song: str = "" }
+struct EvenBack { json: str, part: str, word: str, evens: str, says: bool = false, opened: Option<OpenedSound> = .None, saved: str = "" }
+
+// `file`: the text of a PHYZOME file, to be tried unheard instead; `opened` is the answer. `share`: where the sound of a track goes as such a file; `saved` says how that went.
+
+/// Whether this step changes a card made of several blocks.
+fn wants_evening(info: live.SongInfo, edit: app_ui.PendingFileEdit) -> bool {
+    let chain = edit.param_key == app_ui.CHAIN_EDIT_KEY
+    if !chain && edit.param_key != "__off_mask__" { return false }
+    if chain && (edit.word_val.starts_with("put|") || edit.word_val.starts_with("file|")) { return true }
+    let words: Vec<str> = edit.word_val.split("|")
+    for p in info.parts {
+        if p.id != edit.part_id { continue }
+        for i in 0..p.effects.len() {
+            if p.effects[i].piece == "" { continue }
+            if chain { if words.len() > 1 && words[1] == p.effects[i].id { return true } }
+            else if i < 32u64 && holds(words, p.effects[i].id) != (p.off_mask & (1u32 << i.to_u32()) != 0u32) { return true }
+        }
+    }
+    false
+}
+
+/// Beside the window. A step that cannot be made says so when it is made.
+fn evens_beside(j: EvenJob) -> EvenBack {
+    if j.file != "" { return opens_beside(j.file) }
+    let evens = if j.says { louder_says(j.json, j.edit.part_id) } else { try { new_edit(j.json, read_song(j.json)?, j.edit)?.evens } catch { live.LiveError { why } => "$EVEN_NOT$why" } }
+    EvenBack { json: j.json.clone(), part: j.edit.part_id.clone(), word: j.edit.word_val.clone(), evens: if evens == "" && !j.says { "-" } else { evens }, says: j.says }
+}
+
+/// The changes that make this step even, one to a line, or "-". A card that comes, goes or moves is one of the sound, for every
+/// part that plays it; a switch is this part's own.
+fn evens_of(was: std.json.Value, next: std.json.Value, edit: app_ui.PendingFileEdit) -> str fails { one.Wrong } {
+    let sound = name_at(next, ["parts", edit.part_id.clone(), "sound"])
+    let out = ""
+    for id in keys_at(next, "parts") {
+        if id != edit.part_id && (edit.param_key != app_ui.CHAIN_EDIT_KEY || name_at(next, ["parts", id.clone(), "sound"]) != sound) { continue }
+        let .Some(c) = one.evened(was, next, id)? else { continue }
+        // Nothing to turn down any more: the song is as it was, to the letter.
+        if c.ends_with("\"to\":1}") || c.ends_with("\"to\":1.0}") { c = "{\"drop\":\"=parts.$id.even\"}" }
+        out = if out == "" { c } else { "$out\n$c" }
+    }
+    if out == "" { "-" } else { out }
+}
+
+/// Why a part may be louder than without its cards, in as few words as the line has room for; or "".
+fn louder_says(json: str, part: str) -> str {
+    let why = try { one.even_says(std.json.Value.parse(json)?, part)? } catch { _ => return "" }
+    if why == "" { return "" }
+    if why.contains("set elsewhere") { return "$part: its loudness is set elsewhere and stays" }
+    if why.contains("something was changed") { return "$part is louder with its chain now. Gain turns it down" }
+    if why.contains("than can be turned down") { return "$part: this chain is louder than can be turned down" }
+    if why.contains("is drawn") { return "$part: a line moves a knob, so it may get louder later" }
+    "$part may be louder with this chain. Gain turns it down"
+}
+
+/// The part whose chain may have got louder by this step: a card, or a take that came behind one.
+fn may_be_louder(info: live.SongInfo, steps: Vec<app_ui.PendingFileEdit>) -> str {
+    for e in steps {
+        if wants_evening(info, e) { return e.part_id.clone() }
+        if e.param_key == app_ui.TAKE_EDIT_KEY { for p in info.parts { if p.id == e.part_id { for f in p.effects { if f.piece != "" { return e.part_id.clone() } } } } }
+    }
+    ""
+}
+
+/// What has come back goes to its step. Gives how many of the steps can be made now, and the job to be begun.
+fn evening_round(info: live.SongInfo, json: str, mut steps: Vec<app_ui.PendingFileEdit>, back: Option<EvenBack>, busy: bool) -> (u64, Option<EvenJob>) {
+    for i in 0..steps.len() {
+        if !EVENS || steps[i].evens != "" || !wants_evening(info, steps[i]) { continue }
+        // The steps before it change the song: they are made first.
+        if i > 0 { return (i, .None) }
+        if back is .Some(b) { if !b.says && b.json == json && b.part == steps[0].part_id && b.word == steps[0].word_val { steps[0].evens = b.evens.clone(); continue } }
+        if busy { return (0u64, .None) }
+        return (0u64, .Some(EvenJob { json: json.clone(), edit: steps[0].clone() }))
+    }
+    (steps.len(), .None)
+}
+
+/// The helper beside the window that evens sounds, until there is nothing more to come.
+fn evens_are_made(jobs: std.sync.Channel<EvenJob>, back: std.sync.Channel<EvenBack>) needs { std.sys.Fs } {
+    while true {
+        let .Ok(j) = try jobs.recv() else { break }
+        let _ = back.try_send(if j.share != "" { EvenBack { json: "", part: "", word: "", evens: "", saved: share_to(j.json, j.song, j.edit.part_id, j.share) } } else { evens_beside(j) })
+    }
+}

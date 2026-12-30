@@ -1,0 +1,145 @@
+namespace app_ui
+
+// How the row of the Master looks: like a head of a track with a plate, its name, the highest point and the volume, and beside
+// it both sides as long meters and the loudness as a number. What its volume and its highest point do is in master_row.blood.
+
+/// Something in the head of the Master, by its name.
+pub fn master_part(name: str) -> ui.Id {
+    let two = master_id().child("mix").child("two")
+    if name == "pick" { master_id().child("mix").child("pick") } else if name == "top" { two.child("one").child("top") } else { two.child("set").child(name) }
+}
+
+/// The louder side of the whole song, for the eye.
+fn master_loud_at(s: StudioState) -> f32 { meter_place(std.f32.max(s.master.left, s.master.right)) }
+
+fn master_input(mut v: ui.View<StudioMsg>, width: f32) {
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        match ev.kind {
+            .Down { button: _, clicks } => ui.Reply.Send(StudioMsg.Master { phase: if ev.mods.opt || clicks >= 2u32 { MASTER_HOME } else { 0u8 }, x: ev.x, width, fine: ev.mods.shift }),
+            .Move => ui.Reply.Send(StudioMsg.Master { phase: 1u8, x: ev.x, width, fine: ev.mods.shift }),
+            .Up { button: _ } => ui.Reply.Send(StudioMsg.Master { phase: 2u8, x: ev.x, width, fine: false }),
+            .Cancel => ui.Reply.Send(StudioMsg.Master { phase: 3u8, x: ev.x, width, fine: false }),
+            _ => ui.Reply.Pass,
+        }
+    })
+}
+
+// The volume with the loudness in it, both sides one over the other; over full level it is red.
+priv fn draw_master_volume(s: StudioState, gain: f32, mut c: ui.canvas.Ctx) {
+    let (w, mid, th) = (c.bounds.w, c.bounds.h * 0.5, s.theme)
+    let full = 1.5 + meter_place(1.0) * (w - 3.0)
+    for k in 0..2u64 {
+        let y = mid + if k == 0u64 { -2.0f32 } else { 2.0 }
+        c.line(ui.canvas.Pt.new(1.5, y), ui.canvas.Pt.new(w - 1.5, y), ui.canvas.StrokeStyle { width: 2.5, ink: track_bed(th), caps: ui.CAP_ROUND })
+        let to = 1.5 + meter_place(if k == 0u64 { s.master.left } else { s.master.right }) * (w - 3.0)
+        if to > 2.0 { c.line(ui.canvas.Pt.new(1.5, y), ui.canvas.Pt.new(std.f32.min(to, full), y), ui.canvas.StrokeStyle { width: 2.5, ink: track_level(th) }) }
+        if to > full { c.line(ui.canvas.Pt.new(full, y), ui.canvas.Pt.new(to, y), ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.from_rgb(now_red(th), 1.0) }) }
+    }
+    let x = 4.0 + gain_to_turn(gain.to_f64()).to_f32() * (w - 8.0)
+    c.line(ui.canvas.Pt.new(x, mid - 6.5), ui.canvas.Pt.new(x, mid + 6.5), ui.canvas.StrokeStyle { width: 5.0, ink: track_ink(th) })
+}
+
+// Where the meters begin and end in the lane.
+const METERS_LEFT: f32 = 16.0
+const METERS_RIGHT: f32 = 150.0
+
+// Both sides as long lines, with the highest point as a mark over both.
+priv fn draw_master_meters(s: StudioState, mut c: ui.canvas.Ctx) {
+    let (a, z, th) = (METERS_LEFT, c.bounds.w - METERS_RIGHT, s.theme)
+    if z - a < 60.0 { return }
+    let full = a + meter_place(1.0) * (z - a)
+    for k in 0..2u64 {
+        let y = 18.5 + k.to_f32() * 9.0
+        c.line(ui.canvas.Pt.new(a, y), ui.canvas.Pt.new(z, y), ui.canvas.StrokeStyle { width: 5.0, ink: track_bed(th), caps: ui.CAP_ROUND })
+        let to = a + meter_place(if k == 0u64 { s.master.left } else { s.master.right }) * (z - a)
+        if to > a + 1.0 { c.line(ui.canvas.Pt.new(a, y), ui.canvas.Pt.new(std.f32.min(to, full), y), ui.canvas.StrokeStyle { width: 5.0, ink: track_level(th), caps: ui.CAP_ROUND }) }
+        if to > full { c.line(ui.canvas.Pt.new(full, y), ui.canvas.Pt.new(to, y), ui.canvas.StrokeStyle { width: 5.0, ink: ui.Color.from_rgb(now_red(th), 1.0) }) }
+    }
+    if s.master.high > 0.004 { let x = a + meter_place(s.master.high) * (z - a); c.line(ui.canvas.Pt.new(x, 15.0), ui.canvas.Pt.new(x, 31.0), ui.canvas.StrokeStyle { width: 2.0, ink: if s.master.high > 1.0 { ui.Color.from_rgb(now_red(th), 1.0) } else { track_ink(th) } }) }
+}
+
+priv fn has_solo(s: StudioState) -> bool { for on in s.part_solo { if on { return true } }; false }
+
+// The loudness as a number: at the line while it plays, of the whole song while it stands. With Solo what one hears is another
+// song than the one that was measured, and nothing is said.
+priv fn master_loudness_words(s: StudioState) -> (str, str) {
+    if s.playing && s.over.fresh && !has_solo(s) { return (if over_now(s) is .Some(q) { lufs_words(q) } else { "–" }, "LUFS now") }
+    let all = if s.over.fresh { s.over.all } else { Option<f64>.None }
+    (if all is .Some(q) { lufs_words(q) } else { "–" }, "LUFS, whole song")
+}
+
+priv fn draw_master_words(s: StudioState, mut v: ui.View<StudioMsg>, lane_w: f32) {
+    let (a, z, th) = (METERS_LEFT, lane_w - METERS_RIGHT, s.theme)
+    let small = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Center), color: .Some(track_soft(th)) })
+    v.row("scale", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 35.0, right: 0.0, bottom: 0.0 } }), w: .Fixed(lane_w), h: .Fixed(50.0) }) { mut v =>
+        let at: f32 = 0.0
+        if z - a >= 260.0 { for q in 0..5u64 {
+            let x = a + (8.0 + q.to_f32() * 10.0) / 54.0 * (z - a) - 15.0
+            v.rect("g$q", ui.Box { w: .Fixed(x - at), h: .Fixed(1.0) })
+            v.text_box("n$q", if q == 4u64 { "0" } else { "−${40u64 - q * 10u64}" }, .Fixed(30.0), .Fixed(14.0), small)
+            at = x + 30.0
+        } }
+    }
+    let (number, what) = master_loudness_words(s)
+    v.row("loud", ui.Box { w: .Fixed(lane_w), h: .Fixed(MASTER_H - 1.0), align: .Center }) { mut v =>
+        v.rect("gap", ui.Box { w: .Fixed(std.f32.max(0.0, lane_w - 116.0)), h: .Fixed(1.0) })
+        v.col("two", ui.Box { w: .Fixed(100.0), h: .Hug }) { mut v =>
+            v.text_box("number", number, .Fixed(100.0), .Fixed(24.0), v.style(ui.Style { font: ui.Font.aligned(19.0, ui.FACE_MEDIUM, .Right), color: .Some(track_ink(th)) }))
+            v.text_box("what", what, .Fixed(100.0), .Fixed(14.0), v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Right), color: .Some(track_soft(th)) }))
+        }
+    }
+}
+
+fn draw_master(s: StudioState, mut v: ui.View<StudioMsg>, lane_w: f32, vh: f32) {
+    if master_in(s, vh) == 0.0 { return }
+    let th = s.theme
+    let seam = v.style(ui.Style { bg: .Some(track_bed(th)) })
+    v.col("master_top", ui.Box { style: seam, w: .Fill, h: .Fixed(1.0) }) { mut v => v.space() }
+    let high = MASTER_H - 1.0
+    let ground = v.style(ui.Style { bg: .Some(head_ground(th, false)), clip_children: true, pad: ui.Insets { left: s.panel_w(), top: 0.0, right: 0.0, bottom: 0.0 } })
+    v.row("master", ui.Box { style: ground, w: .Fill, h: .Fixed(high), align: .Center }) { mut v =>
+        let picked = s.master_picked()
+        v.stack("mix", ui.Box { style: v.style(ui.Style { bg: .Some(if picked { head_ground(th, true) } else { panel_ground(th) }) }), w: .Fixed(MIX_W), h: .Fixed(high) }) { mut v =>
+            v.button_box("pick", "Pick the Master", .Fixed(MIX_W), .Fixed(high), v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()) }), StudioMsg.Loudness { step: .Pick })
+            v.describe(if picked { ui.SELECTED } else { 0u8 }, "the whole song: how loud it is, and $FINISH_NAME")
+            v.canvas("plate", ui.Size { w: 50.0, h: high }) { mut c, _t =>
+                if picked { fill_rect_seamless(mut c, 0.0, 0.0, 3.0, c.bounds.h, track_ink(th)) }
+                draw_master_sign(mut c, 27.0, c.bounds.h * 0.5, th)
+            }
+            v.decorative()
+            let wide = MIX_W - 50.0
+            v.col("two", ui.Box { style: v.style(ui.Style { blocks_input: false, pad: ui.Insets { left: 50.0, top: 0.0, right: 0.0, bottom: 0.0 } }), w: .Fixed(MIX_W), h: .Fixed(high), justify: .Center, gap: 1.0 }) { mut v =>
+                v.row("one", ui.Box { style: v.style(ui.Style { blocks_input: false }), w: .Fixed(wide), h: .Fixed(20.0), align: .Center }) { mut v =>
+                    v.text_box("name", "Master", .Fixed(wide - 59.0), .Fixed(18.0), v.style(ui.Style { blocks_input: false, font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(track_ink(th)) }))
+                    let over = s.master.high > 1.0
+                    let red = ui.Color.from_rgb(ACCENT, 1.0)
+                    let top = v.style(ui.Style {
+                        bg: .Some(if over { red } else { ui.Color.clear() }), hover_bg: .Some(if over { red } else { track_bed(th) }), pressed_bg: .Some(if over { red } else { track_bed(th) }),
+                        radius: 4.0, corners: .Rounded, pad: ui.Insets.xy(2.0, 2.0), font: ui.Font.aligned(11.0, if over { ui.FACE_BOLD } else { ui.FACE_REGULAR }, .Center),
+                        color: .Some(if over { ui.Color.from_rgb(PAPER, 1.0) } else { track_soft(th) }),
+                    })
+                    v.button_box("top", top_words(s.master.high), .Fixed(44.0), .Fixed(19.0), top, StudioMsg.Master { phase: MASTER_SHOW, x: 0.0, width: 0.0, fine: false })
+                    v.describe(0u8, if over { "too loud: show where, and forget it" } else { "highest point of the whole song: forget it" })
+                }
+                v.row("set", ui.Box { style: v.style(ui.Style { blocks_input: false }), w: .Fixed(wide), h: .Fixed(20.0), align: .Center }) { mut v =>
+                    let .Some(gain) = s.master_gain() else { return }
+                    v.canvas("fader", ui.Size { w: MASTER_FADER_W, h: 20.0 }) { mut c, _t => draw_master_volume(s, gain, mut c) }
+                    master_input(mut v, MASTER_FADER_W)
+                    v.text_box("what", format_decibels(gain.to_f64()), .Fixed(wide - MASTER_FADER_W - 15.0), .Fixed(15.0), v.style(ui.Style { blocks_input: false, font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right), color: .Some(track_soft(th)) }))
+                }
+            }
+        }
+        v.stack("lanes", ui.Box { w: .Fixed(lane_w), h: .Fixed(high) }) { mut v =>
+            v.canvas("lane", ui.Size { w: lane_w, h: high }) { mut c, _t => draw_master_meters(s, mut c) }
+            draw_master_words(s, mut v, lane_w)
+        }
+    }
+}
+
+// Four bars on a plate of ink.
+priv fn draw_master_sign(mut c: ui.canvas.Ctx, x: f32, y: f32, th: ui.tokens.Theme) {
+    draw_block(mut c, x - 15.0, x + 15.0, y - 15.0, y + 15.0, track_ink(th), 7.0)
+    let pen = ui.canvas.StrokeStyle { width: 2.6, ink: head_ground(th, true), caps: ui.CAP_ROUND }
+    let highs = [3.0f32, 7.0, 5.0, 8.0]
+    for k in 0..4u64 { let a = x - 7.5 + k.to_f32() * 5.0; c.line(ui.canvas.Pt.new(a, y + 7.0), ui.canvas.Pt.new(a, y + 7.0 - highs[k] * 1.7), pen) }
+}

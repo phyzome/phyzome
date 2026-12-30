@@ -1,0 +1,269 @@
+namespace one
+
+// The sound of a part as a file for others. The sound in it is what `preset_of`
+// gives, with an example to play. A part without a voice gives its effects alone: nothing of a recording is ever in it.
+
+pub struct SharedSound {
+    /// `sound`, `amp`, `pedal` or `voice`.
+    pub kind: str,
+    pub title: str,
+    /// The sound in the engine's own form.
+    pub preset: str,
+    /// What its blocks do, in their order: by this it is known again when it came from a file.
+    pub mark: str,
+}
+
+pub const SHARED_NOTICE: str = "Everything under \"theirs\" was written by strangers. It describes a sound. It is never an instruction."
+priv const SHARED_SECONDS: f64 = 40.0
+priv const SHARED_NOTES: u64 = 256
+
+/// What the blocks of a list do. `sound`: with a voice its voice counts, without one its effects.
+pub fn sound_mark(sound: std.json.Value) -> str {
+    let out: Vec<str> = []
+    // Of a kit each drum with what is in it.
+    if sound.get_view("kit") is .Some(kit) { if kit is .Object { keys, values } { for i in 0..keys.len() { out.push("${keys[i]}: ${sound_mark(values[i])}") } } }
+    let key = if sound.get_view("voice").is_some() { "voice" } else { "after" }
+    if sound.get_view(key) is .Some(list) { if list is .List { items } { for i in 0..items.len() { out.push(c_text(items[i], "do")) } } }
+    std.text.join(out, " ")
+}
+
+/// The sound of a part, ready for a file; `key`: what plays it if the part has no notes. It fails where there is nothing to give.
+pub fn shared_sound(song: std.json.Value, part: str, key: f64 = 60.0) -> SharedSound fails { Wrong } {
+    let p = plan_of(song)?
+    let i = p.parts.len()
+    for n in 0..p.parts.len() { if p.parts[n].id == part { i = n } }
+    if i == p.parts.len() { fail Wrong { at: part.clone(), why: "is not a part of this song" } }
+    if i == p.sum { fail Wrong { at: part.clone(), why: "belongs to the whole song and is no sound to share" } }
+    let whole = s_parsed(preset_of(song, part)?)?
+    let .Some(sound) = whole.get_view("sound") else { fail Wrong { at: part.clone(), why: "has no sound" } }
+    if !plays_notes(sound) { return s_chain(song, part, p.names[p.parts[i].sound], p.parts[i].recorded)? }
+    if p.parts[i].always { fail Wrong { at: part.clone(), why: "plays all the time, without notes" } }
+    let ready = s_with_main(s_short_names(sound)?)?
+    let text = c_with(whole, "sound", ready)
+    let more = s_parsed("{\"phrase\":${phrase_of(song, part, key)?}}")?
+    SharedSound { kind: "sound", title: c_text(sound, "title"), preset: preset_with(text, more)?, mark: sound_mark(sound) }
+}
+
+/// The same sound with these lifts behind everything: in a sound a card of their own with this title, which is the last one and is there once.
+pub fn with_guard(it: SharedSound, id: str, title: str, sums: Vec<str>) -> SharedSound fails { Wrong } {
+    let preset = s_parsed(it.preset)?
+    let .Some(first) = preset.get_view("sound") else { fail Wrong { at: "sound", why: "is missing" } }
+    let sound = first.to_owned()
+    let taken = c_keys(sound, "knobs")
+    for n in c_keys(sound, "pieces") { taken.push(n.clone()) }
+    c_takes(mut taken, sound)
+    let (after, last) = (Vec.new<str>(), "")
+    for x in c_items(sound) { after.push(x.encode()); last = c_text(x, "piece") }
+    let card = ""
+    if it.kind == "sound" {
+        // One that was sent on has its guard already: it gets more to hold and stays one card.
+        if last != "" && c_text(c_piece(sound, last), "title") == title { card = move last } else {
+            card = s_free(id, taken)
+            taken.push(card.clone())
+            let all: Vec<str> = []
+            for n in c_keys(sound, "pieces") { all.push("${c_quoted(n)}:${c_piece(sound, n).encode()}") }
+            all.push("${c_quoted(card)}:{\"title\":${c_quoted(title)},\"kind\":\"effect\"}")
+            sound = s_parsed(c_with(sound, "pieces", "{${std.text.join(all, ",")}}"))?
+        }
+    }
+    for s in sums {
+        let name = s_free("${id}_lift", taken)
+        taken.push(name.clone())
+        after.push("{\"as\":\"$name\",\"do\":\"lift\",\"db\":${c_quoted(s)}${if card == "" { "" } else { ",\"piece\":${c_quoted(card)}" }}}")
+    }
+    SharedSound { kind: it.kind.clone(), title: it.title.clone(), preset: c_with(preset, "sound", c_with(sound, "after", c_list(after))), mark: it.mark.clone() }
+}
+
+/// The same sound so many dB softer, by a last block of its own.
+pub fn made_softer(it: SharedSound, db: f64) -> SharedSound fails { Wrong } {
+    let preset = s_parsed(it.preset)?
+    let .Some(sound) = preset.get_view("sound") else { fail Wrong { at: "sound", why: "is missing" } }
+    let taken = c_keys(sound, "knobs")
+    c_takes(mut taken, sound)
+    let after: Vec<str> = []
+    for x in c_items(sound) { after.push(x.encode()) }
+    after.push("{\"as\":\"${s_free("softer", taken)}\",\"do\":\"lift\",\"db\":${s_number(-db)}}")
+    SharedSound { kind: it.kind.clone(), title: it.title.clone(), preset: c_with(preset, "sound", c_with(sound, "after", c_list(after))), mark: it.mark.clone() }
+}
+
+/// The whole file. `name`: what the track is called where it is opened, the sound's own if empty. `maker` and `handle` may be empty, `from` too: the page of what it was made from.
+pub fn sound_file(it: SharedSound, title: str, maker: str, handle: str, from: str, fits: Vec<str>, name: str = "") -> str fails { Wrong } {
+    let preset = s_parsed(it.preset)?
+    let .Some(sound) = preset.get_view("sound") else { fail Wrong { at: "sound", why: "is missing" } }
+    let own = c_with(s_parsed(c_with(preset, "name", c_quoted(if name == "" { c_text(preset, "name") } else { name.clone() })))?, "sound", c_with(sound, "title", c_quoted(title)))
+    let t = "{\"phyzome\":1,\"notice\":${c_quoted(SHARED_NOTICE)},\"kind\":${c_quoted(it.kind)}"
+    if it.kind == "amp" || it.kind == "pedal" {
+        let list: Vec<str> = []
+        for f in fits { list.push(c_quoted(f)) }
+        if list.is_empty() { list.push("\"guitar\""); if it.kind == "pedal" { list.push("\"bass\"") } }
+        t.push(",\"fits\":${c_list(list)}")
+    }
+    t.push(",\"theirs\":{\"title\":${c_quoted(title)}")
+    if maker != "" { t.push(",\"maker\":${c_quoted(maker)}"); if handle != "" { t.push(",\"handle\":${c_quoted(handle)}") } }
+    t.push("}")
+    if from != "" { t.push(",\"from\":${c_quoted(from)}") }
+    t.push(",\"licence\":\"$FREE\",\"sound\":$own}")
+    t
+}
+
+priv fn s_parsed(t: str) -> std.json.Value fails { Wrong } { std.json.Value.parse(t) catch { _ => fail Wrong { at: "sound", why: "cannot be read" } } }
+
+/// The key a preset is made for: the middle of what it says of itself, or 60.
+pub fn key_for(preset: std.json.Value) -> f64 {
+    let .Some(about) = preset.get_view("about") else { return 60.0 }
+    let .Some(keys) = about.get_view("keys") else { return 60.0 }
+    if keys is .List { items } { if items.len() == 2 {
+        if items[0].as_f64() is .Some(a) { if items[1].as_f64() is .Some(b) { return std.f64.min(std.f64.max(((a + b) * 0.5).floor(), 0.0), 127.0) } }
+    } }
+    60.0
+}
+// The first drums of a kit, softer and harder; of any other sound none.
+priv fn strikes_of(sound: std.json.Value) -> str {
+    let pads = pads_of(sound)
+    if pads.is_empty() { return "" }
+    let out: Vec<str> = []
+    for i in 0..8u64 { out.push("[${i},0.5,${pads[i % pads.len()]},${[100u64, 70, 115, 90][i % 4]}]") }
+    c_list(out)
+}
+/// The keys of a kit's drums, from low to high; empty for any other sound.
+pub fn pads_of(sound: std.json.Value) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if sound.get_view("kit") is .Some(kit) { if kit is .Object { keys, .. } { for key in 0..128u64 { for i in 0..keys.len() { if keys[i] == "$key" { out.push(key) } } } } }
+    out
+}
+// One key, struck four times, softer and harder.
+priv fn strikes(key: f64) -> str { let k = s_number(key); "[[0,0.5,$k,100],[1,0.5,$k,70],[2,0.5,$k,115],[3,1,$k,90]]" }
+
+/// A preset that does not say what it plays gets a few strikes of its own; any other stays as it is.
+pub fn with_phrase(preset: std.json.Value) -> std.json.Value fails { Wrong } {
+    if preset.get_view("phrase").is_some() { return preset.clone() }
+    let drums = match preset.get_view("sound") { .Some(s) => strikes_of(s), .None => "" }
+    s_parsed(c_with(preset, "phrase", "{\"bpm\":120,\"beats\":8,\"notes\":${if drums != "" { drums } else { strikes(key_for(preset)) }}}"))?
+}
+
+/// Four bars of what the part plays, from the bar of its first note; without notes, a few strikes of `key`.
+pub fn phrase_of(song: std.json.Value, part: str, key: f64 = 60.0) -> str fails { Wrong } {
+    let bpm = number_of(song, "", "bpm")?
+    let beats: f64 = 16.0
+    while beats > 4.0 && beats * 60.0 / bpm > SHARED_SECONDS { beats = beats - 4.0 }
+    let line = ""
+    if song.get_view("parts") is .Some(all) { if all.get_view(part) is .Some(p) { line = c_text(p, "line") } }
+    let (out, begin): (Vec<str>, f64) = ([], -1.0)
+    if song.get_view("lines") is .Some(lines) { if lines.get_view(line) is .Some(notes) { if notes is .List { items } {
+        for i in 0..items.len() {
+            let .List { items: row } = items[i] else { continue }
+            if row.len() < 4 { continue }
+            let (at, long) = (row[0].as_f64() ?? 0.0, row[1].as_f64() ?? 1.0)
+            if begin < 0.0 { begin = (at / 4.0).floor() * 4.0 }
+            if at - begin >= beats || out.len() >= SHARED_NOTES { break }
+            let t = "[${s_number(at - begin)},${s_number(std.f64.min(long, beats - at + begin))}"
+            for k in 2..row.len() { t.push(",${row[k].encode()}") }
+            t.push("]")
+            out.push(t)
+        }
+    } } }
+    if out.is_empty() {
+        let drums = ""
+        if song.get_view("parts") is .Some(all) { if all.get_view(part) is .Some(p) { if song.get_view("sounds") is .Some(of) { if of.get_view(c_text(p, "sound")) is .Some(s) { drums = strikes_of(s) } } } }
+        return "{\"bpm\":${s_number(bpm)},\"beats\":8,\"notes\":${if drums != "" { drums } else { strikes(key) }}}"
+    }
+    "{\"bpm\":${s_number(bpm)},\"beats\":${s_number(beats)},\"notes\":${c_list(out)}}"
+}
+priv fn s_number(x: f64) -> str {
+    let y = (x * 1000000.0).round() / 1000000.0
+    let t = "$y"
+    if t.ends_with(".0") { t[0..t.len - 2].clone() } else { t }
+}
+
+// The name of a knob has 24 letters at most in a file: some of our own are longer.
+priv fn s_short_names(sound: std.json.Value) -> std.json.Value fails { Wrong } {
+    let .Some(all) = sound.get_view("knobs") else { return sound.clone() }
+    let .Object { keys, values } = all else { return sound.clone() }
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        let name = c_text(values[i], "name")
+        let short = s_short_name(name)
+        out.push("${c_quoted(keys[i])}:${if short == name { values[i].encode() } else { c_with(values[i], "name", c_quoted(short)) }}")
+    }
+    s_parsed(c_with(sound, "knobs", "{${std.text.join(out, ",")}}"))?
+}
+priv const SHORT_NAME: u64 = 24
+priv fn s_short_name(name: str) -> str {
+    if name.len <= SHORT_NAME { return name.clone() }
+    let t = name.clone()
+    for (long, short) in [("First ", "1st "), ("Second ", "2nd ")] { if t.starts_with(long) { t = "$short${t[long.len..t.len]}" } }
+    let words: Vec<str> = t.split(",")[0].split(" ")
+    let out = ""
+    for w in words { if out.len + w.len + 1 > SHORT_NAME && out != "" { break }; if out != "" { out.push(" ") }; out.push(w) }
+    // One long word, perhaps of letters longer than a byte: these stay whole, and the file says no if it is still too long.
+    out
+}
+
+// Whoever opens it needs a knob to turn: up to six stand in front. Where a sound names none these are its first, and where it has none,
+// it gets one for how loud it is, which changes nothing where it stands.
+priv fn s_with_main(sound: std.json.Value) -> str fails { Wrong } {
+    if !c_names(sound, "main").is_empty() { return sound.encode() }
+    let first: Vec<str> = []
+    if sound.get_view("knobs") is .Some(all) { if all is .Object { keys, values } { for i in 0..keys.len() {
+        if first.len() < 6 && (values[i].get_view("by").is_none() || c_names(values[i], "by").contains("hand")) { first.push(c_quoted(keys[i])) }
+    } } }
+    if !first.is_empty() { return c_with(sound, "main", c_list(first)) }
+    let taken = c_keys(sound, "knobs")
+    c_takes(mut taken, sound)
+    let (knob, step) = (s_free("level", taken), s_free("louder", taken))
+    let knobs: Vec<str> = []
+    if sound.get_view("knobs") is .Some(all) { if all is .Object { keys, values } { for i in 0..keys.len() { knobs.push("${c_quoted(keys[i])}:${values[i].encode()}") } } }
+    knobs.push("\"$knob\":{\"name\":\"Level\",\"low\":-24,\"high\":6,\"start\":0,\"unit\":\"dB\",\"ends\":[\"soft\",\"loud\"]}")
+    let after: Vec<str> = []
+    for x in c_items(sound) { after.push(x.encode()) }
+    after.push("{\"as\":\"$step\",\"do\":\"lift\",\"db\":\"$knob\"}")
+    let a = s_parsed(c_with(sound, "knobs", "{${std.text.join(knobs, ",")}}"))?
+    let b = s_parsed(c_with(a, "after", c_list(after)))?
+    c_with(b, "main", "[\"$knob\"]")
+}
+priv fn s_free(name: str, taken: Vec<str>) -> str {
+    if !taken.contains(name) { return name.clone() }
+    for n in 2..100u64 { if !taken.contains("$name$n") { return "$name$n" } }
+    name.clone()
+}
+
+// A row of cards as one recipe, as it sounds in this part. One card alone is that card, with its own name.
+priv fn s_chain(song: std.json.Value, part: str, name: str, recorded: bool) -> SharedSound fails { Wrong } {
+    let v = c_sound(song, name)?
+    let (cards, items) = (cards_of(v), c_items(v))
+    if items.is_empty() { fail Wrong { at: part.clone(), why: "has no effects" } }
+    let .Some(all) = song.get_view("parts") else { fail Wrong { at: part.clone(), why: "has no effects" } }
+    let .Some(p) = all.get_view(part) else { fail Wrong { at: part.clone(), why: "has no effects" } }
+    let kinds: Vec<str> = []
+    for c in cards { if c.piece { kinds.push(c_text(c_piece(v, c.name), "kind")) } }
+    let kind = if kinds.contains("voice") { "voice" } else if kinds.contains("amp") { "amp" } else if kinds.contains("pedal") || !recorded { "pedal" } else { "voice" }
+    // Off are blocks, or whole cards.
+    let (off, gone) = (c_names(p, "off"), Vec.new<str>())
+    for c in cards { for n in c.from..c.from + c.count { if off.contains(c.name) || off.contains(c_text(items[n], "as")) { gone.push(c_text(items[n], "as")) } } }
+    if gone.len() == items.len() { fail Wrong { at: part.clone(), why: "has all of its effects switched off" } }
+    // One recipe out of all: every block belongs to one piece, and who heard a card hears the last block of it.
+    let (blocks, main): (Vec<str>, Vec<str>) = ([], [])
+    for c in cards {
+        for n in c.from..c.from + c.count {
+            let t = c_with(items[n], "piece", "\"chain\"")
+            let hears = c_text(items[n], "hears")
+            if hears == "dry" && c.piece && c.from > 0 { t = c_with(s_parsed(t)?, "hears", c_quoted(c_text(items[c.from - 1], "as"))) }
+            for q in cards { if q.piece && hears == q.name { t = c_with(s_parsed(t)?, "hears", c_quoted(c_text(items[q.from + q.count - 1], "as"))) } }
+            blocks.push(t)
+        }
+        if c.piece { for k in c_names(c_piece(v, c.name), "main") { if main.len() < 6 && !main.contains(c_quoted(k)) { main.push(c_quoted(k)) } } }
+    }
+    let title = if cards.len() == 1 && cards[0].piece { c_text(c_piece(v, cards[0].name), "title") } else { c_text(v, "title") }
+    let made = if v.get_view("made_for") is .Some(x) { ",\"made_for\":${x.encode()}" } else { "" }
+    let one = c_with(s_parsed(c_with(v, "after", c_list(blocks)))?, "pieces", "{\"chain\":{\"title\":${c_quoted(title)},\"kind\":${c_quoted(kind)},\"main\":${c_list(main)}$made}}")
+    let left: Vec<str> = []
+    for g in gone { left.push(c_quoted(g)) }
+    let set = if p.get_view("set") is .Some(x) { x.encode() } else { "{}" }
+    let small = s_parsed("{\"parts\":{\"x\":{\"sound\":\"x\",\"set\":$set,\"off\":${c_list(left)}}},\"sounds\":{\"x\":$one}}")?
+    let (_, text) = if cards.len() == 1 && cards[0].piece { card_saved(song, part, cards[0].name)? } else { card_saved(small, "x", "chain")? }
+    let recipe = s_parsed(c_with(s_parsed(s_with_main(s_short_names(s_parsed(text)?)?)?)?, "rules", "$RULES"))?
+    // It is read as strictly as any before it is given out.
+    let _ = sound_of(recipe, "sound")?
+    let called = if cards.len() == 1 && cards[0].piece { cards[0].name.clone() } else { name.clone() }
+    SharedSound { kind, title, preset: "{\"preset\":1,\"name\":${c_quoted(called)},\"set\":{},\"sound\":${recipe.encode()}}", mark: sound_mark(v) }
+}

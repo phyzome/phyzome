@@ -1,0 +1,31 @@
+namespace takes
+
+// A sound as a WAV of 48 kHz: 24 bits, as a take is written; 32 bits with a point where it is louder than full level, so that nothing
+// is cut off. `r` is empty for one channel. What came from 16 or 24 bits comes back the same, bit for bit.
+pub fn wav_of(l: [f32], r: [f32]) -> std.bytes.Bytes {
+    let two = r.len > 0
+    let loud = false
+    for x in l { if x >= 1.0 || x < -1.0 { loud = true } }
+    for x in r { if x >= 1.0 || x < -1.0 { loud = true } }
+    let (channels, wide) = (if two { 2u64 } else { 1u64 }, if loud { 4u64 } else { 3u64 })
+    let size = l.len * channels * wide
+    let b = std.bytes.Bytes.with_capacity(45 + size)
+    b.push_str("RIFF")
+    low(mut b, 36 + size + size % 2, 4)
+    b.push_str("WAVEfmt ")
+    low(mut b, 16, 4); low(mut b, if loud { 3 } else { 1 }, 2); low(mut b, channels, 2); low(mut b, OUT, 4); low(mut b, OUT * channels * wide, 4); low(mut b, channels * wide, 2); low(mut b, wide * 8, 2)
+    b.push_str("data")
+    low(mut b, size, 4)
+    for i in 0..l.len {
+        sample(mut b, l[i], loud)
+        if two { sample(mut b, r[i], loud) }
+    }
+    if size % 2 == 1 { b.push_byte(0u8) }
+    move b
+}
+priv fn low(mut b: std.bytes.Bytes, x: u64, bytes: u64) { for k in 0..bytes { b.push_byte(((x >> (8 * k)) & 255).to_u8()) } }
+priv fn sample(mut b: std.bytes.Bytes, x: f32, loud: bool) {
+    if loud { low(mut b, x.to_bits().to_u64(), 4); return }
+    let n = std.num.min((x * 8388608.0).round().to_i64(), 8388607)
+    low(mut b, (if n < 0 { n + 16777216 } else { n }).to_u64(), 3)
+}

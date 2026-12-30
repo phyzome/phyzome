@@ -1,0 +1,104 @@
+namespace record
+
+// One sings with room to spare, so a take is softer than the sounds of a song. A new one gets a gain for its piece when it
+// lands: only up, never down. The file stays as it came. How much is asked by the voice, and allowed by the peak.
+//
+// The voice is measured as the loudest second of the take, put together from pieces of 50 ms, after the loudest 0.3 s are
+// left out. The peak alone would let one knock decide; the mean of the whole take would let the pauses decide; and a
+// loudness with a gate, as streaming services measure it, sets its gate by the knock and then no longer hears a soft voice.
+
+/// So loud the voice is to be, in dB: as the leading sounds of a song are, -18 to -19 LUFS each in the one it was set by.
+/// And so high its highest point may lie afterwards, also between the samples.
+priv const VOICE_GOAL: f64 = -18.0
+priv const PEAK_MOST: f64 = -6.0
+priv const GAIN_MOST: f64 = 12.0
+/// A take that needs less than this is not soft, and is left as it came.
+priv const GAIN_LEAST: f64 = 3.0
+/// Under the first there is no voice. Hiss and hum are even, a voice is not: it has to stand out from the quiet places, by
+/// the second of the last two where it is loud, by the first where it could as well be noise.
+priv const NO_VOICE: f64 = -50.0
+priv const SURE_VOICE: f64 = -38.0
+priv const STANDS_OUT: f64 = 10.0
+priv const STIRS: f64 = 3.0
+/// Softer than this only a card is that gives nothing yet.
+priv const NOTHING: f64 = 1e-12
+priv const BITS_AT_ONCE: u64 = 4096
+
+/// How loud the voice in a take is, how loud its quiet places are, and its highest point; in dB, -200 for nothing.
+pub struct Heard { pub voice: f64, pub quiet: f64, pub peak: f64 }
+
+priv fn in_db(power: f64) -> f64 { if power > 1e-20 { 10.0 * std.f64.log10(power) } else { -200.0 } }
+
+/// `pieces`: sound of 24 bits, frame by frame, the first at `skip`. The voice begins with frame `from`; the peak is that
+/// of the whole file, for the left edge of a piece can be pulled over what lies before, the clicks and a cough in them.
+fn listens(pieces: Vec<Vec<u8>>, skip: u64, rate: u64, channels: u64, from: u64) -> Heard {
+    let block = std.num.max(rate / 20, 1u64)
+    let meter = one.loudness_new()
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(BITS_AT_ONCE, 0.0f32), Vec.filled(BITS_AT_ONCE, 0.0f32))
+    let blocks: Vec<f64> = []
+    // Rumble and hum under a voice are no voice: twice a high pass at 80 Hz.
+    let keep = std.f64.exp(-2.0 * std.f64.PI * 80.0 / rate.to_f64())
+    let (was, low, two, deep): ([f64; 2], [f64; 2], [f64; 2], [f64; 2]) = ([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2])
+    let sums: [f64; 2] = [0.0; 2]
+    let (inside, frame, many) = (0u64, 0u64, 0u64)
+    for k in 0..pieces.len() {
+        let at = if k == 0 { skip } else { 0u64 }
+        while at + 3 * channels <= pieces[k].len() {
+            frame = frame + 1
+            for c in 0..channels {
+                let n = pieces[k][at].to_u64() | (pieces[k][at + 1].to_u64() << 8) | (pieces[k][at + 2].to_u64() << 16)
+                let x = (if n >= 8388608 { n.to_f64() - 16777216.0 } else { n.to_f64() }) / 8388608.0
+                if c == 0 { l[many] = x.to_f32() } else { r[many] = x.to_f32() }
+                let y = keep * (low[c] + x - was[c])
+                was[c] = x
+                let z = keep * (deep[c] + y - two[c])
+                low[c] = y; two[c] = y; deep[c] = z
+                if frame > from { sums[c] = sums[c] + z * z }
+                at = at + 3
+            }
+            many = many + 1
+            if many == BITS_AT_ONCE { one.loudness_hears(mut meter, l[..], r[..]); many = 0 }
+            if frame > from { inside = inside + 1 }
+            if inside == block { blocks.push(std.f64.max(sums[0], sums[1]) / block.to_f64()); sums = [0.0; 2]; inside = 0 }
+        }
+    }
+    if many > 0 { one.loudness_hears(mut meter, l[0..many], r[0..many]) }
+    one.loudness_ends(mut meter)
+    let peak = match one.highest_point(meter) { .Some((x, _)) => x, .None => -200.0 }
+    if blocks.is_empty() { return Heard { voice: -200.0, quiet: -200.0, peak } }
+    // The loudest first; what lies under -120 dB is all the same.
+    blocks.sort_by_key() { p => (1e13 - std.f64.min(p, 9.0) * 1e12).to_u64() }
+    // Of a short take less is left out, and less is enough.
+    let n = blocks.len()
+    let out = std.num.min(6u64, n / 4)
+    let enough = std.num.min(20u64, n - out)
+    let sum = 0.0f64
+    for i in out..out + enough { sum = sum + blocks[i] }
+    let some = 0u64
+    for x in blocks { if x > NOTHING { some = some + 1 } }
+    Heard { voice: in_db(sum / enough.to_f64()), quiet: if some == 0 { -200.0 } else { in_db(blocks[some - 1 - some / 10]) }, peak }
+}
+
+/// How many dB louder it is to play, in tenths; 0 for as it is.
+fn louder_by(h: Heard) -> f64 {
+    if h.voice < NO_VOICE || h.voice - h.quiet < (if h.voice < SURE_VOICE { STANDS_OUT } else { STIRS }) { return 0.0 }
+    let by = std.f64.min(GAIN_MOST, std.f64.min(VOICE_GOAL - h.voice, PEAK_MOST - h.peak))
+    if by < GAIN_LEAST { 0.0 } else { (by * 10.0).floor() / 10.0 }
+}
+
+/// What a new take needs. `late`: the delay it lies in its file with. A session with a level of its own is left alone:
+/// there the sound already hears its pieces at the right loudness.
+fn gain_of(pieces: Vec<Vec<u8>>, skip: u64, rate: u64, channels: u64, w: Want) -> f64 {
+    if w.part == "" || w.level.is_some() || rate == 0 || channels == 0 || channels > 2 { return 0.0 }
+    let from = ((w.start - w.beat) * 60.0 / w.bpm + w.late_ms / 1000.0) * rate.to_f64()
+    louder_by(listens(pieces, skip, rate, channels, if from > 0.0 { from.round().to_u64() } else { 0 }))
+}
+/// The same in this song: who has pulled up Gain of the part, because the takes were too soft, has part of it already.
+fn louder_in(song: std.json.Value, w: Want) -> f64 {
+    let gain = 1.0
+    if song.get_view("parts") is .Some(all) { if all.get_view(w.part) is .Some(p) { if p.get_view("mix") is .Some(m) { if m.get_view("gain") is .Some(x) { gain = x.as_f64() ?? 1.0 } } } }
+    let by = if gain > 1.0 { w.louder - 20.0 * std.f64.log10(gain) } else { w.louder }
+    if by < GAIN_LEAST { 0.0 } else { by }
+}
+/// The gain of a piece as the song has it, a factor; at most 4, and never a hair over what was allowed.
+fn as_factor(db: f64) -> f64 { std.f64.min(4.0, (std.f64.pow(10.0, db / 20.0) * 1000.0).floor() / 1000.0) }

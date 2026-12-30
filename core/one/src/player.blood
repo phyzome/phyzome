@@ -1,0 +1,370 @@
+namespace one
+
+// A player and everything it holds.
+
+pub const NOTES: u64 = 16
+/// Twice the places: a note that begins inside a row cannot stand beside one
+/// that sounds already, and must find a pair of its own.
+const PLACES: u64 = 32
+// How long a turned knob takes to arrive: 4 ms.
+pub const EASE: u64 = 192
+
+/// A note is held at four times full level, whatever its description says.
+pub const LOUDEST: f32 = 4.0
+
+/// What a sound may remember of each note, waves apart.
+pub const WORDS: u64 = 24
+pub const STATES: u64 = 40
+
+/// What a note knows of itself.
+@derive(Copy)
+pub struct Told {
+    key: f32,
+    hz: f32,
+    vel: f32,
+    beat: f32,
+    chance: f32
+}
+@derive(Copy)
+pub struct Playing {
+    on: bool,
+    age: u64,
+    gate: u64,
+    told: Told,
+    /// A key that is still down, and one let go under the pedal. `hand`: it
+    /// came from a key and not from the song.
+    hand: bool,
+    held: bool,
+    lifted: bool,
+    /// How much of it is heard, up to EASE, and whether that goes to nothing:
+    /// what a jump in the song ends or begins in the middle.
+    soft: u64,
+    leaves: bool
+}
+/// Two notes beside each other, worked out together: notes 0 and 1 are pair 0.
+/// Each number stands for left and right of the first, left and right of the
+/// second. `on` is 1 where a note sounds.
+@derive(Copy)
+pub struct Pair {
+    /// The key at both ends of the row; they differ only while a line slides.
+    key: simd<f32, 4>,
+    hz: simd<f32, 4>,
+    key1: simd<f32, 4>,
+    hz1: simd<f32, 4>,
+    vel: simd<f32, 4>,
+    vel1: simd<f32, 4>,
+    beat: simd<f32, 4>,
+    chance: simd<f32, 4>,
+    age: simd<f32, 4>,
+    gate: simd<f32, 4>,
+    on: simd<f32, 4>,
+    words: [simd<u32, 4>; 24],
+    state: [simd<f32, 4>; 40],
+    /// For a program made for the sound: what it had at the end of the last row.
+    /// `goes` when both notes were in that row too.
+    kept: [simd<f32, 4>; 64],
+    goes: bool,
+}
+/// A row to work out: how many frames, one through that, the beats a second,
+/// and each knob at both ends. `goes_on`: they begin where the last row ended;
+/// `still`: and stay there.
+pub struct Row {
+    count: u64,
+    at: u64,
+    part: f32,
+    tempo: f32,
+    goes_on: bool,
+    still: bool,
+    k0: [simd<f32, 4>; 48],
+    k1: [simd<f32, 4>; 48]
+}
+
+/// One part while it plays. `now` is where each knob stands, `goal` where the
+/// hand put it.
+pub struct Part {
+    /// Behind the place `top` no note sounds.
+    next: u64,
+    top: u64,
+    notes: Vec<Playing>,
+    pairs: Vec<Pair>,
+    now: Vec<f32>,
+    goal: Vec<f32>,
+    from: Vec<f32>,
+    left: Vec<u64>,
+    still: Vec<f32>,
+    spot: Vec<u64>,
+    made: u64,
+    /// What the effects remember, each kind in the order of `after`.
+    tapes: Vec<worn_tape.State>,
+    rooms: Vec<space.Room>,
+    echoes: Vec<space.Echo>,
+    airs: Vec<space.Air>,
+    shapes: Vec<Shape>,
+    choruses: Vec<Chorus>,
+    tamers: Vec<tamer.State>,
+    openings: Vec<opening.State>,
+    doubles: Vec<doubles.State>,
+    retunes: Vec<retune.State>,
+    pushes: Vec<push_drive.Push>,
+    pedals: Vec<amps.PedalState>,
+    /// The mix: its four knobs at both ends of the row, and what width and
+    /// Bigger remember. No `big`: nobody can turn it now (see `for_hands`).
+    mix0: [f32; 4],
+    mix1: [f32; 4],
+    wide: Vec<space.Width>,
+    big: Vec<space.Bigger>,
+    /// For a window or a page: since the last question.
+    loud: f32,
+    hits: u64,
+    shown: Vec<f32>,
+    /// Notes that found no place and stayed silent, and those that went early for a newer one.
+    missed: u64,
+    cut: u64,
+    /// It has one note from the first beat to the last, which never goes for another.
+    always: bool,
+    /// Frames until a changed part is fully there; how much of the whole belongs to those before it meanwhile; and
+    /// for one that goes away before it was there itself, how much of it was: it does not grow any more. -1 for none.
+    fade: u64,
+    others: Vec<f32>,
+    holds: f32,
+    /// Frames until a line that jumped has arrived.
+    slides: u64,
+    /// The sustain pedal; and that something happened to a part at rest.
+    pedal: bool,
+    look: bool,
+    /// For a sound with `glide`: the keys held, the note that plays them, and
+    /// which end of a note comes next. `lead` is PLACES while there is none.
+    joined: bool,
+    line: space.Line,
+    lead: u64,
+    next_stop: u64,
+    /// After a jump: so many of its hits come in once those that go away have
+    /// left them room. 0 when none waits.
+    late: u64,
+    /// Where each knob stood, its line included; and after a change, how far
+    /// that was from where the new song has it. Goes away with `fade`.
+    place: Vec<f32>,
+    jump: Vec<f32>,
+    joins: bool,
+    /// For a knob that moves: the place it was last worked out for, and its value there.
+    last_at: Vec<f32>,
+    last: Vec<f32>,
+    /// Nothing sounds and nothing moves; before the frame `wakes` nothing will.
+    rests: bool,
+    wakes: u64,
+    /// So many frames ago it begins again at the same place of the song, 0 where it is another place: for a worn tape.
+    winds: u64,
+    /// Which sheets look at its effects, one bit each.
+    eyes: u64,
+    /// Which of its effects began with nothing in them at the last change, one bit each.
+    empties: u64,
+    /// So many of its effects stand where they stood before that change.
+    stood: u64,
+    /// Its row; and whether no knob has moved since it was filled in.
+    row: Row,
+    settled: bool,
+    /// Only lines move, and no hand and no change.
+    calm: bool,
+    /// No line and no hand moves the mix: its knobs need no look.
+    mix_stands: bool,
+    /// And it stands where it changes nothing.
+    mix_plain: bool,
+    /// After a change: frames until each effect, and last the mix, hears only
+    /// the new sound. Until then it also hears what stands in `before`, the way
+    /// it was, or silence for a new one. What remembers must not be given a step.
+    opens: Vec<u64>,
+    before: Vec<Vec<f32>>,
+    /// New with the last change, and nothing went in yet: it hears nothing of before.
+    begins: Vec<bool>,
+    /// In a group: the last frame each effect that rings on has heard. Its form after a change goes on from there.
+    ends_on: Vec<(f32, f32)>,
+    /// For a worn tape: by what all it remembers was divided at the last change, see `tape_over`; what it heard last has to go
+    /// by the same number, though the gain may have moved on since.
+    softer: Vec<f32>,
+    /// A drive that remembers nothing has moved behind another effect: of the 4 ms, what lies up to it takes the first
+    /// half and what follows the second, or it would drive what is still on its way. Up to which effect; 0: none has.
+    halves: u64,
+    /// While a part that goes away plays its last 4 ms, it writes down what
+    /// each of them hears.
+    tells: bool,
+    told: u64,
+    /// What its form before the last change still has to say, over 4 ms.
+    tail: Tail,
+    /// The way out: how far it is down for another part, whether it is muted
+    /// and how far that has gone, whether others are heard alone, and where it
+    /// goes. `plain` while all of that changes nothing.
+    down: Down,
+    muted: bool,
+    open: f32,
+    solo: bool,
+    heard: bool,
+    alone: f32,
+    sends: [Send; 5],
+    plain: bool,
+    /// For a group: whether anything came in; and what parts that are gone
+    /// still say to it.
+    hears: bool,
+    rest: Tail,
+    /// Its own clock, if its sound comes out late; none if not.
+    ahead: Vec<Ahead>,
+    /// For a recorded part: where it reads its pieces.
+    reader: Vec<Reads>,
+    /// After a change of `even`: from where it goes to the new one, and frames until it is there.
+    even_from: f32,
+    even_left: u64,
+    /// Nothing of it was heard in its last row, worked out or not.
+    quiet: bool,
+    /// For a kit: one for each drum.
+    drums: Vec<Part>,
+}
+/// 4 ms that were worked out when the song changed. `at` is EASE when nothing is left.
+pub struct Tail {
+    l: Vec<f32>,
+    r: Vec<f32>,
+    at: u64
+}
+/// How far a part gives way: by one step a frame towards `floor` while the
+/// other sounds and 10 ms longer, and back up after that.
+@derive(Copy)
+pub struct Down {
+    floor: f32,
+    attack: f32,
+    release: f32,
+    gain: f32,
+    hold: u64,
+    /// How far `gain` is from 1: near 1 it alone could no longer move.
+    far: f32
+}
+/// Where a part goes: the bus of a group, or MAIN. On its way from one to the
+/// other it is on both.
+@derive(Copy)
+pub struct Send {
+    to: u64,
+    level: f32,
+    up: bool
+}
+const MAIN: u64 = 1000000
+const PLACES_OUT: u64 = 5
+/// A group as it was before a change, or that is gone: it plays on for 4 ms,
+/// hearing the bus `hears`. Beside the new one, since what it hears comes only
+/// while it is played.
+pub struct Past {
+    plan: PartPlan,
+    sound: Sound,
+    frame: u64,
+    hears: u64,
+    left: u64
+}
+
+/// Rows to work in. Nothing in them outlives a call. `short` is a row for notes
+/// that begin inside the other one.
+pub struct Desk {
+    short: Row,
+    a: Vec<simd<f32, 4>>,
+    b: Vec<simd<f32, 4>>,
+    wires: Vec<[simd<f32, 4>; 16]>,
+    stack: Vec<[simd<f32, 4>; 16]>,
+    ins: Vec<[simd<f32, 4>; 16]>,
+    saws: Vec<f32>,
+    mix: [simd<f32, 4>; 16],
+    left: [f32; 16],
+    right: [f32; 16],
+    steer: Vec<[f32; 16]>,
+    /// The part before its effects, then after each of them.
+    past_l: Vec<[f32; 16]>,
+    past_r: Vec<[f32; 16]>,
+    /// What a group hears in this row.
+    in_l: [f32; 16],
+    in_r: [f32; 16],
+    wet_l: [f32; 16],
+    wet_r: [f32; 16],
+    /// No note: what steers an effect knows none. Made once, since it is large.
+    none: Pair,
+    /// For the part that is filled in: whether it gives way, to what, and
+    /// whether that is loud in this row. And how loud it is itself, if another
+    /// one listens to it.
+    gives: bool,
+    key: [f32; 16],
+    over: bool,
+    own: [f32; 16],
+    /// What a window looks at, see `sheet.blood`; and the clock at the beginning of this row.
+    sheets: Vec<Sheet>,
+    now: u64
+}
+/// `tail` is what parts that are gone still have to say, over 4 ms.
+// Up to `heard`, at the tempo `heard_bpm`, the notes have begun.
+pub struct Player {
+    pub frame: u64,
+    heard: u64,
+    heard_bpm: f64,
+    parts: Vec<Part>,
+    desk: Desk,
+    tail: Tail,
+    /// The rows of parts on their way out, one for each part, and the frame by
+    /// frame loudness of those another one listens to. `bus`: what goes into
+    /// each group; behind them stand the groups that are gone.
+    outs_l: Vec<[f32; 16]>,
+    outs_r: Vec<[f32; 16]>,
+    keys: Vec<[f32; 16]>,
+    over: Vec<bool>,
+    bus_l: Vec<[f32; 16]>,
+    bus_r: Vec<[f32; 16]>,
+    past: Vec<Past>,
+    past_parts: Vec<Part>,
+    /// What was given out since `how_loud` last asked: the loudest sample, how many a file cuts off, and the frame of
+    /// the song of the first one.
+    most: f32,
+    overs: u64,
+    over_at: u64,
+    /// What waits for the ceiling of the Master, see ceiling.blood.
+    front: Front,
+    /// A hand asked for another place and nothing of it was given out yet; and how often it was, see `arrived`.
+    asked: bool,
+    came: u64,
+    /// The frame of the song on which the last row ended, and whether the song went on in it: what waits is from before it.
+    row_end: u64,
+    row_moved: bool,
+    /// Which part is the Master, and where the four knobs of its mix are when they do nothing.
+    sum: u64,
+    sum_knobs: [f32; 4],
+    /// Rows are worked out whole, at every 16th frame of the song. What was not
+    /// asked for yet waits here, so the size of the blocks changes no sample.
+    /// `frame` is how far that is.
+    ahead_l: [f32; 16],
+    ahead_r: [f32; 16],
+    ahead: u64,
+    /// Every knob of every part may be turned.
+    hands: bool,
+    /// The song stands: only keys, effects and what rings are heard. `clock`
+    /// goes on all the same.
+    stands: bool,
+    clock: u64,
+    /// The song goes round: at `loop_to` it goes on at `loop_from`.
+    loops: bool,
+    loop_from: u64,
+    loop_to: u64,
+    /// Only with late parts, else empty: a second set of each, in which order they
+    /// go to another place, the jump itself and how long the old place is still
+    /// heard; and what goes into the old set of a late group.
+    others: Vec<Part>,
+    order: Vec<u64>,
+    /// At this `clock` the late parts were put where they are: until it goes on, nobody has heard them.
+    put: u64,
+    jump: Jump,
+    fades: u64,
+    olds_l: Vec<[f32; 16]>,
+    olds_r: Vec<[f32; 16]>,
+    /// 4 ms for each that its old place still says when the song changes then; and
+    /// whether they have been run up at all.
+    lasts: Vec<Tail>,
+    ran: bool,
+    /// Made ahead, so that `take_over` finds all it needs (see `player_ready`):
+    /// for each of its groups, the last first, how it plays on once it is gone;
+    /// and two rows of 4 ms.
+    ready: bool,
+    store: space.Store,
+    own: Vec<Past>,
+    own_parts: Vec<Part>,
+    work_l: Vec<f32>,
+    work_r: Vec<f32>
+}

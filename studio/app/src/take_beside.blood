@@ -1,0 +1,136 @@
+namespace app
+
+// The take's own file is written beside the window, as the song is: the window only gives away what was sung. See record/src/beside.blood.
+
+const NOT_WHERE: str = "Not begun: the song is not where it was. Open it again"
+// Its folder got another name, or it was moved: the take would begin a new folder under the old name.
+fn song_is_there(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
+
+/// One take from its paper to its end. It ends when the window stops it, or by itself.
+fn take_beside(song: str, want: record.Want, rate: u64, taken: Vec<str>, move queue: std.sync.Shared<record.Queue>) -> TakeBack needs { std.sys.Fs, record.Drive } {
+    let made: Result<record.Run, str> = if !song_is_there(song) { .Err(NOT_WHERE) } else { try { .Ok(record.begin(song, want, rate, 1u64, taken)?) } catch {
+        record.Trouble { why, .. } => .Err(why.clone()),
+        std.sys.IoError { .. } => .Err("The take could not be begun: the song's folder does not write"),
+    } }
+    let end = match move made {
+        .Err(why) => TakeBack.NotBegun { why: why.clone() },
+        // The queue is new for each take.
+        .Ok(r) => { r.n = 1u64; queue.with({ q => r.writes_beside(q) }); TakeBack.Ended { end: r.finish() } },
+    }
+    std.sync.Shared.release(move queue)
+    end
+}
+
+fn Pretend.goes_away(mut m: Pretend, what: Away) { m.away = what; m.away_at = std.perf.now_ns() }
+
+const NO_SONG: str = "Recording did not begin: the song changed. Press Record again"
+const NOT_TAKEN: str = "Recording did not begin. Undo the last change, or ask your agent"
+/// What the engine says of a song goes by the names in the file. Nobody who sings knows them.
+fn in_plain_words(why: str) -> str { if why.starts_with("The song does not take it") { "the song does not take it" } else { why.clone() } }
+const PAPERS_MOST: u64 = 3
+// What a take's paper says of the song, and what the count-in goes by.
+fn rests_on(app: app_ui.StudioState, song: std.json.Value, part: str) -> str { "${app.song.bpm} ${app.song.beats} ${record.new_session(song)} ${name_at(song, ["parts", part.clone(), "line"])}" }
+/// Another program, or a hand, changed the song since the paper was written, in what the paper says of it. Asked in the round in which the count
+/// begins, so what is counted in and what the take is written down with are one and the same.
+fn Pretend.is_outdated(mut m: Pretend, app: app_ui.StudioState, sess: SongSession) -> bool {
+    let json = sess.history.current_json()
+    if json == m.asked_of && m.rests.starts_with("${app.song.bpm} ") { return false }
+    let now = try { rests_on(app, std.json.Value.parse(json)?, m.part) } catch { _ => return true }
+    m.asked_of = json.clone()
+    now != m.rests
+}
+// The paper goes, and as soon as it has gone there is another one.
+fn Pretend.takes_back(mut m: Pretend) { m.anew = true; m.early = true; m.queue.with({ q => q.stop() }); m.goes_away(.Ends) }
+// Nobody will sing.
+fn Pretend.gives_up(mut m: Pretend, mut app: app_ui.StudioState, mut p: player.Player) needs { player.Desk } {
+    m.over(mut app, mut p)
+    m.anew = false
+    if m.away is .Writes { m.early = true; m.queue.with({ q => q.stop() }); m.goes_away(.Ends) }
+}
+// What was waited for is there: the bar does not say it any longer, nor what the other program's change is called.
+fn Pretend.unsays(mut m: Pretend, mut app: app_ui.StudioState) {
+    let was = std.mem.replace(mut m.waiting, "")
+    if was == "" { return }
+    if app.notice_text == was { app.notice_text = "" }
+    if app.change_summary == live.line_read(was, app.song.parts) { app.change_summary = STILL_ASKED.clone() }
+}
+
+/// How fast both devices ran, as soon as nothing else is waiting for the helper.
+fn Pretend.clocks_go(mut m: Pretend, path: str) needs { std.sys.Fs, record.Drive } {
+    if m.job.is_some() { m.clocks_for = path.clone(); return }
+    m.next(TakeJob.Clocks { path: path.clone(), text: std.mem.replace(mut m.clocks_text, "") })
+}
+
+/// What the made-up voice sang, to the recorder. False: the run has ended.
+fn Pretend.gives_sung(mut m: Pretend, now: u64) -> bool needs { std.sys.Fs, record.Drive } {
+    let beside = m.away is .Writes || m.away is .Ends
+    let goes_on = beside
+    // At most a second at a time: also after the window hung for longer than the recorder has room for, nothing is left out.
+    loop {
+        let next = std.num.min(m.sung.len(), m.fed + 48000u64)
+        // Whoever writes stands still: it stays here until there is room.
+        if beside && m.queue.with({ q => q.room_left() }) < next - m.fed { break }
+        if next > m.fed { let _ = m.queue.with({ q => q.hears(m.sung[m.fed..next], m.sung[0..0], m.fed) }) }
+        m.fed = next
+        if beside { goes_on = m.queue.with({ q => q.runs() }) != 0u64 }
+        else if std.mem.replace(mut m.run, .None) is .Some(r) { goes_on = m.queue.with({ q => r.turn(q, now.to_i64()) }); m.holds(move r) }
+        if m.fed >= m.sung.len() || !goes_on { break }
+    }
+    if beside { m.queue.with({ q => q.plays(std.perf.now_ns()) }) }
+    goes_on
+}
+
+/// The end of a take that is written beside: once all of it is there the run stops, and whoever writes brings it to its end.
+fn Pretend.hands_over(mut m: Pretend) needs { std.sys.Fs, record.Drive, input.Input } {
+    if m.card.kind is .None {
+        if m.gives_sung(0u64) && m.fed < m.sung.len() { return }
+        m.queue.with({ q => q.stop() })
+    } else {
+        let q = m.queue.share()
+        let all = q.with({ q => input.says_clocks(m.card.h, q); m.card.heard.hands_over(q) })
+        std.sync.Shared.release(move q)
+        if !all { return }
+    }
+    m.hands = false
+}
+
+/// So long a take may take to be kept before it is said that going would lose of it.
+const HANGS_NS: u64 = 10000000000
+/// Whoever keeps the take does not come back.
+fn Pretend.hangs(m: Pretend) -> bool { m.away != .Nothing && !(m.away is .Writes) && std.perf.now_ns() - m.away_at > HANGS_NS }
+/// What would become of the last take if the window went now. See closing.blood.
+fn Pretend.stands(m: Pretend, sess: SongSession) -> TakeStands needs { std.sys.Fs } {
+    if m.stuck.is_some() { .Stuck } else if m.hangs() { .Hangs } else if m.at_work() { .Works }
+    else if m.miss != "" && (m.miss == NOT_SAFE || !m.in_song(sess)) { .Beside } else { .Rests }
+}
+
+/// Whoever writes the take stands still while somebody sings. "" or what is to be said, once when it begins and once when it is over.
+const SING_ON: str = "$NO_ANSWER Sing on: the take waits in memory"
+const DISK_BACK: str = "The disk answers again. The take is being written"
+fn Pretend.writes_slowly(mut m: Pretend, mut app: app_ui.StudioState, real: u64) -> str {
+    if m.away is .Nothing && m.phase is .Rests && (m.waiting == DISK_BACK || m.waiting == SING_ON) { m.unsays(mut app) }
+    if !(m.away is .Writes) || !(m.phase is .Counts || m.phase is .Runs) { m.still_at = real; m.still = false; return "" }
+    let (put, got) = m.queue.with({ q => q.stands_at() })
+    // It is written up to where it is sung, and that could be read.
+    if m.waiting == DISK_BACK && put == got && real > m.answered && real - m.answered > 1000000000u64 { m.unsays(mut app) }
+    if got != m.got || put == got {
+        m.got = got
+        m.still_at = real
+        if !std.mem.replace(mut m.still, false) { return "" }
+        m.answered = real
+        m.waiting = DISK_BACK.clone()
+        return DISK_BACK.clone()
+    }
+    if m.still || real - m.still_at < SLOW_NS { return "" }
+    m.still = true
+    m.waiting = SING_ON.clone()
+    SING_ON.clone()
+}
+
+/// The window goes in the middle of a take: it is brought to its end, as with Stop. False: whoever writes does not come back.
+fn Pretend.ends_beside(mut m: Pretend, mut app: app_ui.StudioState, mut p: player.Player, sess: SongSession) needs { player.Desk, std.sys.Fs, std.sys.Clock, record.Drive, input.Input } {
+    if m.away is .Writes {
+        if m.card.kind is .None || m.phase is .Begins { m.over(mut app, mut p); let _ = m.keep(mut app, sess) } else { let _ = m.card_ends(mut app, mut p, sess) }
+    }
+    while m.hands && !m.hangs() { m.hands_over(); if m.hands { std.time.sleep(std.time.millis(2)) } }
+}

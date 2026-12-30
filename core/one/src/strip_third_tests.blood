@@ -1,0 +1,81 @@
+namespace one
+
+// A strip on the way to another `even`.
+test "even of a strip glides to 1 as to any other value, and back from there" {
+    let text = ""
+    for (from, to) in [("0.5", 1.0f32), ("4", 1.0), ("0.5", 0.9)] {
+        let s = strip_of(rs_json(s_plain("-12", from)))?
+        let (l, r, x) = ([0.0f32; 16], [0.0f32; 16], [0.25f32; 16])
+        for _ in 0..10u64 { strip_row(mut s, x, .None, mut l, mut r) }
+        let (last, most, back) = (l[15], 0.0f32, 0.0f32)
+        let _ = strip_even(mut s, to)
+        for _ in 0..100u64 { strip_row(mut s, x, .None, mut l, mut r); for v in l { most = std.f32.max(most, (v - last).abs()); last = v } }
+        // Long after that a little less.
+        let _ = strip_even(mut s, 0.95)
+        for _ in 0..100u64 { strip_row(mut s, x, .None, mut l, mut r); for v in l { back = std.f32.max(back, (v - last).abs()); last = v } }
+        if most > 0.01 || back > 0.01 { text = "$text $from to $to: step $most, then to 0.95: step $back;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+
+test "a drawn knob stays where it is when something else changes while the song stands behind its loop" {
+    let text = ""
+    for late in [false, true] { for loops in [false, true] { for edit in ["{\"set\":\"title\",\"to\":\"x\"}", "{\"set\":\"bpm\",\"to\":150}", "{\"set\":\"sounds.growl.voice.amp.release\",\"to\":36}"] {
+        let it = if late { THIRD_TUNE } else { THIRD_NO }
+        let v = after(song(), ["{\"drop\":\"parts.kick\"}", "{\"set\":\"lines.low\",\"to\":[]}", "{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp\"}", "{\"set\":\"sounds.growl.after\",\"to\":[$it]}", "{\"set\":\"bass.drawn.mix.gain\",\"to\":[[0,0],[4,1]]}"])?
+        let (p, q) = (plan(v)?, plan(after(v, [edit.clone()])?)?)
+        let a = player_new(p, false)
+        if loops { assert go_round(mut a, p, true, 0, 24000) }
+        let _ = play(mut a, p, 9600, 256)
+        stand(mut a)
+        seek(mut a, p, 72000)
+        assert press(mut a, p, 0, 57.0, 127.0)
+        let _ = play(mut a, p, 24000, 256)
+        let was = loudest_of(play(mut a, p, 4800, 64)[..])
+        let b = rs_over(mut a, p, q)
+        let _ = play(mut b, q, 9600, 64)
+        let now = loudest_of(play(mut b, q, 4800, 64)[..])
+        if (now - was).abs() > 0.05 { text = "$text late $late loop $loops ${if edit.contains("title") { "title" } else if edit.contains("bpm") { "bpm" } else { "sound" }}: $was then $now;" }
+    } } }
+    std.test.assert_eq(text, text == "", true)
+}
+
+// The strip is made 1/3 s into a take that goes on; 3 s later all that rang before is gone.
+test "which effects go by a clock of their own" {
+    let text = ""
+    for (name, block) in s_blocks() {
+        let (v, _) = changed_all(s_song("{\"title\":\"Chain\",\"knobs\":{},\"after\":[$block]}", "", ""), ["{\"set\":\"bpm\",\"to\":120}"])?
+        let p = plan_of(v)?
+        let shelf = s_shelf()
+        let a = player_with(p, shelf, false)
+        let heard = hear(mut a, p, shelf, 190000, 64)
+        off(move shelf)
+        let s = strip_of(rs_json(strip_text(v, "lead", "")?))?
+        let (x, most) = (s_sung(0.3), 0.0f32)
+        for row in 1003..11800u64 {
+            let (y, l, r) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
+            for n in 0..16u64 { y[n] = x[16 * row + n] }
+            strip_row(mut s, y, .Some(16 * row), mut l, mut r)
+            if row > 10000 { for n in 0..16u64 { most = std.f32.max(most, (l[n] - heard[2 * (16 * row + n - s.late)]).abs()) } }
+        }
+        if most > 0.003 && !" crush worn_tape worn_echo chorus doubles ".contains(" $name ") { text = "$text $name $most;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+
+// At rest a part works out one row in 512 frames, and `rests` is false after it.
+test "even changed in silence, at any row, with the stroke right behind it" {
+    let text = ""
+    for k in 0..33u64 {
+        let at = 48000 + 16 * k
+        let beat = at.to_f64() / 24000.0
+        let v = after(song(), ["{\"drop\":\"parts.bass\"}", "{\"set\":\"sounds.drum.knobs.length.start\",\"to\":30}", "{\"set\":\"lines.beat\",\"to\":[[0,0.1,45,127],[$beat,0.1,45,127]]}", "{\"set\":\"kick.even\",\"to\":8}"])?
+        let (p, q) = (plan(v)?, plan(after(v, ["{\"set\":\"kick.even\",\"to\":1}"])?)?)
+        let a = player_new(p, false)
+        let _ = play(mut a, p, at, 16)
+        let b = rs_over(mut a, p, q)
+        let x = loudest_of(play(mut b, q, 192, 16)[..])
+        if x > 1.0 { text = "$text ${at % 512}: $x;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}

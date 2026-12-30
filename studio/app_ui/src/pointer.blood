@@ -1,0 +1,94 @@
+namespace app_ui
+
+// Which pointer the Mac shows: what a press would do at this place, in the whole window.
+
+/// The pointers of the Mac that Studio shows.
+@derive(Copy, Eq)
+pub enum HandShape { Arrow, Finger, Sideways, UpDown, Cross, Open, Closed, Plus, Pencil, Scissors, Eraser }
+
+pub fn hand_word(h: HandShape) -> str {
+    match h { .Arrow => "arrow", .Finger => "finger", .Sideways => "sideways", .UpDown => "updown", .Cross => "cross", .Open => "open", .Closed => "closed", .Plus => "plus", .Pencil => "pencil", .Scissors => "scissors", .Eraser => "eraser" }
+}
+
+pub fn StudioState.pointer_shape(s: StudioState, w: ui.Scene<StudioMsg>) -> HandShape {
+    if s.pulls_tempo(w) || s.below_held || s.inst_drag_on && !s.panel.pulls { return .UpDown }
+    if s.panel.pulls { return .Sideways }
+    if s.small_drag_on || s.mix_drag_on || s.master.held { return .Sideways }
+    if s.chain.on && s.chain.moved { return .Closed }
+    if s.piece_held() { return if s.piece.grip is .Level { .UpDown } else if !(s.piece.grip is .Whole) { .Sideways } else if s.piece.copy { .Plus } else { .Closed } }
+    if s.block_held() { return if s.block.copy { .Plus } else { .Closed } }
+    s.notes_shape() ?? shape_on_loop(s, w) ?? shape_on_row(s, w) ?? shape_on_sound(s, w)
+}
+
+// The ends of the loop, over the bar numbers.
+fn shape_on_loop(s: StudioState, w: ui.Scene<StudioMsg>) -> Option<HandShape> {
+    let ruler = ui.key("window").child("root").child("chassis").child("ruler").child("bars").child("ticks")
+    let hold = if s.ruler_held() { s.ruler.hold } else if w.hovered() == ruler && w.rect_of(ruler) is .Some(r) { loop_hold_at(s, w.eph.pointer_x - r.x, w.eph.pointer_y - r.y, r.w) } else { return .None }
+    if hold is .Start | .End { .Some(.Sideways) } else { .None }
+}
+
+// Pan and level of a part, and its bars in the song: what can be pulled, and what can be taken and moved.
+fn shape_on_row(s: StudioState, w: ui.Scene<StudioMsg>) -> Option<HandShape> {
+    let on = w.hovered()
+    if on.is_none() { return .None }
+    if on == master_part("fader") { return .Some(if s.keys_down & KEY_OPTION != 0 { .Arrow } else { .Sideways }) }
+    for (section, line) in [("level", "pan"), ("level", "volume"), ("sound", "knob0"), ("sound", "knob1"), ("sound", "knob2"), ("sound", "knob3")] {
+        if on != panel_part(section, line).child("slider") { continue }
+        let part = selected_index(s)
+        return .Some(if s.keys_down & KEY_OPTION != 0 || part < s.song.parts.len() && s.song.parts[part].locked { .Arrow } else { .Sideways })
+    }
+    let rows = ui.key("window").child("root").child("chassis").child("tracks")
+    for i in 0..s.song.parts.len() {
+        let row = rows.index(i)
+        if on == head_part(row, "fader") {
+            // With Option a press puts the value back.
+            return .Some(if s.song.parts[i].locked || s.keys_down & KEY_OPTION != 0 { .Arrow } else { .Sideways })
+        }
+        if on != row.child("lanebox").child("lane") { continue }
+        let .Some(r) = w.rect_of(on) else { return .None }
+        if r.w > 1.0 && s.song.parts[i].records {
+            let beat = s.view.from_beat + ((w.eph.pointer_x - r.x) / r.w).to_f64() * s.view.span_beats
+            if s.keys_down == 0u32 && !s.rec.busy() && !s.song.parts[i].locked && s.shape_at(i, beat, w.eph.pointer_y - r.y, r.w) is .Some((_, g)) { return .Some(if g is .Level { .UpDown } else { .Finger }) }
+            let .Some((_, grip)) = s.piece_at(i, beat, r.w) else { return .Some(.Arrow) }
+            return .Some(if s.rec.busy() || s.song.parts[i].locked { .Arrow } else if !(grip is .Whole) { .Sideways } else if s.keys_down & KEY_OPTION != 0 { .Plus } else { .Open })
+        }
+        if r.w <= 1.0 || note_part_readonly(s.song.parts[i]) { return .Some(.Arrow) }
+        let beat = s.view.from_beat + ((w.eph.pointer_x - r.x) / r.w).to_f64() * s.view.span_beats
+        // With Shift or Cmd a press takes no bars.
+        if s.keys_down & (KEY_SHIFT | KEY_CMD) != 0 || s.block_at(i, beat) is .None { return .Some(.Arrow) }
+        return .Some(if s.keys_down & KEY_OPTION != 0 { .Plus } else { .Open })
+    }
+    .None
+}
+
+// The line over the space below the song, and the knobs and numbers of one open sound.
+fn shape_on_sound(s: StudioState, w: ui.Scene<StudioMsg>) -> HandShape {
+    let on = w.hovered()
+    if on.is_none() { return .Arrow }
+    if on == ui.key("window").child("root").child("chassis").child("line") { return .UpDown }
+    let part = selected_index(s)
+    // With Option a press puts a value back and pulls nothing.
+    if !s.instrument_open || s.second_part.is_some() || s.second_stage != "" || s.keys_down & KEY_OPTION != 0 || part_is_locked(s, part) { return .Arrow }
+    let all = active_controls_for_part(s, s.song.parts[part])
+    for i in 0..all.knobs.len() { if on == knobs_at(s).child("knobs_row").index(i).child("dialbox") { return if all.knobs[i].disabled { .Arrow } else { .UpDown } } }
+    for i in 0..all.small_vals.len() { if on == knobs_at(s).child("small_vals_row").index(i).child("pill") { return if all.small_vals[i].disabled { .Arrow } else { .Sideways } } }
+    .Arrow
+}
+
+/// For a hand without a window: the tool, the pointer, what is picked, and what lies under the pointer.
+pub fn pointer_line(s: StudioState, w: ui.Scene<StudioMsg>) -> str {
+    let part = selected_index(s)
+    let all = if part < s.song.parts.len() { s.song.parts[part].notes.len() } else { 0u64 }
+    "pointer\t${hand_word(s.pointer_shape(w))}\t${tool_word(s.tool_with(s.keys_down))}\t${s.picked_notes()}\t${all}"
+}
+
+/// Whether a press or its letting go reaches the window at all. Only the left button acts; Control with a click is the
+/// Mac's right click, which has a menu of its own. Asked once, where every event comes in, so that no place in the window has to think of it.
+pub fn StudioState.hears_press(mut s: StudioState, down: bool, button: ui.Button, control: bool) -> bool {
+    if down && (button is .Right || button is .Left && control) { s.side_asked = true }
+    if !(button is .Left) { return false }
+    if down { s.side_press = control; return !control }
+    let side = s.side_press
+    s.side_press = false
+    !side
+}

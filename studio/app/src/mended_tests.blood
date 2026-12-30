@@ -1,0 +1,217 @@
+namespace app
+
+// Repeat, export, bringing in and fades: cases that once went wrong.
+
+priv fn md_shape(path: str, says: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, one.Wrong, std.Malformed, live.LiveError } {
+    atomic_write_text(path, sw_after(read_song_file(path)?, ["{\"set\":\"lines.sung\",\"to\":[{\"as\":\"p1\",\"at\":4,\"of\":\"low\",\"from\":0,\"to\":4$says}]}"])?)?
+}
+// What is sung over this place, as the takes put it into the line.
+priv fn md_sung(text: str, beat: f64) -> str fails { std.json.Bad, one.Wrong } {
+    let r = takes.Recording { id: "", file: "", sum: "", rate: 48000u64, channels: 1u64, frames: 0u64, peak: 0.0, used: true }
+    for q in player.recordings(text) { if q.id == "short" { r = q.clone() } }
+    let w = record.Want { name: "sings", part: "sings", line: "sung", start: beat, beat, bpm: 127.0, session: "session", title: "", late_ms: 0.0, late_from: "unknown" }
+    let (all, _) = record.changes_for(std.json.Value.parse(text)?, r, w, "")
+    sw_after(text, all)?
+}
+
+test "a take that fades out over the end of a loop is in the loop as it is in the song, but for the first moment, whether it rings out or not" {
+    provide { std.sys.Host } {
+        let path = shape_song("mended-loop")?
+        defer away(path)
+        let dir = path[0..path.len() - 10].clone()
+        for says in ["", ",\"fades\":[3,1500]", ",\"fades\":[1500,3000]"] {
+            md_shape(path, says)?
+            let text = read_song_file(path)?
+            let pairs: Vec<(f64, f64)> = [(4.0, 11.0), (0.0, 12.0), (8.0, 10.0)]
+            for (from, to) in pairs {
+                for rings in [false, true] {
+                    let job = el_job(text, dir, if rings { "r.wav" } else { "e.wav" }, .Some(AudioLoop { from, to, rings }))
+                    job.solo = ["sings"]
+                    assert sa_why(save_audio(job, audio_way())) == "whole"
+                }
+                let (e, r) = (el_sound("$dir/e.wav")?, el_sound("$dir/r.wav")?)
+                let far = 0.0f32
+                // At its beginning the exact one has what was let go at the turn, for 3 ms.
+                for i in 960u64..e.len() / 3u64 { far = std.f32.max(far, (sa_word(e.view_of(), i * 3u64) - sa_word(r.view_of(), i * 3u64)).abs()) }
+                std.test.assert_eq("[$says] $from to $to: $far apart, ${(r.len() - e.len()) / 6u64} frames more", far == 0.0 && r.len() - e.len() <= 864u64, true)
+                // And no step where it is let go: a tone of 220 Hz makes none over 0.0144 at half of full level.
+                let before = 0.0f32
+                for i in e.len() / 6u64 - 50u64..r.len() / 6u64 { let x = sa_word(r.view_of(), i * 6u64); if i > e.len() / 6u64 - 50u64 { assert (x - before).abs() < 0.03 }; before = x }
+            }
+        }
+    }
+}
+
+test "recorded over a part of a take with fades, the rest sounds as it did" {
+    provide { std.sys.Host } {
+        let path = shape_song("mended-over")?
+        defer away(path)
+        atomic_write_text(path, sw_after(read_song_file(path)?, [sw_wav(path, "short", 440.0, 1u64)?])?)?
+        // 4 s from beat 4; the new one is 1 s long. The last number: how many dB louder it may be where a new edge lies in a
+        // fade that would have to begin in its middle.
+        let all: Vec<(str, f64, f64)> = [("", 7.5, 0.0), (",\"fades\":[1500,3]", 7.5, 0.0), (",\"fades\":[3,1500]", 7.5, 0.0), (",\"fades\":[3,1500]", 4.5, 0.0), (",\"gain\":0.5,\"fades\":[2000,2000]", 7.5, 0.0), (",\"fades\":[1500,3]", 4.5, 1.7), (",\"fades\":[2000,2000]", 4.5, 4.2)]
+        for (says, beat, louder) in all {
+            md_shape(path, says)?
+            let text = read_song_file(path)?
+            let over = md_sung(text, beat)?
+            let line = word_at(std.json.Value.parse(over)?, ["lines", "sung"])
+            let (a, b) = (shape_heard(text, path, 4096u64)?, shape_heard(over, path, 4096u64)?)
+            let from = one.frame_of(beat, 127.0)
+            let (far, up, down) = (0.0f32, 1.0f32, 1.0f32)
+            for i in 0..a.len() / 6u64 {
+                if i + 200u64 >= from && i < from + 48200u64 { continue }
+                let (x, y) = (sa_word(a.view_of(), i * 6u64), sa_word(b.view_of(), i * 6u64))
+                far = std.f32.max(far, (x - y).abs())
+                if x.abs() > 0.05 { up = std.f32.max(up, y / x); down = std.f32.min(down, y / x) }
+            }
+            let db = 20.0 * std.f64.log10(up.to_f64())
+            std.sys.Stdio.eprintln("[$says] at $beat: $far apart, up to $db dB louder; $line")
+            std.test.assert_eq("[$says] at $beat: $far apart, $db dB, $line", if louder == 0.0 { far < 0.00002 } else { db < louder && down > 0.999 }, true)
+        }
+        // Sung over the first half of a cut take and a little less than its seam: no scrap is left.
+        md_shape(path, "")?
+        let sess = SongSession.open(path, .None)?
+        assert put(mut sess, shape_step("cut|p1|8.2")) == ""
+        let line = word_at(std.json.Value.parse(md_sung(read_song_file(path)?, 6.08)?)?, ["lines", "sung"])
+        std.test.assert_eq(line, !line.contains("p1_3") && line.contains("p1_2"), true)
+    }
+}
+
+test "a cut in a fade says that the fade ends there; one beside it does not" {
+    provide { std.sys.Host } {
+        let path = shape_song("mended-cut")?
+        defer away(path)
+        md_shape(path, ",\"fades\":[1000,1500]")?
+        let sess = SongSession.open(path, .None)?
+        let first = read_song_file(path)?
+        let all: Vec<(f64, str)> = [(5.0, "the fade ends at the cut now"), (8.0, ""), (11.0, "the fade ends at the cut now")]
+        for (beat, says) in all {
+            assert put(mut sess, shape_step("cut|p1|$beat")) == ""
+            std.test.assert_eq("at $beat", sess.adds.clone(), says)
+            assert sess.undo().is_some() && read_song_file(path)? == first
+        }
+    }
+}
+
+test "halves that are put back exactly are one again, whichever was away" {
+    provide { std.sys.Host } {
+        let path = shape_song("mended-back")?
+        defer away(path)
+        md_shape(path, "")?
+        let sess = SongSession.open(path, .None)?
+        assert put(mut sess, shape_step("cut|p1|8.2")) == ""
+        let line = tc_line(path)?
+        for id in ["p1_2", "p1"] {
+            assert put(mut sess, shape_step("move|$id|30")) == "" && tc_line(path)? != line
+            assert put(mut sess, shape_step("move|$id|${if id == "p1" { "4" } else { "8.2" }}")) == ""
+            std.test.assert_eq(id, tc_line(path)?, line)
+        }
+    }
+}
+
+test "files that end early say so; noise, silence and absurd numbers are refused; too loud ones are made softer; a link works" {
+    provide { std.sys.Host, Coder } {
+        let (path, from) = bs_dir("mended-files")?
+        defer away(path)
+        let text = read_song_file(path)?
+        let info = read_song(text)?
+        let wav = bs_wav(48000u64, 2u64, 24u64, 1.0)
+        std.sys.Fs.write("$from/good.wav", wav.clone())?
+        std.sys.Fs.write_atomic("$from/half.wav", wav[0..44 + 144000])?
+        let mp3 = std.sys.Fs.read(ss_resolve_path(["studio/tests/studio/sound-files/two-tones.mp3"])?)?
+        std.sys.Fs.write_atomic("$from/half.mp3", mp3.view_of()[0..mp3.len() / 2u64])?
+        let hurt = mp3.view_of().to_vec()
+        let bad = false
+        for i in 6000..6500u64 { hurt[i] = 0u8; bad = true }
+        std.sys.Fs.write("$from/hurt.mp3", hurt)?
+        std.sys.Fs.write("$from/loud.wav", bs_wav(48000u64, 2u64, 32u64, 40.0))?
+        std.sys.Fs.write("$from/absurd.wav", bs_wav(48000u64, 2u64, 32u64, 1000000000000.0))?
+        // Written by a program that did not know the end: 0x7ffff000 and 0xffffffff stand where the length should be.
+        for (name, last, first) in [("open.wav", 127u8, 0u8), ("open2.wav", 255u8, 255u8)] {
+            let open = wav.clone()
+            open[40] = first; open[41] = if first == 0u8 { 240u8 } else { 255u8 }; open[42] = 255u8; open[43] = last
+            std.sys.Fs.write("$from/$name", open)?
+        }
+        std.sys.Fs.write("$from/silent.wav", bs_wav(48000u64, 1u64, 16u64, 0.0))?
+        std.sys.Fs.symlink("good.wav", "$from/link.wav")?
+        let all: Vec<(str, str)> = [("good.wav", "Brought in good.wav, 2 beats"), ("open.wav", "Brought in open.wav, 2 beats"), ("open2.wav", "Brought in open2.wav, 2 beats"), ("half.wav", "Brought in half.wav, 1 beat. This file ends early: 0.5 of 1.0 seconds"), ("half.mp3", "Brought in half.mp3, 1 beat. This file ends early: 0.5 of 1.0 seconds"), ("hurt.mp3", "Brought in hurt.mp3. A little of this file is damaged and missing"), ("loud.wav", "Brought in loud.wav, 2 beats. 20.0 dB too loud, made softer"), ("link.wav", "Brought in link.wav, 2 beats")]
+        let texts: Vec<str> = []
+        for (name, says) in all {
+            match sound_in(path, text, "$from/$name") {
+                .Err(why) => { std.test.assert_eq(name, why, "") },
+                .Ok(s) => {
+                    let step = sound_step(text, info, s, "", 4.0)?
+                    if name == "loud.wav" { texts.push(step.word_val.clone()) }
+                    std.test.assert_eq("$name: ${step.tells}", step.tells.clone(), says)
+                },
+            }
+        }
+        // The loudest sample of the take in the song is just under full level.
+        let song = sw_after(text, texts[0].split("\n"))?
+        assert sa_why(save_audio(el_job(song, path[0..path.len() - 10], "out.wav", .None), audio_way())) == "whole"
+        let (b, top) = (el_sound("${path[0..path.len() - 10]}/out.wav")?, 0.0f32)
+        for i in 0..b.len() / 3u64 { top = std.f32.max(top, sa_word(b.view_of(), i * 3u64).abs()) }
+        std.test.assert_eq("top $top", top > 0.98 && top < 1.0, true)
+        let count = std.sys.Fs.list(folder.folder_of(path))?.len()
+        assert bs_why(sound_in(path, text, "$from/absurd.wav")) == "holds numbers far too large for a sound"
+        assert bs_why(sound_in(path, text, "$from/silent.wav")) == "holds only silence"
+        let n = 7u64
+        for k in 0..40u64 {
+            let noise: Vec<u8> = []
+            for i in 0..20000u64 { n = (n * 48271u64) % 2147483647u64; noise.push(((n >> 8u64) & 255u64).to_u8()) }
+            std.sys.Fs.write("$from/noise.mp3", noise)?
+            if sound_in(path, text, "$from/noise.mp3") is .Ok(s) { std.sys.Stdio.eprintln("noise $k: ${s.rec.frames} frames, ${s.rec.peak} dB, ${s.early}"); assert s.rec.peak > -190.0 }
+        }
+        assert read_song_file(path)? == text && std.sys.Fs.list(folder.folder_of(path))?.len() >= count
+    }
+}
+
+test "a file that is written while it is read does not come in" {
+    provide { std.sys.Host, Coder } {
+        let (path, from) = bs_dir("mended-grows")?
+        defer away(path)
+        let sound = "$from/grows.wav"
+        std.sys.Fs.write(sound, bs_wav(48000u64, 2u64, 32u64, 1.0))?
+        let (text, before) = (read_song_file(path)?, changed_when(sound))
+        // Another program writes one byte more after the first look.
+        let more = bs_wav(48000u64, 2u64, 32u64, 1.0)
+        more.push(0u8)
+        std.sys.Fs.write(sound, more)?
+        std.test.assert_eq("grows", bs_why(sound_as_it_was(path, text, sound, "grows.wav", before)), "was changed while it was read; try again")
+        assert !folder.is_there(folder.folder_of(path))
+        // Looked at anew it comes in: it was the change, not the byte.
+        assert sound_as_it_was(path, text, sound, "grows.wav", changed_when(sound)) is .Ok(_)
+    }
+}
+
+// Another program that writes the last bytes of the file anew again and again, and changes nothing but its time.
+priv fn md_writes_on(path: str, x: Vec<u8>, begun: std.sync.Atomic<u64>, stop: std.sync.Atomic<u64>) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadWrite) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Fs.close_quiet(move fd)
+    while stop.load(.Acquire) == 0u64 {
+        std.sys.Fs.write_at(fd, x.len() - 8, x[x.len() - 8..x.len()]) catch { std.sys.IoError { .. } => return }
+        begun.store(1u64, .Release)
+    }
+}
+
+test "whoever brings a sound file in has looked at it before it is read" {
+    provide { std.sys.Host, Coder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (path, from) = bs_dir("mended-looks")?
+        defer away(path)
+        let (sound, x) = ("$from/writes.wav", bs_wav(480000u64, 2u64, 32u64, 1.0))
+        std.sys.Fs.write(sound, x)?
+        let text = read_song_file(path)?
+        let (begun, stop): (std.sync.Atomic<u64>, std.sync.Atomic<u64>) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        let why = scope {
+            let other = fork { md_writes_on(sound, x, begun, stop) }
+            for _ in 0..5000u64 { if begun.load(.Acquire) != 0u64 { break }; std.time.sleep(std.time.millis(1)) }
+            let why = bs_why(sound_in(path, text, sound))
+            stop.store(1u64, .Release)
+            std.tasks.Task.join_ok(move other)
+            why
+        }
+        std.test.assert_eq("begun", begun.load(.Acquire), 1u64)
+        std.test.assert_eq("writes on", why, "was changed while it was read; try again")
+        assert sound_in(path, text, sound) is .Ok(_)
+    }
+}

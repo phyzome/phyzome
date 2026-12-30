@@ -1,0 +1,172 @@
+namespace one
+
+// A strip: a sound without a voice that somebody sings or plays into. Row after row of 16 frames go
+// through the very effects a part of the song goes through (`effects` in row_effects.blood), between the same
+// two gains and before the mix. So what one hears of oneself is what the take will be in the song.
+//
+// Five effects go by a clock of their own: what `crush` holds and how `worn_tape`, `worn_echo`, `chorus` and `doubles` sway
+// at a moment depends on when they began, and in the song that is not when the strip did. With these a take sounds as rough
+// and as wavy as one heard it, not the same samples, unless both begin from silence at the same place.
+//
+// It is described like a part, with its sound beside it:
+//   {"bpm": 120, "beats": 64, "sound": {...}, "set": {...}, "off": [...], "drawn": {...}, "even": 0.7, "level": -9, "gain": 2.5}
+// Only `bpm` and `sound` have to be there. `level`: that of the session. `gain`: that of a piece of a recording, 0 to 4.
+
+/// What is later than this by itself is left out while somebody hears themselves: 5 ms. Today only `retune`.
+pub const TOO_LATE: u64 = 240
+pub struct Strip { plan: Plan, player: Player, front: f32,
+    // After another level: from where the gain in front goes to the new one, and frames until it is there.
+    front_from: f32, front_left: u64,
+    // What a piece of a recording would have in front, on top of it.
+    gain: f32,
+    /// Frames until what goes in comes out.
+    pub late: u64,
+    /// The effects left out, since they come too late to sing to.
+    pub without: Vec<str>,
+    // The frame of the song after the last row, for the lines drawn on its knobs.
+    next: Option<u64>, fresh: bool,
+    // Where the song stopped: there the drawn knobs stay.
+    held: u64 }
+
+/// The text of a strip for a part of a song: its sound with all that is set, drawn and switched off, and the
+/// gain in front that `session` asks for ("": none).
+pub fn strip_text(song: std.json.Value, part: str, session: str) -> str fails { Wrong } {
+    let .Some(all) = song.get_view("parts") else { fail Wrong { at: "parts", why: "is missing" } }
+    let .Some(one) = all.get_view(part) else { fail Wrong { at: "parts.$part", why: "is not a part of this song" } }
+    let name = text_of(one, "parts.$part", "sound")?
+    let .Some(sounds) = song.get_view("sounds") else { fail Wrong { at: "sounds", why: "is missing" } }
+    let .Some(sound) = sounds.get_view(name) else { fail Wrong { at: "sounds.$name", why: "is not a sound of this song" } }
+    let t = "{\"bpm\":${number_of(song, "", "bpm")?},\"beats\":${number_of(song, "", "beats")?},\"sound\":${sound.encode()}"
+    for key in ["set", "off", "drawn", "even"] { if one.get_view(key) is .Some(x) { t.push(",\"$key\":${x.encode()}") } }
+    if session != "" {
+        let .Some(there) = song.get_view("sessions") else { fail Wrong { at: "sessions.$session", why: "is not a session of this song" } }
+        let .Some(this) = there.get_view(session) else { fail Wrong { at: "sessions.$session", why: "is not a session of this song" } }
+        if this.get_view("level") is .Some(x) { t.push(",\"level\":${x.encode()}") }
+    }
+    t.push("}")
+    t
+}
+
+/// Reads what a strip is and makes it ready. Takes memory; the rows after that take none.
+pub fn strip_of(v: std.json.Value) -> Strip fails { Wrong } {
+    only(v, "", ["bpm", "beats", "sound", "set", "off", "drawn", "even", "level", "gain"])?
+    let .Some(sound) = v.get_view("sound") else { fail Wrong { at: "sound", why: "is missing" } }
+    if plays_notes(sound) { fail Wrong { at: "sound", why: "has a voice; one sings or plays into a sound without one" } }
+    let off: Vec<str> = []
+    if v.get_view("off") is .Some(given) {
+        let .List { items } = given else { fail Wrong { at: "off", why: "must be a list of effects" } }
+        for i in 0..items.len() { off.push(items[i].as_str() ?? "") }
+    }
+    let level: Option<f64> = .None
+    if v.get_view("level") is .Some(x) {
+        let is = number(x, "level")?
+        if !(is >= -30.0 && is <= 0.0) { fail Wrong { at: "level", why: "is $is, outside -30 to 0 dB" } }
+        level = .Some(is)
+    }
+    let gain = 1.0
+    if v.get_view("gain") is .Some(x) { gain = number(x, "gain")?; if !(gain >= 0.0 && gain <= 4.0) { fail Wrong { at: "gain", why: "is $gain, outside 0 to 4" } } }
+    let first = strip_plan(v, sound, off)?
+    let without: Vec<str> = []
+    for step in first.sounds[first.parts[0].sound].after { if late_of(step.kind) > TOO_LATE { without.push(step.id.clone()) } }
+    for id in without { off.push(id.clone()) }
+    let plan = if without.is_empty() { move first } else { strip_plan(v, sound, off)? }
+    let late = 0u64
+    for step in plan.sounds[plan.parts[0].sound].after { late = late + late_of(step.kind) }
+    // It is played as it comes: no clock of its own, nothing worked out before.
+    plan.parts[0].early = 0
+    plan.parts[0].holds = 0
+    plan.parts[0].reach = 0
+    let front = front_of(plan.sounds[plan.parts[0].sound].made_for, level) * gain.to_f32()
+    let player = player_new(plan, false)
+    for_hands(mut player, plan)
+    Strip { plan: move plan, player: move player, front: front, front_from: front, front_left: 0, gain: gain.to_f32(), late: late, without: move without, next: .None, fresh: true, held: 0 }
+}
+// A song of one recorded part without a recording.
+priv fn strip_plan(v: std.json.Value, sound: std.json.Value, off: Vec<str>) -> Plan fails { Wrong } {
+    let bpm = number_of(v, "", "bpm")?
+    let beats = if v.get_view("beats").is_some() { number_of(v, "", "beats")? } else { 4.0 }
+    let t = "{\"one\":1,\"title\":\"strip\",\"bpm\":$bpm,\"beats\":$beats,\"sounds\":{\"sound\":${sound.encode()}},\"lines\":{\"in\":[]},\"parts\":{\"strip\":{\"sound\":\"sound\",\"line\":\"in\""
+    for key in ["set", "drawn", "even"] { if v.get_view(key) is .Some(x) { t.push(",\"$key\":${x.encode()}") } }
+    if !off.is_empty() {
+        t.push(",\"off\":[")
+        for i in 0..off.len() { if i > 0 { t.push(",") }; t.push(std.json.encode(off[i])) }
+        t.push("]")
+    }
+    t.push("}}}")
+    let song = std.json.Value.parse(t) catch { _ => fail Wrong { at: "", why: "is not readable JSON" } }
+    plan_of(song)?
+}
+
+/// The knobs of its cards that can be turned while it plays: name, number, lowest and highest.
+pub fn strip_hands(s: Strip) -> Vec<(str, u64, f32, f32)> {
+    let all: Vec<(str, u64, f32, f32)> = []
+    for k in 0..s.plan.sounds[s.plan.parts[0].sound].knobs.len() { let q = s.plan.parts[0].knobs[k]; if q.hand { all.push((q.id.clone(), k, q.low, q.high)) } }
+    all
+}
+/// Turns a knob while it plays: there after 4 ms.
+pub fn strip_turn(mut s: Strip, knob: u64, value: f32) fails { Wrong } { turn(mut s.player, s.plan, 0, knob, value)? }
+
+/// `s` comes after `old`, with another row of cards: the rooms and echoes of the same name ring on in it. Both have to
+/// play the same from then on, until only `s` is heard. For the sound's thread, before the first row of `s`.
+pub fn strip_follows(mut s: Strip, old: Strip) {
+    // While the song stands, a drawn knob stays where the line was.
+    s.held = same_beat(old.held, old.plan.bpm, s.plan.bpm)
+    rings_over(mut s.player.parts[0], s.plan.sounds[s.plan.parts[0].sound].after[..], old.player.parts[0], old.plan.sounds[old.plan.parts[0].sound].after[..])
+}
+
+/// Another level of the session, in dB: the gain in front is there after 4 ms. Nothing for a sound without `made_for`.
+pub fn strip_level(mut s: Strip, level: f64) -> bool {
+    if !(level >= -30.0 && level <= 0.0) { return false }
+    s.front_from = s.front + (s.front_from - s.front) * s.front_left.to_f32() / EASE.to_f32()
+    s.front = front_of(s.plan.sounds[s.plan.parts[0].sound].made_for, .Some(level)) * s.gain
+    s.front_left = if s.front_from == s.front { 0 } else { EASE }
+    true
+}
+/// Another factor behind the last effect: there after 4 ms.
+pub fn strip_even(mut s: Strip, even: f32) -> bool {
+    if !(even >= 0.01 && even <= 32.0) { return false }
+    let was = s.plan.parts[0].even
+    let left = s.player.parts[0].even_left
+    let now = if left > 0 { was + (s.player.parts[0].even_from - was) * left.to_f32() / EASE.to_f32() } else { was }
+    s.plan.parts[0].even = even
+    s.player.parts[0].even_from = now
+    s.player.parts[0].even_left = if now == even { 0 } else { EASE }
+    true
+}
+
+/// 16 frames in, 16 frames of both sides out. `at`: the frame of the song the input belongs to, or none
+/// while the song stands. Takes no memory and never waits.
+pub fn strip_row(mut s: Strip, x: [f32; 16], at: Option<u64>, mut l: [f32; 16], mut r: [f32; 16]) {
+    let (frame, moves) = match at { .Some(f) => (f, true), .None => (s.held, false) }
+    let part = s.plan.parts[0]
+    let sound = s.plan.sounds[part.sound]
+    if at is .Some(f) { if s.next != at { strip_goes_to(mut s.player.parts[0], part, f, !s.fresh) }; s.next = .Some(f + ROW); s.held = f + ROW } else { s.next = .None }
+    s.fresh = false
+    for n in 0..ROW {
+        // What is no number, or far too loud, would stay for ever.
+        let front = if s.front_left > n + 1 { s.front + (s.front_from - s.front) * (s.front_left - n - 1).to_f32() / EASE.to_f32() } else { s.front }
+        let v = if x[n].abs() < 100.0 { x[n] * front } else { 0.0 }
+        s.player.desk.left[n] = v
+        s.player.desk.right[n] = v
+    }
+    s.front_left = if s.front_left > ROW { s.front_left - ROW } else { 0 }
+    s.player.parts[0].row.count = ROW
+    s.player.parts[0].row.at = if moves { frame } else { amps.NOWHERE }
+    s.player.parts[0].row.part = 1.0 / 16.0
+    knob_ends(sound, part, mut s.player.parts[0], frame, moves)
+    if !sound.after.is_empty() { effects(mut s.player.parts[0], part, sound, ROW, mut s.player.desk) }
+    if part.even != 1.0 || s.player.parts[0].even_left > 0 { even_row(mut s.player.parts[0], part.even, ROW, mut s.player.desk.left, mut s.player.desk.right) }
+    s.player.desk.now = s.player.desk.now + ROW
+    l = s.player.desk.left
+    r = s.player.desk.right
+}
+// Another place of the song: a drawn knob arrives there in 4 ms, as in a part.
+priv fn strip_goes_to(mut q: Part, part: PartPlan, frame: u64, moves: bool) {
+    if part.lanes.is_empty() { return }
+    for l in 0..q.spot.len() { q.spot[l] = 0; while q.spot[l] + 1 < part.lanes[l].points.len() && part.lanes[l].points[q.spot[l] + 1].frame <= frame { q.spot[l] = q.spot[l] + 1 } }
+    if !moves { return }
+    q.joins = true
+    q.slides = EASE
+    q.settled = false
+    q.calm = false
+}

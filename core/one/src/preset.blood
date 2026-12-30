@@ -1,0 +1,259 @@
+namespace one
+
+/// The sound of a part with its settings, as a text of its own.
+pub fn preset_of(song: std.json.Value, part: str) -> str fails { Wrong } {
+    let p = plan_of(song)?
+    let i = p.parts.len()
+    for n in 0..p.parts.len() { if p.parts[n].id == part { i = n } }
+    if i == p.parts.len() { fail Wrong { at: part.clone(), why: "is not a part of this song" } }
+    // The Master is in every plan; only one that is written, with a sound, has something to give.
+    if i == p.sum {
+        let has = match song.get_view("parts") { .Some(all) => match all.get_view(part) { .Some(one) => one.get_view("sound").is_some(), .None => false }, .None => false }
+        if !has { fail Wrong { at: part.clone(), why: if p.sum_written { "has no sound to give" } else { "is not a part of this song" } } }
+    }
+    let name = p.names[p.parts[i].sound].clone()
+    let sound = std.json.encode("")
+    if song.get_view("sounds") is .Some(all) { if all.get_view(name) is .Some(one) { sound = without_track_names(one) } }
+    let set = "{}"
+    if song.get_view("parts") is .Some(all) { if all.get_view(part) is .Some(one) { if one.get_view("set") is .Some(own) { set = own.encode() } } }
+    let off = ""
+    if song.get_view("parts") is .Some(all) { if all.get_view(part) is .Some(one) { if one.get_view("off") is .Some(own) { off = "\"off\":${own.encode()}," } } }
+    let sum = if i == p.sum { "\"sum\":true," } else { "" }
+    "{\"preset\":1,\"name\":${std.json.encode(name)},$sum\"set\":$set,$off\"sound\":$sound}"
+}
+
+/// The changes that bring a preset into a song, as a new part playing `line`.
+/// A sound of the same name that is not the same stays; the new one gets a
+/// number.
+pub fn taken(song: std.json.Value, preset: std.json.Value, part: str, line: str) -> Vec<str> fails { Wrong } {
+    fields(preset)?
+    let name = text_of(preset, "", "name")?
+    let .Some(sound) = preset.get_view("sound") else { fail Wrong { at: "sound", why: "is missing" } }
+    let .Some(set) = preset.get_view("set") else { fail Wrong { at: "set", why: "is missing" } }
+    // One from before the curves changed comes in as it sounded then.
+    // Checked as a sound of a song would be; its look stays in the preset for now.
+    look_is_right(sound, "sound")?
+    let own = without_look(std.json.Value.parse(sound_of_now(sound, "sound")?) catch { _ => fail Wrong { at: "sound", why: "cannot be read" } })
+    let texts: Vec<str> = []
+    let free = name.clone()
+    let there = false
+    if song.get_view("sounds") is .Some(all) {
+        for n in 2..100u64 {
+            let .Some(other) = all.get_view(free) else { break }
+            if without_look(other) == own { there = true; break }
+            free = "$name$n"
+        }
+    }
+    // The cards of a Master are for a Master: that has one name, and may be there without cards.
+    let sum = preset.get_view("sum").is_some()
+    if sum && part != MASTER { fail Wrong { at: "parts.$part", why: "must be $MASTER: these are the effects of a whole song" } }
+    let bare = false
+    if sum { if song.get_view("parts") is .Some(all) { if all.get_view(MASTER) is .Some(one) { bare = one.get_view("sum").is_some() && one.get_view("sound").is_none() } } }
+    if !bare { if song.get_view("parts") is .Some(all) { if all.get_view(part).is_some() { fail Wrong { at: "parts.$part", why: "is there already" } } } }
+    if !there { texts.push("{\"set\":${std.json.encode("=sounds.$free")},\"to\":$own}") }
+    if bare {
+        texts.push("{\"set\":\"=parts.$MASTER.sound\",\"to\":${std.json.encode(free)}}")
+        texts.push("{\"set\":\"=parts.$MASTER.set\",\"to\":${set.encode()}}")
+        if preset.get_view("off") is .Some(own) { texts.push("{\"set\":\"=parts.$MASTER.off\",\"to\":${own.encode()}}") }
+        return texts
+    }
+    if sum { texts.push("{\"set\":\"=parts.$MASTER\",\"to\":{\"sum\":true,\"sound\":${std.json.encode(free)},\"set\":${set.encode()}${off_of(preset)}}}"); return texts }
+    // A group has no line.
+    if !plays_notes(sound) { texts.push("{\"set\":${std.json.encode("=parts.$part")},\"to\":{\"sound\":${std.json.encode(free)},\"set\":${set.encode()}${off_of(preset)}}}"); return texts }
+    texts.push("{\"set\":${std.json.encode("=parts.$part")},\"to\":{\"sound\":${std.json.encode(free)},\"line\":${std.json.encode(line)},\"set\":${set.encode()}${off_of(preset)}}}")
+    texts
+}
+
+// The fields of a preset. What it says about itself is checked, and stays out of the song.
+priv fn fields(preset: std.json.Value) fails { Wrong } {
+    only(preset, "", ["preset", "name", "sum", "set", "off", "sound", "phrase", "about"])?
+    if number_of(preset, "", "preset")? != 1.0 { fail Wrong { at: "preset", why: "must be 1, the version of this form" } }
+    if preset.get_view("sum") is .Some(v) { let .Bool { value: true } = v else { fail Wrong { at: "sum", why: "must be true, or not there" } } }
+    if preset.get_view("about") is .Some(about) { about_is_right(about, preset)? }
+    if preset.get_view("phrase").is_some() { let _ = plan_of(song_of(preset)?) catch { Wrong { at, why } => fail Wrong { at: in_preset(at, text_of(preset, "", "name")?), why } } }
+}
+
+/// A preset as `preset_of` writes it, with the fields `phrase` and `about` of `more`, or one of them.
+pub fn preset_with(preset: str, more: std.json.Value) -> str fails { Wrong } {
+    only(more, "", ["phrase", "about"])?
+    let out: str = preset[0..preset.len() - 1].clone()
+    for key in ["phrase", "about"] { if more.get_view(key) is .Some(v) { out.push(",\"$key\":${v.encode()}") } }
+    out.push("}")
+    let v = std.json.Value.parse(out) catch { _ => fail Wrong { at: "preset", why: "cannot be read" } }
+    fields(v)?
+    out
+}
+
+/// The song of one part in which a preset plays its phrase. The part has the preset's name, since noise follows that.
+pub fn phrase_song(preset: std.json.Value) -> std.json.Value fails { Wrong } {
+    fields(preset)?
+    song_of(preset)?
+}
+
+priv fn song_of(preset: std.json.Value) -> std.json.Value fails { Wrong } {
+    let .Some(phrase) = preset.get_view("phrase") else { fail Wrong { at: "phrase", why: "is missing: the preset does not say what it plays" } }
+    only(phrase, "phrase", ["bpm", "beats", "notes"])?
+    let name = text_of(preset, "", "name")?
+    an_id(name, "name")?
+    let .Some(sound) = preset.get_view("sound") else { fail Wrong { at: "sound", why: "is missing" } }
+    if !(sound is .Object { .. }) { fail Wrong { at: "sound", why: "must be written as { }" } }
+    if !plays_notes(sound) { fail Wrong { at: "phrase", why: "is not for the sound of a group: that has no notes" } }
+    let .Some(set) = preset.get_view("set") else { fail Wrong { at: "set", why: "is missing" } }
+    let .Some(notes) = phrase.get_view("notes") else { fail Wrong { at: "phrase.notes", why: "is missing" } }
+    // In a song a word may wait for a sound that knows it; here there is only this one.
+    if sound.get_view("words").is_none() { if notes is .List { items } { for i in 0..items.len() { if items[i] is .List { items: row } { if row.len() == 5 {
+        fail Wrong { at: "phrase.notes.$i.word", why: "is not known: the sound has no words" }
+    } } } } }
+    let own = sound_of_now(sound, "sound")?
+    let line = line_for(name)
+    let text = "{\"one\":1,\"title\":\"$name\",\"bpm\":${number_of(phrase, "phrase", "bpm")?},\"beats\":${number_of(phrase, "phrase", "beats")?},\"sounds\":{\"$name\":$own},\"lines\":{\"$line\":${notes.encode()}},\"parts\":{\"$name\":{\"sound\":\"$name\",\"line\":\"$line\",\"set\":${set.encode()}${off_of(preset)}}}}"
+    std.json.Value.parse(text) catch { _ => fail Wrong { at: "preset", why: "cannot be read" } }
+}
+// The effects that are switched off, as a part says it.
+priv fn off_of(preset: std.json.Value) -> str { match preset.get_view("off") { .Some(own) => ",\"off\":${own.encode()}", .None => "" } }
+priv fn line_for(name: str) -> str { if name == "phrase" { "notes" } else { "phrase" } }
+
+// Where in the preset a fault of its small song lies.
+priv fn in_preset(at: str, name: str) -> str {
+    if at == "bpm" || at == "beats" { return "phrase.$at" }
+    for (from, to) in [("lines.${line_for(name)}", "phrase.notes"), ("parts.$name.set", "set"), ("parts.$name.off", "off"), ("sounds.$name", "sound"), ("parts.$name", "name")] {
+        if at == from { return to.clone() }
+        if at.starts_with("$from.") { return "$to${at[from.len()..at.len()]}" }
+    }
+    at.clone()
+}
+
+priv const FREE: str = "CC0-1.0"
+
+priv fn about_is_right(about: std.json.Value, preset: std.json.Value) fails { Wrong } {
+    only(about, "about", ["find", "keys", "one_at_a_time", "by", "licence"])?
+    let .Some(find) = about.get_view("find") else { fail Wrong { at: "about.find", why: "is missing" } }
+    let .List { items: words } = find else { fail Wrong { at: "about.find", why: "must be a list of 1 to 10 words" } }
+    if words.len() < 1 || words.len() > 10 { fail Wrong { at: "about.find", why: "must be a list of 1 to 10 words" } }
+    for i in 0..words.len() {
+        let .Some(word) = words[i].as_str() else { fail Wrong { at: "about.find.$i", why: "must be a text" } }
+        if !plain_words(word, 24, "about.find.$i")? { fail Wrong { at: "about.find.$i", why: "is empty" } }
+    }
+    let .Some(keys) = about.get_view("keys") else { fail Wrong { at: "about.keys", why: "is missing" } }
+    let .List { items: ends } = keys else { fail Wrong { at: "about.keys", why: "must be [lowest, highest]" } }
+    if ends.len() != 2 { fail Wrong { at: "about.keys", why: "must be [lowest, highest]" } }
+    let (low, high) = (number(ends[0], "about.keys.0")?, number(ends[1], "about.keys.1")?)
+    if !(low >= 0.0 && low <= high && high <= 127.0 && low.floor() == low && high.floor() == high) { fail Wrong { at: "about.keys", why: "must be two whole numbers from 0 to 127, the lower one first" } }
+    if text_of(about, "about", "licence")? != FREE { fail Wrong { at: "about.licence", why: "must be $FREE" } }
+    if about.get_view("by").is_some() { let _ = plain_words(text_of(about, "about", "by")?, 40, "about.by")? }
+    if about.get_view("one_at_a_time") is .Some(v) {
+        let .Bool { value } = v else { fail Wrong { at: "about.one_at_a_time", why: "must be true or false" } }
+        let glides = if preset.get_view("sound") is .Some(sound) { sound.get_view("glide").is_some() } else { false }
+        if value != glides { fail Wrong { at: "about.one_at_a_time", why: if glides { "must be true: the sound has glide" } else { "must be false: the sound has no glide" } } }
+    }
+}
+
+// No link, and nothing that is not seen: signs that steer, that have no width or that turn the direction round.
+// Says whether there is anything in it besides spaces.
+priv fn plain_words(text: str, most: u64, at: str) -> bool fails { Wrong } {
+    let (many, seen) = (0u64, false)
+    // What each character counts as: a letter or digit, the signs links have, or neither.
+    let kinds: Vec<u8> = []
+    let b: [u8] = text
+    let at_byte = 0u64
+    while at_byte < b.len {
+        // One sign of 1 to 4 bytes; the text is known to be whole.
+        let first = b[at_byte].to_u32()
+        let more = if first < 0x80 { 0u64 } else if first < 0xe0 { 1 } else if first < 0xf0 { 2 } else { 3 }
+        let n = if more == 0 { first } else if more == 1 { first & 31 } else if more == 2 { first & 15 } else { first & 7 }
+        for i in 1..more + 1 { n = (n << 6) | (b[at_byte + i].to_u32() & 63) }
+        at_byte = at_byte + more + 1
+        many = many + 1
+        if n < 32 || (n >= 127 && n < 160) || n == 0xad || n == 0x61c || n == 0x180e || (n >= 0x200b && n <= 0x200f) || (n >= 0x2028 && n <= 0x202e) || (n >= 0x2060 && n <= 0x206f) || n == 0xfeff || (n >= 0xfe00 && n <= 0xfe0f) || (n >= 0xfff0 && n <= 0xfffb) || n >= 0xe0000 || n == 0x34f || n == 0x115f || n == 0x1160 || n == 0x17b4 || n == 0x17b5 || n == 0x2800 || n == 0x3164 || n == 0xffa0 {
+            fail Wrong { at: at.clone(), why: "has a hidden character" }
+        }
+        if !(n == 32 || n == 0xa0 || n == 0x1680 || (n >= 0x2000 && n <= 0x200a) || n == 0x202f || n == 0x205f || n == 0x3000) { seen = true }
+        kinds.push(if more == 0 { if is_letter(first.to_u8()) || first == 46 || first == 47 || first == 64 { first.to_u8() } else { 32u8 } } else if n == 0xa0 || (n >= 0x2000 && n <= 0x206f) || (n >= 0x3000 && n <= 0x303f) { 32u8 } else { 97u8 })
+    }
+    if many > most { fail Wrong { at: at.clone(), why: "may have $most characters at most" } }
+    b = kinds
+    for i in 0..b.len {
+        // A word with a dot in its middle is an address; "J.S. Bach" and "e.g." are not, and "Dr. Who" has a space.
+        let dotted = b[i] == '.' && i > 0 && i + 2 < b.len && is_letter(b[i - 1]) && is_letter(b[i + 1]) && is_letter(b[i + 2])
+        let www = b[i] == '.' && i > 2 && (b[i - 1] | 32) == 'w' && (b[i - 2] | 32) == 'w' && (b[i - 3] | 32) == 'w'
+        if b[i] == '/' || dotted || www || b[i] == '@' { fail Wrong { at: at.clone(), why: "may not have a link" } }
+    }
+    seen
+}
+/// A name within a line: no line of its own can be made up in it.
+pub fn on_a_line(name: str) -> str { only_seen(name).replace("\n", " ").replace("\t", " ") }
+/// A text as it may be printed: a name from somebody else's file could hold signs that steer a terminal or turn the
+/// direction of writing round. They are left out; ends of lines and tabs stay, see `on_a_line`.
+pub fn only_seen(text: str) -> str { signs_out(text, false) }
+/// A change as it may be printed: it stays the same change when it is read again, so such signs are written out as JSON
+/// does it (`\u009b`). Ends of lines and tabs can stand only between its words, and become spaces.
+pub fn change_on_a_line(change: str) -> str { signs_out(change.replace("\r", " "), true).replace("\n", " ").replace("\t", " ") }
+priv fn signs_out(text: str, written: bool) -> str {
+    let b: [u8] = text
+    let (out, from, i) = ("", 0u64, 0u64)
+    while i < b.len {
+        let bad = 0u64
+        if (b[i] < 32 && b[i] != 9 && b[i] != 10) || b[i] == 127 { bad = 1 }
+        // U+0080 to U+009F, U+061C, then U+200E, 200F, 2028 to 202E and 2066 to 2069.
+        else if b[i] == 0xc2 && i + 1 < b.len && b[i + 1] < 0xa0 { bad = 2 }
+        else if b[i] == 0xd8 && i + 1 < b.len && b[i + 1] == 0x9c { bad = 2 }
+        else if b[i] == 0xe2 && i + 2 < b.len && ((b[i + 1] == 0x80 && (b[i + 2] == 0x8e || b[i + 2] == 0x8f || (b[i + 2] >= 0xa8 && b[i + 2] <= 0xae))) || (b[i + 1] == 0x81 && b[i + 2] >= 0xa6 && b[i + 2] <= 0xa9)) { bad = 3 }
+        if bad == 0 { i = i + 1; continue }
+        out.push(text[from..i])
+        if written {
+            let n = if bad == 1 { b[i].to_u64() } else if bad == 2 { (b[i].to_u64() & 31) * 64 + (b[i + 1].to_u64() & 63) } else { ((b[i].to_u64() & 15) * 64 + (b[i + 1].to_u64() & 63)) * 64 + (b[i + 2].to_u64() & 63) }
+            let hex = "0123456789abcdef"
+            out.push("\\u")
+            for k in 0..4u64 { let d = n / [4096u64, 256, 16, 1][k] % 16; out.push(hex[d..d + 1]) }
+        }
+        i = i + bad
+        from = i
+    }
+    out.push(text[from..b.len])
+    out
+}
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
+/// A small song: one note of one part as it would be in the song at that beat,
+/// with the groups it goes through and all that is drawn there. It gives way to
+/// nobody and is never muted. For a key that is heard beside the song.
+pub fn one_note(song: std.json.Value, part: str, beat: f64, len: f64, key: f64, vel: f64) -> str fails { Wrong } {
+    let (.Some(parts), .Some(sounds)) = (song.get_view("parts"), song.get_view("sounds")) else { fail Wrong { at: "song", why: "has no parts" } }
+    let beats = std.f64.min(4096.0, std.f64.max(number_of(song, "", "beats")?, beat + len + 64.0))
+    // A name of its own for the line: no part may be called like it.
+    let line = "key"
+    for n in 2..100000u64 { if parts.get_view(line).is_none() { break }; line = "key$n" }
+    let t = "{\"one\":1,\"title\":\"key\",\"bpm\":${number_of(song, "", "bpm")?},\"beats\":$beats,\"lines\":{\"$line\":[[$beat,$len,$key,$vel]]},\"parts\":{"
+    let (now, names): (str, Vec<str>) = (part.clone(), [])
+    for n in 0..64u64 {
+        let .Some(one) = parts.get_view(now) else { fail Wrong { at: now.clone(), why: "is not a part of this song" } }
+        let name = text_of(one, "parts.$now", "sound")?
+        if n > 0 { t.push(",") }
+        t.push("${std.json.encode(now)}:{\"sound\":${std.json.encode(name)}")
+        for field in ["set", "mix", "drawn", "into", "off", "even"] { if one.get_view(field) is .Some(v) { t.push(",\"$field\":${v.encode()}") } }
+        if n == 0 {
+            if one.get_view("line").is_none() { fail Wrong { at: part.clone(), why: "is a group and has no notes of its own" } }
+            if text_of(one, "parts.$now", "line")? == "always" { fail Wrong { at: part.clone(), why: "sounds through the whole song and has no keys" } }
+            t.push(",\"line\":\"$line\"")
+        }
+        t.push("}")
+        if !names.contains(name) { names.push(name.clone()) }
+        if one.get_view("into").is_none() { break }
+        now = text_of(one, "parts.$now", "into")?
+    }
+    // And the Master, as for all that is heard.
+    if parts.get_view(MASTER) is .Some(one) { if one.get_view("sum").is_some() {
+        t.push(",\"$MASTER\":{\"sum\":true")
+        for field in ["sound", "set", "mix", "drawn", "off"] { if one.get_view(field) is .Some(v) { t.push(",\"$field\":${v.encode()}") } }
+        t.push("}")
+        if one.get_view("sound").is_some() { let name = text_of(one, "parts.$MASTER", "sound")?; if !names.contains(name) { names.push(move name) } }
+    } }
+    t.push("},\"sounds\":{")
+    for n in 0..names.len() {
+        let .Some(sound) = sounds.get_view(names[n]) else { fail Wrong { at: names[n].clone(), why: "is not a sound of this song" } }
+        if n > 0 { t.push(",") }
+        t.push("${std.json.encode(names[n])}:${sound.encode()}")
+    }
+    t.push("}}")
+    t
+}

@@ -1,0 +1,206 @@
+namespace app
+
+// The song's name is that of its folder. The first Save of a song that has only the name Studio gave it asks for name and place, and
+// Rename does so later. The folder goes as one: song, takes, versions and all else in it. It goes between two windows, when nothing of
+// the song is open; then the song opens again at its new place, as it stood.
+
+const NAMED: str = "Named "
+/// What the first Save and Rename ask; both panels answer with the first.
+const FROM_PANEL_PLACE: u64 = 35
+const ASK_RENAME: u64 = 36
+
+/// How a window stood, for the same song at its new place.
+/// What only the window knows of a track, Solo, goes by its name. "You hear yourself" is not kept: it stays off.
+struct Stood { picked: str, view: app_ui.TimeView, head: f64, older: u64, solo: Vec<str>, loops: (bool, f64, f64), beat: bool }
+fn stood(app: app_ui.StudioState, sess: SongSession) -> Stood {
+    let solo: Vec<str> = []
+    for i in 0..std.num.min(32u64, app.song.parts.len()) {
+        if app.part_solo[i] { solo.push(app.song.parts[i].id.clone()) }
+    }
+    Stood { picked: app_ui.picked_id(app), view: app.view, head: app.head_beat, older: sess.older, solo, loops: (app.loop_enabled, app.loop_start_beat, app.loop_end_beat), beat: app.metronome }
+}
+fn Stood.again(q: Stood, mut app: app_ui.StudioState, mut sess: SongSession) {
+    let _ = app.set_selected_part_by_name(q.picked)
+    app.view = q.view
+    app.seek_to(q.head)
+    sess.older = q.older
+    for i in 0..std.num.min(32u64, app.song.parts.len()) {
+        app.part_solo[i] = q.solo.contains(app.song.parts[i].id)
+    }
+    app.mixer_dirty = true
+    let (on, from, to) = q.loops
+    app.loop_enabled = on
+    app.loop_start_beat = from
+    app.loop_end_beat = to
+    app.loop_dirty = true
+    app.metronome = q.beat
+}
+
+fn folder_path(path: str) -> str { let last = file_name(path); if path.len() <= last.len() + 1u64 { "" } else { path[0..path.len() - last.len() - 1u64].clone() } }
+
+/// Why this song cannot get another name: only a folder that is the song's own can go. Empty: it can.
+fn not_nameable(path: str) -> str needs { std.sys.Fs } {
+    if file_name(path) != "song.json" || folder_name(path) == "" { return "it has no folder of its own" }
+    let all = std.sys.Fs.list(folder_path(path)) catch { std.sys.IoError { .. } => return "its folder cannot be read" }
+    for f in all {
+        if f.name == "song.json" || f.name.starts_with("song ") || f.name.starts_with(".") { continue }
+        let dir = try { std.sys.Fs.lstat("${folder_path(path)}/${f.name}")?.kind is .Dir } catch { std.sys.IoError { .. } => true }
+        if dir || f.name.ends_with(".json") { return "its folder holds more than the song" }
+    }
+    ""
+}
+
+/// Whether a person has given the song its name here.
+fn SongSession.is_named(sess: SongSession) -> bool needs { std.sys.Fs } {
+    if sess.log is .Some(log) { for e in log.list() { if e.made == "saved" && e.what.starts_with(NAMED) { return true } } }
+    false
+}
+
+/// "New Song" or "New Song 2", as Studio calls one.
+fn is_made_up(name: str) -> bool { name == "New Song" || name.starts_with("New Song ") && (std.num.parse_u64(name[9..name.len()]) catch { _ => 0u64 }) > 1u64 }
+
+/// It has such a name, and nobody has said that it is to stay so.
+fn SongSession.has_made_up_name(sess: SongSession) -> bool needs { std.sys.Fs } {
+    let name = folder_name(sess.path)
+    is_made_up(name) && sess.current_info.title == name && !sess.is_named() && not_nameable(sess.path) == ""
+}
+
+/// The name the window shows in the place of the title; empty: the title itself.
+fn SongSession.shown_name(sess: SongSession) -> str needs { std.sys.Fs } { if sess.is_named() || file_name(sess.path) == "song.json" && is_made_up(sess.current_info.title) { folder_name(sess.path) } else { "" } }
+
+/// Why the folder must not go: what stands in the song's place now cannot be opened, and the next window would have no song. The file itself
+/// is asked, so it is known from the first moment on. Empty: it is a song.
+fn out_of_place(path: str) -> str needs { std.sys.Fs } {
+    let why = no_song(path)
+    if why == "" || why == NO_FILE { why } else { "put your song back first (R)" }
+}
+
+/// What must be at its end before the folder goes; empty: nothing.
+fn naming_waits(app: app_ui.StudioState, path: str, audio: AudioDesk, bring: BringDesk) -> str needs { std.sys.Fs } {
+    if app.rec.busy() { "a take is running" } else if audio.line.runs { "a sound file is being made" } else if !bring.going.is_empty() { "a sound is coming in" } else { out_of_place(path) }
+}
+
+/// The Mac's save panel with the name of now, beginning where the song is. By a written hand it is only told.
+fn MacMenu.asks_place(mut m: MacMenu, what: u64, path: str, by_hand: bool) needs { Frame, std.sys.Stdio } {
+    let (name, place) = (folder_name(path), folder_path(folder_path(path)))
+    if by_hand { let _ = try { out_line("panel\t$name\t$place")?; true } catch { _ => false } } else { m.ask(what, "$name\n$place", path) }
+}
+
+/// What was asked in the menu and waits until nothing of the hand is on its way: the folder the song goes to, or an earlier version.
+struct NameDesk { to: str, version: u64 }
+
+/// A pick that is about the song's name or its versions. False: about something else.
+fn NameDesk.heard(mut d: NameDesk, p: Picked, mut app: app_ui.StudioState, sess: SongSession, mut menu: MacMenu, audio: AudioDesk, bring: BringDesk, home: str, by_hand: bool) -> bool
+    needs { Frame, std.sys.Fs, std.sys.Stdio }
+{
+    if app_ui.version_of_item(p.id) is .Some(n) { d.version = n; return true }
+    if p.id == app_ui.MENU_RENAME {
+        let why = out_of_place(sess.path)
+        if why == "" { menu.asks_place(ASK_RENAME, sess.path, by_hand) } else { app.notice_text = "Not named: $why" }
+        return true
+    }
+    if p.id == app_ui.MENU_SAVE {
+        // While the folder cannot go it is saved all the same, and the next Save asks.
+        if !sess.has_made_up_name() || naming_waits(app, sess.path, audio, bring) != "" { return false }
+        menu.asks_place(FROM_PANEL_PLACE, sess.path, by_hand)
+        return true
+    }
+    if p.id != FROM_PANEL_PLACE { return false }
+    if p.about != sess.path { app.notice_text = "Not named: another song is open now" }
+    else if home != "" && !lies_in(home, p.text) { app.notice_text = ONLY_HERE }
+    else { d.to = p.text.clone() }
+    true
+}
+
+/// The window closes for it, unless something keeps the folder here: then the bar says what. Where it leaves for.
+fn NameDesk.leaves(mut d: NameDesk, mut app: app_ui.StudioState, sess: SongSession, audio: AudioDesk, bring: BringDesk, other: str) -> str needs { std.sys.Fs } {
+    if other != "" && other != sess.path { return other.clone() }
+    let why = naming_waits(app, sess.path, audio, bring)
+    if why == "" { return sess.path.clone() }
+    app.notice_text = "Not named: $why"
+    d.to = ""
+    ""
+}
+
+/// Between two windows: the folder goes, and the next window opens the song where it is then.
+fn Going.names(mut g: Going) needs { std.sys.Fs } {
+    if g.place == "" { return }
+    match song_goes(g.next, g.place) {
+        .Ok(path) => { g.next = path.clone(); g.named = true },
+        .Err(why) => { g.says = if g.says == "" { "Not named: $why" } else { "${g.says}. Not named: $why" } },
+    }
+    g.place = ""
+}
+
+/// The next window has opened the song: it takes its new name if it has one, and stands as it stood.
+fn Going.named_here(mut g: Going, mut app: app_ui.StudioState, mut sess: SongSession) -> NameDesk needs { std.sys.Fs, std.sys.Clock } {
+    if g.named {
+        let said = sess.takes_name()
+        app.song = clone_song_info(sess.current_info)
+        if app.notice_text == "" { app.notice_text = said }
+    }
+    g.named = false
+    app.file_name = sess.shown_name()
+    app.nameable = not_nameable(sess.path) == ""
+    if std.mem.replace(mut g.stood, .None) is .Some(q) { q.again(mut app, mut sess) }
+    NameDesk { to: "", version: 0u64 }
+}
+
+/// The song goes to the folder `to`. Where its song.json is now, or why it stayed.
+fn song_goes(path: str, to: str) -> Result<str, str> needs { std.sys.Fs } {
+    let (from, to) = (folder_path(path), to.clone())
+    while to.len() > 1u64 && to.ends_with("/") { to = to[0..to.len() - 1u64].clone() }
+    if to == from { return .Ok(path.clone()) }
+    let why = not_nameable(path)
+    if why == "" { why = out_of_place(path) }
+    if why != "" { return .Err(why) }
+    if to.starts_with("$from/") { return .Err("a song cannot go into its own folder") }
+    try {
+        // Another way to write the same name, as with a capital letter, leads to the same folder.
+        if std.sys.Fs.exists(to)? {
+            let (was, there) = (std.sys.Fs.lstat(from)?, std.sys.Fs.lstat(to)?)
+            if there.inode != was.inode || there.inode_hi != was.inode_hi || there.dev != was.dev { return .Err("there is already something called ${file_name(to)}") }
+        }
+        // Where nothing can be written the name could not be kept with the song.
+        may_write(path)?
+        // One is left where Studio was cut off here. Only that goes: ours is a file with nothing in it.
+        try { let s = std.sys.Fs.lstat("$from/.phyzome-name")?; if s.kind == .File && s.len == 0 { std.sys.Fs.remove("$from/.phyzome-name")? } } catch { std.sys.IoError { .. } => () }
+        write_new("$from/.phyzome-name", "")?
+        std.sys.Fs.remove("$from/.phyzome-name")?
+    } catch { std.sys.IoError { .. } => return .Err("nothing can be written into this song's folder") }
+    try {
+        std.sys.Fs.rename(from, to)?
+        .Ok("$to/song.json")
+    } catch { std.sys.IoError { kind, .. } => match kind { .Other { code: 18 } => .Err("it can only go to a place on the same disk"), _ => .Err(why_no_file(kind)) } }
+}
+
+/// The song stands at its new place: the name goes into it and into its versions. What the bar says.
+fn SongSession.takes_name(mut sess: SongSession) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let name = folder_name(sess.path)
+    sess.titled(name)
+    let .Some(log) = sess.take_log() else { return "The name could not be kept with the song" }
+    let n = try { log.mark(sess.history.current_json(), HERE, "$NAMED$name")? } catch { std.sys.IoError { .. } => 0u64 }
+    sess.log = .Some(move log)
+    sess.look_ahead()
+    if n == 0 { "The name could not be kept with the song" } else { "Named $name" }
+}
+
+// The title in the file goes with the last step of the hand, so that Undo does not stop at it. Where there is none, where steps wait for
+// Redo, which a new one would end, or where it cannot be written, it stays as it is: the window shows the name of the folder anyway.
+priv fn SongSession.titled(mut sess: SongSession, name: str) needs { std.sys.Fs, std.sys.Clock } {
+    if sess.current_info.title == name || sess.can_redo() || sess.brought_from != "" { return }
+    let was = sess.history.current_json()
+    let next = try { let (v, _) = one.changed_all(std.json.Value.parse(was)?, ["{\"set\":\"title\",\"to\":${std.json.encode(name)}}"])?; one.song_text(v) } catch { _ => return }
+    let info = read_song(next) catch { live.LiveError { .. } => return }
+    let .Some(log) = sess.take_log() else { return }
+    let living = log.living()
+    let saved = false
+    if !living.is_empty() {
+        let last = living[living.len() - 1u64]
+        if last.made == "edit" && last.who == HERE && last.hand != 0u64 {
+            saved = try { log.save(.Some(was), next, versions.Edit { who: HERE, what: last.what.clone(), changes: [], hand: last.hand })? is .Done { .. } } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    sess.log = .Some(move log)
+    if saved { stands_now(mut sess, next, info) }
+}

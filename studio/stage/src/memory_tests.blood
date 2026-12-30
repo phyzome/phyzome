@@ -1,0 +1,102 @@
+namespace stage
+
+// The long buffers of a song are there before it sounds: the thread of the card is not the first to write into them.
+// Small lists and room kept free are not counted here: a few pages at most, which `FEW` lets pass.
+
+extern service Pages { fn handed() -> u64 = "count_pages"; }
+
+// Long buffers in every part and in a group: a room, echoes, a space, a doubling, and parts that are worked out ahead.
+priv fn wide_song(bpm: u64) -> str {
+    let after = "[{\"as\":\"p\",\"do\":\"push\",\"amount\":0.4},{\"as\":\"again\",\"do\":\"echo\",\"add\":0.3,\"beats\":0.75,\"again\":0.4},{\"as\":\"hall\",\"do\":\"room\",\"add\":0.3,\"time\":1.5},{\"as\":\"wide\",\"do\":\"chorus\",\"add\":0.3}]"
+    let voice = "\"voice\":[{\"as\":\"amp\",\"do\":\"gate\"},{\"as\":\"wave\",\"do\":\"saw\"}],\"out\":\"wave * amp * 0.1\",\"ends\":\"amp\""
+    let (parts, lines) = ("", "")
+    // One after the other they come in, a beat and a half apart.
+    for i in 0..8u64 {
+        parts = "$parts\"p$i\":{\"sound\":\"${if i % 2 == 0 { "far" } else { "near" }}\",\"line\":\"l$i\",\"into\":\"all\"},"
+        lines = "$lines${if i == 0 { "" } else { "," }}\"l$i\":[[${1.5 * i.to_f64()},1,${40 + 3 * i},100],[${14.0 + 0.5 * i.to_f64()},1,45,90]]"
+    }
+    "{\"one\":1,\"title\":\"t\",\"bpm\":$bpm,\"beats\":24,\"sounds\":{\"far\":{\"title\":\"Far\",\"rules\":2,\"knobs\":{},$voice,\"after\":$after},\"near\":{\"title\":\"Near\",\"rules\":2,\"knobs\":{},$voice,\"after\":${after.replace("{\"as\":\"p\",\"do\":\"push\",\"amount\":0.4},", "")}},\"bus\":{\"title\":\"Bus\",\"knobs\":{},\"after\":[{\"as\":\"again\",\"do\":\"echo\",\"add\":0.2,\"beats\":1,\"again\":0.3}]}},\"lines\":{$lines},\"parts\":{\"all\":{\"sound\":\"bus\"},${parts[0..parts.len() - 1]}}}"
+}
+
+test "the long buffers of a song are there before it sounds: once through, after a change, a jump and a turn of the loop" {
+    provide { Pages } {
+        // The smallest first: what they give back would be too little for the next.
+        assert strips() == ""
+        assert recorded() == ""
+        assert sounds() == ""
+    }
+}
+// Four of each beside each other, or one could get memory back that another before it had written into. The least of the
+// four counts: other tests may run beside this one in the same program, and what they take is counted too. Without the
+// writes in `lanes.zeros` it is over 1000 for each song.
+priv const FEW: u64 = 8
+priv fn told(what: str, least: u64, given: u64, floor: u64) -> str {
+    if least <= FEW && given >= floor { "" } else { "$what: the thread of the sound was handed $least pages, and whoever made them $given" }
+}
+fn sounds() -> str needs { Pages } {
+    let (first, second) = (planned_text(wide_song(120)), planned_text(wide_song(126)))
+    let .Some(a) = move first else { return "no plan" }
+    let .Some(b) = move second else { return "no plan" }
+    let none = takes.Shelf.new()
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32))
+    let songs: Vec<one.Player> = []
+    let changed: Vec<one.Player> = []
+    let before = Pages.handed()
+    for _ in 0..4u64 {
+        let m = one.player_ready(a, false)
+        one.seek(mut m, a, 0)
+        one.ready(mut m, a)
+        songs.push(move m)
+        changed.push(one.player_ready(b, false))
+    }
+    let given = Pages.handed() - before
+    let (least, most) = (1000000u64, 0.0f32)
+    for k in 0..4u64 {
+        let at = Pages.handed()
+        for _ in 0..1200u64 { one.fill_with(mut songs[k], a, none, mut l[..], mut r[..]); most = std.f32.max(most, l[0].abs()) }
+        one.take_over_with(mut changed[k], b, none, mut songs[k], a, none)
+        for n in 0..1200u64 {
+            if n == 200 { one.seek(mut changed[k], b, 96000) }
+            if n == 500 { let _ = one.go_round(mut changed[k], b, true, 96000, 144000) }
+            one.fill_with(mut changed[k], b, none, mut l[..], mut r[..])
+        }
+        least = std.num.min(least, Pages.handed() - at)
+    }
+    none.end_empty()
+    if most < 0.001 { return "the song is silent" }
+    told("a song", least, given, 4000)
+}
+// A strip for the input, with the longest things that remember.
+fn strips() -> str needs { Pages } {
+    let v = std.json.Value.parse("{\"bpm\":120,\"sound\":{\"title\":\"T\",\"knobs\":{},\"after\":[{\"as\":\"again\",\"do\":\"echo\",\"add\":0.3,\"beats\":1,\"again\":0.5},{\"as\":\"hall\",\"do\":\"room\",\"add\":0.3,\"time\":2},{\"as\":\"air\",\"do\":\"space\",\"add\":0.2}]}}") catch { _ => .Null }
+    let all: Vec<one.Strip> = []
+    let before = Pages.handed()
+    for _ in 0..4u64 { all.push(one.strip_of(v) catch { one.Wrong { at, why } => { return "$at $why" } }) }
+    let given = Pages.handed() - before
+    let least = 1000000u64
+    let (x, l, r): ([f32; 16], [f32; 16], [f32; 16]) = ([0.1; 16], [0.0; 16], [0.0; 16])
+    for k in 0..4u64 {
+        let at = Pages.handed()
+        for n in 0..20000u64 { one.strip_row(mut all[k], x, .Some(16 * n), mut l, mut r) }
+        least = std.num.min(least, Pages.handed() - at)
+    }
+    told("a strip", least, given, 400)
+}
+// The recordings themselves are written when they are read in, so there is nothing to do for them.
+fn recorded() -> str needs { Pages } {
+    let least = 1000000u64
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32))
+    for _ in 0..4u64 {
+        let (b, watch) = (takes.Library.new(), takes.Watch.new())
+        b.keep(tape(1, SUNG))
+        let plan = planned_text(sung_song(120))
+        let .Some(p) = move plan else { b.unmake(watch); return "no plan" }
+        let s = ready(b, move p)
+        let at = Pages.handed()
+        for _ in 0..6000u64 { s.fill(mut l[..], mut r[..]) }
+        least = std.num.min(least, Pages.handed() - at)
+        s.unmake(watch)
+        b.unmake(watch)
+    }
+    told("a song with a recording", least, 0, 0)
+}

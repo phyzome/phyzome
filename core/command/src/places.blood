@@ -1,0 +1,140 @@
+namespace command
+
+// A change as people write it, by the name of a track, turned into what the song's own text needs. `bass.after`, `bass.notes` and `bass@8` are
+// the effects and notes of that track, wherever the song keeps them.
+
+/// `shared`: what other tracks hear too, to be told.
+fn turned(song: std.json.Value, changes: Vec<str>, mut shared: Vec<str>) -> Vec<str> fails { No } {
+    let out: Vec<str> = []
+    let (now, seen) = (song.clone(), 0u64)
+    for c in changes {
+        let v = std.json.Value.parse(c) catch { bad => fail no("a change", "is not readable JSON: ${bad.format_in(std.bytes.of_str(c)[..])}", "each change is one JSON text in single quotation marks", "write it like '{\"set\":\"bass.tone\",\"to\":900}'") }
+        let kind = ""
+        for k in ["set", "add", "drop", "rename"] { if v.get_view(k).is_some() { kind = k.clone() } }
+        let place = if kind == "" { "" } else { text_at(v, [kind.clone()]) }
+        if place == "" { fail no("a change", "says neither set, add, drop nor rename", "{\"set\":PLACE,\"to\":VALUE}, {\"add\":PLACE,\"note\" or \"item\":...} {\"drop\":PLACE} or {\"rename\":TRACK,\"to\":NAME}", "write it so; phyzome guide changes shows each") }
+        // The song as the changes so far leave it. If that cannot be read halfway, the one before is looked at.
+        if seen < out.len() {
+            now = try { let (next, _) = one.changed_all(song, out[..])?; next } catch { one.Wrong { .. } => now.clone() }
+            seen = out.len()
+        }
+        if kind == "rename" { for x in renamed(now, place, v)? { out.push(x.clone()) }; continue }
+        for x in one_turned(now, v, c, kind, place, mut shared) { out.push(x.clone()) }
+    }
+    out
+}
+// Another name for a track, wherever the song names it. All it has comes along: it is the same text, in the same place among the others.
+priv fn renamed(song: std.json.Value, track: str, v: std.json.Value) -> Vec<str> fails { No } {
+    let to = text_at(v, ["to"])
+    let form = "{\"rename\":\"$track\",\"to\":\"NAME\"}"
+    if to == "" { fail no(track, "gets no new name", "", "write it so: $form") }
+    let .Some(body) = under(song, ["parts", track.clone()]) else { fail no_track(song, track) }
+    if track == one.MASTER && under(body, ["sum"]).is_some() { fail no(track, "is what all tracks run through, and keeps its name", "", "rename a track instead; phyzome show SONG lists them") }
+    if to == track { return [] }
+    if to == one.MASTER { fail no(to, "is what all tracks run through, and no track", "", "take another name") }
+    if keys_at(song, "parts").contains(to) { fail no(to, "is a track of this song already", "two tracks never have one name", "take another name") }
+    if keys_at(song, "lines").contains(to) { fail no(to, "is what the song calls the notes of a track", "", "take another name") }
+    if under(body, ["locked"]) is .Some(x) { if x.as_bool() ?? false { fail from_engine("parts.$track", "is locked; unlock it first") } }
+    let (out, ids): (Vec<str>, Vec<str>) = ([], keys_at(song, "parts"))
+    let (at, name) = (0u64, std.json.encode(to))
+    for i in 0..ids.len() { if ids[i] == track { at = i } }
+    out.push("{\"set\":${std.json.encode("=parts.$to")},\"to\":${body.encode()},\"at\":$at}")
+    out.push("{\"drop\":\"=parts.$track\"}")
+    for id in ids {
+        if id == track { continue }
+        if text_at(song, ["parts", id.clone(), "into"]) == track { out.push("{\"set\":\"=parts.$id.into\",\"to\":$name}") }
+        if text_at(song, ["parts", id.clone(), "duck", "by"]) == track { out.push("{\"set\":\"=parts.$id.duck.by\",\"to\":$name}") }
+    }
+    out
+}
+priv fn tell(mut shared: Vec<str>, text: str) { if !shared.contains(text) { shared.push(text.clone()) } }
+priv fn one_turned(song: std.json.Value, v: std.json.Value, c: str, kind: str, place: str, mut shared: Vec<str>) -> Vec<str> {
+    if place.starts_with("=") { return [c.clone()] }
+    let (track, rest, mark) = (place.clone(), "", "")
+    for m in [".", "@"] { if cut_at(track, m) is .Some((a, b)) { track = a; rest = if mark == "" { b } else { "$b$mark$rest" }; mark = m.clone() } }
+    let there = tracks_of(song).contains(track)
+    if track == one.MASTER && !there && rest != "" && kind != "drop" { return master_turned(song, v, c, kind, rest) }
+    if !there && track != one.MASTER { return [c.clone()] }
+    let (sound, line) = (sound_name(song, track), line_name(song, track))
+    // Notes.
+    let notes = rest == "notes" || rest.starts_with("notes.")
+    if mark == "@" || notes || (kind == "add" && rest == "" && v.get_view("note").is_some()) || (kind == "add" && rest == "" && v.get_view("item").is_some()) {
+        let beside = sharing(song, track, "line")
+        if !beside.is_empty() { tell(mut shared, "${std.text.join(beside, ", ")} ${if beside.len() == 1 { "plays" } else { "play" }} the same notes as $track, and changed too") }
+        if notes && kind == "set" && rest == "notes" {
+            let to = in_order(under(v, ["to"]) ?? .Null)
+            if line != "" { return ["{\"set\":\"=lines.$line\",\"to\":$to}"] }
+            let own = free_line(song, track)
+            return ["{\"set\":\"=lines.$own\",\"to\":$to}", "{\"set\":\"=parts.$track.line\",\"to\":\"$own\"}"]
+        }
+        if line == "" {
+            if v.get_view("note") is .Some(n) { let own = free_line(song, track); return ["{\"set\":\"=lines.$own\",\"to\":[${n.encode()}]}", "{\"set\":\"=parts.$track.line\",\"to\":\"$own\"}"] }
+            return [c.clone()]
+        }
+        return [with_place(v, kind, if mark == "@" { "$line@$rest" } else if rest == "" || rest == "notes" { line.clone() } else { "lines.$line.${rest[6..rest.len()]}" })]
+    }
+    if rest == "after" || rest.starts_with("after.") {
+        let beside = sharing(song, track, "sound")
+        if !beside.is_empty() { tell(mut shared, "${std.text.join(beside, ", ")} ${if beside.len() == 1 { "has" } else { "have" }} the same sound as $track, and changed too") }
+        return [with_place(v, kind, "sounds.$sound.$rest")]
+    }
+    // A piece of a recording, also without the @.
+    if line != "" { let (name, _) = cut_at(rest, ".") ?? (rest.clone(), ""); for x in items_of(under(song, ["lines", line.clone()]) ?? .Null) { if name != "" && text_at(x, ["as"]) == name { return [with_place(v, kind, "$line@$rest")] } } }
+    let knob = under(song, ["sounds", sound.clone(), "knobs", rest.clone()]).is_some()
+    if !knob {
+        for x in ["duck", "into", "set"] { if rest == x || rest.starts_with("$x.") { return [with_place(v, kind, "parts.$track.$rest")] } }
+        for (word, own) in [("gain", "gain"), ("volume", "gain"), ("level", "gain"), ("pan", "pan"), ("width", "width"), ("bigger", "bigger")] { if rest == word { return [with_place(v, kind, "$track.mix.$own")] } }
+    }
+    [c.clone()]
+}
+// The Master comes by itself with the first thing that is said of it.
+priv fn master_turned(song: std.json.Value, v: std.json.Value, c: str, kind: str, rest: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let sound = sound_name(song, one.MASTER)
+    let effects = rest == "after" || rest.starts_with("after.")
+    let name = one.MASTER.clone()
+    if effects && sound == "" { for n in 2..100u64 { if keys_at(song, "sounds").contains(name) { name = "${one.MASTER}_$n" } } }
+    if under(song, ["parts", one.MASTER]).is_none() { out.push("{\"set\":\"=parts.${one.MASTER}\",\"to\":{\"sum\":true}}") }
+    if effects && sound == "" {
+        out.push("{\"set\":\"=sounds.$name\",\"to\":{\"title\":\"Master\",\"rules\":${one.RULES},\"knobs\":{},\"after\":[]}}")
+        out.push("{\"set\":\"=parts.${one.MASTER}.sound\",\"to\":\"$name\"}")
+        sound = name
+    }
+    out.push(if effects { with_place(v, kind, "sounds.$sound.$rest") } else { c.clone() })
+    out
+}
+priv fn with_place(v: std.json.Value, kind: str, place: str) -> str {
+    let .Object { keys, values } = v else { return v.encode() }
+    let t = "{"
+    for i in 0..keys.len() { t.push("${if i > 0 { "," } else { "" }}${std.json.encode(keys[i])}:${if keys[i] == kind { std.json.encode(place) } else { values[i].encode() }}") }
+    t.push("}")
+    t
+}
+fn free_line(song: std.json.Value, track: str) -> str {
+    let name = "${track[0..std.num.min(track.len(), 17)]}_notes"
+    let (own, n) = (name.clone(), 2u64)
+    while keys_at(song, "lines").contains(own) || keys_at(song, "parts").contains(own) { own = "${name}_$n"; n = n + 1 }
+    own
+}
+/// Notes in the order of their beats, as the song wants them. What is no list of notes is given back as it was.
+fn in_order(v: std.json.Value) -> str {
+    let list: Vec<(f64, str)> = []
+    if !v.is_array() { return v.encode() }
+    for x in items_of(v) {
+        let beat = if x is .List { items } { if items.len() > 0 { items[0].as_f64() ?? 0.0 } else { 0.0 } } else { number_at(x, ["at"]) ?? 0.0 }
+        list.push((beat, x.encode()))
+    }
+    notes_text(list)
+}
+fn notes_text(list: Vec<(f64, str)>) -> str {
+    let sorted: Vec<(f64, str)> = []
+    for (beat, text) in list {
+        let k = sorted.len()
+        while k > 0 && sorted[k - 1].0 > beat { k = k - 1 }
+        sorted.insert(k, (beat, text.clone())) catch { _ => {} }
+    }
+    let t = "["
+    for i in 0..sorted.len() { t.push("${if i > 0 { "," } else { "" }}${sorted[i].1}") }
+    t.push("]")
+    t
+}

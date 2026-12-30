@@ -1,0 +1,280 @@
+namespace app
+
+// The row of effects of a part, as a hand changes it: put in, moved, taken away. This is the one place that knows how
+// the row is written, `after` in the sound; another way of writing it is another version of this file.
+//
+// What stands in the row hears what stands directly before it. A song may say otherwise with `hears`, and keeps that
+// until a hand moves the card itself, or puts the one it hears behind it: then it hears what stands before it now. If the
+// one it hears is taken away, it hears what stood before that one. The engine does the same for one that is switched off.
+
+/// What a hand can put in: the block without its name, and its knobs. In both `@` is the name, `#` the number of the
+/// second and the third of a kind. The numbers are quiet: a new card does not jump in loudness.
+priv const NEW_EFFECTS: [(str, str, str); 15] = [
+    ("eq", "\"do\":\"tone\",\"low\":\"@_low\",\"middle\":\"@_middle\",\"high\":\"@_high\"",
+        "\"@_low\":{\"name\":\"Low#\",\"low\":-15,\"high\":15,\"start\":0,\"unit\":\"dB\"},\"@_middle\":{\"name\":\"Middle#\",\"low\":-15,\"high\":15,\"start\":0,\"unit\":\"dB\"},\"@_high\":{\"name\":\"High#\",\"low\":-15,\"high\":15,\"start\":0,\"unit\":\"dB\"}"),
+    ("press", "\"do\":\"press\",\"over\":\"@_over\",\"ratio\":\"@_ratio\",\"up\":\"@_up\"",
+        "\"@_over\":{\"name\":\"From#\",\"low\":-60,\"high\":0,\"start\":-12,\"unit\":\"dB\"},\"@_ratio\":{\"name\":\"Ratio#\",\"low\":1,\"high\":20,\"start\":2,\"scale\":\"log\"},\"@_up\":{\"name\":\"Louder#\",\"low\":0,\"high\":24,\"start\":0,\"unit\":\"dB\"}"),
+    ("room", "\"do\":\"room\",\"add\":\"@_add\",\"time\":\"@_time\"",
+        "\"@_add\":{\"name\":\"Room#\",\"low\":0,\"high\":1,\"start\":0.1},\"@_time\":{\"name\":\"Length#\",\"low\":0.1,\"high\":12,\"start\":1.5,\"unit\":\"s\",\"scale\":\"log\"}"),
+    ("echo", "\"do\":\"echo\",\"add\":\"@_add\",\"beats\":0.75,\"again\":\"@_again\"",
+        "\"@_add\":{\"name\":\"Echo#\",\"low\":0,\"high\":1,\"start\":0.12},\"@_again\":{\"name\":\"Repeats#\",\"low\":0,\"high\":0.95,\"start\":0.3}"),
+    ("lowcut", "\"do\":\"cut\",\"from\":\"@_from\"",
+        "\"@_from\":{\"name\":\"Low cut#\",\"low\":20,\"high\":2000,\"start\":40,\"unit\":\"Hz\",\"scale\":\"log\"}"),
+    ("push", "\"do\":\"push\",\"amount\":\"@_much\"", "\"@_much\":{\"name\":\"Push#\",\"low\":0,\"high\":1,\"start\":0.1}"),
+    ("color", "\"do\":\"color\",\"amount\":\"@_much\"", "\"@_much\":{\"name\":\"Color#\",\"low\":0,\"high\":1,\"start\":0.15}"),
+    ("clip", "\"do\":\"clip\",\"amount\":\"@_much\"", "\"@_much\":{\"name\":\"Clip#\",\"low\":0,\"high\":1,\"start\":0.03}"),
+    ("fold", "\"do\":\"fold\",\"amount\":\"@_much\"", "\"@_much\":{\"name\":\"Fold#\",\"low\":0,\"high\":1,\"start\":0.05}"),
+    ("crush", "\"do\":\"crush\",\"amount\":\"@_much\"", "\"@_much\":{\"name\":\"Crush#\",\"low\":0,\"high\":1,\"start\":0.05}"),
+    ("chorus", "\"do\":\"chorus\",\"add\":\"@_add\"", "\"@_add\":{\"name\":\"Chorus#\",\"low\":0,\"high\":1,\"start\":0.08}"),
+    // Tape by itself is up to twice as loud: so there is little of it at first.
+    ("tape", "\"do\":\"worn_tape\",\"wobble\":\"@_wobble\",\"drive\":\"@_drive\",\"mix\":\"@_mix\"",
+        "\"@_mix\":{\"name\":\"Tape#\",\"low\":0,\"high\":1,\"start\":0.12},\"@_wobble\":{\"name\":\"Wobble#\",\"low\":0,\"high\":1,\"start\":0.3},\"@_drive\":{\"name\":\"Tape drive#\",\"low\":0,\"high\":1,\"start\":0}"),
+    ("tamer", "\"do\":\"tamer\",\"over\":\"@_over\",\"amount\":\"@_much\"",
+        "\"@_over\":{\"name\":\"From#\",\"low\":-80,\"high\":0,\"start\":-40,\"unit\":\"dB\"},\"@_much\":{\"name\":\"Softer#\",\"low\":0,\"high\":1,\"start\":0.4}"),
+    ("tremble", "\"do\":\"tremble\",\"hz\":\"@_hz\",\"depth\":\"@_depth\"",
+        "\"@_hz\":{\"name\":\"Speed#\",\"low\":0,\"high\":20,\"start\":5,\"unit\":\"Hz\"},\"@_depth\":{\"name\":\"Depth#\",\"low\":0,\"high\":1,\"start\":0.3}"),
+    ("center", "\"do\":\"center\",\"below\":\"@_below\"", "\"@_below\":{\"name\":\"Mono below#\",\"low\":20,\"high\":500,\"start\":120,\"unit\":\"Hz\",\"scale\":\"log\"}"),
+]
+
+/// One card of the row, as it is written.
+struct RowCard { id: str, hears: str, text: std.json.Value }
+
+priv fn RowCard.written(c: RowCard) -> str {
+    let out = ""
+    if c.text is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "hears" && c.hears == "" { continue }
+            out.push("${if out == "" { "" } else { "," }}\"${keys[i]}\":${if keys[i] == "hears" { "\"${c.hears}\"" } else { values[i].encode() }}")
+        }
+    }
+    "{$out}"
+}
+
+fn row_of(sound: std.json.Value) -> Vec<RowCard> {
+    let out: Vec<RowCard> = []
+    if sound.get_view("after") is .Some(list) && list is .List { items } {
+        for i in 0..items.len() { out.push(RowCard { id: word_in(items[i], "as"), hears: word_in(items[i], "hears"), text: items[i].clone() }) }
+    }
+    move out
+}
+
+/// These only listen, to decide something; the engine has the list.
+priv fn only_listens(b: std.json.Value) -> bool { let kind = word_in(b, "do"); for k in one.blocks() { if k.after && k.name == kind { return k.only_listens } }; false }
+
+fn row_text(row: Vec<RowCard>) -> str {
+    let out = ""
+    for c in row { out.push("${if out == "" { "" } else { "," }}${c.written()}") }
+    "[$out]"
+}
+
+fn holds(names: Vec<str>, name: str) -> bool { for n in names { if n == name { return true } }; false }
+
+/// The names in the sums of one block.
+fn names_of_block(b: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if b is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != "as" && keys[i] != "do" && keys[i] != "hears" && keys[i] != "piece" { if values[i].as_str() is .Some(s) { for n in names_in(s) { out.push(n.clone()) } } } }
+    }
+    move out
+}
+
+// Every name the sound uses for something: knobs, blocks and what its words move.
+fn names_taken(sound: std.json.Value) -> Vec<str> {
+    let out = keys_at(sound, "knobs")
+    for x in keys_at(sound, "words") { out.push(x.clone()) }
+    for field in ["voice", "after"] { if sound.get_view(field) is .Some(list) && list is .List { items } { for i in 0..items.len() { out.push(word_in(items[i], "as")) } } }
+    move out
+}
+
+/// What stands ready, for the list behind the plus. It reads every recipe: asked for once, when the window opens.
+fn ready_chains() -> Vec<live.ReadyChain> {
+    let out: Vec<live.ReadyChain> = []
+    let all = one.ready_all() catch { _ => return out }
+    for r in all { out.push(live.ReadyChain { id: r.id.clone(), kind: r.kind.clone(), title: r.name.clone(), says: r.says.clone() }) }
+    out
+}
+
+/// `add|what|place`, `put|ready|place`, `file|hex` from a PHYZOME file, `move|name|place` or `away|name`; places count from 0, for a move without the card itself.
+fn chain_changes(song: std.json.Value, info: live.SongInfo, edit: app_ui.PendingFileEdit, mut out: NewEdit) fails { live.LiveError } {
+    let words: Vec<str> = edit.word_val.split("|")
+    if words.len() < 2 { fail live.LiveError { why: "a step that cannot be read" } }
+    let _ = part_in(info, edit.part_id)?
+    let name = name_at(song, ["parts", edit.part_id.clone(), "sound"])
+    let (.Some(sounds), true) = (song.get_view("sounds"), name != "") else { fail live.LiveError { why: "there is no such sound" } }
+    let .Some(sound) = sounds.get_view(name) else { fail live.LiveError { why: "there is no such sound" } }
+    let row = row_of(sound)
+    let place = if words.len() > 2 { std.num.parse_u64(words[2]) ?? 0u64 } else { 0u64 }
+    if words[0] == "add" {
+        let which = NEW_EFFECTS.len()
+        for i in 0..NEW_EFFECTS.len() { let (id, _, _) = NEW_EFFECTS[i]; if id == words[1] { which = i } }
+        if which == NEW_EFFECTS.len() { fail live.LiveError { why: "there is no such effect" } }
+        if row.len() >= 32 { fail live.LiveError { why: "the row is full, take an effect away first" } }
+        let (base, block, knobs) = NEW_EFFECTS[which]
+        let more = std.json.Value.parse("{$knobs}") catch { _ => fail live.LiveError { why: "there is no such effect" } }
+        let .Object { keys, values } = more else { return }
+        if keys_at(sound, "knobs").len() + keys.len() > 40 { fail live.LiveError { why: "a sound has room for 40 knobs" } }
+        let taken = names_taken(sound)
+        // `fx_` keeps clear of the words that mean something in a sum.
+        let (id, nth) = ("fx_$base", 1u64)
+        while true {
+            let free = true
+            for t in taken { if t == id || t.starts_with("${id}_") { free = false } }
+            if free { break }
+            nth = nth + 1
+            id = "fx_$base$nth"
+        }
+        let number = if nth == 1 { "" } else { " $nth" }
+        for i in 0..keys.len() { out.changes.push("{\"set\":\"=sounds.$name.knobs.${keys[i].replace("@", id)}\",\"to\":${values[i].encode().replace("#", number)}}") }
+        let text = std.json.Value.parse("{\"as\":\"$id\",${block.replace("@", id)}}") catch { _ => fail live.LiveError { why: "there is no such effect" } }
+        // Before a card, never in the middle of one made of several.
+        let cards = one.cards_of(sound)
+        row.insert(if place < cards.len() { cards[place].from } else { row.len() }, RowCard { id: id.clone(), hears: "", text: move text }) catch { _ => {} }
+        out.changes.push("{\"set\":\"=sounds.$name.after\",\"to\":${row_text(row)}}")
+    } else if words[0] == "file" {
+        file_card(song, edit.part_id, words[1], mut out)?
+    } else if words[0] == "put" {
+        let cards = one.cards_of(sound)
+        let (steps, _) = one.ready_put(song, edit.part_id, words[1], if place < cards.len() { cards[place].name.clone() } else { "" }) catch { one.Wrong { why, .. } => fail live.LiveError { why: why.clone() } }
+        for c in steps { out.changes.push(c.clone()) }
+    } else {
+        // The engine knows what each card hears afterwards, and which knobs go along.
+        let cards = one.cards_of(sound)
+        let from = cards.len()
+        for i in 0..cards.len() { if cards[i].name == words[1] { from = i } }
+        if from == cards.len() { fail live.LiveError { why: "there is no such effect any more" } }
+        let steps: Vec<str> = []
+        if words[0] == "move" {
+            // `place` counts without the card itself.
+            let at = if place >= from { place + 1 } else { place }
+            if place == from { return }
+            steps = one.card_moved(song, name, words[1], if at < cards.len() { cards[at].name.clone() } else { "" }) catch { one.Wrong { why, .. } => fail live.LiveError { why: why.clone() } }
+        } else if words[0] == "away" { steps = one.card_gone(song, name, words[1]) catch { one.Wrong { why, .. } => fail live.LiveError { why: why.clone() } } }
+        else { fail live.LiveError { why: "a step that cannot be read" } }
+        for c in steps { out.changes.push(c.clone()) }
+        if out.changes.is_empty() { return }
+    }
+    let others: Vec<str> = []
+    for p in keys_at(song, "parts") { if p != edit.part_id && name_at(song, ["parts", p.clone(), "sound"]) == name { others.push(called_in(song, p)) } }
+    if !others.is_empty() { out.also = "${listed_words(others)} ${if others.len() == 1 { "has" } else { "have" }} the same sound" }
+}
+
+// ---------------------------------------------------------------- read
+
+priv fn is_set(b: std.json.Value, key: str, open: f64) -> bool { match b.get_view(key) { .Some(x) => match x.as_f64() { .Some(n) => n != open, .None => true }, .None => false } }
+
+fn effect_title(b: std.json.Value) -> (str, str) {
+    let kind = word_in(b, "do")
+    if kind == "cut" {
+        let (low, high) = (is_set(b, "from", 20.0), is_set(b, "to", 20000.0))
+        return if low && !high { ("Low cut", "Low cut") } else if high && !low { ("High cut", "Hi cut") } else { ("Low and high cut", "Cuts") }
+    }
+    let (title, short) = match kind {
+        "tone" => ("EQ", "EQ"), "bell_eq" => ("EQ band", "Band"), "press" => ("Studio compressor", "Studio comp"), "room" => ("Room", "Room"), "echo" => ("Echo", "Echo"),
+        "space" => ("Space", "Space"), "chorus" => ("Chorus", "Chorus"), "worn_tape" => ("Tape", "Tape"), "worn_echo" => ("Tape echo", "Echo"), "push" => ("Push", "Push"),
+        "color" => ("Color", "Color"), "clip" => ("Clip", "Clip"), "fold" => ("Fold", "Fold"), "crush" => ("Crush", "Crush"), "tamer" => ("Tamer", "Tamer"),
+        "center" => ("Mono bass", "Mono"), "opening" => ("Auto filter", "Auto"), "touch" => ("Touch filter", "Touch"), "doubles" => ("Doubles", "Double"), "retune" => ("Tuning", "Tuning"),
+        "lift" => ("Gain", "Gain"), "tremble" => ("Free tremolo", "Free trem"), "hush" => ("Gate", "Gate"), _ => ("Effect", "Effect"),
+    }
+    (title.clone(), short.clone())
+}
+
+// The number that says most about it: where it stands, and what is meant by it.
+priv fn effect_value(b: std.json.Value, knobs: Vec<live.KnobInfo>) -> (str, Option<u64>) {
+    let kind = word_in(b, "do")
+    let key: str = match kind {
+        "tone" => "middle", "bell_eq" => "db", "press" => "ratio", "lift" => "db", "center" => "below", "tremble" => "depth", "hush" => "below", "retune" => "amount",
+        "worn_tape" => if b.get_view("mix").is_some() { "mix" } else { "drive" }, "opening" => "peak", "touch" => "sense", "cut" => if effect_title(b).0 == "High cut" { "to" } else { "from" },
+        "room" | "echo" | "space" | "chorus" | "doubles" | "worn_echo" => "add", _ => "amount",
+    }
+    let .Some(v) = b.get_view(key) else { return ("", .None) }
+    if v.as_f64() is .Some(x) {
+        let words = match key {
+            "middle" | "db" => "${tenth(x)} dB", "ratio" => "${tenth(x)} to 1", "from" | "to" => if x >= 1000.0 { "${tenth(x / 1000.0)} kHz" } else { "${x.round().to_i64()} Hz" },
+            "below" => if kind == "hush" { "${tenth(x)} dB" } else { "${x.round().to_i64()} Hz" }, _ => "${tenth(x * 100.0)} %",
+        }
+        return (words, .None)
+    }
+    let sum = word_in(b, key)
+    for n in 0..knobs.len() { if knobs[n].id == sum { return ("", .Some(n)) } }
+    ("", .None)
+}
+
+priv fn tenth(x: f64) -> str { plain_number((x * 10.0).round() / 10.0) }
+
+// The numbers of its picture. False: it has none yet, or one of them comes from more than a knob.
+priv fn picture_places(kind: str, block: u64, told: Vec<Told>, knobs: Vec<live.KnobInfo>) -> ([live.Place; 5], bool) {
+    let out: [live.Place; 5] = [live.still(0.0); 5]
+    let names: Vec<str> = match kind { "echo" => ["add", "beats", "again", "cross"], "room" => ["add", "time", "damp"], "space" => ["add"], "tremble" => ["hz", "depth", "square"], "center" => ["below"], _ => [] }
+    if names.is_empty() { return (out, false) }
+    for i in 0..names.len() {
+        let known = false
+        for t in told {
+            if t.block != block || t.input != names[i] { continue }
+            let id = if t.value.is_some() { "$FIXED${t.name}" } else { t.text.clone() }
+            for k in 0..knobs.len() { if knobs[k].id == id { out[i] = live.Place { knob: .Some(k), at: knobs[k].now.to_f32() }; known = true } }
+        }
+        if !known { return (out, false) }
+    }
+    (out, true)
+}
+
+// One made of several blocks: a pedal, an amp, a voice chain. Its knobs stand in the order in which it brought them.
+priv fn piece_info(sound: std.json.Value, card: one.Card, page: str, also: str, held: str, knobs: Vec<live.KnobInfo>) -> live.EffectInfo {
+    let title = piece_title(sound, card.name)
+    let main: Vec<str> = []
+    let made: Option<f64> = .None
+    let kind = name_at(sound, ["pieces", card.name.clone(), "kind"])
+    if sound.get_view("pieces") is .Some(all) && all.get_view(card.name) is .Some(it) {
+        if it.get_view("main") is .Some(list) && list is .List { items } { for i in 0..items.len() { main.push((items[i].as_str() ?? "").clone()) } }
+        if it.get_view("made_for") is .Some(x) && x.get_view("peak") is .Some(top) { made = top.as_f64() }
+    }
+    // The few that say most stand first.
+    let own: Vec<str> = []
+    for m in main { own.push(m.clone()) }
+    let knob: Option<u64> = .None
+    for i in 0..knobs.len() {
+        if !knobs[i].id.starts_with("${card.name}_") && !holds(main, knobs[i].id) { continue }
+        if !holds(main, knobs[i].id) { own.push(knobs[i].id.clone()) }
+        if knob.is_none() && (main.is_empty() || knobs[i].id == main[0]) { knob = .Some(i) }
+    }
+    let alone = std.json.Value.parse("{\"after\":[]}") catch { _ => .Null }
+    live.EffectInfo { tab: tab_of_effect("press"), id: card.name.clone(), title: title.clone(), short: move title, value: "", knob, knobs: move own, also: also.clone(), held: held.clone(), side: page.clone(), hears: "", listens: false, look: look_of(alone, knobs), kind: "piece", piece: if kind == "" { "effect" } else { kind }, main: move main, made_for: made }
+}
+
+/// The effects of a sound for the window, and which of them this part switches off.
+fn effects_of(v: std.json.Value, part: str, sound: str, knobs: Vec<live.KnobInfo>) -> (Vec<live.EffectInfo>, u32) {
+    let (out, off): (Vec<live.EffectInfo>, u32) = ([], 0u32)
+    let gone = word_at(v, ["parts", part.clone(), "off"])
+    let .Some(all) = v.get_view("sounds") else { return (move out, off) }
+    let .Some(text) = all.get_view(sound) else { return (move out, off) }
+    let row = row_of(text)
+    let (told, pages) = (all_told(text), effect_pages(text))
+    let others: Vec<str> = []
+    for p in keys_at(v, "parts") { if p != part && name_at(v, ["parts", p.clone(), "sound"]) == sound { others.push(p.clone()) } }
+    let held = ""
+    for p in others { if word_at(v, ["parts", p.clone(), "locked"]) == "true" { held = called_in(v, p); break } }
+    for i in 0..others.len() { others[i] = called_in(v, others[i]) }
+    let also = if others.is_empty() { "" } else { listed_words(others) }
+    let cards = one.cards_of(text)
+    for c in 0..cards.len() {
+        let n = cards[c].from
+        if cards[c].piece { if c < 32u64 && gone.contains("\"${cards[c].name}\"") { off = off | (1u32 << c.to_u32()) }; let it = piece_info(text, cards[c], pages[n], also, held, knobs); it.blocks = blocks_of(row, n, cards[c].count, [], knobs); out.push(move it); continue }
+        let (id, b) = (row[n].id.clone(), row[n].text.clone())
+        if c < 32u64 && gone.contains("\"$id\"") { off = off | (1u32 << c.to_u32()) }
+        let (title, short) = effect_title(b)
+        let (value, knob) = effect_value(b, knobs)
+        let own: Vec<str> = []
+        for t in told { if t.block == n { if t.value.is_some() { let id = "$FIXED${t.name}"; for k in knobs { if k.id == id { own.push(id.clone()) } } } else { for k in t.knobs { if !holds(own, k) { own.push(k.clone()) } } } } }
+        // Said only where the picture would be wrong: it hears another one than the one before it.
+        let hears = row[n].hears.clone()
+        let near = if c == 0 { "dry".clone() } else { cards[c - 1].name.clone() }
+        if hears == near { hears = "" }
+        // One that only listens says it always: nothing in the row shows it.
+        if hears == "" && only_listens(b) { hears = move near }
+        if hears != "" && hears != "dry" { for k in 0..c { if cards[k].name == hears { hears = pages[cards[k].from].clone(); break } } }
+        let (places, drawn) = picture_places(word_in(b, "do"), n, told, knobs)
+        let alone = std.json.Value.parse("{\"after\":[${b.encode()}]}") catch { _ => .Null }
+        out.push(live.EffectInfo { tab: tab_of_effect(word_in(b, "do")), id: move id, title: move title, short: move short, value: move value, knob, knobs: move own, also: also.clone(), held: held.clone(), side: pages[n].clone(), hears: move hears, listens: only_listens(b), look: look_of(alone, knobs), kind: word_in(b, "do"), places, drawn, blocks: blocks_of(row, n, 1u64, told, knobs) })
+    }
+    (move out, off)
+}

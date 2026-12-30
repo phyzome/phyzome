@@ -1,0 +1,729 @@
+namespace one
+
+// Parts whose sound comes out late. Some effects hold a sound back: `retune`
+// 40 ms, `push` 31 frames. Such a part is worked out so much earlier, at a clock
+// of its own, that it is heard on the beat. A group that is late makes all that
+// goes into it earlier too, and a part others give way to there as well.
+//
+// `early` is always whole rows, and `holds` is what that is too much: so long the
+// part is held back. A place in the song is reached by a run of `early` frames
+// that nobody hears. At a jump each late part makes it in a second set of all
+// that it remembers, one part in 64 frames, while the old place plays on.
+
+/// So much later than it came in does a sound come out of an effect.
+pub fn late_of(kind: Kind) -> u64 {
+    if kind == .Retune { retune.LATE } else if kind == .Push { push_drive.PUSH_LATE } else if kind == .Tamer { tamer.LATE } else if kind == .Doubles { doubles.LATE } else if kind == .Opening { opening.LATE } else { 0 }
+}
+priv fn rows_up(frames: u64) -> u64 { (frames + ROW - 1) / ROW * ROW }
+
+/// Which part begins how much earlier, once all of a song is known.
+fn set_early(sounds: [Sound], mut parts: Vec<PartPlan>) {
+    let own: Vec<u64> = []
+    for part in parts { let sum = 0u64; for step in sounds[part.sound].after { sum = sum + late_of(step.kind) }; own.push(sum) }
+    for g in 0..parts.len() { if parts[g].group { parts[g].early = rows_up(own[g]); parts[g].holds = parts[g].early - own[g]; parts[g].reach = parts[g].holds } }
+    for i in 0..parts.len() { if parts[i].into is .Some(g) { let early = parts[g].early; parts[i].lead = early } }
+    for i in 0..parts.len() {
+        if parts[i].group { continue }
+        let most = parts[i].lead
+        // Who gives way earlier has to know earlier what it gives way to.
+        for other in parts { if other.duck is .Some(d) { if d.by == i { most = std.num.max(most, other.lead) } } }
+        parts[i].early = rows_up(own[i] + most)
+        parts[i].reach = parts[i].early - own[i]
+        parts[i].holds = parts[i].reach - parts[i].lead
+    }
+    for i in 0..parts.len() { if parts[i].duck is .Some(d) { let reach = parts[d.by].reach; if reach > 0 { parts[i].asks = reach - parts[i].lead } } }
+}
+
+/// What only a late part has: its clock, and what is held back.
+pub struct Ahead { clock: u64, early: u64,
+    /// What it said, the last frame at `at - 1`, and for how long that was nothing.
+    hold_l: Vec<f32>, hold_r: Vec<f32>, at: u64, quiet: u64,
+    /// It comes in where it is heard, not where it is worked out: frames left of 4 ms.
+    comes: u64,
+    /// For a group: what went into it in the run to a new place.
+    feed_l: Vec<f32>, feed_r: Vec<f32>,
+    /// And before that, while its old notes went out; for each part, how many frames
+    /// of that are left.
+    gone_l: Vec<f32>, gone_r: Vec<f32>, out: u64,
+    /// The last sample that went into a group.
+    last_l: f32, last_r: f32,
+    /// After a jump: how long until what each effect adds is heard whole, the last one
+    /// for Bigger. What rang before comes in so, and a stroke on the frame stays whole.
+    /// `whole`: of its own frames, `ran`, the one where that is so.
+    wets: Vec<u64>, whole: Vec<u64>,
+    /// From this one of its frames on what rings stands still until something new
+    /// reaches it, or its repeats would come too early.
+    still: u64,
+    /// Its frames so far; and at the end of each row how many that were, the
+    /// frame of the song, and how far each line had moved its knob. What stands
+    /// behind a late effect follows its line only when the sound is there.
+    ran: u64, many: u64, ends: Vec<(u64, u64)>, drawn: Vec<f32>, drew: Vec<f32>, goes: bool }
+priv const MARKS: u64 = 16
+
+fn ahead_new(part: PartPlan, s: Sound) -> Vec<Ahead> {
+    if part.early == 0 { return [] }
+    let long = part.reach + 2 * ROW
+    let (lates, sum) = (0u64, 0u64)
+    for step in s.after { if late_of(step.kind) > 0 { lates = lates + 1; sum = sum + late_of(step.kind) } }
+    let marks = if lates == 0 { 1 } else { sum / 4 + MARKS }
+    [Ahead { clock: 0, early: part.early, hold_l: lanes.zeros(long), hold_r: lanes.zeros(long), at: long, quiet: long, comes: 0,
+        feed_l: lanes.zeros(if part.group { part.early } else { 0 }), feed_r: lanes.zeros(if part.group { part.early } else { 0 }),
+        gone_l: lanes.zeros(if part.group { EASE } else { 0 }), gone_r: lanes.zeros(if part.group { EASE } else { 0 }), out: 0, last_l: 0.0, last_r: 0.0,
+        wets: Vec.filled(s.after.len() + 1, 0u64), whole: Vec.filled(s.after.len() + 1, 0u64), still: 0, ran: 0, many: 0, ends: Vec.filled(marks, (0u64, 0u64)), drawn: lanes.zeros(marks * part.lanes.len()), drew: lanes.zeros(lates * part.lanes.len()), goes: false }]
+}
+/// As if it had never played.
+fn ahead_fresh(mut q: Part) {
+    if q.ahead.is_empty() { return }
+    if q.ahead[0].quiet < q.ahead[0].hold_l.len() { for n in 0..q.ahead[0].hold_l.len() { q.ahead[0].hold_l[n] = 0.0; q.ahead[0].hold_r[n] = 0.0 } }
+    q.ahead[0].at = q.ahead[0].hold_l.len()
+    q.ahead[0].quiet = q.ahead[0].hold_l.len()
+    q.ahead[0].comes = 0
+    q.ahead[0].last_l = 0.0
+    q.ahead[0].last_r = 0.0
+    for k in 0..q.ahead[0].wets.len() { q.ahead[0].wets[k] = 0 }
+    q.ahead[0].ran = 0
+    q.ahead[0].many = 0
+    q.ahead[0].goes = false
+}
+/// Frames left until a late part that came in anew is there whole.
+fn coming(q: Part) -> u64 { if q.ahead.is_empty() { 0 } else { q.ahead[0].comes } }
+/// Whether it stands still in this row.
+fn wet_waits(a: Ahead, i: u64, count: u64) -> bool { a.wets[i] >= EASE + count && a.ran >= a.still }
+// An effect that hears what stands before a late one gets new sound during the run already: it cannot wait.
+@inline(never)
+fn hears_ahead(s: Sound, i: u64) -> bool { for k in s.after[i].hears..i { if late_of(s.after[k].kind) > 0 { return true } }; false }
+fn wet_waited(mut a: Ahead, i: u64, count: u64) { a.wets[i] = a.wets[i] - count }
+/// What it adds goes out in the frames before, for those that listen to it.
+fn wet_out(out: u64, count: u64, dry_l: [f32; 16], dry_r: [f32; 16], mut l: [f32; 16], mut r: [f32; 16]) {
+    for n in 0..count { let much = less(out, n + 1).to_f32() / EASE.to_f32(); l[n] = dry_l[n] + much * (l[n] - dry_l[n]); r[n] = dry_r[n] + much * (r[n] - dry_r[n]) }
+}
+/// What an effect of a late part adds comes in, when it rang on through a jump.
+@inline(never)
+fn wet_in(mut a: Ahead, i: u64, count: u64, dry_l: [f32; 16], dry_r: [f32; 16], mut l: [f32; 16], mut r: [f32; 16]) {
+    let left = a.wets[i]
+    for n in 0..count {
+        if left <= n + 1 { break }
+        let much = if left > EASE + n { 0.0f32 } else { (EASE + n + 1 - left).to_f32() / EASE.to_f32() }
+        l[n] = dry_l[n] + much * (l[n] - dry_l[n])
+        r[n] = dry_r[n] + much * (r[n] - dry_r[n])
+    }
+    a.wets[i] = less(left, count)
+}
+/// The sound of a late group begins at once, not softly as a note does. Bigger would keep that and give it out again
+/// some milliseconds later, so it hears the beginning softly. What it adds comes in over the same frames.
+@inline(never)
+fn bigger_hears_softly(a: Ahead, count: u64, mut l: [f32; 16], mut r: [f32; 16]) {
+    let left = a.wets[a.wets.len() - 1]
+    if left == 0 || a.feed_l.is_empty() { return }
+    for n in 0..count {
+        let much = if left > EASE + n { 0.0f32 } else if left <= n { 1.0 } else { (EASE + n - left).to_f32() / EASE.to_f32() }
+        l[n] = much * l[n]
+        r[n] = much * r[n]
+    }
+}
+fn ahead_empty(q: Part) -> bool { q.ahead.is_empty() || q.ahead[0].quiet >= q.ahead[0].hold_l.len() }
+priv fn ahead_into(from: Ahead, mut to: Ahead) {
+    // Not the feed: that belongs to the run.
+    let _ = std.slice.copy_from(mut to.hold_l[..], from.hold_l[..])
+    let _ = std.slice.copy_from(mut to.hold_r[..], from.hold_r[..])
+    let _ = std.slice.copy_from(mut to.ends[..], from.ends[..])
+    let _ = std.slice.copy_from(mut to.drawn[..], from.drawn[..])
+    let _ = std.slice.copy_from(mut to.drew[..], from.drew[..])
+    to.clock = from.clock; to.at = from.at; to.quiet = from.quiet; to.ran = from.ran; to.many = from.many; to.goes = from.goes; to.comes = 0; to.last_l = from.last_l; to.last_r = from.last_r
+    for k in 0..to.wets.len() { to.wets[k] = 0 }
+}
+
+// ---- lines behind a late effect
+
+// At the end of a row's knobs: how far each line has moved its own.
+@inline(never)
+fn mark_lines(mut q: Part, part: PartPlan, own: u64, frame: u64, count: u64, moves: bool) {
+    if q.ahead[0].drew.is_empty() && q.ahead[0].ends.len() < MARKS { return }
+    let many = part.lanes.len()
+    let ran = q.ahead[0].ran
+    let slots = q.ahead[0].ends.len()
+    // After a rest, and at the very beginning, it stood as it stands now.
+    let gap = q.ahead[0].many == 0 || q.ahead[0].ends[(q.ahead[0].many - 1) % slots].0 != ran
+    for twice in 0..2u64 {
+        if twice == 0 && !gap { continue }
+        let at = q.ahead[0].many % slots
+        q.ahead[0].ends[at] = if twice == 0 { (ran, frame) } else { (ran + count, if moves { frame + count } else { frame }) }
+        for l in 0..many {
+            let k = part.lanes[l].knob
+            let far = if k == own + GAIN { if q.now[k] > 0.000001 { q.place[k] / q.now[k] } else { 1.0 } } else { q.place[k] - q.now[k] }
+            q.ahead[0].drawn[at * many + l] = far
+        }
+        q.ahead[0].many = q.ahead[0].many + 1
+    }
+    q.ahead[0].ran = ran + count
+}
+// Between which two marks a frame lies, and how far along.
+priv fn mark_at(a: Ahead, ran: u64) -> (u64, u64, f32) {
+    let slots = a.ends.len()
+    let low = if a.many > slots { a.many - slots } else { 0 }
+    let high = a.many - 1
+    if ran <= a.ends[low % slots].0 { return (low % slots, low % slots, 0.0) }
+    // The last mark that is not behind it.
+    while high - low > 1 {
+        let mid = low + (high - low) / 2
+        if a.ends[mid % slots].0 <= ran { low = mid } else { high = mid }
+    }
+    let (x, y) = (a.ends[low % slots].0, a.ends[high % slots].0)
+    if y <= x { return (high % slots, high % slots, 0.0) }
+    (low % slots, high % slots, bounded((ran - x).to_f32() / (y - x).to_f32(), 0.0, 1.0))
+}
+priv fn less(x: u64, y: u64) -> u64 { if x > y { x - y } else { 0 } }
+// After a late effect: the knobs with a line go back to where they were when what
+// is heard now came in. A hand is heard at once all the same.
+@inline(never)
+fn lines_back(mut q: Part, part: PartPlan, own: u64, late: u64, nth: u64, count: u64) {
+    if q.ahead[0].many == 0 { return }
+    let end = q.ahead[0].ran
+    if q.row.at != amps.NOWHERE {
+        let from = less(end, count + late)
+        let (_, y, _) = mark_at(q.ahead[0], from)
+        let (ran, frame) = q.ahead[0].ends[y]
+        q.row.at = less(frame, less(ran, from))
+    }
+    let many = part.lanes.len()
+    if many == 0 { return }
+    let (x0, y0, u0) = mark_at(q.ahead[0], less(end, count + late))
+    let (x1, y1, u1) = mark_at(q.ahead[0], less(end, late))
+    for l in 0..many {
+        let k = part.lanes[l].knob
+        let (a, b) = (q.ahead[0].drawn[x0 * many + l], q.ahead[0].drawn[y0 * many + l])
+        let (c, d) = (q.ahead[0].drawn[x1 * many + l], q.ahead[0].drawn[y1 * many + l])
+        let (first, last) = (a + (b - a) * u0, c + (d - c) * u1)
+        let to = if k == own + GAIN { q.now[k] * last } else { q.now[k] + last }
+        let from = if q.ahead[0].goes { q.ahead[0].drew[nth * many + l] } else if k == own + GAIN { q.now[k] * first } else { q.now[k] + first }
+        q.ahead[0].drew[nth * many + l] = to
+        let (v, w) = (one_value(part.knobs[k], from), one_value(part.knobs[k], to))
+        if k >= own { q.mix0[k - own] = v; q.mix1[k - own] = w } else { q.row.k0[k] = lanes.k4(v); q.row.k1[k] = lanes.k4(w) }
+    }
+}
+
+// ---- one row at its own clock
+
+/// Where the song goes round, for a part that gets there earlier.
+@derive(Copy)
+pub struct Round { on: bool, from: u64, to: u64 }
+fn round_of(player: Player) -> Round { Round { on: player.loops, from: player.loop_from, to: player.loop_to } }
+// The frame `early` behind another one, round and round.
+fn walked(r: Round, frame: u64, early: u64) -> u64 {
+    if !r.on { return frame + early }
+    let at = (if frame >= r.to { r.from } else { frame }) + early
+    while at >= r.to { at = r.from + (at - r.to) }
+    at
+}
+
+fn steps_on(mut q: Part, part: PartPlan, s: Sound, shelf: takes.Shelf, r: Round, moves: bool, count: u64, mut d: Desk, mut l: [f32], mut right: [f32]) {
+    let done = 0u64
+    let (in_l, in_r) = (d.in_l, d.in_r)
+    if part.group { q.ahead[0].last_l = in_l[count - 1]; q.ahead[0].last_r = in_r[count - 1] }
+    while done < count {
+        if moves && r.on && q.ahead[0].clock >= r.to { part_at(mut q, part, s, r.from, false, mut d) }
+        let clock = q.ahead[0].clock
+        let some = count - done
+        if moves && r.on { some = std.num.min(some, r.to - clock) }
+        if part.group && done > 0 { for n in 0..some { d.in_l[n] = in_l[done + n]; d.in_r[n] = in_r[done + n] } }
+        let ran = q.ahead[0].ran
+        part_fill(mut q, part, s, shelf, clock, moves, mut d, mut l[done..done + some], mut right[done..done + some])
+        // Also where it was at rest.
+        q.ahead[0].ran = ran + some
+        // What was at rest meanwhile did not count its way in.
+        for k in 0..q.ahead[0].wets.len() { if q.ahead[0].wets[k] > 0 { q.ahead[0].wets[k] = std.num.min(q.ahead[0].wets[k], less(q.ahead[0].whole[k], ran + some)) } }
+        if moves { q.ahead[0].clock = clock + some }
+        done = done + some
+    }
+}
+// Takes in what a part says, and gives what it said `back` frames ago.
+fn held_back(mut a: Ahead, back: u64, count: u64, mut l: [f32], mut r: [f32]) {
+    let long = a.hold_l.len()
+    let sum = 0.0f32
+    for n in 0..count {
+        let to = (a.at + n) % long
+        sum = sum + l[n].abs() + r[n].abs()
+        a.hold_l[to] = l[n]
+        a.hold_r[to] = r[n]
+    }
+    a.quiet = if sum == 0.0 { std.num.min(a.quiet + count, long) } else { 0 }
+    for n in 0..count { let from = (a.at + n - back) % long; l[n] = a.hold_l[from]; r[n] = a.hold_r[from] }
+    a.at = a.at + count
+    if a.comes > 0 { for n in 0..count {
+        let much = if a.comes > n + 1 { (EASE + n + 1 - a.comes).to_f32() / EASE.to_f32() } else { 1.0f32 }
+        l[n] = l[n] * much
+        r[n] = r[n] * much
+    }; a.comes = less(a.comes, count) }
+}
+// How loud it was `back` frames before its last `count`. True when others hear that.
+fn key_back(a: Ahead, back: u64, much: f32, count: u64, mut key: [f32]) -> bool {
+    let long = a.hold_l.len()
+    let most = 0.0f32
+    for n in 0..count {
+        let from = (a.at + n - count - back) % long
+        key[n] = much * std.f32.max(a.hold_l[from].abs(), a.hold_r[from].abs())
+        most = std.f32.max(most, key[n])
+    }
+    most >= LISTENS
+}
+
+// A row of a late part, into `outs`; while the old place goes out, that too. What
+// goes into a late group stays apart: each of its two sets hears its own.
+@inline(never)
+fn late_row(mut player: Player, p: Plan, shelf: takes.Shelf, i: u64, count: u64) {
+    let part = p.parts[i]
+    let (r, moves) = (round_of(player), !player.stands)
+    steps_on(mut player.parts[i], part, p.sounds[part.sound], shelf, r, moves, count, mut player.desk, mut player.outs_l[i][0..count], mut player.outs_r[i][0..count])
+    tail_row(mut player.parts[i].tail, mut player.outs_l[i][0..count], mut player.outs_r[i][0..count])
+    held_back(mut player.parts[i].ahead[0], part.holds, count, mut player.outs_l[i][0..count], mut player.outs_r[i][0..count])
+    if player.fades == 0 { return }
+    if part.group { player.desk.in_l = player.olds_l[i]; player.desk.in_r = player.olds_r[i] }
+    let (x, y): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+    steps_on(mut player.others[i], part, p.sounds[part.sound], shelf, r, moves, count, mut player.desk, mut x[0..count], mut y[0..count])
+    held_back(mut player.others[i].ahead[0], part.holds, count, mut x[0..count], mut y[0..count])
+    if part.lead > 0 { player.olds_l[i] = x; player.olds_r[i] = y; return }
+    for n in 0..count {
+        let old = if player.fades > n + 1 { (player.fades - n - 1).to_f32() / EASE.to_f32() } else { 0.0 }
+        // The new place comes in by itself: what sounds there softly, a stroke whole.
+        player.outs_l[i][n] = player.outs_l[i][n] + old * x[n]
+        player.outs_r[i][n] = player.outs_r[i][n] + old * y[n]
+    }
+}
+// A part of a late group gives way to what is heard with it, not to what is
+// worked out now.
+@inline(never)
+fn late_gives_way(mut player: Player, p: Plan, i: u64, count: u64, mut l: [f32; 16], mut r: [f32; 16]) {
+    let (key, over): ([f32; 16], bool) = ([0.0; 16], false)
+    if p.parts[i].duck is .Some(k) { over = key_back(player.parts[k.by].ahead[0], p.parts[i].asks, player.parts[k.by].open, count, mut key[..]) }
+    if player.fades > 0 { old_goes_out(mut player, p, i, key, over, count) }
+    gives_way(mut player.parts[i].down, key[..], over, mut l[0..count], mut r[0..count])
+}
+// What the old place of a part still says to the old set of its late group.
+priv fn old_goes_out(mut player: Player, p: Plan, i: u64, key: [f32; 16], over: bool, count: u64) {
+    let .Some(g) = p.parts[i].into else { return }
+    let (l, r, down) = (player.olds_l[i], player.olds_r[i], player.parts[i].down)
+    gives_way(mut down, key[..], over, mut l[0..count], mut r[0..count])
+    let much = says_to(player.parts[i], g)
+    for n in 0..count { player.olds_l[g][n] = player.olds_l[g][n] + much * l[n]; player.olds_r[g][n] = player.olds_r[g][n] + much * r[n] }
+}
+priv fn says_to(q: Part, g: u64) -> f32 {
+    let much = 0.0f32
+    for s in q.sends { if s.to == g { much = much + s.level } }
+    much * q.open * q.alone
+}
+
+// ---- the run to a place
+
+/// A late part goes to a frame of the song, as `seek` lets every part go there.
+fn part_at(mut q: Part, part: PartPlan, s: Sound, frame: u64, stands: bool, mut d: Desk) {
+    songs_leave(mut q)
+    pieces_leave(mut q.reader)
+    lines_begin(mut q)
+    q.mix_stands = false
+    if !q.ahead.is_empty() { q.ahead[0].clock = frame }
+    part_begins(mut q, part, s, frame, stands, mut d)
+}
+// Its notes go out in 4 ms that nobody hears, through all its effects: another set
+// or a tail takes them to their end. So what begins after this begins alone.
+priv const GOING: u64 = 12
+// `copied`: its parts were copied some rows before it.
+priv fn songs_go_row(mut set: Vec<Part>, p: Plan, shelf: takes.Shelf, i: u64, row: u64, copied: bool, mut d: Desk) {
+    let part = p.parts[i]
+    let s = p.sounds[part.sound]
+    d.gives = false
+    let none = Round { on: false, from: 0, to: 0 }
+    let (x, y): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+    if part.group {
+        d.in_l = [0.0; 16]
+        d.in_r = [0.0; 16]
+        if part.early > 0 && row == 0 && copied {
+            // No seam where the one goes over into the other.
+            let (x, y) = (set[i].ahead[0].last_l - set[i].ahead[0].gone_l[0], set[i].ahead[0].last_r - set[i].ahead[0].gone_r[0])
+            for n in 0..EASE {
+                let much = (EASE - n).to_f32() / EASE.to_f32()
+                set[i].ahead[0].gone_l[n] = set[i].ahead[0].gone_l[n] + much * x
+                set[i].ahead[0].gone_r[n] = set[i].ahead[0].gone_r[n] + much * y
+            }
+        }
+        if part.early > 0 { for n in 0..ROW { d.in_l[n] = set[i].ahead[0].gone_l[row * ROW + n]; d.in_r[n] = set[i].ahead[0].gone_r[row * ROW + n] } }
+        set[i].hears = true
+    }
+    if part.early == 0 { part_fill(mut set[i], part, s, shelf, 0, false, mut d, mut x[..], mut y[..]) } else {
+        set[i].ahead[0].out = EASE - row * ROW
+        steps_on(mut set[i], part, s, shelf, none, false, ROW, mut d, mut x[..], mut y[..])
+        held_back(mut set[i].ahead[0], part.holds, ROW, mut x[..], mut y[..])
+        set[i].ahead[0].out = 0
+        if part.into is .Some(g) { if part.lead > 0 {
+            dies_down(EASE - row * ROW, ROW, mut x, mut y)
+            let much = says_to(set[i], g) * set[i].down.gain
+            for n in 0..ROW { set[g].ahead[0].gone_l[row * ROW + n] = set[g].ahead[0].gone_l[row * ROW + n] + much * x[n]; set[g].ahead[0].gone_r[row * ROW + n] = set[g].ahead[0].gone_r[row * ROW + n] + much * y[n] }
+        } }
+    }
+    set[i].hears = false
+    if row + 1 == GOING { only_rings(mut set[i], part, s) }
+}
+/// Softer and softer, `left` frames before the end.
+fn dies_down(left: u64, count: u64, mut l: [f32; 16], mut r: [f32; 16]) {
+    for n in 0..count { let much = less(left, n + 1).to_f32() / EASE.to_f32(); l[n] = l[n] * much; r[n] = r[n] * much }
+}
+// Of all that its effects remember only what rings on is left, and that will come in
+// over 4 ms where it is heard. What tunes itself to a sound stays so: `opening`, `tamer`, and of the pedals `touch`,
+// `hush` and `squeeze`, which know how loud it was.
+fn rings_long(kind: Kind) -> bool { kind == .Room || kind == .Echo || kind == .Space || kind == .Chorus || kind == .Doubles || kind == .WornEcho }
+priv fn only_rings(mut q: Part, part: PartPlan, s: Sound) {
+    for k in 0..q.retunes.len() { retune.fresh(mut q.retunes[k]) }
+    for k in 0..q.pushes.len() { push_drive.push_fresh(mut q.pushes[k]) }
+    for k in 0..q.openings.len() { opening.still_now(mut q.openings[k]) }
+    for k in 0..q.wide.len() { space.width_fresh(mut q.wide[k]) }
+    let before = 0u64
+    let (softs, lates): ([u64; 4], u64) = ([0; 4], 0)
+    // How late the old end comes here, and how late the new beginning, or what the last tape gives.
+    let (trail, since) = (0u64, 0u64)
+    let taped = false
+    for i in 0..s.after.len() {
+        let kind = s.after[i].kind
+        // Behind a tape that goes on the sound is there at once: what evens it out must know how loud it was.
+        if is_shape(kind) && !(kind == .Press && taped) { q.shapes[s.after[i].which] = shape_new() }
+        if kind == .WornTape { let which = s.after[i].which; if q.winds > 0 && q.winds <= worn_tape.WINDS && lates < 5 {
+            // Made softer where it began and behind each late card, all of that later by what stands between. What
+            // a group heard was made softer twice: the notes, and what its parts said.
+            let (soft, many) = ([0u64; 6], 0u64)
+            for _ in 0..(if part.group { 2u64 } else { 1 }) { soft[many] = trail; many = many + 1 }
+            for k in 0..lates { soft[many] = trail - softs[k]; many = many + 1 }
+            // Behind another tape the new sound is not soft: that one goes on as well.
+            worn_tape.wind_back(mut q.tapes[which], q.winds, since, EASE, soft, many, taped, i >= q.stood)
+            taped = true
+            since = 0
+            trail = trail + worn_tape.late(q.tapes[which])
+        } else { worn_tape.still(mut q.tapes[which]) } }
+        if kind == .Tone || kind == .Lift || kind == .Speaker || kind == .Highs || kind == .Lows { amps.pedal_fresh(mut q.pedals[s.after[i].which]) }
+        if !q.ahead.is_empty() { comes_wet(mut q.ahead[0], i, if rings_long(kind) { before + EASE } else { 0 }) }
+        before = before + late_of(kind)
+        trail = trail + late_of(kind)
+        since = since + late_of(kind)
+        if late_of(kind) > 0 && lates < 5 { if lates < 4 { softs[lates] = trail }; lates = lates + 1 }
+    }
+    if !q.ahead.is_empty() && !q.big.is_empty() { comes_wet(mut q.ahead[0], s.after.len(), before + EASE) }
+}
+priv fn rings_wait(mut q: Part, s: Sound) {
+    let before = 0u64
+    for i in 0..s.after.len() {
+        let kind = s.after[i].kind
+        if before > 0 && rings_long(kind) { comes_wet(mut q.ahead[0], i, before + EASE) }
+        before = before + late_of(kind)
+    }
+    if before > 0 && !q.big.is_empty() { comes_wet(mut q.ahead[0], s.after.len(), before + EASE) }
+}
+// How many effects stand in both where they stood, from the first on.
+priv fn stood(now: [Step], was: [Step]) -> u64 {
+    let n = 0u64
+    while n < now.len && n < was.len && now[n].id == was[n].id && now[n].kind == was[n].kind { n = n + 1 }
+    n
+}
+// Called in the last row before the run: that row counts too.
+priv fn comes_wet(mut a: Ahead, i: u64, frames: u64) { a.wets[i] = frames; a.whole[i] = a.ran + frames }
+/// Keys that are down begin again, softly, at the age at which they are heard: their
+/// notes were `ago` frames ahead of that.
+fn keys_again(mut q: Part, part: PartPlan, s: Sound, ago: u64, mut d: Desk) {
+    // A line that slides goes on as it is.
+    for k in 0..q.drums.len() { keys_again(mut q.drums[k], part.drums[k], s.kit[k].sound, ago, mut d) }
+    if q.joined { if q.lead < PLACES && q.notes[q.lead].on && !q.notes[q.lead].leaves { q.notes[q.lead].soft = 0 }; return }
+    for v in 0..PLACES {
+        let n = q.notes[v]
+        if !n.on || !n.hand { continue }
+        if n.leaves { q.notes[v].on = false; tell(mut q.pairs[v / 2], q.notes[v], v % 2); continue }
+        n.age = less(n.age, ago)
+        n.soft = if n.age > 0 { 0 } else { EASE }
+        note_at(mut q, s, v, n, part.seed)
+        if n.age == 0 { continue }
+        if n.gate > n.age { comes_held(mut q, s, v, mut d) } else { let _ = comes_in(mut q, s, v, mut d) }
+    }
+}
+// A key pressed after its part was run up stood still there until now: it goes on
+// at the age it has where it was heard, so its stroke is as long as the hand made it.
+priv fn keys_catch_up(mut q: Part, old: Part, s: Sound, seed: u64, mut d: Desk) {
+    if q.joined { return }
+    for k in 0..q.drums.len() { keys_catch_up(mut q.drums[k], old.drums[k], s.kit[k].sound, drum_seed(seed, s.kit[k].key), mut d) }
+    for v in 0..PLACES {
+        let n = q.notes[v]
+        if !n.on || !n.hand || n.leaves { continue }
+        for o in old.notes {
+            if !o.on || !o.hand || o.leaves || o.told.key != n.told.key || o.told.chance != n.told.chance || o.age <= n.age + EASE { continue }
+            n.age = o.age
+            n.gate = o.gate
+            n.held = o.held
+            n.lifted = o.lifted
+            n.soft = 0
+            note_at(mut q, s, v, n, seed)
+            if n.gate > n.age { comes_held(mut q, s, v, mut d) } else { let _ = comes_in(mut q, s, v, mut d) }
+            break
+        }
+    }
+}
+// From there on `early` frames that nobody hears. In a late group its last ones
+// go into the feed of that. Parts others give way to come first, groups last.
+fn runs_up(mut set: Vec<Part>, p: Plan, shelf: takes.Shelf, i: u64, r: Round, mut d: Desk) {
+    let at = 0u64
+    while at < p.parts[i].early { run_row(mut set, p, shelf, i, r, at, mut d); at = at + ROW }
+}
+priv fn run_row(mut set: Vec<Part>, p: Plan, shelf: takes.Shelf, i: u64, r: Round, at: u64, mut d: Desk) {
+    let part = p.parts[i]
+    let feeds = part.early - part.lead
+    d.gives = false
+    {
+        let (x, y, key): ([f32; 16], [f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16], [0.0; 16])
+        if part.group { for n in 0..ROW { d.in_l[n] = set[i].ahead[0].feed_l[at + n]; d.in_r[n] = set[i].ahead[0].feed_r[at + n] }; set[i].hears = true }
+        steps_on(mut set[i], part, p.sounds[part.sound], shelf, r, true, ROW, mut d, mut x[..], mut y[..])
+        held_back(mut set[i].ahead[0], part.holds, ROW, mut x[..], mut y[..])
+        if part.into is .Some(g) { if part.lead > 0 && at >= feeds {
+            let over = false
+            if part.duck is .Some(k) { over = key_back(set[k.by].ahead[0], part.asks + part.early - at - ROW, set[k.by].open, ROW, mut key[..]) }
+            gives_way(mut set[i].down, key[..], over, mut x[..], mut y[..])
+            let (much, to) = (says_to(set[i], g), at - feeds)
+            for n in 0..ROW { set[g].ahead[0].feed_l[to + n] = set[g].ahead[0].feed_l[to + n] + much * x[n]; set[g].ahead[0].feed_r[to + n] = set[g].ahead[0].feed_r[to + n] + much * y[n] }
+        } }
+    }
+    set[i].hears = false
+}
+fn feeds_empty(mut set: Vec<Part>) {
+    for i in 0..set.len() { if !set[i].ahead.is_empty() {
+        for n in 0..set[i].ahead[0].feed_l.len() { set[i].ahead[0].feed_l[n] = 0.0; set[i].ahead[0].feed_r[n] = 0.0 }
+        for n in 0..set[i].ahead[0].gone_l.len() { set[i].ahead[0].gone_l[n] = 0.0; set[i].ahead[0].gone_r[n] = 0.0 }
+    } }
+}
+/// The late parts in the order of their runs.
+fn late_order(p: Plan) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let there: Vec<bool> = []
+    for part in p.parts { there.push(part.early == 0 || part.group) }
+    // Whom a part gives way to comes before it. Two that give way to each other: as they stand.
+    for _ in 0..p.parts.len() { for i in 0..p.parts.len() {
+        if there[i] { continue }
+        if p.parts[i].duck is .Some(d) { if !there[d.by] { continue } }
+        there[i] = true
+        all.push(i)
+    } }
+    for i in 0..p.parts.len() { if !there[i] { all.push(i) } }
+    for i in 0..p.parts.len() { if p.parts[i].early > 0 && p.parts[i].group { all.push(i) } }
+    all
+}
+/// All of them at once, where nothing has been heard yet.
+fn all_run_up(mut player: Player, p: Plan, shelf: takes.Shelf) {
+    player.ran = true
+    feeds_empty(mut player.parts)
+    player.put = player.clock
+    for k in 0..player.order.len() { runs_up(mut player.parts, p, shelf, player.order[k], round_of(player), mut player.desk) }
+}
+
+// What was worked out ahead and not heard by anybody is thrown away. Knobs stay.
+fn unheard_goes(mut player: Player) {
+    if player.others.is_empty() || player.put != player.clock { return }
+    player.put = HELD_ON
+    player.tail.at = EASE
+    player.fades = 0
+    for k in 0..player.order.len() { let _ = part_hushes(mut player.parts[player.order[k]], true) }
+}
+
+// ---- a jump
+
+/// On its way to another place. `silent`: nothing is heard, so the song waits there.
+/// `starts`: it stands and is to go on. `here`: only the late parts go, to where
+/// the others will be. `then` is where a hand wants to go after this.
+@derive(Copy)
+pub struct Jump { on: bool, frame: u64, silent: bool, starts: bool, here: bool, 
+    /// Which late part, and how many rows of it are done: `MANY_ROWS` to a part.
+    step: u64, due: u64, since: u64, then: Option<u64> }
+priv const MANY_ROWS: u64 = 100000
+fn no_jump() -> Jump { Jump { on: false, frame: 0, silent: false, starts: false, here: false, step: 0, due: 0, since: 0, then: .None } }
+priv const APART_: u64 = 64
+// So much of a jump is worked out in each 64 frames, whatever hangs together. It is
+// counted, not timed, so that every run gives the same samples.
+priv const WORK: u64 = 6000
+// About what a row of a part costs.
+priv fn row_work(q: Part, s: Sound) -> u64 {
+    let many = 0u64
+    for v in 0..PLACES / 2 { if q.notes[2 * v].on || q.notes[2 * v + 1].on { many = many + 1 } }
+    8 + many * (4 + s.steps.len()) + 6 * s.after.len() + drums_work(q, s)
+}
+priv const PATIENT: u64 = 960
+
+fn jump_to(mut player: Player, p: Plan, frame: u64, here: bool, starts: bool) {
+    let was = player.jump
+    player.ran = true
+    unheard_goes(mut player)
+    let quiet = !here && !starts && ((was.on && was.silent) || nothing_sounds(player, p))
+    // With many jumps one after the other each would begin anew and none arrive.
+    if was.on && !was.silent && !was.here && !here && !starts && was.step > 0 && less(player.clock, was.since) >= PATIENT { player.jump.then = .Some(frame); return }
+    if quiet {
+        if nothing_sounds(player, p) { as_opened(mut player); front_fresh(mut player.front) }
+        player.fades = 0
+        player.frame = frame
+        player.heard = frame
+        player.heard_bpm = p.bpm
+    }
+    player.jump = Jump { on: true, frame: frame, silent: quiet, starts: starts, here: here, step: 0, due: player.clock + player.fades, since: if was.on && !was.here { was.since } else { player.clock }, then: .None }
+}
+/// What a hand does while the second set is on its way reaches both.
+fn both(player: Player, i: u64) -> bool { player.jump.on && player.jump.step > 0 && !player.parts[i].ahead.is_empty() }
+
+// The next row of the way: a part is copied, its notes go out, it goes to the
+// place, and runs up. Gives what that cost.
+priv fn jump_row(mut player: Player, p: Plan, shelf: takes.Shelf) -> u64 {
+    let (i, row) = (player.order[player.jump.step / MANY_ROWS], player.jump.step % MANY_ROWS)
+    let part = p.parts[i]
+    let s = p.sounds[part.sound]
+    player.jump.step = player.jump.step + 1
+    if row == 0 {
+        part_into(player.parts[i], mut player.others[i])
+        songs_leave(mut player.others[i])
+        pieces_leave(mut player.others[i].reader)
+        return COPIED
+    }
+    let work = row_work(player.others[i], s)
+    if row <= GOING { songs_go_row(mut player.others, p, shelf, i, row - 1, true, mut player.desk); return work }
+    let run = row - GOING - 1
+    if run == 0 {
+        // Its keys are as far ahead as the part, less what goes by until it is heard.
+        let passes = steps_left(player, p, player.jump.step / MANY_ROWS) * APART_
+        let ago = less(part.early + GOING * ROW, passes)
+        // What rings has gone on for its last 4 ms; so much more goes by until it is heard.
+        player.others[i].ahead[0].still = player.others[i].ahead[0].ran + less(passes, GOING * ROW)
+        row_here(mut player.others[i], part, s, player.jump.frame)
+        keys_again(mut player.others[i], part, s, ago, mut player.desk)
+        // At rest before: a line has nothing to slide from.
+        if player.parts[i].rests { player.others[i].rests = true }
+        part_at(mut player.others[i], part, s, player.jump.frame, false, mut player.desk)
+    }
+    run_row(mut player.others, p, shelf, i, round_of(player), run * ROW, mut player.desk)
+    if (run + 1) * ROW >= part.early { player.jump.step = (player.jump.step / MANY_ROWS + 1) * MANY_ROWS }
+    work
+}
+priv const COPIED: u64 = 1500
+priv fn steps_left(player: Player, p: Plan, from: u64) -> u64 {
+    let work = 0u64
+    for k in from..player.order.len() { let i = player.order[k]; work = work + COPIED + (p.parts[i].early / ROW + GOING) * row_work(player.parts[i], p.sounds[p.parts[i].sound]) }
+    work / WORK + 1
+}
+// How many steps it will take, with some to spare; more when that was not enough.
+priv fn steps_guess(player: Player, p: Plan) -> u64 {
+    let steps = steps_left(player, p, 0) * 5 / 4 + 1
+    if player.jump.starts { 4 * steps + 16 } else { steps }
+}
+
+// So much of the way, once in 64 frames.
+fn jump_on(mut player: Player, p: Plan, shelf: takes.Shelf) {
+    if player.clock < player.jump.due { return }
+    let many = player.order.len()
+    if player.jump.step == 0 {
+        feeds_empty(mut player.others)
+        // Nothing is heard, so nothing has to go over any more.
+        if player.jump.silent { for i in player.order {
+            player.parts[i].tail.at = EASE
+            player.parts[i].rest.at = EASE
+            player.parts[i].fade = 0
+            player.parts[i].ahead[0].comes = 0
+        } }
+        if player.jump.here {
+            // Behind the end of the loop: the next row is its beginning.
+            let now = if player.loops && player.frame >= player.loop_to { player.loop_from } else { player.frame }
+            let way = steps_guess(player, p) * APART_ + ROW
+            player.jump.since = player.clock + way + APART_
+            let to = now + way
+            if player.loops && to >= player.loop_to {
+                // Behind the turn, at a whole row again.
+                let left = way - std.num.min(way, player.loop_to - now)
+                to = rows_up(player.loop_from + left + ROW)
+                if to >= player.loop_to { to = player.loop_from }
+            } else { to = to / ROW * ROW }
+            player.jump.frame = to
+        }
+    }
+    if player.jump.step < many * MANY_ROWS {
+        let work = 0u64
+        while work < WORK && player.jump.step < many * MANY_ROWS { work = work + jump_row(mut player, p, shelf) }
+        player.jump.due = player.clock + APART_
+    }
+    // What a change of the song still says is said first.
+    let says = false
+    for i in player.order { if player.parts[i].tail.at < EASE || player.parts[i].rest.at < EASE || player.parts[i].fade > 0 || coming(player.parts[i]) > 0 { says = true } }
+    let now = if player.loops && player.frame >= player.loop_to { player.loop_from } else { player.frame }
+    if says || player.jump.step < many * MANY_ROWS || (player.jump.here && now != player.jump.frame) {
+        if says && !player.jump.here && player.jump.step >= many * MANY_ROWS { player.jump.due = player.clock + ROW }
+        // It took longer than was thought: once more, from where it is now.
+        if player.jump.here && player.clock > player.jump.since { player.jump.step = 0; player.jump.starts = true }
+        return
+    }
+    let done = player.jump
+    player.jump = no_jump()
+    player.fades = if done.silent || nothing_sounds(player, p) { 0 } else { EASE }
+    if !done.here {
+        player.frame = done.frame
+        player.heard = done.frame
+        player.heard_bpm = p.bpm
+        player.stands = false
+        for i in 0..p.parts.len() { if p.parts[i].early == 0 { part_at(mut player.parts[i], p.parts[i], p.sounds[p.parts[i].sound], done.frame, false, mut player.desk) } }
+    }
+    for k in 0..many {
+        let i = player.order[k]
+        std.mem.swap(mut player.parts[i], mut player.others[i]); player.parts[i].eyes = player.others[i].eyes; player.others[i].eyes = 0
+        keys_catch_up(mut player.parts[i], player.others[i], p.sounds[p.parts[i].sound], p.parts[i].seed, mut player.desk)
+        way_out_stays(mut player.parts[i], player.others[i], p.parts[i].lead > 0)
+    }
+    if done.silent { player.put = player.clock }
+    // One more place is asked for already, but this one is heard first.
+    if done.then.is_some() && player.asked { player.came = player.came + 1 }
+    if done.then is .Some(frame) { jump_to(mut player, p, frame, false, false) } else if !done.here { round_again(mut player) }
+}
+// Whether something in it goes on: a key, or what rings.
+priv fn rings_on(q: Part) -> bool {
+    for n in q.notes { if n.on && n.hand { return true } }; for d in q.drums { if rings_on(d) { return true } }
+    for x in q.pedals { if !amps.pedal_empty(x) { return true } }
+    for r in q.rooms { if !space.room_rests(r) { return true } }
+    for e in q.echoes { if !space.echo_rests(e) { return true } }
+    for a in q.airs { if !space.air_rests(a) { return true } }
+    for b in q.big { if !space.bigger_rests(b) { return true } }
+    for c in q.choruses { if !chorus_rests(c) { return true } }
+    for x in q.doubles { if !doubles.rests(x) { return true } }
+    !q.tapes.is_empty()
+}
+// Mute, solo and giving way are of what is heard, wherever that is.
+priv fn way_out_stays(mut q: Part, old: Part, own_way: bool) {
+    if !own_way { q.down = old.down }
+    q.muted = old.muted
+    q.open = old.open
+    q.solo = old.solo
+    q.heard = old.heard
+    q.alone = old.alone
+    q.sends = old.sends
+    q.plain = false
+    q.loud = old.loud
+    q.hits = old.hits
+    q.missed = old.missed
+    q.cut = old.cut
+}
+/// Another loop: is each late part where it leads to?
+fn round_again(mut player: Player) {
+    if player.others.is_empty() || !player.ran { return }
+    // One by hand arrives first, if the loop is pulled on and on, and then is put right.
+    if player.jump.on { if player.jump.here || less(player.clock, player.jump.since) < PATIENT { player.jump.step = 0 }; return }
+    if player.stands { return }
+    let r = round_of(player)
+    let off = false
+    for q in player.parts { if !q.ahead.is_empty() { if q.ahead[0].clock != walked(r, player.frame, q.ahead[0].early) { off = true } } }
+    if off { player.jump = Jump { on: true, frame: 0, silent: false, starts: false, here: true, step: 0, due: player.clock + player.fades, since: player.clock, then: .None } }
+}
+
+/// Lets a jump arrive at once: for a file, or beside the sound. Not for the audio
+/// call when many parts are late.
+pub fn ready(mut player: Player, p: Plan) {
+    let none = takes.Shelf.new()
+    ready_with(mut player, p, none)
+    none.end_empty()
+}
+/// The same, with the recordings of the plan.
+pub fn ready_with(mut player: Player, p: Plan, shelf: takes.Shelf) {
+    let most = 100000u64
+    while player.jump.on && most > 0 { player.jump.due = player.clock; jump_on(mut player, p, shelf); most = most - 1 }
+}
+/// Whether the song is still on its way to where it was asked to go.
+pub fn on_its_way(player: Player) -> bool { player.jump.on }

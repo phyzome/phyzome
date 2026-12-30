@@ -1,0 +1,204 @@
+namespace one
+
+// A kit beside the same drums in parts of their own: whatever is done, both say the same to the last bit.
+
+priv const K_KNOBS: str = "\"knobs\":{\"boom\":{\"name\":\"Boom\",\"low\":0,\"high\":1,\"start\":0.4},\"tone\":{\"name\":\"Tone\",\"unit\":\"Hz\",\"low\":300,\"high\":9000,\"start\":3000,\"scale\":\"log\"},\"room\":{\"name\":\"Room\",\"low\":0,\"high\":1,\"start\":0.2}},\"main\":[\"boom\",\"tone\",\"room\"]"
+priv fn k_drums() -> Vec<(u64, str, str)> {
+    [(36, "\"voice\":[{\"as\":\"amp\",\"do\":\"fall\",\"time\":\"60 + boom * 300\"},{\"as\":\"body\",\"do\":\"sine\",\"pitch\":\"key + 24 * amp\"},{\"as\":\"n\",\"do\":\"noise\"},{\"as\":\"k\",\"do\":\"low\",\"in\":\"n\",\"cutoff\":\"tone\"}],\"out\":\"(body + k * 0.2) * amp * vel * 0.5\",\"ends\":\"amp\",\"after\":[{\"as\":\"air\",\"do\":\"room\",\"add\":\"room * 0.4\",\"time\":0.5}]", ""),
+        (42, "\"voice\":[{\"as\":\"amp\",\"do\":\"fall\",\"time\":\"20 + chance * 10\"},{\"as\":\"n\",\"do\":\"noise\"},{\"as\":\"k\",\"do\":\"high\",\"in\":\"n\",\"cutoff\":\"tone\"}],\"out\":\"k * amp * vel * 0.2\",\"ends\":\"amp\"", ",\"cuts\":[46]"),
+        (46, "\"voice\":[{\"as\":\"shut\",\"do\":\"gate\",\"attack\":0.5,\"release\":20},{\"as\":\"amp\",\"do\":\"fall\",\"time\":900},{\"as\":\"n\",\"do\":\"noise\"},{\"as\":\"k\",\"do\":\"high\",\"in\":\"n + side * 0.1\",\"cutoff\":\"tone\"}],\"out\":\"k * amp * shut * vel * 0.2\",\"ends\":\"shut\",\"after\":[{\"as\":\"dirt\",\"do\":\"cut\",\"to\":\"9000 - boom * 5000\"},{\"as\":\"rep\",\"do\":\"echo\",\"add\":0.3,\"beats\":0.5}]", "")]
+}
+priv const K_NOTES: [(f64, f64, u64, u64); 9] = [(0.0, 0.2, 36, 120), (0.0, 0.1, 42, 90), (0.5, 3.0, 46, 100), (1.0, 0.2, 36, 100), (1.25, 0.1, 42, 60), (1.5, 0.2, 46, 110), (2.0, 0.2, 36, 127), (2.0, 1.5, 46, 80), (3.0, 0.1, 42, 100)]
+// Only the notes of one key; none asks for all. `short`: open hats end where the shut one cuts them.
+priv fn k_line(only_: u64, short: bool) -> str {
+    let t = ""
+    for (beat, len, key, vel) in K_NOTES { if only_ != 0 && key != only_ { continue }
+        let long = if short && beat == 0.5 { 0.75 } else if short && beat == 2.0 && key == 46 { 1.0 } else { len }
+        t.push("${if t == "" { "" } else { "," }}[$beat,$long,$key,$vel]")
+    }
+    "[$t]"
+}
+priv fn k_kit(cuts: bool, more: str) -> str {
+    let t = ""
+    for (key, text, cut) in k_drums() { t.push("${if t == "" { "" } else { "," }}\"$key\":{$text${if cuts { cut } else { "" }}}") }
+    "{$K_KNOBS,\"rules\":2,\"kit\":{$t}$more}"
+}
+priv fn k_song(cuts: bool, more: str) -> Plan fails { Wrong } { plan(k_json(cuts, more))? }
+priv fn k_json(cuts: bool, more: str) -> std.json.Value { change("{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":4,\"sounds\":{\"box\":${k_kit(cuts, more)}},\"lines\":{\"beat\":${k_line(0, false)}},\"parts\":{\"box\":{\"sound\":\"box\",\"line\":\"beat\"${K_DRAWN}}}}") }
+priv const K_DRAWN: str = ",\"drawn\":{\"tone\":[[0,900],[1,6000],[3,500]]}"
+priv fn k_parts(short: bool) -> Plan fails { Wrong } {
+    let (sounds, lines, parts) = ("", "", "")
+    for (key, text, _) in k_drums() {
+        let c = if sounds == "" { "" } else { "," }
+        sounds.push("$c\"s$key\":{$K_KNOBS,\"rules\":2,$text}")
+        lines.push("$c\"l$key\":${k_line(key, short)}")
+        parts.push("$c\"box$key\":{\"sound\":\"s$key\",\"line\":\"l$key\"$K_DRAWN}")
+    }
+    plan(change("{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":4,\"sounds\":{$sounds},\"lines\":{$lines},\"parts\":{$parts}}"))?
+}
+
+test "a kit is its drums in parts of their own, to the bit, in blocks of any size, and the shut hat cuts the open one" {
+    let (p, q) = (k_song(true, "")?, k_parts(true)?)
+    let (a, b, c) = (player_new(p, false), player_new(q, false), player_new(p, false))
+    let x = play(mut a, p, 200000, 64)
+    assert loudest_of(x) > 0.05
+    assert x == play(mut b, q, 200000, 512)
+    assert x == play(mut c, p, 200000, 7)
+    // Uncut it is another sound: the test sees the cut.
+    let r = k_song(false, "")?
+    let d = player_new(r, false)
+    assert x != play(mut d, r, 200000, 64)
+}
+
+test "jumps, loops, stops, keys, pedal and knobs, by chance: a kit and its drums apart say the same to the bit" {
+    let (p, q) = (k_song(false, "")?, k_parts(false)?)
+    for seed in 1..13u64 {
+        let (a, b, x) = (player_ready(p, false), player_ready(q, false), seed * 7919)
+        let way = "$seed:"
+        for _ in 0..60u64 {
+            let what = r_next(mut x) % 9
+            let n = r_next(mut x)
+            let k = n % 3
+            let key = [36.0f32, 42.0, 46.0][k]
+            way = "$way $what/$n"
+            if what == 0 { seek(mut a, p, n * 7 % 96000); seek(mut b, q, n * 7 % 96000) }
+            else if what == 1 { let (f, t) = (n * 3 % 40000, 45000 + n % 50000); let _ = go_round(mut a, p, n % 3 > 0, f, t); let _ = go_round(mut b, q, n % 3 > 0, f, t) }
+            else if what == 2 { stand(mut a); stand(mut b) }
+            else if what == 3 || what == 8 { go(mut a, p); go(mut b, q) }
+            else if what == 4 { let one = press(mut a, p, 0, key, 100.0); assert one == press(mut b, q, k, key, 100.0) && holds(a, 0, key) }
+            else if what == 5 { release(mut a, 0, key); release(mut b, k, key) }
+            else if what == 6 { let down = n % 2 == 0; pedal(mut a, 0, down); for i in 0..3u64 { pedal(mut b, i, down) } }
+            else { let v = one_value(p.parts[0].knobs[k], (n % 100).to_f32() / 100.0); turn(mut a, p, 0, k, v)?; for i in 0..3u64 { turn(mut b, q, i, k, v)? } }
+            let long = 16 * (1 + n % 400)
+            let (y, z) = (play(mut a, p, long, 64), play(mut b, q, long, 64))
+            if y != z { std.test.assert_eq(way, most_apart(y, z), 0.0f32) }
+        }
+    }
+}
+
+test "a key without a drum is silent, a shut hat by hand cuts the open one, and a kit at rest rests" {
+    let p = plan(after(k_json(true, ""), ["{\"set\":\"lines.beat\",\"to\":[]}"])?)?
+    let a = player_ready(p, false)
+    stand(mut a)
+    assert !press(mut a, p, 0, 60.0, 100.0)
+    assert loudest_of(play(mut a, p, 4800, 64)) == 0.0
+    assert press(mut a, p, 0, 46.0, 127.0)
+    let _ = play(mut a, p, 4800, 64)
+    assert holds(a, 0, 46.0)
+    assert press(mut a, p, 0, 42.0, 1.0)
+    assert !holds(a, 0, 46.0)
+    let_go(mut a)
+    // Silence in, silence out: exact, once the echo is over.
+    let _ = play(mut a, p, 960000, 64)
+    assert loudest_of(play(mut a, p, 480000, 64)) == 0.0
+    assert a.parts[0].rests
+}
+
+test "a kit is changed while it plays: no step, no memory, its notes go on, and a second player hears nothing of it" {
+    let first = k_json(true, "")
+    let p = plan(first)?
+    let calm = player_ready(p, false)
+    let alone = play(mut calm, p, 96000, 64)
+    let other = player_ready(p, false)
+    let texts = ["{\"set\":\"lines.beat\",\"to\":[[0,0.2,36,120],[0.5,3,46,100],[3,0.1,42,100]]}", "{\"set\":\"sounds.box.kit.46.voice.amp.time\",\"to\":700}", "{\"drop\":\"sounds.box.kit.42\"}", "{\"set\":\"sounds.box.after\",\"to\":[{\"as\":\"hall\",\"do\":\"room\",\"add\":0.3}]}",
+        "{\"set\":\"box.boom\",\"to\":0.6}", "{\"set\":\"bpm\",\"to\":110}", "{\"set\":\"sounds.box.kit.36.after.air.time\",\"to\":1.5}", "{\"set\":\"sounds.box.after.g\",\"to\":{\"as\":\"g\",\"do\":\"push\",\"amount\":0.3}}"]
+    let steep = step(alone)
+    for gap in [192u64, 1600, 12000] {
+        let (a, v, now) = (player_ready(p, false), first.clone(), plan(first)?)
+        let x = play(mut a, now, 40000, 64)
+        let took = 0u64
+        for text in texts {
+            if text.contains("after.g") { continue }
+            let (next, _, q) = changed(v, change(text))?
+            let fresh = player_ready(q, false)
+            let was = std.perf.heap_allocs()
+            take_over(mut fresh, q, mut a, now)
+            took = took + std.perf.heap_allocs() - was
+            a = move fresh; now = move q; v = move next
+            let l: [f32; 64] = [0.0; 64]
+            let r: [f32; 64] = [0.0; 64]
+            let before = std.perf.heap_allocs()
+            fill(mut a, now, mut l[..], mut r[..])
+            took = took + std.perf.heap_allocs() - before
+            for n in 0..64u64 { x.push(l[n]); x.push(r[n]) }
+            for y in play(mut a, now, gap - 64, 64) { x.push(y) }
+        }
+        std.test.assert_eq("$gap: memory", took, 0u64)
+        std.test.assert_eq("$gap: steepest ${step(x)} beside $steep", step(x) <= 1.3 * steep, true)
+        // The open hat was struck before the first change, and still sounds behind it.
+        if gap == 192 { assert loudest_of(x[80000..80000 + 384]) > 0.005 }
+    }
+    assert alone == play(mut other, p, 96000, 64)
+}
+
+test "the same kit again and again while it plays: not one sample differs" {
+    let p = k_song(true, "")?
+    let calm = player_ready(p, false)
+    let want = play(mut calm, p, 90000, 64)
+    for gap in [64u64, 192, 5000] {
+        let (a, x): (Player, Vec<f32>) = (player_ready(p, false), [])
+        while x.len() < 180000 {
+            let fresh = player_ready(p, false)
+            take_over(mut fresh, p, mut a, p)
+            a = move fresh
+            for y in play(mut a, p, std.num.min(gap, 90000 - x.len() / 2), 64) { x.push(y) }
+        }
+        std.test.assert_eq("$gap", x == want, true)
+    }
+}
+
+test "a kit with a late effect is on the beat, and a voice becomes a kit and one again" {
+    let late = k_song(true, ",\"after\":[{\"as\":\"g\",\"do\":\"push\",\"amount\":0.2}]")?
+    let (a, b) = (player_new(late, false), player_new(late, false))
+    let x = play(mut a, late, 96000, 64)
+    assert x == play(mut b, late, 96000, 512)
+    assert loudest_of(x[0..400]) > 0.02
+    // Back and forth in the loop and by jumps: it neither stops nor grows.
+    seek(mut a, late, 30000)
+    let y = play(mut a, late, 60000, 64)
+    assert loudest_of(y) > 0.02 && loudest_of(y) < 1.5
+    let v = k_json(true, "")
+    let p = plan(v)?
+    let c = player_ready(p, false)
+    let z = play(mut c, p, 36000, 64)
+    let (_, _, q) = changed(v, change("{\"set\":\"sounds.box\",\"to\":{$K_KNOBS,\"rules\":2,${k_drums()[0].1}}}"))?
+    let d = player_ready(q, false)
+    take_over(mut d, q, mut c, p)
+    for s in play(mut d, q, 36000, 64) { z.push(s) }
+    let e = player_ready(p, false)
+    take_over(mut e, p, mut d, q)
+    for s in play(mut e, p, 36000, 64) { z.push(s) }
+    assert loudest_of(z[144000..]) > 0.02
+    std.test.assert_eq("step ${step(z)}", step(z) < 0.4, true)
+}
+
+test "a kit written wrongly is refused with its place" {
+    let good = k_json(true, "")
+    for (text, says) in [("{\"set\":\"sounds.box.kit.42.cuts\",\"to\":[41]}", "sounds.box.kit.42.cuts.0 "), ("{\"set\":\"sounds.box.kit.42.cuts\",\"to\":[42]}", "sounds.box.kit.42.cuts.0 "), ("{\"drop\":\"sounds.box.kit.36.ends\"}", "sounds.box.kit.36.ends "),
+        ("{\"set\":\"sounds.box.kit.x\",\"to\":{}}", "sounds.box.kit.x "), ("{\"set\":\"sounds.box.kit.200\",\"to\":{}}", "sounds.box.kit.200 "), ("{\"set\":\"sounds.box.kit.18446744073709551616\",\"to\":{}}", "sounds.box.kit.18446744073709551616 "), ("{\"set\":\"sounds.box.kit.0000000000000000000000000000000000000042\",\"to\":{}}", "sounds.box.kit.0000000000000000000000000000000000000042 "),
+        ("{\"set\":\"sounds.box.out\",\"to\":\"1\"}", "sounds.box.out "), ("{\"set\":\"parts.box.line\",\"to\":\"always\"}", "parts.box.line "),
+        ("{\"add\":\"sounds.box.kit.36.after\",\"item\":{\"as\":\"g\",\"do\":\"push\",\"amount\":0.3}}", "sounds.box.kit.36.after.g "), ("{\"set\":\"sounds.box.kit.36.knobs\",\"to\":{}}", "sounds.box.kit.36.knobs "), ("{\"set\":\"sounds.box.kit\",\"to\":{}}", "sounds.box.kit ")] {
+        let why = try { let _ = changed(good, change(text))?; "taken" } catch { Wrong { at, why } => "$at $why" }
+        std.test.assert_eq("$text: $why", why.starts_with(says), true)
+    }
+}
+
+priv fn k_heard(line: str, both: bool) -> Vec<f32> fails { Wrong } {
+    let (v, _, p) = changed(k_json(true, ""), change("{\"set\":\"lines.beat\",\"to\":$line}"))?
+    if both { let (_, _, q) = changed(v, change("{\"set\":\"sounds.box.kit.46.cuts\",\"to\":[42]}"))?; p = q }
+    let a = player_new(p, false)
+    play(mut a, p, 60000, 64)
+}
+test "a shut and an open hat at the same moment both sound, whatever stands first, and a later shut hat cuts" {
+    let (shut, open) = (k_heard("[[0.5,0.1,42,90]]", false)?, k_heard("[[0.5,3,46,100]]", false)?)
+    let late = k_heard("[[0.5,3,46,100],[1,0.1,42,90]]", false)?
+    assert loudest_of(shut) > 0.01 && loudest_of(open) > 0.01 && late != open
+    for both in [false, true] {
+        let a = k_heard("[[0.5,0.1,42,90],[0.5,3,46,100]]", both)?
+        assert a == k_heard("[[0.5,3,46,100],[0.5,0.1,42,90]]", both)?
+        for i in 0..a.len() { assert (a[i] - shut[i] - open[i]).abs() < 0.00001 }
+        // Cut by the next one as if it had been alone.
+        let b = k_heard("[[0.5,0.1,42,90],[0.5,3,46,100],[1,0.1,42,90]]", both)?
+        for i in 0..b.len() { assert (b[i] - shut[i] - late[i]).abs() < 0.00001 }
+    }
+}

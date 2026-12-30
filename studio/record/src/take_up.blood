@@ -1,0 +1,316 @@
+namespace record
+
+// A take that was left lying is taken up into the song, or let go.
+
+/// Brings one that was left behind to its end. A finished one stays as it is. Of one that was still growing everything that is
+/// in its file is written into a new file, read back, and gets its name; that needs room for a second copy. Then `step` or
+/// `into_song`, or `let_lie` if the person does not want it: the file stays in the folder either way. What was found goes only
+/// when the song is on the disk with the take, and only what is surely ours; the rest stays, is named, and is put away.
+pub fn take_up(song: str, id: str) -> Result<Done, str> needs { std.sys.Fs, Drive } {
+    if id == "" || id.contains("/") || id.starts_with(".") { return .Err("There is no sound of $id.") }
+    let (a, why, bad): (Around, str, Vec<str>) = (looks_round(song), "", [])
+    let x = asked(a, id)
+    if !x.open.is_empty() { return .Err(x.left.note.clone()) }
+    let near = x.near.clone()
+    // Its paper is all that says what became of the other one.
+    if x.p.of != "" { for y in a.parts { if y.1 == x.p.of { return .Err("$id is a copy of ${y.0}, which still lies there and is asked for in its place.") } } }
+    let dir = a.dir.clone()
+    let paper = paper_seen(dir, id, mut why, mut bad)
+    if why == "held" {
+        shuts(move paper)
+        return .Err("$id is still being sung.")
+    }
+    let p = if paper is .Some(s) { paper_in(id, s.reads(mut bad)[..]) } else { paper_in(id, []) }
+    let _ = finds_part(dir, id, mut p, mut bad, mut near)
+    let part = sees(dir, p.part, .None, mut why)
+    if why == "unread" { let _ = unread(dir, p.part, mut bad) }
+    let link = why == "unread"
+    let b: Vec<u8> = if part is .Some(s) { s.reads(mut bad) } else { [] }
+    let (sum, own, copies): (str, Option<Seen>, Vec<(str, str)>) = (if part.is_some() { folder.sum_of(b[..]) } else { "" }, .None, [])
+    let (sound, busy) = (finished(dir, p, mut bad), false)
+    if sound.is_none() {
+        sound = growing(p, b)
+        // Perhaps this was done before, and only the song was not saved.
+        if sound.is_some() { for c in a.copies { if c.1.of == sum && c.0 != id {
+            shuts(sees(dir, "${c.0}.take.json", .Some(.SharedNonBlocking), mut why))
+            if why == "held" {
+                busy = true
+                continue
+            }
+            let ready = finished(dir, c.1, mut near)
+            if own.is_none() && ready.is_some() {
+                shuts(std.mem.replace(mut own, paper_seen(dir, c.0, mut why, mut near)))
+                if own.is_some() {
+                    sound = move ready
+                    p.file = c.1.file.clone()
+                    p.sum = c.1.sum.clone()
+                    p.note = c.1.note.clone()
+                    p.longer = c.1.longer
+                    continue
+                }
+            }
+            copies.push((sum_there(dir, "${c.0}.take.json", mut near), sum_there(dir, c.1.part, mut near)))
+        } } }
+    }
+    // One that is told to be gone, or lies there unread, is not replaced by another.
+    if sound.is_none() && !(p.file != "" && p.sum != "") && !link {
+        // Without a paper it is asked for by its own name.
+        sound = if paper.is_some() { only_one(song, dir, id, p, mut bad) } else if lying_for(song, id, false, mut bad).contains("$id.wav") { whole_file(dir, "$id.wav", true, mut bad) } else { .None }
+    }
+    if busy {
+        shuts(move own)
+        shuts(move part)
+        shuts(move paper)
+        return .Err("$id is being brought in already.")
+    }
+    if !bad.is_empty() {
+        shuts(move own)
+        shuts(move part)
+        shuts(move paper)
+        return .Err(not_read(bad))
+    }
+    let .Some(s) = move sound else {
+        shuts(move own)
+        shuts(move part)
+        shuts(move paper)
+        return .Err("There is no sound of $id.")
+    }
+    if !near.is_empty() && !is_new(a, s, near) {
+        shuts(move own)
+        shuts(move part)
+        shuts(move paper)
+        return .Err(not_read(near))
+    }
+    if s.rate == 0 {
+        shuts(move own)
+        shuts(move part)
+        shuts(move paper)
+        return .Err("${s.file} cannot be read: its head is damaged, and nothing says how it was recorded. It stays where it is.")
+    }
+    let want = match p.want { .Some(w) => w.clone(), .None => Want {
+        name: "${base_of(id)}.wav",
+        part: "",
+        line: "",
+        start: 0.0,
+        beat: 0.0,
+        bpm: 120.0,
+        session: "",
+        title: "",
+        late_ms: 0.0,
+        late_from: "unknown"
+    } }
+    want.name = if p.want.is_some() { base_of(id) } else { want.name.clone() }
+    let stay = beside_it(near)
+    // What could not be read may be a copy of this one, or what this one is a copy of. Then it is known later by this sum.
+    let of = if sum != "" { sum.clone() } else { p.of.clone() }
+    if !near.is_empty() && of != "" { copies.push(("", of)) }
+    // All of it is sound, and its head says so: then it is ours, if its paper is.
+    let whole = if our_head(b[..]) is .Some(h) { p.ours && is_whole(b[..]) && h.0 == p.rate && h.1 == p.channels } else { false }
+    part = match move part {
+        .Some(x) => {
+            let y = move x
+            y.sum = sum.clone()
+            y.ours = whole
+            .Some(move y)
+        }, .None => .None
+    }
+    if part.is_some() && !whole && (!s.named || own.is_some()) {
+        says(mut stay, "${p.part} stays in the folder, for it cannot be told whether something else is in it.")
+    }
+    if paper is .Some(x) { if !x.ours { says(mut stay, "${x.name} stays in the folder, for it is not a paper as it is written here.") } }
+    // Beside a finished take only another copy or name of it.
+    let mine = if part is .Some(x) { !s.named || own.is_some() || sum == s.sum || is_own("$dir/${s.file}", x.fd) } else { true }
+    if !mine { shuts(std.mem.replace(mut part, .None)) }
+    // Before a song names it: a power cut must leave just what was read here. Else the song names a file that is gone, or a
+    // growing one comes back shorter, is taken for another take and comes in twice.
+    if !stays_there(dir, s.file, paper, part, own) {
+        shuts(move own)
+        shuts(move part)
+        shuts(move paper)
+        return .Err("The disk did not confirm that ${s.file} is safe on it. The take stays where it is and is offered again.")
+    }
+    if s.named {
+        if own.is_none() && paper.is_none() {
+            // One without a paper gets one, so that it is offered again if the song is not saved.
+            let note = file_row(s.file, s.sum, s.frames, "")
+            let (name, k, full) = ("$id.take.json", 0u64, false)
+            while folder.is_there("$dir/$name") {
+                k = k + 1
+                name = "${base_of(id)}.again_$k.take.json"
+            }
+            let made: Option<std.os.Fd> = try {
+                let f = new_file(dir, name, std.bytes.of_str(note), true)?
+                move f
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    full = is_full(kind)
+                    .None
+                }
+            }
+            match move made {
+                .Some(fd) => shuts(std.mem.replace(mut own, .Some(Seen { dir: dir.clone(), name: move name, fd: move fd, sum: "", ours: true }))),
+                .None => {
+                    shuts(move own)
+                    shuts(move paper)
+                    shuts(move part)
+                    return .Err(if full { no_room(s.file) } else { "The disk does not write. ${s.file} stays where it is." })
+                },
+            }
+        }
+        let rec = as_recording(s, p.longer)
+        if want.level_from == base_of(id) { want.level_from = rec.id.clone() }
+        want.louder = gain_of([s.bytes.clone()], HEAD, s.rate, s.channels, want)
+        return .Ok(Done {
+            rec: move rec,
+            want: move want,
+            own: move own,
+            old: .Some(Old { id: id.clone(), paper: move paper, part: move part, beside: if mine { "" } else { sum.clone() }, copies: move copies }),
+            dir: move dir,
+            note: doubts(p, s),
+            stay: move stay
+        })
+    }
+    shuts(move own)
+    // A second copy of what the song has would be a second take in it.
+    let there = match x.how { .Settled => "The song has it already, as ${x.p.file}.", .Away => "$id was put away: it was brought in before, or not wanted.", _ => "" }
+    if there != "" {
+        shuts(move part)
+        shuts(move paper)
+        return .Err(there)
+    }
+    let old = Old { id: id.clone(), paper: move paper, part: move part, beside: if mine { "" } else { sum.clone() }, copies: move copies }
+    let need = s.bytes.len() + ROOM
+    let room = Drive.free(dir)
+    if room < need {
+        old.shut()
+        return .Err(if room < 1000000 { no_room(s.file) } else { "The disk has ${room / 1000000} MB left, and bringing in the take needs ${need / 1000000 + 1} MB. The take is kept in the song's folder as ${s.file}. Make room, then it can be brought in." })
+    }
+    match copied(dir, base_of(id), p, s, want) {
+        .Ok(d) => {
+            let Done { rec, want: w, own: o, old: none, dir: at, note, .. } = move d
+            match move none { .Some(x) => x.shut(), .None => {} }
+            .Ok(Done { rec: move rec, want: move w, own: move o, old: .Some(move old), dir: move at, note: move note, stay: move stay })
+        },
+        .Err(full) => {
+            old.shut()
+            .Err(if full { no_room(s.file) } else { "The disk does not take a second copy of the take. It is kept in the song's folder as ${s.file}." })
+        },
+    }
+}
+// Whether the disk has its sound, what belongs to it, and their names for good.
+priv fn stays_there(dir: str, file: str, paper: Option<Seen>, part: Option<Seen>, own: Option<Seen>) -> bool needs { std.sys.Fs } {
+    try {
+        reaches("$dir/$file")?
+        if part is .Some(s) { if s.name != file { std.sys.Fs.sync(s.fd, .Stable)? } }
+        if paper is .Some(s) { std.sys.Fs.sync(s.fd, .Stable)? }
+        if own is .Some(s) { std.sys.Fs.sync(s.fd, .Stable)? }
+        on_disk(dir)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+// Into a new file with a paper of its own, as if it had just been sung. If that fails nothing of it stays; true: the disk is full.
+priv fn copied(dir: str, id: str, p: Paper, s: Found, want: Want) -> Result<Done, bool> needs { std.sys.Fs, Drive } {
+    let size = 3 * s.channels * s.frames
+    let peak = 0u64
+    for i in 0..s.channels * s.frames {
+        let x = number_at(s.bytes[..], HEAD + 3 * i, 3)
+        peak = std.num.max(peak, if x >= 8388608 { 16777216 - x } else { x })
+    }
+    let rows = "${if p.want.is_some() { paper_text(want, s.rate, s.channels) } else { "" }}{\"of\":\"${s.sum}\"}\n${if p.longer == 1.0 { "" } else { longer_row(p.longer) }}"
+    let full = false
+    for k in 1..10000u64 {
+        let own = "$id.again_$k"
+        if folder.is_there("$dir/$own.part.wav") || folder.is_there("$dir/$own.take.json") { continue }
+        let made: Option<std.os.Fd> = try {
+            let f = new_file(dir, "$own.take.json", std.bytes.of_str(rows), true)?
+            move f
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                full = is_full(kind)
+                .None
+            }
+        }
+        let .Some(paper) = move made else { return .Err(full) }
+        let file: Option<std.os.Fd> = try {
+            let f = new_file(dir, "$own.part.wav", head_of(s.rate, s.channels, 0)[..], false)?
+            move f
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                full = is_full(kind)
+                .None
+            }
+        }
+        let .Some(fd) = move file else {
+            gone_own("$dir/$own.take.json", paper)
+            std.sys.Fs.close_quiet(move paper)
+            return .Err(full)
+        }
+        let run = Run {
+            n: 0,
+            song: "",
+            taken: [],
+            id: id.clone(),
+            own: own.clone(),
+            dir: dir.clone(),
+            want: want.clone(),
+            rate: s.rate,
+            channels: s.channels,
+            fd: move fd,
+            part: "$own.part.wav",
+            paper: move paper,
+            frames: s.frames,
+            written: 0,
+            told: 0,
+            most: s.frames,
+            bytes: [s.bytes[HEAD..HEAD + size].to_vec()],
+            there: 0,
+            at: HEAD,
+            peak,
+            why: 0,
+            refuses: -1,
+            full: false,
+            came_at: 0,
+            note: doubts(p, s),
+            longer: p.longer,
+            noted: p.longer
+        }
+        match run.finish() {
+            .Ok(d) => return .Ok(move d),
+            .Err(u) => {
+                let Unfinished { run: rest, .. } = move u
+                match move rest { .Some(r) => {
+                    full = r.full
+                    let Run { dir: at, own: name, part, fd: x, paper: y, .. } = move r
+                    // As long as it lies there its paper says of what it is a copy; without one it would be a take of its own.
+                    gone_own("$at/$part", x)
+                    if !folder.is_there("$at/$part") { gone_own("$at/$name.take.json", y) }
+                    std.sys.Fs.close_quiet(move x)
+                    std.sys.Fs.close_quiet(move y)
+                }, .None => {} }
+                return .Err(full)
+            },
+        }
+    }
+    .Err(false)
+}
+/// The person does not want to be asked again about one that cannot be taken up. Its paper and an empty file go if they are
+/// surely ours; whatever else is there stays as it is, and is put away. If nobody can tell because something could not be
+/// read, nothing goes, and the question rests for as long as that is so. One with a sound that can be taken up is not
+/// forgotten here, and the answer is false: that is `take_up` and `let_lie`.
+pub fn forget(song: str, id: str) -> bool needs { std.sys.Fs } {
+    if id == "" || id.contains("/") || id.starts_with(".") { return false }
+    let a = looks_round(song)
+    let x = asked(a, id)
+    match x.how {
+        .Empty | .Question => throws(a, id, x, true),
+        .Away => true,
+        // Nothing goes, and the word holds only as long as that file cannot be read: then it is asked for again.
+        .Unread => a.blind == "" && puts_away(a.dir, id, as_long(id, x.open[0]), x.part),
+        _ => false,
+    }
+}
+/// The person does not want it in the song. The file stays, and is not offered again.
+pub fn Done.let_lie(move d: Done) needs { std.sys.Fs } {
+    let Done { rec, own, old, dir, .. } = move d
+    clears(dir, rec.file, move own, move old, false)
+}

@@ -1,0 +1,136 @@
+namespace app
+
+// Calm, Normal and Loud: what one of the words promises is measured on the changed song itself.
+
+priv fn ml_song() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError } { read_song_file("studio/tests/studio/new-song.json")? }
+// 15 seconds of it are enough where the words are about the Master and not about the song: the great one takes a minute and more.
+priv fn ml_short() -> str {
+    "{\"one\":1,\"title\":\"X\",\"bpm\":127,\"beats\":32,\"sounds\":{\"pad\":${NEW_VOICES[2].1},\"kick\":${NEW_VOICES[4].1},\"bass\":${NEW_VOICES[0].1}},\"lines\":{\"high\":[[1,28,60,90]],\"low\":[[0,0.5,36,100],[4,0.5,36,110],[8,0.5,36,110],[16,0.5,36,110],[24,0.5,36,110]],\"deep\":[[2.5,4,40,100],[10,4,43,100],[18,8,40,100]]},\"parts\":{\"pad\":{\"sound\":\"pad\",\"line\":\"high\"},\"kick\":{\"sound\":\"kick\",\"line\":\"low\"},\"bass\":{\"sound\":\"bass\",\"line\":\"deep\"}}}"
+}
+priv fn ml_job(json: str, word: Option<u64>) -> LoudJob { LoudJob { number: 1u64, json: json.clone(), song: "", word } }
+priv fn ml_read(json: str) -> std.json.Value { std.json.Value.parse(json) catch { _ => .Null } }
+
+test "each of the three words makes the song as loud as it says, and nothing goes over the top" {
+    provide { std.sys.Host } {
+        let json = ml_song()?
+        let way = audio_way()
+        let now = loud_beside(ml_job(json, .None), way)
+        std.test.assert_eq("now ${now.lufs ?? 0.0} ${now.why}", now.lufs.is_some() && now.why == "" && way.done.load(.Acquire) == way.all.load(.Acquire), true)
+        let before = json.clone()
+        for i in 0..app_ui.LOUD_WORDS.len() {
+            let (name, goal) = app_ui.LOUD_WORDS[i]
+            // From the song as another word left it, it comes to the same.
+            let back = loud_beside(ml_job(before, .Some(i)), way)
+            std.test.assert_eq("$name $goal: gain ${back.set.lift}, from ${back.set.over}, found ${back.lufs ?? 0.0}, was ${back.was ?? 0.0} ${back.why}", back.why == "" && ((back.was ?? 0.0) - (now.lufs ?? 9.0)).abs() < 0.02, true)
+            before = with_changes(before, loud_changes(ml_read(before), .Some(back.set))?)?
+            let plan = one.plan_of(ml_read(before))?
+            let shelf = takes.Shelf.new()
+            let m = one.measures(plan, shelf)
+            let over = false
+            while !over { over = one.measures_on(mut m, plan, shelf, 65536) }
+            shelf.unmake(takes.Watch.new())
+            let (top, _) = one.highest_point(m.meter) ?? (9.0, 0u64)
+            let heard = one.loudness_all(m.meter) ?? 0.0
+            std.test.assert_eq("$name measured $heard, top $top", (heard - goal).abs() < 0.15 && top <= -1.0, true)
+        }
+    }
+}
+
+test "a word is one step: Undo gives every byte back, another word only changes the number" {
+    provide { std.sys.Host } {
+        let json = ml_song()?
+        let path = saved_as("master-loud", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        std.test.assert_eq("nothing to take away", loud_changes(ml_read(json), .None)?.len(), 0u64)
+        assert sess.commit_edit(master_cards_edit(loud_changes(ml_read(json), .Some(LoudSet { over: -20.0, lift: 5.5 }))?, "Master: Loud"))? is .Saved { .. }
+        let once = sess.history.current_json()
+        assert once.contains("\"db\":5.5")
+        assert sess.commit_edit(master_cards_edit(loud_changes(ml_read(once), .Some(LoudSet { over: -20.0, lift: -3.25 }))?, "Master: Calm"))? is .Saved { .. }
+        std.test.assert_eq("only the number", sess.history.current_json() == once.replace("\"db\":5.5", "\"db\":-3.25"), true)
+        let _ = sess.undo()
+        let _ = sess.undo()
+        std.test.assert_eq("as it was", sess.history.current_json() == json, true)
+    }
+}
+
+test "the Master's own effects and volume stay, its old limiter goes, and a sound that a group has too is copied" { provide { std.sys.Host } {
+    let json = ml_song()?
+    let own = json.replace("\"sounds\": {", "\"sounds\": {\"glue\":{\"title\":\"Glue\",\"knobs\":{},\"after\":[{\"as\":\"eq\",\"do\":\"tone\",\"low\":2},{\"as\":\"stop\",\"do\":\"ceiling\",\"top\":-4}]},").replace("\"parts\": {", "\"parts\": {\"master\":{\"sum\":true,\"sound\":\"glue\",\"off\":[\"stop\"],\"mix\":{\"gain\":0.5}},")
+    let v = ml_read(with_changes(own, loud_changes(ml_read(own), .Some(LoudSet { over: -20.0, lift: 3.0 }))?)?)
+    std.test.assert_eq("row", word_at(v, ["sounds", "glue", "after"]), "[{\"as\":\"eq\",\"do\":\"tone\",\"low\":2},{\"as\":\"fx_deep\",\"do\":\"cut\",\"from\":26},{\"as\":\"fx_glue\",\"do\":\"squeeze\",\"over\":-20,\"ratio\":2,\"attack\":25,\"release\":140,\"knee\":8},{\"as\":\"fx_loud\",\"do\":\"lift\",\"db\":3},{\"as\":\"fx_ceiling\",\"do\":\"ceiling\",\"top\":-1.3,\"release\":100}]")
+    std.test.assert_eq("part", word_at(v, ["parts", "master"]), "{\"sum\":true,\"sound\":\"glue\",\"mix\":{\"gain\":0.5}}")
+    let both = json.replace("\"sounds\": {", "\"sounds\": {\"glue\":{\"title\":\"Glue\",\"knobs\":{},\"after\":[{\"as\":\"eq\",\"do\":\"tone\",\"low\":2}]},").replace("\"parts\": {", "\"parts\": {\"master\":{\"sum\":true,\"sound\":\"glue\"},\"group\":{\"sound\":\"glue\"},")
+    let w = ml_read(with_changes(both, loud_changes(ml_read(both), .Some(LoudSet { over: -20.0, lift: 3.0 }))?)?)
+    std.test.assert_eq("own sound", name_at(w, ["parts", "master", "sound"]), "master")
+    std.test.assert_eq("the group's stays", word_at(w, ["sounds", "glue"]), "{\"title\":\"Glue\",\"knobs\":{},\"after\":[{\"as\":\"eq\",\"do\":\"tone\",\"low\":2}]}")
+} }
+
+test "it can be left at any time, and silence is said" {
+    provide { std.sys.Host } {
+        let way = audio_way()
+        way.stopped.store(1u64, .Release)
+        std.test.assert_eq("left", loud_beside(ml_job(ml_song()?, .Some(2u64)), way).why, LOUD_LEFT)
+        std.test.assert_eq("silent", loud_beside(ml_job(ml_song()?.replace("\"parts\": {", "\"parts\": {\"master\":{\"sum\":true,\"mix\":{\"gain\":0}},"), .Some(2u64)), audio_way()).why, "there is nothing to hear yet")
+    }
+}
+
+test "Before is the song without the word, equally loud, and only until the song changes; what waits is given up when it is pressed again" {
+    provide { std.sys.Host } {
+        let json = ml_song()?
+        let done = with_changes(json, loud_changes(ml_read(json), .Some(LoudSet { over: -20.0, lift: 9.0 }))?)?
+        let app = app_ui.StudioState.new(read_song(done)?, .Light, false)
+        let (d, way) = (loud_desk(), audio_way())
+        let rev = live.json_revision_hash(done)
+        d.learns(rev, .Some(-8.6), .Some(-15.6))
+        ui.App.on(mut app, app_ui.StudioMsg.Loudness { step: .Pick }, mut ui.Cmds.new<app_ui.StudioMsg>())
+        assert d.round(mut app, done, rev, "", .None, way, 1u64) is .None
+        ui.App.on(mut app, app_ui.StudioMsg.Loudness { step: .Before { on: true } }, mut ui.Cmds.new<app_ui.StudioMsg>())
+        std.test.assert_eq("7 dB more: ${app.before_gain()}", (app.before_gain() - 2.2387).abs() < 0.001, true)
+        let bare = d.heard(mut app, done, rev)
+        assert !bare.contains("fx_loud") && read_song(bare)?.master_loud.is_none()
+        ui.App.on(mut app, app_ui.StudioMsg.Loudness { step: .Even }, mut ui.Cmds.new<app_ui.StudioMsg>())
+        assert app.before_gain() == 1.0
+        // Another song: it is heard as it is.
+        assert d.round(mut app, json, live.json_revision_hash(json), "", .None, way, 2u64) is .None
+        assert !app.loudness.before && d.heard(mut app, json, live.json_revision_hash(json)) == json
+        // Pressed, begun, pressed again: what comes back then changes nothing.
+        app.song = read_song(json)?
+        ui.App.on(mut app, app_ui.StudioMsg.Loudness { step: .Finish }, mut ui.Cmds.new<app_ui.StudioMsg>())
+        let .Some(job) = d.round(mut app, json, live.json_revision_hash(json), "", .None, way, 3u64) else { assert false; return }
+        assert job.word == Option<u64>.Some(2u64)
+        ui.App.on(mut app, app_ui.StudioMsg.Loudness { step: .Finish }, mut ui.Cmds.new<app_ui.StudioMsg>())
+        let _ = d.round(mut app, json, live.json_revision_hash(json), "", .None, way, 4u64)
+        std.test.assert_eq("left", loud_beside(job, way).why, LOUD_LEFT)
+        // An answer for a song that is another one by now is not taken.
+        let late = LoudBack { number: job.number, json: "{}", word: job.word, lufs: .Some(-8.6), was: .Some(-15.6), set: LoudSet { over: -20.0, lift: 9.0 }, why: "" }
+        let _ = d.round(mut app, json, live.json_revision_hash(json), "", .Some(late), way, 5u64)
+        assert app.pending_commits.is_empty() && app.notice_text.contains("another one by now")
+        // A key that is about a part does not touch the one behind the Master.
+        ui.App.on(mut app, app_ui.StudioMsg.PartDelete, mut ui.Cmds.new<app_ui.StudioMsg>())
+        ui.App.on(mut app, app_ui.StudioMsg.ToggleMuteSelected, mut ui.Cmds.new<app_ui.StudioMsg>())
+        assert app.pending_commits.is_empty() && app.notice_text == "The Master is picked. Click a track first"
+        ui.App.on(mut app, app_ui.StudioMsg.SelectPart { index: 3u64 }, mut ui.Cmds.new<app_ui.StudioMsg>())
+        assert !app.master_picked()
+    }
+}
+
+test "a limiter the Master has already stays: every word starts from the song as it was, and as loud as it says" {
+    provide { std.sys.Host } {
+        let json = std.json.Value.parse(ml_short())?.encode()
+        let own = with_changes(json, ["{\"set\":\"=sounds.mine\",\"to\":{\"title\":\"Mine\",\"knobs\":{},\"after\":[{\"as\":\"stop\",\"do\":\"ceiling\",\"top\":-9,\"release\":60}]}}".clone(), "{\"set\":\"=parts.master\",\"to\":{\"sum\":true,\"sound\":\"mine\"}}".clone()])?
+        let way = audio_way()
+        let is = loud_beside(ml_job(own, .None), way).lufs ?? 0.0
+        let first = loud_beside(ml_job(own, .Some(1)), way)
+        let normal = with_changes(own, loud_changes(ml_read(own), .Some(first.set))?)?
+        assert normal.contains("\"stop\"") && !normal.contains(LOUD_LIMIT)
+        // As it was, to the letter; and so the second word says the same "was".
+        assert with_changes(normal, loud_changes(ml_read(normal), .None)?)? == own
+        let calm = loud_beside(ml_job(normal, .Some(0)), way)
+        let now = loud_beside(ml_job(with_changes(normal, loud_changes(ml_read(normal), .Some(calm.set))?)?, .None), way).lufs ?? 0.0
+        std.test.assert_eq("is $is, was ${first.was ?? 0.0} and ${calm.was ?? 0.0}; said ${calm.lufs ?? 0.0}, measured $now", (is - (first.was ?? 0.0)).abs() < 0.01 && (is - (calm.was ?? 0.0)).abs() < 0.01 && (now - (calm.lufs ?? 0.0)).abs() < 0.2, true)
+        // Locked it is measured too, and not changed.
+        let locked = with_changes(own, ["{\"set\":\"=parts.master.locked\",\"to\":true}".clone()])?
+        assert loud_beside(ml_job(locked, .None), way).lufs.is_some() && loud_beside(ml_job(locked, .Some(0)), way).why == "the Master is locked"
+    }
+}

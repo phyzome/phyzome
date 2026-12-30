@@ -1,0 +1,252 @@
+namespace app_ui
+
+// The song that comes in anew: from the disk, after a change, or after a take.
+
+// The mute and solo of a part that is gone must not wait for the next new part in its place.
+priv fn clear_marks_behind(n: u64, mixer: live.MixerBus) { for i in n..32u64 { mixer.set_mute(i, false); mixer.set_solo(i, false) } }
+
+/// A take came, went or was moved: the blocks of the song are counted anew.
+pub fn StudioState.takes_changed(mut s: StudioState) { rebuild_lanes(mut s) }
+
+// Where a take plays the strip counts its part, as it does for notes.
+priv fn takes_in_strip(p: live.PartInfo, total: f64, i: u64, mut seen: [u64; 128], mut density: [f32; 128], mut most: f32) {
+    if !p.records || total <= 0.0 { return }
+    for x in p.pieces {
+        let lo = std.f64.max(0.0, x.at / total * DENSITY_BINS.to_f64()).floor().to_u64()
+        let hi = std.f64.max(0.0, (x.at + x.beats) / total * DENSITY_BINS.to_f64()).ceil().to_u64()
+        for k in lo..std.num.min(hi, DENSITY_BINS) { if seen[k] != i + 1u64 { seen[k] = i + 1u64; density[k] = density[k] + 1.0; most = std.f32.max(most, density[k]) } }
+    }
+}
+
+priv fn rebuild_lanes(mut s: StudioState) {
+    s.give_inks()
+    let total = beats_of(s.song)
+    let n = s.song.parts.len()
+    let lane_notes: Vec<Vec<SimpleNote>> = Vec.with_capacity(n)
+    let lane_blocks: Vec<Vec<BarBlock>> = Vec.with_capacity(n)
+    let density: [f32; 128] = [0.0; 128]
+    let seen: [u64; 128] = [0u64; 128]
+    let max_d: f32 = 0.0
+    for i in 0..n {
+        let p = s.song.parts[i]
+        let simple: Vec<SimpleNote> = Vec.with_capacity(p.notes.len())
+        for nn in p.notes {
+            simple.push(SimpleNote { beat: nn.beat, len: nn.len, key: nn.key, vel: nn.vel, fresh: false })
+        }
+        let blocks = blocks_of(p, simple[0..simple.len()], total.to_f32())
+        if !p.is_group {
+            takes_in_strip(p, total, i, mut seen, mut density, mut max_d)
+            for nn in p.notes {
+                let b0 = ((nn.beat.to_f64() / total) * DENSITY_BINS.to_f64()).floor()
+                let b1 = (((nn.beat + nn.len).to_f64() / total) * DENSITY_BINS.to_f64()).floor()
+                let lo = if b0 < 0.0 { 0u64 } else { b0.to_u64() }
+                let hi = if b1 < 0.0 { 0u64 } else { b1.to_u64() }
+                let hi_c = if hi >= DENSITY_BINS { DENSITY_BINS - 1u64 } else { hi }
+                let k = lo
+                while k <= hi_c {
+                    if seen[k] != i + 1u64 {
+                        seen[k] = i + 1u64
+                        density[k] = density[k] + 1.0
+                        if density[k] > max_d { max_d = density[k] }
+                    }
+                    k = k + 1u64
+                }
+            }
+        }
+        lane_notes.push(move simple)
+        lane_blocks.push(move blocks)
+    }
+    if max_d > 0.0 {
+        for k in 0..DENSITY_BINS {
+            density[k] = density[k] / max_d
+        }
+    }
+    s.lane_notes = move lane_notes
+    s.lane_blocks = move lane_blocks
+    s.density = density
+}
+
+/// What goes by the number of a part follows its name into a new song.
+priv fn keep_by_name(mut s: StudioState, ids: Vec<str>) {
+    let place: Vec<Option<u64>> = []
+    for id in ids {
+        let at: Option<u64> = .None
+        for i in 0..s.song.parts.len() { if s.song.parts[i].id == id { at = .Some(i) } }
+        place.push(at)
+    }
+    if s.axis_part < ids.len() && place[s.axis_part] is .Some(j) { s.axis_part = j } else { s.axis_param = "" }
+}
+
+/// Replaces the song after an external edit or undo/redo, preserving selection by part id,
+/// refreshing live caches so the new values show immediately, and updating agent change marks.
+pub fn StudioState.apply_reloaded_song(
+    mut s: StudioState,
+    move info: live.SongInfo,
+    changed_parts: [bool; 32],
+    move fresh: Vec<FreshNoteMark>,
+    move removed: Vec<FreshNoteMark>,
+    summary: str,
+) {
+    let prev_id = if s.selected_part < s.song.parts.len() { s.song.parts[s.selected_part].id.clone() } else { "" }
+    let prev_sel = s.selected_part
+    let second_id = if s.other_part() is .Some(o) { s.song.parts[o].id.clone() } else { "" }
+    // A hold on the old song ends here. What it was pulling is sent again from the new song, so the
+    // sound and the screen agree.
+    let pages = s.open_pages()
+    let held = held_keys(s)
+    let held_id = if held.is_empty() { "" } else { s.song.parts[selected_index(s)].id.clone() }
+    cancel_all_inst_drags(mut s)
+    let (bars, take) = (std.mem.replace(mut s.block_pick, .None), std.mem.replace(mut s.piece_pick, .None))
+    s.chain = ChainPull {}
+    s.piece = PieceHold {}
+    s.input_open = false
+    let ids: Vec<str> = []
+    for p in s.song.parts { ids.push(p.id.clone()) }
+    let mix_held = if s.mix_drag_on && s.mix_drag_part < s.song.parts.len() { s.song.parts[s.mix_drag_part].id.clone() } else { "" }
+    s.mix_drag_on = false
+    drop_homes_of_changed_parts(mut s, changed_parts)
+    // The file has another song: a hand on the tempo or in the notes has let go.
+    s.tempo.held = false
+    s.master.held = false
+    let over = s.notes_hand.over
+    s.leave_notes()
+    // The mouse is still where it was.
+    if s.notes.open { s.notes_hand.over = over }
+    s.song = move info
+    keep_loop(mut s)
+    let n = s.song.parts.len()
+    shut_all_if_empty(mut s)
+    keep_by_name(mut s, ids)
+    let next_sel: u64 = 0u64
+    let found_prev = false
+    for i in 0..n {
+        if prev_id != "" && s.song.parts[i].id == prev_id {
+            next_sel = i
+            found_prev = true
+        }
+        if i < 32u64 {
+            s.part_gain[i] = s.song.parts[i].gain
+            s.part_pan[i] = s.song.parts[i].pan
+            s.part_off[i] = s.song.parts[i].off_mask
+        }
+    }
+    // The picked part is gone, as a copy after Undo: the next one above it is picked, for a copy the part it was made of.
+    // Nobody picked that one: Cut does not mean it.
+    if !found_prev && prev_id != "" { s.last_pick = .Nothing }
+    if !found_prev && n > 0u64 {
+        let k = std.num.min(prev_sel, ids.len())
+        let above = false
+        while k > 0u64 && !above {
+            k = k - 1u64
+            for i in 0..n { if s.song.parts[i].id == ids[k] { next_sel = i; above = true } }
+        }
+    }
+    // Of two open sounds the one that is left stays on screen.
+    if !found_prev && second_id != "" {
+        for i in 0..n { if s.song.parts[i].id == second_id { next_sel = i } }
+    }
+    s.selected_part = next_sel
+    // Open notes stay where they were as long as it is the same part; of another one they show where its notes lie.
+    if s.notes.open {
+        if !found_prev { s.notes.keys_of_part = -1i64; ensure_notes_keys(mut s, 210.0) } else if s.notes.keys_of_part == prev_sel.to_i64() { s.notes.keys_of_part = next_sel.to_i64() }
+    }
+    if next_sel != prev_sel {
+        s.target_dirty = true
+    }
+    // The second open sound is found again by name; without both there is no pair.
+    let second_now: Option<u64> = .None
+    if second_id != "" && next_sel < n && s.song.parts[next_sel].id == prev_id {
+        for i in 0..n {
+            if i != next_sel && s.song.parts[i].id == second_id { second_now = .Some(i) }
+        }
+    }
+    if second_now is .Some(o) { s.second_part = .Some(o) } else if s.second_part.is_some() { close_pair(mut s) }
+    let new_total = if s.song.beats > 0.0 { s.song.beats } else { 1.0 }
+    s.view.total_beats = new_total
+    if s.view.span_beats > s.view.total_beats {
+        s.view.span_beats = s.view.total_beats
+    }
+    if s.view.from_beat + s.view.span_beats > s.view.total_beats {
+        s.view.from_beat = std.f64.max(0.0, s.view.total_beats - s.view.span_beats)
+    }
+    if s.view.from_beat < 0.0 {
+        s.view.from_beat = 0.0
+    }
+    s.part_edit_mask = [0u64; 32]
+    s.part_edit_mask_hi = [0u64; 32]
+    s.pending_mask = [0u64; 32]
+    s.pending_mask_hi = [0u64; 32]
+    s.inst_drag_on = false
+    s.inst_drag_moved = false
+    s.peak_drag_on = false
+    s.peak_drag_moved = false
+    s.small_drag_on = false
+    s.small_drag_moved = false
+    s.current_bpm = s.song.bpm
+    s.head_frame = live.song_frame_at_beat(s.song, s.head_beat)
+    s.changed_parts = changed_parts
+    s.fresh_notes = move fresh
+    s.removed_notes = move removed
+    s.change_summary = live.line_read(summary, s.song.parts)
+    let any_part = false
+    for i in 0..32u64 {
+        if s.changed_parts[i] { any_part = true }
+    }
+    for key in held { resend_from_song(mut s, held_id, key) }
+    // The hand held a level or a place in a row: the sound gets back what the song says.
+    for i in 0..std.num.min(n, 32u64) { if mix_held != "" && s.song.parts[i].id == mix_held { set_part_gain(mut s, i, s.song.parts[i].gain); set_part_pan(mut s, i, s.song.parts[i].pan) } }
+    if next_sel < n && s.song.parts[next_sel].id == prev_id { s.follow_pages(pages) }
+    keep_known_stages(mut s)
+    s.has_external_changes = any_part || s.fresh_notes.len() > 0u64 || s.removed_notes.len() > 0u64 || summary != ""
+    rebuild_lanes(mut s)
+    // What was picked is still picked, if it is there.
+    s.piece_pick = move take
+    if s.picked_piece().is_none() { s.piece_pick = .None }
+    s.block_pick = move bars
+    if s.picked_block().is_none() { s.block_pick = .None }
+    hold_axis(mut s)
+}
+
+/// Refreshes the song snapshot after a structural part commit
+/// without clobbering edits on other parts or triggering external-change marks.
+pub fn StudioState.sync_part_committed(mut s: StudioState, part_idx: u64, move info: live.SongInfo) {
+    let before = notes_before(s)
+    s.song = move info
+    if part_idx < 32u64 && part_idx < s.song.parts.len() {
+        s.part_gain[part_idx] = s.song.parts[part_idx].gain
+        s.part_pan[part_idx] = s.song.parts[part_idx].pan
+        s.part_off[part_idx] = s.song.parts[part_idx].off_mask
+        s.part_edit_mask[part_idx] = 0u64
+        s.part_edit_mask_hi[part_idx] = 0u64
+        s.pending_mask[part_idx] = 0u64
+        s.pending_mask_hi[part_idx] = 0u64
+    }
+    if s.own_part == part_idx { s.own_now = Vec.new() }
+    sync_lane_from_part_notes(mut s, part_idx)
+    find_notes_again(mut s, before)
+}
+
+// Without a part nothing is left that could be open.
+priv fn shut_all_if_empty(mut s: StudioState) {
+    if !s.song.parts.is_empty() { return }
+    s.instrument_open = false
+    s.beside_picking = false
+    s.win.held = false
+    s.below_held = false
+    if !s.types_tempo() { s.naming = .None }
+    s.notes.open = false
+    s.notes.list = 0u8
+    s.leave_notes()
+    s.selected_part = 0u64
+}
+
+/// After a save.
+pub fn StudioState.song_saved(mut s: StudioState) {
+    shut_all_if_empty(mut s)
+    show_notes_hand(mut s)
+    if s.song.parts.is_empty() { return }
+    // The places of the effects may have changed: which are off is as the song says it.
+    if s.pending_commits.is_empty() {
+        for i in 0..std.num.min(32u64, s.song.parts.len()) { s.part_off[i] = s.song.parts[i].off_mask }
+    }
+}

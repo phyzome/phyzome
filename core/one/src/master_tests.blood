@@ -1,0 +1,149 @@
+namespace one
+
+// The Master: the last part everything runs through.
+priv const M_ECHO: str = "{\"as\":\"e\",\"do\":\"echo\",\"beats\":0.25,\"again\":0.4}"
+priv const M_LOW: str = "{\"as\":\"low\",\"do\":\"cut\",\"to\":900}"
+priv const M_CLIP: str = "{\"as\":\"clip\",\"do\":\"clip\",\"amount\":0.5}"
+priv const M_LIFT: str = "{\"as\":\"n\",\"do\":\"lift\",\"db\":0}"
+// A tone, or the tone in a group too. `after`: effects of the Master; `more`: fields of it.
+priv fn m_song(group: bool, after: str, more: str) -> std.json.Value {
+    let v = c2_late(M_LIFT, "[[0,1]]", if group { M_LIFT } else { "" })
+    if after == "" && more == "" { return v }
+    let sound = if after == "" { "" } else { ",\"sound\":\"all\"" }
+    h_json(v.encode().replace("\"sounds\":{", "\"sounds\":{\"all\":{\"title\":\"All\",\"knobs\":{},\"after\":[$after]},").replace("\"parts\":{", "\"parts\":{\"master\":{\"sum\":true$sound$more},"))
+}
+priv fn m_play(p: Plan, frames: u64, block: u64) -> Vec<f32> {
+    let shelf = h_tone()
+    let a = player_with(p, shelf, false)
+    let x = hear(mut a, p, shelf, frames, block)
+    off(move shelf)
+    x
+}
+priv fn m_far(x: Vec<f32>, y: Vec<f32>, times: f32) -> f32 { let m = 0.0f32; for n in 0..std.num.min(x.len(), y.len()) { m = std.f32.max(m, (x[n] * times - y[n]).abs()) }; m }
+
+test "a Master at rest changes no sample, written or not, and also with every knob ready for a hand" {
+    for group in [false, true] {
+        let (none, there) = (plan_of(m_song(group, "", ""))?, plan_of(m_song(group, "", ",\"mix\":{\"gain\":1}"))?)
+        let x = m_play(none, 60000, 64)
+        assert(loudest_of(x) > 0.1)
+        for block in [1u64, 37, 512] { assert(x == m_play(there, 60000, block)) }
+        let shelf = h_tone()
+        let a = player_with(there, shelf, false)
+        for_hands(mut a, there)
+        assert(x == hear(mut a, there, shelf, 60000, 64))
+        assert(master_rests(a, there))
+        off(move shelf)
+    }
+}
+
+test "the Master stands behind everything: its volume and its effects are those of a group that holds all" {
+    let plain = m_play(plan_of(m_song(false, "", ""))?, 60000, 64)
+    let half = m_play(plan_of(m_song(false, "", ",\"mix\":{\"gain\":0.5}"))?, 60000, 64)
+    std.test.assert_eq("half as loud", m_far(plain, half, 0.5) < 0.000001, true)
+    for row in [M_LOW, M_CLIP, M_ECHO, "$M_CLIP,$M_LOW,$M_ECHO"] {
+        let master = plan_of(m_song(false, row, ""))?
+        let group = plan_of(c2_late(M_LIFT, "[[0,1]]", row))?
+        let x = m_play(master, 60000, 64)
+        std.test.assert_eq(row, m_far(x, m_play(group, 60000, 64), 1.0) == 0.0 && m_far(x, plain, 1.0) > 0.001, true)
+        assert(x == m_play(master, 60000, 37))
+    }
+    // It may stand anywhere in the list, and a drawn volume is where the song is, also after a jump.
+    let drawn = plan_of(m_song(true, "", ",\"drawn\":{\"mix.gain\":[[0,1],[4,0.2]]}"))?
+    let x = m_play(drawn, 80000, 64)
+    std.test.assert_eq("drawn", (x[2 * 48000] - plain[2 * 48000 % plain.len()] * 0.6).abs() < 0.2 && loudest_of(x[2 * 70000..2 * 80000]) < 0.5 * loudest_of(x[0..2 * 20000]), true)
+}
+
+test "the Master changes while the song plays, there and back, and a jump beside it: no step" {
+    let text = ""
+    let rows = [("volume", "", ",\"mix\":{\"gain\":0.4}"), ("low", M_LOW, ""), ("clip", M_CLIP, ""), ("echo", M_ECHO, ""), ("all", "$M_CLIP,$M_LOW,$M_ECHO", ",\"mix\":{\"gain\":0.7}")]
+    for group in [false, true] { for (name, after, more) in rows { for event in 0..5u64 {
+        let (p, q) = (plan_of(m_song(group, "", ""))?, plan_of(m_song(group, after, more))?)
+        for (from, to) in [(p.clone(), q.clone()), (q.clone(), p.clone())] {
+            let x = c5_run(from, to, 2, 4000, event)
+            // A jump alone is a step of its own, and a clip makes it steeper.
+            let own = std.f32.max(h_step(c5_run(p, p, 0, 4000, event), 30000, 50000), h_step(c5_run(q, q, 0, 4000, event), 30000, 50000))
+            let most = h_step(x, 30000, 50000) / own
+            if most > 1.3 { text = "$text $group $name event $event: $most;" }
+        }
+    } } }
+    std.test.assert_eq(text, text == "", true)
+}
+
+test "the Master's volume turned by hand makes no step, and it cannot be muted or heard alone" {
+    let p = plan_of(m_song(false, "", ""))?
+    let shelf = h_tone()
+    let a = player_with(p, shelf, false)
+    for_hands(mut a, p)
+    let x = hear(mut a, p, shelf, 20000, 64)
+    let own = h_step(x, 10000, 20000)
+    let bad = false
+    for k in 0..12u64 { turn(mut a, p, p.sum, GAIN, if k % 2 == 0 { 0.2 } else { 1.0 }) catch { _ => { bad = true } }; for y in hear(mut a, p, shelf, if k < 6 { 1000 } else { 100 }, 64) { x.push(y) } }
+    std.test.assert_eq("turned", !bad && h_step(x, 10000, 26000) < 1.3 * own, true)
+    let _ = hear(mut a, p, shelf, 1000, 64)
+    assert(master_rests(a, p))
+    mute(mut a, p.sum, true)
+    solo(mut a, p, p.sum, true)
+    assert(loudest_of(hear(mut a, p, shelf, 2000, 64)) > 0.1)
+    off(move shelf)
+}
+
+// As the program writes a file: what it takes for one sample.
+priv fn m_cut(x: f32) -> bool { std.f32.min(std.f32.max(x, -1.0), 1.0) != x }
+test "the lamp is on exactly when the file has a sample cut off, and says where the first one is" {
+    for gain in ["1", "2.5", "4"] {
+        for lift in ["0", "3", "18"] {
+            let p = plan_of(m_song(false, "{\"as\":\"n\",\"do\":\"lift\",\"db\":$lift}", ",\"mix\":{\"gain\":$gain},\"drawn\":{\"mix.gain\":[[0,0.2],[2,1]]}"))?
+            let (cuts, first, most) = (0u64, 0u64, 0.0f32)
+            let file = m_play(p, 60000, 64)
+            for n in 0..file.len() { let x = file[n]; if m_cut(x) { if cuts == 0 { first = n / 2 }; cuts = cuts + 1 }; most = std.f32.max(most, x.abs()) }
+            for block in [1u64, 64, 501] {
+                let shelf = h_tone()
+                let a = player_with(p, shelf, false)
+                let _ = hear(mut a, p, shelf, 60000, block)
+                let l = how_loud(mut a)
+                std.test.assert_eq("$gain $lift $block: ${l.overs} at ${l.at} and not $cuts at $first", l.overs == cuts && l.most == most && (cuts == 0 || l.at == first), true)
+                assert(how_loud(mut a).overs == 0)
+                off(move shelf)
+            }
+        }
+    }
+    assert(!cut_off(1.0) && !cut_off(-1.0) && cut_off(1.0000001) && cut_off(-1.0000001) && cut_off(std.f32.from_bits(0x7fc00000)))
+}
+
+test "a change of the Master takes no memory on the playing side, and what the meter heard goes along" {
+    let (p, q) = (plan_of(m_song(true, "", ",\"mix\":{\"gain\":4}"))?, plan_of(m_song(true, "$M_CLIP,$M_LOW,$M_ECHO", ""))?)
+    let shelf = h_tone()
+    let (a, b, c) = (player_ready(p, false), player_ready(q, false), player_ready(p, false))
+    let (l, r) = (Vec.filled(64, 0.0f32), Vec.filled(64, 0.0f32))
+    let taken = std.perf.heap_allocs()
+    for _ in 0..200u64 { fill_with(mut a, p, shelf, mut l[..], mut r[..]) }
+    take_over_with(mut b, q, shelf, mut a, p, shelf)
+    let most = b.most
+    for _ in 0..200u64 { fill_with(mut b, q, shelf, mut l[..], mut r[..]) }
+    take_over_with(mut c, p, shelf, mut b, q, shelf)
+    for _ in 0..200u64 { fill_with(mut c, p, shelf, mut l[..], mut r[..]) }
+    let _ = how_loud(mut c)
+    let after = std.perf.heap_allocs()
+    std.test.assert_eq("${after - taken} taken, $most", after == taken && most > 0.5, true)
+    off(move shelf)
+}
+
+priv fn m_why(v: std.json.Value) -> str { try { let _ = plan_of(v)?; "" } catch { Wrong { at, why } => "$at $why" } }
+test "what a Master cannot be is said, and a song without one keeps its lists" {
+    for (more, says) in [(",\"mute\":true", "parts.master.mute"), (",\"into\":\"lead\"", "parts.master.into"), (",\"line\":\"riff\"", "parts.master.line"), (",\"off\":[\"x\"]", "parts.master.off")] {
+        let t = m_why(m_song(false, "", more))
+        std.test.assert_eq("$more: $t", t.starts_with(says), true)
+    }
+    let late = m_why(m_song(false, "{\"as\":\"p\",\"do\":\"push\",\"amount\":0.4}", ""))
+    std.test.assert_eq(late, late.contains("comes out late"), true)
+    let other = m_why(h_json(m_song(false, "", "").encode().replace("\"lead\":{", "\"lead\":{\"sum\":true,")))
+    std.test.assert_eq(other, other.starts_with("parts.lead.sum"), true)
+    let into = m_why(h_json(m_song(false, "", ",\"mix\":{\"gain\":1}").encode().replace("\"lead\":{", "\"lead\":{\"into\":\"master\",")))
+    std.test.assert_eq(into, into.starts_with("parts.lead.into"), true)
+    assert(!cues_of(m_song(false, "", ""), 4)?.contains("master"))
+    // By a change, and back to the first byte.
+    let v = m_song(false, "", "")
+    let (next, _) = changed_all(v, ["{\"set\":\"parts.master\",\"to\":{\"sum\":true}}", "{\"set\":\"master.mix.gain\",\"to\":0.5}"])?
+    assert(plan_of(next)?.parts.len() == plan_of(v)?.parts.len())
+    assert(h_after(next, ["{\"drop\":\"parts.master\"}"])?.encode() == v.encode())
+}

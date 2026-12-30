@@ -1,0 +1,118 @@
+namespace app
+
+// The versions of the song in the File menu, and one of them opened: that is a step like any other. The song as it was is kept, and
+// one Undo brings it back.
+
+const NAMED_SHOWN: u64 = 20
+const STEPS_SHOWN: u64 = 20
+/// What `save_named` writes before a name.
+const SAVED_AS: str = "saved as "
+
+/// How the log says that a step before it did not reach the song.
+const NOT_SAVED: str = "not saved: "
+
+/// The version the window shows, and its text: it is open as long as the song is that text.
+struct OpenVersion { n: u64, called: str, json: str }
+
+/// Once for each new version: the rows of the menu.
+fn SongSession.tells_versions(mut sess: SongSession, mut app: app_ui.StudioState) needs { Frame } {
+    let .Some(log) = sess.log else { return }
+    if sess.rows_of != log.list().len() { app.versions = version_list(log.list(), sess.current_info.parts); sess.rows_of = log.list().len() }
+    let (n, called) = (0u64, "")
+    if sess.open_version is .Some(o) { if o.json == sess.history.current_json() { n = o.n; called = o.called.clone() } }
+    if n != app.version_open { app.version_open = n; app.version_called = called }
+}
+
+/// Those that a person kept, with a line below them, and the last steps. Of the steps of one movement of the hand only the last.
+fn version_list(all: [versions.Version], parts: Vec<live.PartInfo>) -> Vec<app_ui.VersionRow> needs { Frame } {
+    // Steps that never reached the song, and why.
+    let never: Vec<(u64, str)> = []
+    for e in all { for n in e.never { never.push((n, if e.what.starts_with(NOT_SAVED) && !e.what.ends_with("as it was") { e.what[NOT_SAVED.len() - 2u64..e.what.len()].clone() } else { "" })) } }
+    let (kept, steps): (Vec<app_ui.VersionRow>, Vec<app_ui.VersionRow>) = ([], [])
+    let (hand, lost_hand) = (0u64, 0u64)
+    for k in 0..all.len() {
+        let e = all[all.len() - 1u64 - k]
+        let lost: Option<str> = .None
+        for (n, why) in never { if n == e.n { lost = .Some(why.clone()) } }
+        let last = if lost.is_some() { lost_hand } else { hand }
+        if lost.is_some() { lost_hand = e.hand } else { hand = e.hand }
+        // What only says that the song is as it was is no version to look for.
+        if e.hand != 0u64 && e.hand == last || e.made == "put back" { continue }
+        let row = app_ui.VersionRow { n: e.n, title: "${live.line_read(version_name(e), parts)}, ${local_time(e.time)}${if lost is .Some(why) { ", not saved$why" } else { "" }}" }
+        if e.made == "saved" { if kept.len() < NAMED_SHOWN { kept.push(move row) } } else if steps.len() < STEPS_SHOWN { steps.push(move row) }
+    }
+    if !kept.is_empty() && !steps.is_empty() { kept.push(app_ui.VersionRow { n: 0u64, title: "" }) }
+    for r in steps { kept.push(app_ui.VersionRow { n: r.n, title: r.title.clone() }) }
+    move kept
+}
+
+fn version_name(e: versions.Version) -> str {
+    let what = one.on_a_line(e.what)
+    if e.made == "saved" && what.starts_with(SAVED_AS) { what = what[SAVED_AS.len()..what.len()].clone() }
+    if what == "" { what = e.made.clone() }
+    // What a line begins with before ": " is the name of a track, and stays as it is written.
+    fits(if what.contains(": ") { what } else { upper_first(what) }, 60u64)
+}
+
+/// The day and the time as this Mac writes them.
+fn local_time(utc: str) -> str needs { Frame } {
+    let at = std.time.parse_rfc3339(utc) catch { _ => return utc.clone() }
+    let out: [u8; 128] = [0u8; 128]
+    let n = Frame.day_and_time(at.ns / 1000000000, mut out[0..128])
+    try { std.bytes.to_str(out[0..n])? } catch { std.Malformed { .. } => utc.clone() }
+}
+
+/// Version `n` is the song from now on. None: it stayed as it was, and `not_written` says why.
+fn SongSession.opens_version(mut sess: SongSession, n: u64) -> Option<UndoRedoOutcome> needs { std.sys.Fs, std.sys.Clock } {
+    sess.not_written = ""
+    let was = sess.history.current_json()
+    let (found, called): (Option<str>, str) = (.None, "")
+    if sess.log is .Some(log) {
+        if !sess.desk.beside { found = log.text(n) catch { std.sys.IoError { .. } => .None } }
+        for e in log.list() { if e.n == n { called = version_name(e) } }
+    }
+    if sess.desk.beside { found = sess.text_ahead(n) }
+    let .Some(json) = found else { sess.not_written = "Not opened: this version cannot be read"; return .None }
+    if one_song(json, was) { sess.not_written = "The song is this version already"; sess.open_version = .Some(OpenVersion { n, called, json: was }); return .None }
+    if !is_new_song(json) { sess.not_written = "Not opened: this version is from an early PHYZOME"; return .None }
+    let info = read_song(json) catch { live.LiveError { why } => { sess.not_written = fits("Not opened: $why", NOTICE_MOST); return .None } }
+    try { sess.writes_brought()? } catch { std.sys.IoError { kind, .. } => { sess.not_written = new_save_failed(sess.path, kind); return .None } }
+    let kept = versions.Edit { who: HERE, what: "opened version $n: $called", changes: [], hand: 0u64 }
+    if sess.desk.beside {
+        sess.goes_ahead(.Whole { lost: "Not opened: another program has changed the file" }, was, json, "edit", kept, 0u64)
+        return .Some(sess.is_version(n, called, json, info))
+    }
+    let .Some(log) = sess.take_log() else { sess.not_written = "Not opened: the versions of this song cannot be reached"; return .None }
+    let saved = try { log.save(.Some(was), json, kept)? is .Done { .. } } catch {
+        std.sys.IoError { kind, .. } => { sess.log = .Some(move log); sess.not_written = new_save_failed(sess.path, kind); return .None }
+    }
+    sess.log = .Some(move log)
+    if !saved { sess.not_written = "Not opened: another program has changed the file"; return .None }
+    .Some(sess.is_version(n, called, json, info))
+}
+priv fn SongSession.is_version(mut sess: SongSession, n: u64, called: str, json: str, info: live.SongInfo) -> UndoRedoOutcome needs { std.sys.Fs } {
+    let diff = new_song_diff(sess.current_info, info)
+    stands_now(mut sess, json, info)
+    sess.open_version = .Some(OpenVersion { n, called: called.clone(), json: json.clone() })
+    UndoRedoOutcome { json: json.clone(), info: clone_song_info(info), diff: move diff, label: called.clone() }
+}
+
+/// The version that was asked for comes into the window, as Undo brings one.
+fn NameDesk.opens_version(mut d: NameDesk, mut app: app_ui.StudioState, mut sess: SongSession, mut settings: live.SettingsBus, mut eng: player.Player) needs { std.sys.Fs, std.sys.Clock } {
+    if app.rec.busy() { return }
+    // It comes from the disk: opened as soon as it is there.
+    if sess.desk.beside && sess.text_ahead(d.version).is_none() && sess.desk.lacks != d.version { return }
+    if sess.opens_version(d.version) is .Some(outcome) {
+        bus_after(mut settings, mut eng)
+        let _ = follow_parts(mut app, outcome.info)
+        apply_session_reload_to_app(mut app, sess, move outcome.info, [false; 32], Vec.new(), Vec.new(), "", "Opened: ${fits(outcome.label, 48u64)}. Undo goes back")
+    } else { app.notice_text = sess.not_written.clone() }
+    d.version = 0u64
+}
+
+/// Undo or Redo could not be done: the bar says why.
+fn no_step(mut app: app_ui.StudioState, sess: SongSession, outside: str) {
+    app.can_undo = sess.can_undo()
+    app.can_redo = sess.can_redo()
+    app.notice_text = if sess.not_written != "" { sess.not_written.clone() } else { outside.clone() }
+}

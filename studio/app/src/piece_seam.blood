@@ -1,0 +1,86 @@
+namespace app
+
+// A take cut in two sounds as before: the first half goes on for 3 ms into the second and goes out while that comes in. Both are
+// the same sound at the same place, and the two straight lines add up to one, so nothing dips and nothing clicks. As each half
+// still has a soft end, nothing clicks either when one of them is moved, made louder or taken away.
+// The window is told the first half without these 3 ms. They are taken back when the halves are parted.
+
+const SEAM: f64 = 0.003
+const CUT_IN_A_FADE: str = "the fade ends at the cut now"
+// Less than a frame.
+priv const SAME: f64 = 0.00001
+
+fn to_micro(x: f64) -> f64 { (x * 1000000.0).round() / 1000000.0 }
+/// The second of the take that sounds on this beat, on the very frame on which a piece that begins there begins.
+fn second_at(at: f64, from: f64, bpm: f64, beat: f64) -> f64 {
+    let (a, b) = (one.frame_of(at, bpm), one.frame_of(beat, bpm))
+    if b <= a { return from }
+    to_micro(((from * 48000.0).round() + (b - a).to_f64()) / 48000.0)
+}
+// Whether a piece of the same take goes on from this second, where the other piece would be by then.
+priv fn goes_on(items: buf<std.json.Value>, i: u64, second: f64, bpm: f64) -> bool {
+    let (of, at, from) = (word_in(items[i], "of"), number_in(items[i], "at") ?? 0.0, number_in(items[i], "from") ?? 0.0)
+    for k in 0..items.len() {
+        if k == i || word_in(items[k], "of") != of || ((number_in(items[k], "from") ?? 0.0) - second).abs() > SAME { continue }
+        let (is, should) = (one.frame_of(number_in(items[k], "at") ?? 0.0, bpm), one.frame_of(at, bpm).to_f64() + (second - from) * 48000.0)
+        if (is.to_f64() - should).abs() < 1.5 { return true }
+    }
+    false
+}
+// Whether the piece that goes on there, or this one, is `moved`, and begins with the usual fade.
+priv fn meets(items: buf<std.json.Value>, i: u64, second: f64, bpm: f64, moved: str) -> bool {
+    if !goes_on(items, i, second, bpm) { return false }
+    for k in 0..items.len() {
+        if k != i && word_in(items[k], "of") == word_in(items[i], "of") && ((number_in(items[k], "from") ?? 0.0) - second).abs() <= SAME && fade_in(items[k], 0u64) == FADE_LEAST && (number_in(items[k], "to") ?? 0.0) > second + SEAM && (word_in(items[i], "as") == moved || word_in(items[k], "as") == moved) { return true }
+    }
+    false
+}
+/// Where the other half begins, in seconds of the take; none if this piece is no first half.
+fn seam_of(items: buf<std.json.Value>, i: u64, bpm: f64) -> Option<f64> {
+    let .Some(to) = number_in(items[i], "to") else { return .None }
+    let second = to_micro(to - SEAM)
+    if second > (number_in(items[i], "from") ?? 0.0) && bpm > 0.0 && goes_on(items, i, second, bpm) { .Some(second) } else { .None }
+}
+priv fn ends_at(v: std.json.Value, second: f64) -> str { piece_put(v, number_in(v, "at") ?? 0.0, .Some((number_in(v, "from") ?? 0.0, second))) }
+/// What a piece says when it stands alone.
+fn without_seam(items: buf<std.json.Value>, i: u64, bpm: f64) -> str { match seam_of(items, i, bpm) { .Some(second) => ends_at(items[i], second), .None => items[i].encode() } }
+
+/// The line `now`, after a step: halves that still meet as they did in the song keep their seam, others give the 3 ms back.
+/// A piece `moved` that a hand puts exactly back to where the other goes on is one with it again.
+fn seams_kept(song: std.json.Value, line: str, now: str, bpm: f64, moved: str = "") -> str {
+    let after = std.json.Value.parse(now) catch { _ => return now.clone() }
+    let .List { items: new } = after else { return now.clone() }
+    let .Some(lines) = song.get_view("lines") else { return now.clone() }
+    let .Some(list) = lines.get_view(line) else { return now.clone() }
+    let .List { items: old } = list else { return now.clone() }
+    let out = ""
+    for i in 0..new.len() {
+        let said = new[i].encode()
+        for k in 0..old.len() {
+            if word_in(old[k], "as") != word_in(new[i], "as") { continue }
+            let .Some(second) = seam_of(old, k, bpm) else { continue }
+            let to = number_in(new[i], "to") ?? 0.0
+            // One that ends elsewhere now was trimmed or cut again there.
+            if (to - second).abs() > SAME && (to - second - SEAM).abs() > SAME { continue }
+            let want = if goes_on(new, i, second, bpm) { to_micro(second + SEAM) } else { second }
+            if (to - want).abs() > SAME { said = ends_at(new[i], want) }
+        }
+        if moved != "" { if number_in(new[i], "to") is .Some(end) && fade_in(new[i], 1u64) == FADE_LEAST && meets(new, i, end, bpm, moved) { said = ends_at(new[i], to_micro(end + SEAM)) } }
+        out = "$out${if i == 0u64 { "" } else { "," }}$said"
+    }
+    "[$out]"
+}
+
+/// The fades of a part that is left of a piece, `seconds` long: as they were if both have room. `said`: how they are written.
+fn fades_of_a_part(v: std.json.Value, seconds: f64, half: u64, said: str) -> str {
+    let (a, b) = (fade_in(v, 0u64), fade_in(v, 1u64))
+    let (comes, goes) = (if half == 2u64 { FADE_LEAST } else { a }, if half == 1u64 { FADE_LEAST } else { b })
+    let all = seconds * 1000.0
+    if comes + goes > all + 0.001 && (comes > FADE_LEAST || goes > FADE_LEAST) {
+        // At a cut the short one stays; else both give way alike.
+        let (x, y) = if half == 0u64 { app_ui.fades_that_fit(comes * all / (comes + goes), goes * all / (comes + goes), seconds, true) } else { app_ui.fades_that_fit(comes, goes, seconds, half == 1u64) }
+        comes = (x * 1000.0).floor() / 1000.0
+        goes = (y * 1000.0).floor() / 1000.0
+    }
+    if comes == a && goes == b { said.clone() } else { "[${plain_number(comes)},${plain_number(goes)}]" }
+}

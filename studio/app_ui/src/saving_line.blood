@@ -1,0 +1,70 @@
+namespace app_ui
+
+// The line that tells how far a sound file is, and what became of it. It stands under what Studio says
+// otherwise, in the same place, so that nothing in the window moves.
+
+pub enum SavingStep { Cancel, Show, Close }
+
+pub struct SavingLine {
+    /// The name of the file; empty: there is no line.
+    pub name: str
+    pub runs: bool
+    /// Hundredths of the song.
+    pub part: u64
+    /// Why there is no file, or empty.
+    pub why: str
+    /// What there is to know about the file, or what to do when there is none: a word for this line, and the whole sentence. Or empty.
+    pub word: str
+    pub sentence: str
+    /// What Studio said when the sentence came: anything newer goes before it.
+    pub over: str
+    /// What a hand asked for, for the app to do.
+    pub asked: Option<SavingStep>
+}
+
+pub fn no_saving() -> SavingLine { SavingLine { name: "", runs: false, part: 0, why: "", word: "", sentence: "", over: "", asked: .None } }
+
+/// The line in words, with a long name cut in its middle.
+pub fn SavingLine.text(q: SavingLine) -> str {
+    if q.name == "" { return "" }
+    let name = short_name(q.name, if q.runs { 40 } else if q.why == "" { 46u64 - std.num.min(20, q.word.len()) } else { 0 })
+    if q.runs { "Saving ${name}, ${q.part} %" } else if q.why != "" { if q.word != "" { "Not saved. ${q.word}" } else { "Not saved: ${q.why}" } } else if q.word != "" { "Saved, ${q.word}: ${name}" } else { "Saved: ${name}" }
+}
+
+// The end stays: it says what kind of file it is, and often which of several.
+pub fn short_name(name: str, most: u64) -> str {
+    let chars: Vec<std.text.Char> = []
+    for c in std.text.chars(name) { chars.push(c) }
+    let n = chars.len()
+    if most == 0 || n <= most { return name.clone() }
+    let out = ""
+    for i in 0..most - 13 { out.push_char(chars[i]) }
+    out.push("\u{2026}")
+    for i in n - 12..n { out.push_char(chars[i]) }
+    move out
+}
+
+fn take_saving(mut s: StudioState, step: SavingStep) {
+    match step {
+        .Cancel => { if s.saving.runs { s.saving.asked = .Some(.Cancel) } },
+        .Show => { if !s.saving.runs { s.saving.asked = .Some(.Show) } },
+        .Close => { if !s.saving.runs { s.saving.asked = .Some(.Close) } },
+    }
+}
+
+/// What Studio says, and under it the line about the file, if there is one.
+fn draw_said(s: StudioState, mut v: ui.View<StudioMsg>, words: str, said: ui.StyleId, th: ui.tokens.Theme) {
+    let q = s.saving
+    if q.name == "" { v.text_box("t", words, .Fill, .Hug, said); return }
+    v.col("two", ui.Box { w: .Fill, h: .Fill, justify: .Center, gap: 1.0 }) { mut v =>
+        v.text_box("t", if q.sentence != "" && q.over == s.notice_text { q.sentence.clone() } else { words.clone() }, .Fill, .Hug, said)
+        v.row("file", ui.Box { w: .Fill, h: .Fixed(18.0), gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("line", q.text(), .Fill, .Hug, said)
+            if q.runs { word_key(mut v, "cancel", "Cancel", .None, .Pale, 0.0, 18.0, 11.0, th, StudioMsg.Saving { step: .Cancel }) }
+            else {
+                if q.why == "" { word_key(mut v, "show", "Show in Finder", .None, .Pale, 0.0, 18.0, 11.0, th, StudioMsg.Saving { step: .Show }) }
+                bare_key(mut v, "close", "Close this line", .Close, 22.0, 18.0, false, th, StudioMsg.Saving { step: .Close })
+            }
+        }
+    }
+}

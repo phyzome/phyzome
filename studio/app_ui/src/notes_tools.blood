@@ -1,0 +1,234 @@
+namespace app_ui
+
+// The two tools of the notes, and the one place that says what a press would do. The press itself, the Mac's
+// pointer and the faint note under the pencil all ask it, so that they cannot say different things.
+
+@derive(Copy, Eq)
+pub enum NotesTool { Arrow, Pencil, Scissors, Eraser }
+
+/// Held keys as macOS counts them.
+pub const KEY_CMD: u32 = 1
+pub const KEY_SHIFT: u32 = 2
+pub const KEY_OPTION: u32 = 4
+pub const KEY_CONTROL: u32 = 8
+
+@derive(Copy, Eq)
+pub enum NotesArea { Away, Roll, Dots, Piano }
+
+/// Where the pointer is in the notes, from the upper left corner of its area.
+@derive(Copy)
+pub struct NotesOver { pub area: NotesArea, pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub const NOTES_AWAY: NotesOver = NotesOver { area: .Away, x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+@derive(Copy, Eq)
+pub enum NotesDeed {
+    Nothing
+    /// The line goes there.
+    Seek
+    /// Drops the picking, or begins a frame.
+    Ground
+    Write
+    /// The pencil finds no room, or the part cannot be changed: a press only says why.
+    Refused
+    /// Shift: one more picked, or one less.
+    Toggle
+    /// Picks and does no more, in a part that cannot be changed.
+    Pick
+    Move
+    Copy
+    End
+    Start
+    Dot
+    Key
+    /// The scissors, at `beat`; below 0 no line goes through the note.
+    Cut
+    Erase
+}
+
+/// What the quick clicks before this one did: nothing that counts, one on an empty place, or they had a note.
+@derive(Copy, Eq)
+enum QuickClicks { New, Empty, Done }
+
+@derive(Copy)
+pub struct NotesPress {
+    pub deed: NotesDeed
+    /// The note under the pointer.
+    pub index: u64
+    pub beat: f64
+    pub key: i32
+    /// The new note, for the pencil; for the refused one the note that has no room.
+    pub note: live.NoteInfo
+}
+
+fn deed_of(deed: NotesDeed, index: u64, beat: f64, key: i32) -> NotesPress { NotesPress { deed, index, beat, key, note: NO_NOTE } }
+
+/// The tool in the hand: with Cmd held the second one. Where both are the same, Cmd gives the arrow.
+pub fn StudioState.tool_with(s: StudioState, mods: u32) -> NotesTool {
+    if mods & KEY_CMD == 0 { s.notes.tool } else if s.notes.second == s.notes.tool { .Arrow } else { s.notes.second }
+}
+
+/// What a press at this place would do, with these keys held.
+pub fn StudioState.notes_press(s: StudioState, at: NotesOver, mods: u32, clicks: u32) -> NotesPress {
+    let none = deed_of(.Nothing, std.u64.MAX, 0.0, -1)
+    let part = selected_index(s)
+    if at.area is .Away || part >= s.song.parts.len() || at.x < 0.0 || at.y < 0.0 || at.x > at.w || at.y > at.h { return none }
+    let fixed = note_part_readonly(s.song.parts[part])
+    let shift = mods & KEY_SHIFT != 0
+    if at.area is .Dots {
+        let .Some(i) = nearest_dot(s, part, at) else { return none }
+        return deed_of(if shift { .Toggle } else if fixed { .Pick } else { .Dot }, i, 0.0, s.song.parts[part].notes[i].key)
+    }
+    let g = notes_grid_for(s, at.w, at.h)
+    let key = NoteGrid.key_at(g, at.y)
+    if at.area is .Piano { return if at.y < NOTES_RULER_H { none } else { deed_of(.Key, std.u64.MAX, 0.0, key) } }
+    let beat = NoteGrid.beat_at(g, at.x)
+    if at.y < NOTES_RULER_H { return deed_of(.Seek, std.u64.MAX, beat, -1) }
+    let pnotes = s.song.parts[part].notes
+    let under = NoteGrid.hit_test(g, pnotes[0..pnotes.len()], at.x, at.y)
+    // Beside a short note there is only its end to pull, and that only where nothing else is meant: the pencil writes
+    // wherever it has room, and the second of two quick clicks on an empty place writes with the arrow too.
+    if under is .Some(h) {
+        let tool = s.tool_with(mods)
+        let writes = tool is .Pencil && new_note_at(s, part, beat, key).1
+        // Between two beats of a drum note the pencil writes a hit, and the note gives way.
+        let hits = tool is .Pencil && !fixed && !shift && mods & KEY_OPTION == 0 && s.gives_way(part, beat, key) != std.u64.MAX && new_note_at(s, part, beat, key).1
+        if hits || h.beside && (fixed || writes || !(tool is .Arrow || tool is .Pencil) || mods & (KEY_SHIFT | KEY_OPTION) != 0 || (clicks >= 2 && s.notes_hand.quick is .Empty)) { under = .None }
+    }
+    if under is .Some(hit) {
+        let tool = s.tool_with(mods)
+        if !shift && !fixed && (tool is .Scissors || tool is .Eraser) {
+            // A quick second click is not for the half that lies there now, nor for a note under the first.
+            if clicks >= 2 && s.notes_hand.quick is .Done { return none }
+            if tool is .Eraser { return deed_of(.Erase, hit.index, beat, pnotes[hit.index].key) }
+            return deed_of(.Cut, hit.index, cut_place(pnotes[hit.index], beat, s.notes.step) ?? -1.0, pnotes[hit.index].key)
+        }
+        let deed: NotesDeed = if shift { .Toggle } else if fixed { .Pick }
+            else if mods & KEY_OPTION != 0 { .Copy } else if hit.at_end { .End } else if hit.at_start { .Start } else { .Move }
+        return deed_of(deed, hit.index, beat, pnotes[hit.index].key)
+    }
+    // The quick second click belongs to the first: beside the note that one was on or wrote, it does nothing.
+    if clicks >= 2 && s.notes_hand.quick is .Done { return none }
+    // The arrow writes with the second of two.
+    let second = clicks >= 2 && s.notes_hand.quick is .Empty
+    let tool = s.tool_with(mods)
+    if shift || tool is .Scissors || tool is .Eraser || (tool is .Arrow && !second) { return deed_of(.Ground, std.u64.MAX, beat, key) }
+    let (note, room) = new_note_at(s, part, beat, key)
+    NotesPress { deed: if room && !fixed { .Write } else { .Refused }, index: std.u64.MAX, beat, key, note }
+}
+
+/// Whether the pointer lies beside a short note, where only its end can be taken.
+fn beside_note(s: StudioState, part: u64, at: NotesOver) -> bool {
+    let pnotes = s.song.parts[part].notes
+    at.area is .Roll && NoteGrid.hit_test(notes_grid_for(s, at.w, at.h), pnotes[0..pnotes.len()], at.x, at.y) is .Some(h) && h.beside
+}
+
+/// The drum note that gets shorter for a hit here: the one that began on an earlier line of Snap and still lies there. A drum dies away by itself,
+/// so its hits stand as close as the hand puts them. MAX: none; notes that are held stay as long as they are, and one that began just
+/// before the line is the hit of that line itself, played a little early: nothing worth hearing would be left of it.
+fn StudioState.gives_way(s: StudioState, part: u64, beat: f64, key: i32) -> u64 {
+    if !s.song.parts[part].strikes { return std.u64.MAX }
+    let at = notes_make_drawn(beat, key, s.notes.step, s.notes.step, 1u8, StudioState.total_beats(s)).beat.to_f64()
+    let near = std.f64.max(std.f64.min(s.notes.step * 0.5 - 0.002, 0.06), 0.002)
+    let notes = s.song.parts[part].notes
+    for i in 0..notes.len() {
+        let from = notes[i].beat.to_f64()
+        if notes[i].key == key && from < at - near && at < from + notes[i].len.to_f64() - NOTES_EPS { return i }
+    }
+    std.u64.MAX
+}
+
+/// The note the pencil makes there, like the last one, on the grid, and whether there is room for it.
+fn new_note_at(s: StudioState, part: u64, beat: f64, key: i32) -> (live.NoteInfo, bool) {
+    let total = StudioState.total_beats(s)
+    let n = notes_make_drawn(beat, key, s.notes.step, if s.notes.write_len > 0.0 { s.notes.write_len } else { s.notes.last_len }, s.notes.last_vel, total)
+    let pnotes = s.song.parts[part].notes
+    let gives = s.gives_way(part, beat, key)
+    let but: i64 = if gives == std.u64.MAX { -1 } else { gives.to_i64() }
+    let len = notes_fitted_len(n.beat.to_f64(), n.len.to_f64(), n.key, pnotes[0..pnotes.len()], but, total)
+    let room = len >= 1.0e-3 && !notes_clash(n.beat.to_f64(), len, n.key, pnotes[0..pnotes.len()], but)
+    if room { n.len = len.to_f32() }
+    (n, room)
+}
+
+// The dot a press takes: a picked one in reach, else the nearest.
+fn nearest_dot(s: StudioState, part: u64, at: NotesOver) -> Option<u64> {
+    let pnotes = s.song.parts[part].notes
+    let best: Option<u64> = .None
+    let (near, best_picked): (f32, bool) = (0.0, false)
+    for d in strength_dots(notes_grid_for(s, at.w, 100.0), pnotes[0..pnotes.len()]) {
+        if (d.x - at.x).abs() > DOT_REACH { continue }
+        let away = d.y_in(at.h) - at.y
+        let far = ((d.x - at.x) * (d.x - at.x) + away * away).sqrt()
+        let p = has(s.notes_hand.picked, d.index)
+        if best is .None || (p && !best_picked) || (p == best_picked && far < near) { best = .Some(d.index); near = far; best_picked = p }
+    }
+    best
+}
+
+/// What each deed looks like before the press.
+pub fn shape_before(deed: NotesDeed) -> HandShape {
+    match deed {
+        .Seek | .Key => .Finger,
+        .Write => .Pencil,
+        .Move => .Open,
+        .Copy => .Plus,
+        .End | .Start => .Sideways,
+        .Dot => .UpDown,
+        .Cut => .Scissors,
+        .Erase => .Eraser,
+        _ => .Arrow,
+    }
+}
+
+/// And while it goes on.
+pub fn shape_held(hold: NotesHold) -> HandShape {
+    match hold {
+        .Frame => .Cross,
+        .Move => .Closed,
+        .Copy => .Plus,
+        .End | .Start => .Sideways,
+        .Dot => .UpDown,
+        .Write => .Pencil,
+        .Pick | .Empty | .Nothing => .Arrow,
+    }
+}
+
+/// The pointer in the notes; none where it is not over them.
+pub fn StudioState.notes_shape(s: StudioState) -> Option<HandShape> {
+    if s.notes_held() { return .Some(shape_held(s.notes_hand.hold)) }
+    if !s.notes.open || s.notes_hand.over.area is .Away { return .None }
+    let deed = s.notes_press(s.notes_hand.over, s.keys_down, 1).deed
+    // Beside the notes the scissors and the eraser are still in the hand.
+    if deed is .Ground && s.keys_down & KEY_SHIFT == 0 {
+        let tool = s.tool_with(s.keys_down)
+        if tool is .Scissors { return .Some(.Scissors) }
+        if tool is .Eraser { return .Some(.Eraser) }
+    }
+    .Some(shape_before(deed))
+}
+
+/// What lights up under the pointer: a note, a pitch with its row and its key, and the faint note of the pencil.
+@derive(Copy)
+pub struct NotesLight { pub note: u64, pub key: i32, pub faint: Option<live.NoteInfo> }
+
+pub fn StudioState.notes_light(s: StudioState) -> NotesLight {
+    let dark = NotesLight { note: std.u64.MAX, key: -1, faint: .None }
+    let part = selected_index(s)
+    if !s.notes.open || part >= s.song.parts.len() { return dark }
+    let hold = s.notes_hand.hold
+    if hold is .Nothing {
+        let p = s.notes_press(s.notes_hand.over, s.keys_down, 1)
+        return NotesLight { note: p.index, key: p.key, faint: if p.deed is .Write { .Some(p.note) } else { .None } }
+    }
+    if hold is .Empty || hold is .Frame { return dark }
+    // What is in the hand goes on being lit where the hand has it.
+    let i = s.notes_hand.grabbed
+    if hold is .Write { i = s.notes_hand.was.len() }
+    if hold is .Copy && s.notes_hand.there {
+        i = s.notes_hand.was.len()
+        for j in 0..s.notes_hand.grabbed { if has(s.notes_hand.movers, j) { i = i + 1 } }
+    }
+    let notes = s.song.parts[part].notes
+    if i < notes.len() { NotesLight { note: i, key: notes[i].key, faint: .None } } else { dark }
+}

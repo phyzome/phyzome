@@ -1,0 +1,197 @@
+namespace command
+
+// The one form of every answer and of every refusal: in lines for people, with --json as one line for a program. Both come from the same rows.
+
+priv struct Row { key: str, json: str, label: str, text: str }
+struct Answer { said: str, rows: Vec<Row>, page: str }
+fn answer(said: str) -> Answer { Answer { said: said.clone(), rows: [], page: "" } }
+/// A row whose text is made from its JSON.
+fn Answer.put(mut a: Answer, key: str, json: str) { a.rows.push(Row { key: key.clone(), json: json.clone(), label: key.replace("_", " "), text: "" }) }
+fn Answer.word(mut a: Answer, key: str, text: str) { a.put(key, std.json.encode(text)) }
+fn Answer.words(mut a: Answer, key: str, list: Vec<str>) { a.put(key, texts(list)) }
+/// A row that people read in other words: with a unit, or put together.
+fn Answer.put_as(mut a: Answer, key: str, json: str, label: str, text: str) { a.rows.push(Row { key: key.clone(), json: json.clone(), label: label.clone(), text: text.clone() }) }
+fn texts(list: Vec<str>) -> str { let t = "["; for i in 0..list.len() { if i > 0 { t.push(",") }; t.push(std.json.encode(list[i])) }; t.push("]"); t }
+
+fn Answer.as_json(a: Answer) -> str {
+    let t = "{\"ok\":true,\"said\":${std.json.encode(a.said)}"
+    for r in a.rows { t.push(",${std.json.encode(r.key)}:${r.json}") }
+    t.push("}\n")
+    t
+}
+fn Answer.as_text(a: Answer) -> str {
+    let t = if a.page != "" { a.page.clone() } else { "ok: ${one.on_a_line(a.said)}\n" }
+    if a.page != "" { return t }
+    for r in a.rows {
+        if r.label == "" { continue }
+        if r.text != "" { t.push("${r.label}: ${one.on_a_line(r.text)}\n"); continue }
+        let v = std.json.Value.parse(r.json) catch { _ => continue }
+        if v is .List { items } { if items.len() > 0 { if items[0].is_object() || r.key == "warnings" || r.key == "notes_say" {
+            t.push("${r.label}:\n")
+            for i in 0..items.len() { t.push("- ${one.on_a_line(entry(items[i]))}\n") }
+            continue
+        } } }
+        t.push("${r.label}: ${one.on_a_line(plain(v))}\n")
+    }
+    t
+}
+// One entry of a list: its name, a colon, and the rest.
+priv fn entry(v: std.json.Value) -> str {
+    let .Object { keys, values } = v else { return plain(v) }
+    let t = ""
+    for i in 0..keys.len() {
+        let x = plain(values[i])
+        if i == 0 { t.push(x); if keys.len() > 1 { t.push(":") }; continue }
+        // Words speak for themselves; a number says its unit behind it.
+        let (name, unit) = (keys[i].clone(), "")
+        for (end, u) in [("_db", " dB"), ("_hz", " Hz"), ("_ms", " ms"), ("_percent", " percent")] { if name.ends_with(end) && x != "none" { name = name[0..name.len() - end.len()].clone(); unit = u.clone() } }
+        let bare = name == "what" || name == "title" || name == "words" || name == "about" || name == "db"
+        t.push("${if i == 1 { " " } else { ", " }}${if bare { "" } else { "${name.replace("_", " ")} " }}$x$unit")
+    }
+    t
+}
+priv fn plain(v: std.json.Value) -> str {
+    match v {
+        .Null => "none", .Bool { value } => if value { "yes" } else { "no" }, .Str { value } => value.clone(),
+        .Number { .. } => short_number(v.encode()),
+        .List { items } => {
+            if items.len() == 0 { return "none" }
+            let t = ""
+            for i in 0..items.len() { t.push("${if i > 0 { ", " } else { "" }}${if items[i].is_object() || items[i].is_array() { items[i].encode() } else { plain(items[i]) }}") }
+            t
+        },
+        .Object { keys, values } => {
+            let t = ""
+            for i in 0..keys.len() { t.push("${if i > 0 { ", " } else { "" }}${keys[i].replace("_", " ")} ${plain(values[i])}") }
+            t
+        },
+    }
+}
+fn short_number(t: str) -> str { if t.ends_with(".0") { t[0..t.len() - 2].clone() } else { t.clone() } }
+
+/// Why something was not done. `limit` and `todo` may be empty only here: `written` fills in what can be said.
+struct No { at: str, why: str, limit: str, todo: str }
+fn No.as_json(n: No) -> str { "{\"ok\":false,\"at\":${std.json.encode(n.at)},\"why\":${std.json.encode(n.why)},\"limit\":${std.json.encode(n.limit)},\"do\":${std.json.encode(n.todo)}}\n" }
+fn No.as_text(n: No) -> str {
+    "no: ${one.on_a_line(if n.at == "" { n.why.clone() } else { "${n.at} ${n.why}" })}\n${if n.limit == "" { "" } else { "limit: ${one.on_a_line(n.limit)}\n" }}do: ${one.on_a_line(n.todo)}\n"
+}
+fn no(at: str, why: str, limit: str, todo: str) -> No { No { at: at.clone(), why: why.clone(), limit: limit.clone(), todo: todo.clone() } }
+
+/// What the engine refuses, in the one form. It names the place and mostly the limit too; that is taken out of its sentence here.
+fn from_engine(at: str, why: str) -> No {
+    let said = shorter(in_tracks(why))
+    let (limit, todo) = ("", "")
+    if cut_at(said, ", outside ") is .Some((before, after)) {
+        let ends = after.trim()
+        said = "$before, and that is outside its limits"
+        limit = ends.clone()
+        todo = if ends.starts_with("the song of ") { "choose an earlier beat, or make the song longer first: {\"set\":\"beats\",\"to\":...}, 4 beats a bar" } else { "choose a number from $ends" }
+    } else if said.ends_with("; there are ") || said.ends_with("; there are") {
+        if cut_at(said, "; there are") is .Some((before, _)) { said = before }
+        limit = "there are none"
+        todo = "phyzome show SONG TRACK shows what this track has"
+    } else if cut_at(said, "; there are ") is .Some((before, after)) {
+        said = before
+        limit = "there are $after"
+        todo = "take one of these${near_word(at, after)}"
+    } else if cut_at(said, "; known are ") is .Some((before, after)) {
+        said = before
+        limit = "known are $after"
+        todo = "take one of these${near_word(at, after)}"
+    } else if said.contains("is locked") {
+        said = if said.starts_with("belongs to ") { said.replace("; unlock it first", "") } else { "is locked" }
+        limit = "a locked track, its sound and its notes stay as they are"
+        todo = "leave it alone; if the person wants it changed: {\"drop\":\"TRACK.locked\"}"
+    } else if said.starts_with("must ") || said.starts_with("may ") || said.starts_with("needs ") {
+        limit = said.clone()
+        todo = "write it so, and send all of it again"
+        said = "is not written as it has to be"
+    } else if said.contains("lacks") || said.contains("is missing") {
+        todo = "add what is missing; {ways}"
+    } else if said.contains("the nearest beat with one is -1") {
+        said = "names a note, and there is none"
+        todo = "for a recording name the piece, such as voice@at_1.at; phyzome show SONG TRACK lists the pieces or notes"
+    } else if said.contains("is built without it") {
+        limit = "only instruments that this version has can be put in"
+        todo = "take a ${brand.NAME} that has it; or give the track another sound, see phyzome help \"other sound\""
+    } else if said.contains("can have no Master") {
+        todo = "give it another name, and it keeps all it has: phyzome change SONG '{\"rename\":\"master\",\"to\":\"NAME\"}'"
+    } else if said.contains("no such note") {
+        todo = "look at the notes with phyzome show SONG TRACK"
+    } else if said.contains("behind the end of the song") {
+        todo = "make the song longer first, {\"set\":\"beats\",\"to\":...}, 4 beats a bar; or take earlier bars"
+    } else { todo = "mend this place and send all of it again; {ways}" }
+    no(people_place(at), said, limit, todo.replace("{ways}", "phyzome guide changes shows how each change is written"))
+}
+// 90.0 is 90 to people.
+priv fn shorter(t: str) -> str {
+    let out: Vec<str> = []
+    for w in t.split(" ") { out.push(if w.ends_with(".0") { w[0..w.len() - 2].clone() } else if w.ends_with(".0,") { "${w[0..w.len() - 3]}," } else { w.clone() }) }
+    std.text.join(out, " ")
+}
+// Where the song keeps it, in the words with which a change calls it: parts.bass.set.tone is bass.tone.
+priv fn people_place(at: str) -> str {
+    if !at.starts_with("parts.") { return at.clone() }
+    let rest = at[6..at.len()].clone()
+    if cut_at(rest, ".set.") is .Some((track, knob)) { "$track.$knob" } else if rest.contains(".") { rest } else { at.clone() }
+}
+fn cut_at(t: str, mark: str) -> Option<(str, str)> {
+    let i = t.find(mark) catch { _ => return .None }
+    .Some((t[0..i].clone(), t[i + mark.len()..t.len()].clone()))
+}
+/// The engine says part where people say track. A name inside a place, such as parts.bass, stays.
+fn in_tracks(t: str) -> str {
+    let out: Vec<str> = []
+    for w in t.split(" ") {
+        out.push(if w == "part" { "track" } else if w == "parts" { "tracks" } else if w == "part;" { "track;" } else if w == "block" { "effect" } else if w == "blocks" { "effects" } else if w == "part," { "track," } else if w == "part:" { "track:" } else if w == "parts;" { "tracks;" } else if w == "parts," { "tracks," } else { w.clone() })
+    }
+    std.text.join(out, " ").replace(" a effect", " an effect")
+}
+priv fn near_word(at: str, list: str) -> str {
+    let words = at.split(".")
+    if words.is_empty() { return "" }
+    let last = words[words.len() - 1].clone()
+    let names: Vec<str> = []
+    for x in list.split(", ") { names.push(x.clone()) }
+    if nearest(last, names) is .Some(x) { "; did you mean $x?" } else { "" }
+}
+/// The name that is most like this one, if any is near.
+fn nearest(word: str, names: Vec<str>) -> Option<str> {
+    let (best, least): (Option<str>, u64) = (.None, 0u64)
+    for n in names {
+        // Two letters the wrong way round are one slip.
+        let d = if swapped(word, n) { 1u64 } else { apart(word, n) }
+        let inside = word.len() >= 3 && n.len() >= 3 && (n.contains(word) || word.contains(n))
+        let points = if inside { 1u64 } else { d }
+        if points * 5 > 2 * std.num.max(word.len(), n.len()) && !inside { continue }
+        if best.is_none() || points < least { best = .Some(n.clone()); least = points }
+    }
+    best
+}
+priv fn swapped(a: str, b: str) -> bool {
+    let x: [u8] = a
+    let y: [u8] = b
+    if x.len != y.len { return false }
+    let i = 0u64
+    while i < x.len && x[i] == y[i] { i = i + 1 }
+    if i + 1 >= x.len || x[i] != y[i + 1] || x[i + 1] != y[i] { return false }
+    for k in i + 2..x.len { if x[k] != y[k] { return false } }
+    true
+}
+// How many letters have to be changed, put in or taken out.
+priv fn apart(a: str, b: str) -> u64 {
+    let x: [u8] = a
+    let y: [u8] = b
+    let row: Vec<u64> = []
+    for j in 0..y.len + 1 { row.push(j) }
+    for i in 0..x.len {
+        let before = row[0]
+        row[0] = i + 1
+        for j in 0..y.len {
+            let up = row[j + 1]
+            row[j + 1] = std.num.min(std.num.min(up, row[j]) + 1, before + (if x[i] == y[j] { 0u64 } else { 1 }))
+            before = up
+        }
+    }
+    row[y.len]
+}

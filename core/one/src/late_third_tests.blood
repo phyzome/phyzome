@@ -1,0 +1,313 @@
+namespace one
+
+// Late parts and recordings together.
+priv const THIRD_TUNE: str = "{\"as\":\"tunes\",\"do\":\"retune\",\"to\":0}"
+priv const THIRD_NO: str = "{\"as\":\"tunes\",\"do\":\"lift\",\"db\":0}"
+priv const THIRD_PUSH: str = "{\"as\":\"tunes\",\"do\":\"push\",\"amount\":0}"
+// One steady level from the first frame to the last.
+priv const THIRD_LONG: str = "{\"as\":\"a\",\"at\":0,\"of\":\"long\",\"from\":0,\"to\":8,\"fades\":[0,0]}"
+priv fn third_steady(own: str, sum: str) -> std.json.Value {
+    change(taped(if sum == "" { "" } else { ",\"into\":\"g\"},\"g\":{\"sound\":\"far\"" }, THIRD_LONG, ",\"after\":[$own]${if sum == "" { "" } else { "},\"far\":{\"title\":\"Far\",\"knobs\":{},\"after\":[$sum]" }}"))
+}
+priv fn third_u(x: f32) -> u64 { (x * 10000.0).round().to_u64() }
+priv fn third_run(mut a: Player, p: Plan, shelf: takes.Shelf, frames: u64, mut low: f32, mut high: f32) {
+    for v in hear(mut a, p, shelf, frames, 16) { low = std.f32.min(low, v); high = std.f32.max(high, v) }
+}
+
+test "can be read" {
+    for (own, sum) in [(THIRD_TUNE, ""), (THIRD_NO, THIRD_TUNE), (THIRD_TUNE, THIRD_PUSH)] { let _ = plan(third_steady(own, sum))? }
+}
+
+priv fn third_next(v: std.json.Value, text: str) -> (std.json.Value, Plan) fails { Wrong } { let (next, _, p) = changed(v, change(text))?; (move next, move p) }
+// A steady recording stays at its level through every hand and every change.
+test "a steady recording stays steady through jumps, loops and changes" {
+    let text = ""
+    let bad = false
+    let cases: Vec<(str, str, str)> = [("plain", THIRD_NO.clone(), ""), ("plain group", THIRD_NO.clone(), THIRD_NO.clone()), ("tune", THIRD_TUNE.clone(), ""), ("in late group", THIRD_NO.clone(), THIRD_TUNE.clone()), ("late in late", THIRD_TUNE.clone(), THIRD_TUNE.clone())]
+    for (name, own, sum) in cases {
+        let v = third_steady(own, sum)
+        let more = "{\"set\":\"sounds.near.after\",\"to\":[$own,{\"as\":\"more\",\"do\":\"lift\",\"db\":0}]}"
+        let gone = "{\"set\":\"sounds.near.after\",\"to\":[$THIRD_NO]}"
+        let come = "{\"set\":\"sounds.near.after\",\"to\":[$THIRD_TUNE]}"
+        let edits: Vec<(str, str)> = [("jump", ""), ("same", "{\"set\":\"title\",\"to\":\"x\"}"), ("more", more.clone()), ("bpm", "{\"set\":\"bpm\",\"to\":113}"), ("gone", gone.clone()), ("come", come.clone()), ("loop", "")]
+        for (kind, edit) in edits {
+            let p = plan(v)?
+            let q = if edit == "" { p.clone() } else { third_next(v, edit)?.1 }
+            let shelf = on_shelf([takes.missing(""), level(4800000, 0.5, 0.5)])
+            let (low, high, rows) = (1.0f32, 0.0f32, "")
+            // The change so long after the click: on the way, on arriving, in the 4 ms after it.
+            for wait in [0u64, 48, 112, 176, 240, 320, 400, 2000] {
+                let a = player_with(p, shelf, false)
+                let _ = hear(mut a, p, shelf, 30000, 256)
+                let (x, y) = (1.0f32, 0.0f32)
+                if wait < 2000 { seek(mut a, p, 90000) }
+                third_run(mut a, p, shelf, wait, mut x, mut y)
+                if edit != "" {
+                    let fresh = player_bare(q, false)
+                    take_over_with(mut fresh, q, shelf, mut a, p, shelf)
+                    a = move fresh
+                }
+                if kind == "loop" { let _ = go_round(mut a, q, true, 80000, 92000) }
+                third_run(mut a, q, shelf, 6000, mut x, mut y)
+                if x < 0.35 || y > 0.65 { rows = "$rows,"; if wait == 240 || wait == 2000 { rows.push("$wait:${third_u(x)}-${third_u(y)}") } }
+                low = std.f32.min(low, x); high = std.f32.max(high, y)
+            }
+            off(move shelf)
+            if rows != "" { bad = true; text = "$text $name/$kind$rows;" }
+        }
+    }
+    std.test.assert_eq(text, bad, false)
+}
+
+// While the song stands: the least loud 10 ms in the 100 ms after another tempo, beside what it was.
+priv fn third_least(x: [f32]) -> f32 { let least = 100.0f32; for k in 0..x.len / 960 { least = std.f32.min(least, loudest_of(x[960 * k..960 * k + 960])) }; least }
+test "another tempo while the song stands: a held key and a room go on" {
+    let text = ""
+    let bad = false
+    for key in [true, false] { for late in [true, false] {
+        let it = if late { THIRD_TUNE } else { THIRD_NO }
+        let v = after(song(), ["{\"drop\":\"parts.kick\"}", "{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp * level\"}", "{\"set\":\"sounds.growl.after\",\"to\":[$it,{\"as\":\"hall\",\"do\":\"room\",\"add\":${if key { "0" } else { "0.8" }},\"time\":3}]}"])?
+        let p = plan(v)?
+        let q = plan(after(v, ["{\"set\":\"bpm\",\"to\":113}"])?)?
+        let a = player_new(p, false)
+        let _ = play(mut a, p, 20000, 256)
+        stand(mut a)
+        if key { assert press(mut a, p, 0, 57.0, 127.0) }
+        let _ = play(mut a, p, 24000, 256)
+        let was = third_least(play(mut a, p, 4800, 64)[..])
+        let b = player_bare(q, false)
+        take_over(mut b, q, mut a, p)
+        let x = play(mut b, q, 9600, 64)
+        let now = third_least(x[..])
+        let still = 0u64
+        for n in 0..x.len() / 2 { if x[2 * n].abs() < 0.1 * was { still = still + 1 } }
+        text = "$text key $key late $late: ${third_u(was)} then ${third_u(now)}, quiet $still;"
+        if now < 0.2 * was { bad = true }
+    } }
+    std.test.assert_eq(text, bad, false)
+}
+
+// An echo behind retune that hears the dry voice: a stroke in the first 40 ms after a jump.
+test "a stroke right after a jump reaches an echo that hears the dry sound" {
+    let text = ""
+    let bad = false
+    for kind in ["\"do\":\"echo\",\"add\":1,\"beats\":0.25,\"again\":0,\"cutoff\":16000", "\"do\":\"room\",\"add\":1,\"time\":2"] { for late in [true, false] {
+        let it = if late { THIRD_TUNE } else { THIRD_NO }
+        let p = plan(after(song(), ["{\"drop\":\"parts.bass\"}", "{\"set\":\"lines.beat\",\"to\":[[2,0.1,45,127]]}", "{\"set\":\"sounds.drum.knobs.length.start\",\"to\":30}", "{\"set\":\"sounds.drum.after\",\"to\":[$it,{\"as\":\"back\",$kind,\"hears\":\"dry\"}]}"])?)?
+        let got: Vec<f32> = []
+        for jumps in [false, true] {
+            let a = player_new(p, false)
+            let _ = play(mut a, p, if jumps { 9600 } else { 48000 }, 64)
+            if jumps { seek(mut a, p, 48000); ready(mut a, p) }
+            // The stroke itself is over by then.
+            let out = play(mut a, p, 9600, 64)
+            got.push(loudest_of(out[2 * 3500..out.len()]))
+        }
+        text = "$text late $late: played there ${third_u(got[0])}, jumped there ${third_u(got[1])};"
+        if got[1] < 0.7 * got[0] { bad = true }
+    } }
+    std.test.assert_eq(text, bad, false)
+}
+
+test "Bigger rings on, then an edit elsewhere, then a click" {
+    for late in [false, true] {
+        let it = if late { THIRD_TUNE } else { THIRD_NO }
+        let v = after(song(), ["{\"set\":\"sounds.growl.after\",\"to\":[$it]}", "{\"set\":\"parts.bass.mix\",\"to\":{\"bigger\":0.5}}"])?
+        let p = plan(v)?
+        let v1 = after(v, ["{\"set\":\"parts.bass.mix\",\"to\":{\"bigger\":0}}"])?
+        let v2 = after(v1, ["{\"set\":\"kick.mix.gain\",\"to\":0.5}"])?
+        let (q, r) = (plan(v1)?, plan(v2)?)
+        let a = player_new(p, false)
+        let _ = play(mut a, p, 20000, 256)
+        let b = player_bare(q, false)
+        take_over(mut b, q, mut a, p)
+        let _ = play(mut b, q, 5000, 256)
+        let c = player_bare(r, false)
+        take_over(mut c, r, mut b, q)
+        let _ = play(mut c, r, 5000, 256)
+        seek(mut c, r, 60000)
+        let _ = play(mut c, r, 5000, 256)
+    }
+}
+
+// How long a key was down, and how long its note is, when it was pressed at any time of a jump. Known: one pressed at the very
+// moment of the click runs up with its part, so its stroke is longer than the hand made it, by the run at most (40 ms).
+test "a key pressed while its part runs up is as long as the hand made it" {
+    let text = ""
+    let worst = 0u64
+    for parts in [1u64, 6] {
+        let v = after(song(), ["{\"drop\":\"parts.kick\"}", "{\"set\":\"lines.low\",\"to\":[]}", "{\"set\":\"sounds.growl.after\",\"to\":[$THIRD_TUNE]}"])?
+        for n in 1..parts { v = after(v, ["{\"set\":\"parts.p$n\",\"to\":{\"sound\":\"growl\",\"line\":\"low\"}}"])? }
+        let p = plan(v)?
+        for part in 0..parts { for wait in 0..24u64 {
+            let a = player_new(p, false)
+            // Held keys make a run dearer, so that it is cut in the middle.
+            for k in 0..8u64 { assert press(mut a, p, part, 30.0 + 2.0 * k.to_f32(), 90.0) }
+            let _ = play(mut a, p, 9600, 64)
+            seek(mut a, p, 50000)
+            if wait > 0 { let _ = play(mut a, p, 16 * wait, 16) }
+            if !on_its_way(a) { continue }
+            assert press(mut a, p, part, 60.0, 127.0)
+            let _ = play(mut a, p, 960, 16)
+            let long = 0u64
+            for n in a.parts[part].notes { if n.on && n.hand && n.told.key == 60.0 { long = std.num.max(long, n.age) } }
+            if long > 3000 && long > worst { text = "$text $parts:$part at ${16 * wait}: $long;" }
+            worst = std.num.max(worst, long)
+        } }
+    }
+    std.test.assert_eq(text, worst <= 3000, true)
+}
+
+// When the first repeat of a stroke comes, counted from the stroke, with a click in between. Known: where a late effect stands
+// behind the echo, or in the group, the echo itself is that far ahead, and its ring cannot be turned back: the repeat comes
+// earlier by the lateness at most.
+test "a repeat on its way is heard after a jump, once and in time" {
+    let text = ""
+    let bad = false
+    let echo = "{\"as\":\"back\",\"do\":\"echo\",\"add\":1,\"beats\":0.25,\"again\":0,\"cutoff\":16000}"
+    let cases: Vec<(str, str, str)> = [("plain", "$THIRD_NO,$echo", ""), ("behind retune", "$THIRD_TUNE,$echo", ""), ("before retune", "$echo,$THIRD_TUNE", ""), ("in a late group", echo.clone(), THIRD_TUNE.clone()), ("late group", THIRD_NO.clone(), "$THIRD_TUNE,$echo")]
+    for (name, own, sum) in cases {
+        let early = if name == "before retune" || name == "in a late group" { 2200u64 } else { 400 }
+        for from in [3008u64, 4000, 4800, 5400] {
+            let v = after(song(), ["{\"drop\":\"parts.bass\"}", "{\"set\":\"lines.beat\",\"to\":[[0,0.1,45,127]]}", "{\"set\":\"sounds.drum.knobs.length.start\",\"to\":30}", "{\"set\":\"sounds.drum.after\",\"to\":[$own]}"])?
+            if sum != "" { v = after(v, ["{\"set\":\"sounds.sum\",\"to\":{\"title\":\"Sum\",\"knobs\":{},\"after\":[$sum]}}", "{\"set\":\"parts.all\",\"to\":{\"sound\":\"sum\"}}", "{\"set\":\"parts.kick.into\",\"to\":\"all\"}"])? }
+            let p = plan(v)?
+            let a = player_new(p, false)
+            let _ = play(mut a, p, from, 16)
+            seek(mut a, p, 60000)
+            let out = play(mut a, p, 9000, 16)
+            let first = 9000u64
+            for n in 0..9000u64 { if first == 9000 && out[2 * n].abs() > 0.1 { first = n } }
+            let at = from + first
+            if first == 9000 || at > 6400 || at + early < 6000 { bad = true; text = "$text $name $from:${if first == 9000 { "none" } else { "$at" }}/${third_u(loudest_of(out))};" }
+        }
+    }
+    std.test.assert_eq(text, bad, false)
+}
+
+// The same song again, at any time around the arrival: nothing may be heard of that.
+priv const THIRD_ALL: str = ",{\"as\":\"hall\",\"do\":\"room\",\"add\":0.4,\"time\":2},{\"as\":\"back\",\"do\":\"echo\",\"add\":0.4,\"beats\":0.25,\"again\":0.4},{\"as\":\"air\",\"do\":\"space\",\"add\":0.2},{\"as\":\"we\",\"do\":\"worn_echo\"}"
+priv fn third_mixed(tune: str) -> std.json.Value fails { Wrong } {
+    let v = change(taped(",\"into\":\"g\",\"mix\":{\"bigger\":0.4}},\"g\":{\"sound\":\"far\"},\"b\":{\"sound\":\"near\",\"line\":\"words\"", "{\"as\":\"a\",\"at\":0.3,\"of\":\"memo\",\"from\":0,\"to\":3.9},{\"as\":\"b\",\"at\":8.1,\"of\":\"memo\",\"from\":0.2,\"to\":3}", ",\"after\":[$tune$THIRD_ALL]},\"far\":{\"title\":\"Far\",\"knobs\":{},\"after\":[$tune,{\"as\":\"hall\",\"do\":\"room\",\"add\":0.3,\"time\":1}]"))
+    v
+}
+priv fn third_tone() -> takes.Tape {
+    let l: Vec<f32> = Vec.with_capacity(192000)
+    for i in 0..192000u64 { l.push((0.3 * std.f64.sin(6.283185307179586 * std.f64.fract(i.to_f64() * 220.0 / 48000.0))).to_f32()) }
+    takes.Tape { sum: "a", of: takes.Facts.none(), l: move l, r: [] }
+}
+test "the same song again around a jump, with recordings, Bigger, room and echo: not heard, and without memory" {
+    let text = ""
+    let bad = false
+    for tune in [THIRD_NO, THIRD_TUNE] {
+        let v = third_mixed(tune)?
+        let p = plan(v)?
+        let far_ = plan(after(v, ["{\"add\":\"lines.words\",\"item\":{\"as\":\"z\",\"at\":15.9,\"of\":\"memo\",\"from\":0,\"to\":0.1}}"])?)?
+        for (name, q) in [("same", p.clone()), ("far", far_.clone())] {
+            let (most, where, took) = (0.0f32, 0u64, 0u64)
+            for wait in [0u64, 32, 64, 128, 192, 1000, 6000] {
+                let shelf = on_shelf([third_tone(), takes.missing("")])
+                let (a, b) = (player_ready(p, false), player_ready(p, false))
+                let _ = hear(mut a, p, shelf, 50000, 256)
+                let _ = hear(mut b, p, shelf, 50000, 256)
+                seek(mut a, p, 120000); seek(mut b, p, 120000)
+                while on_its_way(a) { let _ = hear(mut a, p, shelf, 16, 16); let _ = hear(mut b, p, shelf, 16, 16) }
+                if wait > 0 { let _ = hear(mut a, p, shelf, wait, 16); let _ = hear(mut b, p, shelf, wait, 16) }
+                let fresh = player_ready(q, false)
+                let before = std.perf.heap_allocs() + std.perf.buffer_copies()
+                take_over_with(mut fresh, q, shelf, mut a, p, shelf)
+                took = took + std.perf.heap_allocs() + std.perf.buffer_copies() - before
+                let (x, y) = (hear(mut fresh, q, shelf, 20000, 64), hear(mut b, p, shelf, 20000, 64))
+                off(move shelf)
+                if far(x, y) > most { most = far(x, y); where = wait }
+            }
+            text = "$text ${if tune == THIRD_NO { "plain" } else { "late" }} $name: ${third_u(most)} at $where, memory $took;"
+            if most > (if tune == THIRD_NO { 0.04 } else { 0.01 }) || took > 0 { bad = true }
+        }
+    }
+    std.test.assert_eq(text, bad, false)
+}
+
+test "changes at any time of a jump take no memory, and blocks change nothing" {
+    let v = third_mixed(THIRD_TUNE)?
+    let texts: Vec<str> = ["{\"set\":\"title\",\"to\":\"x\"}", "{\"set\":\"bpm\",\"to\":113}", "{\"set\":\"parts.lead.mix.bigger\",\"to\":0}", "{\"drop\":\"parts.lead.into\"}", "{\"set\":\"sounds.near.after\",\"to\":[$THIRD_NO$THIRD_ALL]}", "{\"set\":\"sounds.near.after\",\"to\":[$THIRD_TUNE$THIRD_ALL]}", "{\"set\":\"parts.lead.into\",\"to\":\"g\"}", "{\"drop\":\"parts.b\"}", "{\"set\":\"sounds.far.after\",\"to\":[]}"]
+    let all: Vec<Vec<f32>> = []
+    let took = ""
+    let plans: Vec<Plan> = []
+    plans.push(plan(v)?)
+    let now = v.clone()
+    for k in 0..18u64 { if k == 9 { now = v.clone(); plans.push(plan(now)?) } else { let (next, q) = third_next(now, texts[k % 9])?; now = move next; plans.push(move q) } }
+    for block in [16u64, 7, 256] {
+        let shelf = on_shelf([third_tone(), takes.missing("")])
+        let p = plans[0].clone()
+        let a = player_ready(p, false)
+        let out = hear(mut a, p, shelf, 30000, block)
+        for k in 0..18u64 {
+            seek(mut a, p, 20000 + 9000 * (k % 9))
+            for x in hear(mut a, p, shelf, 40 + 37 * k, block) { out.push(x) }
+            let q = plans[k + 1].clone()
+            let fresh = player_ready(q, false)
+            let before = std.perf.heap_allocs() + std.perf.buffer_copies()
+            take_over_with(mut fresh, q, shelf, mut a, p, shelf)
+            let n = std.perf.heap_allocs() + std.perf.buffer_copies() - before
+            if n > 0 { took = "$took change $k in blocks of $block: $n;" }
+            a = move fresh
+            p = q.clone()
+            for x in hear(mut a, p, shelf, 3000, block) { out.push(x) }
+        }
+        off(move shelf)
+        all.push(move out)
+    }
+    std.test.assert_eq("$took blocks ${far(all[0], all[1])} ${far(all[0], all[2])}", took == "" && all[0] == all[1] && all[0] == all[2], true)
+}
+
+// The late effect is taken away while the last of the sound is still in it: the voice itself has ended.
+test "a late effect goes: what it still holds goes out once and not twice" {
+    let text = ""
+    let bad = false
+    for (name, at) in [("held", 20000u64), ("just ended", 25200), ("just ended", 25600)] {
+        let v = after(song(), ["{\"drop\":\"parts.kick\"}", "{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp * level\"}", "{\"set\":\"sounds.growl.voice.amp.release\",\"to\":5}", "{\"set\":\"lines.low\",\"to\":[[0,1,57,127]]}", "{\"set\":\"sounds.growl.after\",\"to\":[$THIRD_TUNE]}"])?
+        let p = plan(v)?
+        let q = plan(after(v, ["{\"set\":\"sounds.growl.after\",\"to\":[]}"])?)?
+        let (most, own, jump) = (0.0f32, 0.0f32, 0.0f32)
+        for k in 0..12u64 {
+            let a = player_new(p, false)
+            let out = play(mut a, p, at + 16 * k, 16)
+            own = std.f32.max(own, loudest_of(out[2 * 10000..out.len()]))
+            let b = player_bare(q, false)
+            take_over(mut b, q, mut a, p)
+            for x in play(mut b, q, 3000, 16) { out.push(x) }
+            most = std.f32.max(most, loudest_of(out[2 * at..out.len()]))
+            jump = std.f32.max(jump, step(out[2 * at..out.len()]))
+        }
+        text = "$text $name at $at: loud ${third_u(own)} then ${third_u(most)}, step ${third_u(jump)};"
+        if most > 1.3 * own { bad = true }
+    }
+    std.test.assert_eq(text, bad, false)
+}
+
+// A held tone in a late group; its own sound gets or loses a late effect, the group stays as it is.
+test "a part of a late group gets or loses a late effect of its own: no click" {
+    let text = ""
+    let bad = false
+    for (name, sum) in [("plain group", THIRD_NO), ("late group", THIRD_TUNE)] { for comes in [true, false] {
+        let base = after(song(), ["{\"drop\":\"parts.kick\"}", "{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp * level\"}", "{\"set\":\"lines.low\",\"to\":[[0,3.9,45,127]]}", "{\"set\":\"sounds.growl.after\",\"to\":[$THIRD_NO]}", "{\"set\":\"sounds.sum\",\"to\":{\"title\":\"Sum\",\"knobs\":{},\"after\":[$sum]}}", "{\"set\":\"parts.all\",\"to\":{\"sound\":\"sum\"}}", "{\"set\":\"parts.bass.into\",\"to\":\"all\"}"])?
+        let tuned = after(base, ["{\"set\":\"sounds.growl.after\",\"to\":[$THIRD_TUNE]}"])?
+        let (p, q) = if comes { (plan(base)?, plan(tuned)?) } else { (plan(tuned)?, plan(base)?) }
+        let (own, most, loud, then) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        for at in [20000u64, 20130, 20260, 20390] {
+            let a = player_new(p, false)
+            let out = play(mut a, p, at, 256)
+            own = std.f32.max(own, step(out[2 * 10000..out.len()]))
+            loud = std.f32.max(loud, loudest_of(out[2 * 10000..out.len()]))
+            let b = player_bare(q, false)
+            take_over(mut b, q, mut a, p)
+            for x in play(mut b, q, 6000, 16) { out.push(x) }
+            most = std.f32.max(most, step(out[2 * at - 4..out.len()]))
+            then = std.f32.max(then, loudest_of(out[2 * at..out.len()]))
+        }
+        text = "$text $name comes $comes: step ${third_u(own)} then ${third_u(most)}, loud ${third_u(loud)} then ${third_u(then)};"
+        if most > 2.0 * own + 2.0 * loud / 192.0 { bad = true }
+    } }
+    std.test.assert_eq(text, bad, false)
+}

@@ -1,0 +1,36 @@
+namespace one
+
+// A piece of a song by itself: what a loop leaves behind when nothing comes after it.
+
+/// The song ends on this frame: nothing begins from there on, a note that is held is let go there, and a recording that goes on
+/// fades in the 3 ms behind it. Up to the frame all is as it was. What rings then rings out, as behind the end of a song.
+/// Only a ceiling, which looks ahead, can hear in its last milliseconds that nothing follows.
+pub fn ends_on(mut p: Plan, frame: u64) {
+    if frame >= p.frames { return }
+    p.frames = frame
+    for i in 0..p.parts.len() {
+        part_ends(mut p.parts[i], frame)
+        for k in 0..p.parts[i].drums.len() { part_ends(mut p.parts[i].drums[k], frame) }
+    }
+}
+priv fn part_ends(mut q: PartPlan, frame: u64) {
+    let hits: Vec<Hit> = []
+    for h in q.hits { if h.start < frame { let x = h; x.stop = std.num.min(h.stop, frame); hits.push(x) } }
+    let stops: Vec<(u64, u64)> = []
+    for s in q.stops {
+        let there = false
+        for h in hits { if note_id(h.beat) == s.1 { there = true } }
+        if there { stops.push((std.num.min(s.0, frame), s.1)) }
+    }
+    let pieces: Vec<Cut> = []
+    for c in q.pieces {
+        if c.start >= frame { continue }
+        let x = c
+        // Its own fade out goes on as it was; only what comes behind the end is let go.
+        if x.start + x.count > frame { x.let_go = frame - x.start }
+        pieces.push(x)
+    }
+    q.hits = move hits
+    q.stops = move stops
+    q.pieces = move pieces
+}

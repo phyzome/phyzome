@@ -1,0 +1,291 @@
+namespace app
+
+// A hand from a file, for the checks: its steps, and what is said of the window after each.
+
+// The window worked by a written hand: `--hand FILE`. Every line is one thing a hand does, given to the
+// window as the event macOS would have become, at a place in points. No window, no sound; one line of
+// time passes per step, as in the silent window, 16 ms each.
+//   click X Y   double X Y   down X Y   move X Y   up X Y   drag X0 Y0 X1 Y1 (let go)   pull X0 Y0 X1 Y1 (held)
+//   right X Y   control X Y: a click of the right button, or with Control held, as the Mac sends it
+//   scroll X Y DX DY   key NAME (a letter, space, enter, escape, tab, delete, left, right, up, down; cmd+z, cmd+a)
+//   type WORDS (into the open field, as the Mac hands them over)
+//   shift+, opt+ or cmd+ before a word of the pointer: with that key held; after down and pull it stays so until the next word
+//   keys cmd (or shift, opt, ctrl, none): that key goes down and stays, with no press
+//   menu NAME (an item of the Mac's menus)   menu NAME = ANSWER (and what its panel would give back)
+//   quit (as Cmd Q)   hang MS (real time passes)   until FILE (waits until it is there)
+//   window hidden (or behind: it comes when it is called; or shown): whether a person could see it
+//   whole (all of the song on screen; it does not go to the music or a take by itself)
+//   card stops (or gone, slow, back): what happens to the sound card of memory, see player.made_up_card
+//   wait MS   picture FILE   state NAME (prints every control)
+priv enum HandStep {
+    Event { input: ui.Input }
+    /// Keys that go down or up.
+    Keys { mods: u32 }
+    Rest
+    /// As the Mac sends it: a press or letting go of another button, or with Control.
+    Side { down: bool, x: f32, y: f32, mods: u32 }
+    /// Long enough after the last click that two clicks are not a double one.
+    Late
+    /// As with the Mac's Reduce Motion.
+    Still
+    /// The whole song on screen, and it stays: what a check works out in beats holds after a take too.
+    Whole
+    Quit
+    // `tracks`: as under a menu of the Mac, whose own round goes on in the mode for menus.
+    Hang { ms: f64, tracks: bool }
+    /// What follows comes in one round, as after a moment in which the window hung; until `apart`.
+    Together { on: bool }
+    Until { path: str }
+    /// From here on the hand does not wait for the disk. Without this word each step comes when the one before is written, so that a check sees the same
+    /// each time; the window itself waits for nothing.
+    Hurry
+    /// The window is hidden and stays so, is behind others until it is called, or can be seen.
+    Sight { sight: Sight }
+    Card { what: str }
+    Picture { path: str }
+    State { name: str }
+    /// A click on the button of which a screen reader would say this. Is there none, Studio ends.
+    Press { name: str }
+    /// An item of the Mac's menus, and what the panel it opens would answer.
+    Menu { name: str, answer: str }
+}
+
+/// What goes on when another song is opened: the rest of the written hand, and that song. Empty: Studio ends.
+struct Going {
+    card: CardKind,
+    home: str,
+    traces: str,
+    pretend: bool,
+    case: str,
+    steps: Vec<HandStep>,
+    at: u64,
+    next: str,
+    says: str,
+    times: u64,
+    theme: ui.tokens.Theme,
+    // The track panel as a hand left it, for the next song.
+    panel: u64 = 0,
+    look: u8 = 0u8,
+    missed: bool = false,
+    hurry: bool = false,
+    sight: Sight = .Shown,
+    // The folder the song at `next` goes to first; whether it did; and how its window stood. See song_name.blood.
+    place: str = "",
+    named: bool = false,
+    stood: Option<Stood> = .None
+}
+
+priv fn clone_input(i: ui.Input) -> ui.Input { i.clone() }
+
+priv fn hand_key(name: str) -> Option<ui.Input> {
+    let mods = ui.Mods {}
+    let k = name.clone()
+    if name.starts_with("cmd+") {
+        mods = ui.Mods { cmd: true }
+        k = name.replace("cmd+", "")
+    }
+    if name.starts_with("shift+") {
+        mods = ui.Mods { shift: true }
+        k = name.replace("shift+", "")
+    }
+    let key: ui.KeyIn = if k == "space" { .Space } else if k == "enter" { .Enter } else if k == "escape" { .Escape } else if k == "tab" { .Tab } else if k == "delete" { .Backspace }
+        else if k == "left" { .Left } else if k == "right" { .Right } else if k == "up" { .Up } else if k == "down" { .Down }
+        else {
+            if k.len() != 1u64 { return .None }
+            ui.KeyIn.Char { ch: std.text.byte(k, 0u64).to_u32() }
+        }
+    .Some(ui.Input.Key { key, mods })
+}
+
+priv fn hand_steps(doc: str) -> Result<Vec<HandStep>, str> {
+    let out: Vec<HandStep> = Vec.new()
+    // The keys that stay down, and those that are down now.
+    let (stay, now) = (0u32, 0u32)
+    for raw in doc.split("\n") {
+        let line = raw.trim()
+        if line == "" || line.starts_with("#") { continue }
+        let words: Vec<str> = line.split(" ")
+        let what = words[0].clone()
+        let mods = if what.starts_with("shift+") { 2u32 } else if what.starts_with("opt+") { 4u32 } else if what.starts_with("cmd+") { 1u32 } else { 0u32 }
+        what = what.replace("shift+", "").replace("opt+", "").replace("cmd+", "")
+        if what == "keys" && words.len() == 2u64 {
+            stay = if words[1] == "cmd" { 1u32 } else if words[1] == "shift" { 2u32 } else if words[1] == "opt" { 4u32 } else if words[1] == "ctrl" { 8u32 } else if words[1] == "none" { 0u32 } else { return .Err("--hand: unknown key: ${line}") }
+            now = stay
+            out.push(HandStep.Keys { mods: now })
+            continue
+        }
+        let nums: Vec<f32> = Vec.new()
+        for i in 1..words.len() {
+            nums.push(try { std.num.parse_f64(words[i])?.to_f32() } catch { std.Malformed { .. } => 0.0 })
+        }
+        if what == "picture" && words.len() == 2u64 {
+            out.push(HandStep.Picture { path: words[1].clone() })
+            continue
+        }
+        if what == "state" && words.len() == 2u64 {
+            out.push(HandStep.State { name: words[1].clone() })
+            continue
+        }
+        if what == "type" && words.len() > 1u64 {
+            out.push(HandStep.Event { input: .Commit { text: line[5..line.len()].clone() } })
+            continue
+        }
+        if what == "press" && words.len() > 1u64 {
+            out.push(HandStep.Press { name: line[6..line.len()].clone() })
+            continue
+        }
+        if what == "menu" && words.len() > 1u64 {
+            // menu NAME, or menu NAME = ANSWER, or menu beside NAME: in the menu of the last right click
+            let after: str = line[5..line.len()].clone()
+            let rest: Vec<str> = after.split(" = ")
+            out.push(HandStep.Menu { name: rest[0].clone(), answer: if rest.len() > 1u64 { rest[1].clone() } else { "" } })
+            continue
+        }
+        if what == "still" && words.len() == 1u64 {
+            out.push(HandStep.Still)
+            continue
+        }
+        if what == "whole" && words.len() == 1u64 {
+            out.push(HandStep.Whole)
+            continue
+        }
+        if what == "hurry" && words.len() == 1u64 {
+            out.push(HandStep.Hurry)
+            continue
+        }
+        if what == "window" && words.len() == 2u64 {
+            out.push(HandStep.Sight { sight: if words[1] == "hidden" { .Hidden } else if words[1] == "behind" { .Behind } else { .Shown } })
+            continue
+        }
+        if what == "quit" && words.len() == 1u64 {
+            out.push(HandStep.Quit)
+            continue
+        }
+        if (what == "together" || what == "apart") && words.len() == 1u64 {
+            out.push(HandStep.Together { on: what == "together" })
+            continue
+        }
+        if (what == "hang" || what == "tracks") && nums.len() == 1u64 {
+            out.push(HandStep.Hang { ms: nums[0].to_f64(), tracks: what == "tracks" })
+            continue
+        }
+        if what == "card" && words.len() == 2u64 {
+            out.push(HandStep.Card { what: words[1].clone() })
+            continue
+        }
+        if what == "until" {
+            out.push(HandStep.Until { path: line[6..line.len()].clone() })
+            continue
+        }
+        if what == "wait" && nums.len() == 1u64 {
+            for _ in 0..(nums[0] / 16.0).ceil().to_u64() { out.push(HandStep.Rest) }
+            continue
+        }
+        if what == "key" && words.len() == 2u64 {
+            let .Some(k) = hand_key(words[1]) else { return .Err("--hand: unknown key: ${line}") }
+            out.push(HandStep.Event { input: k })
+            continue
+        }
+        let need: u64 = if what == "drag" || what == "pull" || what == "scroll" { 4u64 } else { 2u64 }
+        if nums.len() != need { return .Err("--hand: not understood: ${line}") }
+        let x = nums[0]
+        let y = nums[1]
+        if now != stay | mods {
+            now = stay | mods
+            out.push(HandStep.Keys { mods: now })
+        }
+        if what == "scroll" {
+            out.push(HandStep.Event { input: ui.Input.Move { x, y } })
+            out.push(HandStep.Event { input: ui.Input.Wheel { x, y, dy: nums[3], dx: nums[2] } })
+        } else if what == "right" || what == "control" {
+            let mods = if what == "right" { 65536u32 } else { 8u32 }
+            out.push(HandStep.Event { input: ui.Input.Move { x, y } })
+            out.push(HandStep.Side { down: true, x, y, mods })
+            out.push(HandStep.Side { down: false, x, y, mods: if what == "right" { mods } else { 0u32 } })
+        } else if what == "move" || what == "up" {
+            out.push(HandStep.Event { input: if what == "up" { ui.Input.Up { x, y } } else { ui.Input.Move { x, y } } })
+        } else if what == "down" || what == "click" || what == "double" || what == "drag" || what == "pull" {
+            out.push(HandStep.Late)
+            out.push(HandStep.Event { input: ui.Input.Move { x, y } })
+            out.push(HandStep.Event { input: ui.Input.Down { x, y } })
+            if what == "drag" || what == "pull" {
+                for i in 1..11u64 {
+                    let u = i.to_f32() / 10.0
+                    out.push(HandStep.Event { input: ui.Input.Move { x: x + (nums[2] - x) * u, y: y + (nums[3] - y) * u } })
+                }
+                if what == "drag" { out.push(HandStep.Event { input: ui.Input.Up { x: nums[2], y: nums[3] } }) }
+            } else if what != "down" {
+                out.push(HandStep.Event { input: ui.Input.Up { x, y } })
+                if what == "double" {
+                    out.push(HandStep.Event { input: ui.Input.Down { x, y } })
+                    out.push(HandStep.Event { input: ui.Input.Up { x, y } })
+                }
+            }
+        } else { return .Err("--hand: not understood: ${line}") }
+        if now != stay && what != "down" && what != "pull" {
+            now = stay
+            out.push(HandStep.Keys { mods: now })
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn clicks_next(mut going: Going, x: f32, y: f32) {
+    try {
+        going.steps.insert(going.at, HandStep.Late)?
+        going.steps.insert(going.at + 1u64, HandStep.Event { input: ui.Input.Move { x, y } })?
+        going.steps.insert(going.at + 2u64, HandStep.Event { input: ui.Input.Down { x, y } })?
+        going.steps.insert(going.at + 3u64, HandStep.Event { input: ui.Input.Up { x, y } })?
+    } catch { std.NotFound { .. } => {} }
+}
+
+// The middle of the button that a screen reader calls so, with these words anywhere in what it says; the first of them, and only where it can be seen.
+priv fn button_called(app: app_ui.StudioState, mut w: ui.Scene<app_ui.StudioMsg>, name: str) -> Option<(f32, f32)> {
+    if app_ui.place_called(app, name) is .Some(id) { let .Some(r) = w.rect_of(id) else { return .None }; return .Some((r.x + r.w * 0.5, r.y + r.h * 0.5)) }
+    let ids = w.slab.v.decl.id.clone()
+    for i in 0..ids.len() {
+        if !(w.slab.v.decl.kind[i] is ui.engine.Kind.Button) || !w.a11y.speak(ids[i]).contains(name) { continue }
+        if w.rect_of(ids[i]) is .Some(r) && r.w > 0.0 && r.h > 0.0 { return .Some((r.x + r.w * 0.5, r.y + r.h * 0.5)) }
+    }
+    .None
+}
+
+// One line for the window, one for each control: what is drawn, and what the engine has.
+priv fn print_hand_state(name: str, app: app_ui.StudioState, mut w: ui.Scene<app_ui.StudioMsg>, eng: player.Player, settings: live.SettingsBus, song_text: str) needs { std.sys.Stdio, player.Desk } fails { std.sys.IoError, live.LiveError } {
+    let sel = app.selected_part
+    let saved = app_ui.StudioState.new(read_song(song_text)?, app.theme, false)
+    saved.head_beat = app.head_beat
+    let engine_beat = live.song_beat_at_frame(app.song, eng.place(per_beat(app)))
+    let c = eng.counts()
+    let _ = out_line("sound\t${name}\tblocks ${c.blocks}\tlate ${c.late}\tgaps ${c.gaps}\toverloads ${c.overloads}\tworst ${c.worst_ns} ns\tcard ${if eng.runs() { "on" } else { "none" }}")?
+    let _ = out_line("state\t${name}\t${if !app.instrument_open { "song" } else { "window" }}\t${picked_name(app)}\t${app.active_stage}\t${app.second_stage}\t${if app.playing { "playing" } else { "paused" }}\tbeat ${app_ui.fmt_f64_6(app.head_beat)}\tengine ${app_ui.fmt_f64_6(engine_beat)}\t${app.notice_text}")?
+    let _ = out_line("${app_ui.tempo_line(app, mut w)}\tfile ${app_ui.fmt_f64_6(saved.song.bpm)}\tsound ${app_ui.fmt_f64_6(60.0 * 48000.0 / eng.per_beat)}")?
+    let _ = out_line(app_ui.pointer_line(app, w))?
+    let _ = out_line("${app_ui.master_line(app, w)}\tfile ${if saved.song.master_gain is .Some(g) { app_ui.fmt_f64_6(g.to_f64()) } else { "-" }}\t${if saved.song.master_written { "written" } else { "not written" }}")?
+    if app.master_picked() { let _ = out_line(app_ui.loud_line(app, w))?; let row = app_ui.master_effect_lines(app, w); if row != "" { let _ = out_line(row)? } }
+    if app.said.near is .Some((x, y)) && app.notice_text != "" { let _ = out_line("near\t${app_ui.fmt_f64_6(x.to_f64())}\t${app_ui.fmt_f64_6(y.to_f64())}")? }
+    if app.lit.part != "" { let _ = out_line("lit\t${app.lit.part}\t${if app.lit.whole { "track" } else { "${app.lit.from}-${app.lit.to}" }}")? }
+    if app.has_external_changes { let _ = out_line("changed\t${app.change_summary}")? }
+    let _ = out_line("file\t${app.saving.text()}\t${app.saving.sentence}")?
+    for t in app_ui.place_lines(app, w) { let _ = out_line(t)? }
+    for t in app_ui.tab_lines(app, w) { let _ = out_line(t)? }
+    for t in app_ui.chain_lines(app, w) { let _ = out_line(t)? }
+    for t in app_ui.peak_lines(app, w) { let _ = out_line(t)? }
+    for t in app_ui.block_lines(app, w) { let _ = out_line(t)? }
+    for t in app_ui.track_lines(app, w) { let _ = out_line(t)? }
+    for t in app_ui.panel_lines(app, w) { let _ = out_line(t)? }
+    for t in app_ui.strip_lines(app, w) { let _ = out_line(t)? }
+    for t in app_ui.note_lines(app, w) { let _ = out_line(t)? }
+    for t in app_ui.loop_lines(app, w) { let _ = out_line(t)? }
+    for t in app_ui.button_lines(w) { let _ = out_line(t)? }
+    for t in app_ui.button_words(mut w) { let _ = out_line(t)? }
+    if eng.round() is .Some((from, to)) {
+        let _ = out_line("round\t${app_ui.fmt_f64_6(live.song_beat_at_frame(app.song, from))}\t${app_ui.fmt_f64_6(live.song_beat_at_frame(app.song, to))}")?
+    }
+    for c in app_ui.control_lines(app, w) {
+        let wp = app_ui.sound_param_name(c.key)
+        let now = match eng.value(c.part, wp) { .Some(v) => app_ui.fmt_f64_6(v.to_f64()), .None => "-" }
+        let bus = match app_ui.any_bus_value(settings, app.song, c.part, c.key) { .Some(v) => app_ui.fmt_f64_6(v.to_f64()), .None => "-" }
+        let _ = out_line("${c.text}\tbus ${bus}\tlane ${now}\tsong ${app_ui.fmt_f64_6(app_ui.saved_value(saved, c.part, c.key))}")?
+    }
+}

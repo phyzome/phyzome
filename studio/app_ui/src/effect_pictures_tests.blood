@@ -1,0 +1,155 @@
+namespace app_ui
+
+fn ep_near(a: f32, b: f32) -> bool { (a - b).abs() < 0.001 }
+
+test "the repeats of an echo: on both sides without crossing, from side to side with it" {
+    let still = echo_repeats(0.4, 0.5, 0.0)
+    assert ep_near(still[0].0, 0.4) && ep_near(still[0].1, 0.4) && ep_near(still[1].0, 0.2) && ep_near(still[2].1, 0.1)
+    let across = echo_repeats(0.4, 0.5, 1.0)
+    assert across[0].0 > 0.5 && across[0].1 == 0.0 && across[1].0 == 0.0 && ep_near(across[1].1, across[0].0 * 0.5) && across[2].0 > 0.0 && across[2].1 == 0.0
+    assert echo_repeats(0.0, 0.9, 0.5)[7].0 == 0.0
+}
+
+test "a tremolo is loudest where the song begins and as deep as its knob says; a Mono bass leaves the high notes alone" {
+    assert ep_near(tremble_at(0.0, 0.7, 0.0), 1.0) && ep_near(tremble_at(5.0, 0.7, 1.0), 1.0) && ep_near(tremble_at(0.5, 0.7, 0.0), 0.3) && ep_near(tremble_at(2.5, 1.0, 1.0), 0.0)
+    assert ep_near(tremble_at(0.37, 0.0, 0.5), 1.0)
+    assert sides_left(20.0, 200.0) < 0.11 && ep_near(sides_left(200.0, 200.0), 0.7071068) && sides_left(8000.0, 200.0) > 0.99 && sides_left(30.0, 20.0) == 1.0
+}
+
+test "the beats under an echo stand still while Every is turned, and every distance has room" {
+    provide { std.sys.Host } {
+        let s = ct_desk()?
+        let p = s.song.parts[s.selected_part]
+        let e = p.effects[3].same()
+        e.kind = "echo"
+        for every in [0.125f32, 0.75, 1.5, 2.5, 4.0] {
+            e.places[1] = live.still(every)
+            let marks = effect_marks(s, p, e)
+            assert marks.len() == 3 && marks[1].0 == "2 beats" && ep_near(marks[1].1, 0.5) && echo_span(p, e.places[1]) >= every
+        }
+        // A knob that goes further has its own scale, from its first turn to its last.
+        let k = ct_knob("far", "Space")
+        k.high = 8.0
+        s.song.parts[s.selected_part].knobs.push(k)
+        let far = live.Place { knob: .Some(s.song.parts[s.selected_part].knobs.len() - 1u64), at: 1.0 }
+        e.places[1] = far
+        let marks = effect_marks(s, s.song.parts[s.selected_part], e)
+        assert marks.len() == 7 && marks[1].0 == "2 beats" && ep_near(marks[1].1, 0.25) && marks[0].0 == ""
+    }
+}
+
+test "a longer room looks longer: one scale for every length, and the tail ends where the sound is 60 dB down" {
+    let was: f32 = 0.0
+    for i in 1..121u64 {
+        let ends = room_along(room_ends(0.3, i.to_f32() * 0.1))
+        assert ends > was && ends <= 1.0
+        was = ends
+    }
+    assert ep_near(room_ends(1.0, 1.5), 1.5) && ep_near(room_ends(0.1, 1.5), 1.0) && room_ends(0.0, 1.5) == 0.0
+    assert ep_near(room_seconds(room_along(3.7)), 3.7) && ep_near(room_along(12.0), 1.0)
+    assert seconds_words(1.5) == "1.5 s" && seconds_words(8.0) == "8 s" && seconds_words(0.45) == "0.45 s" && seconds_words(2.04) == "2 s"
+}
+
+test "Echo, Room and Space follow what came in: a second note starts nothing again, and both are seen on their way" {
+    provide { std.sys.Host } {
+        let s = ct_desk()?
+        let part = s.selected_part
+        let none = [0.0f32, 0.0, 0.0, 0.0]
+        // Silence; a note of 100 ms; half a second later another; then a quarter of a second of nothing.
+        s.sync_notes(part, 0u64, none)
+        for _i in 0..20u64 { s.sync_loud([0.0f32, 0.0], 0.025) }
+        for number in 0..2u64 {
+            for i in 0..4u64 { s.sync_notes(part, 1u64, [(i + 1u64).to_f32() * 1200.0, 4800.0, 1.0, number.to_f32() + 1.0]); s.sync_loud([0.0f32, 0.0], 0.025) }
+            s.sync_notes(part, 0u64, none)
+            for _i in 0..if number == 0u64 { 16u64 } else { 10u64 } { s.sync_loud([0.0f32, 0.0], 0.025) }
+        }
+        let p = s.song.parts[part]
+        for (ago, strong) in [(0.0f32, false), (0.2, false), (0.3, true), (0.32, true), (0.4, false), (0.7, false), (0.8, true), (0.95, false), (5.0, false), (12.4, false), (400.0, false)] {
+            std.test.assert_eq("$ago s ago", heard_before(s, p, ago) > 0.9, strong)
+        }
+        s.calm = true
+        assert heard_before(s, p, 0.3) == 0.0
+        s.calm = false
+        s.rest_loud()
+        assert heard_before(s, p, 0.3) == 0.0
+    }
+}
+
+test "on a recording the pictures follow its wave under the head of the song, and are dark beside its block" {
+    provide { std.sys.Host } {
+        let s = ct_desk()?
+        let part = s.selected_part
+        s.song.parts[part].records = true
+        s.song.parts[part].pieces = [live.PieceInfo { id: "a", of: "tone", at: 4.0, beats: 4.0, from: 0.0, to: 2.0 }]
+        // Two seconds: strong in the second half second only.
+        let tops: Vec<f32> = []
+        for i in 0..200u64 { tops.push(if i >= 50u64 && i < 100u64 { 0.8 } else { 0.0 }) }
+        s.waves = [live.WaveInfo { of: "tone", seconds: 2.0, tops: move tops }]
+        s.playing = true
+        let per = s.song.bpm / 60.0
+        for i in 0..160u64 { s.head_beat = 4.0 - per + (i + 1u64).to_f64() * 0.025 * per; s.sync_loud([0.0f32, 0.0], 0.025) }
+        // The head stands three seconds into the block; the strong part went by 2.5 to 2 seconds ago.
+        let p = s.song.parts[part]
+        for (ago, strong) in [(0.5f32, false), (1.9, false), (2.1, true), (2.4, true), (2.7, false), (3.5, false)] { std.test.assert_eq("$ago s ago", heard_before(s, p, ago) > 0.9, strong) }
+    }
+}
+
+test "the dot of a tremolo is away once its speed was turned, until the song jumps" {
+    provide { std.sys.Host } {
+        let s = ct_desk()?
+        let part = s.selected_part
+        s.song.parts[part].knobs.push(ct_knob("trem_hz", "Tremolo"))
+        let slot = s.song.parts[part].knobs.len() - 1
+        s.song.parts[part].knobs[slot].high = 20.0
+        s.song.parts[part].knobs[slot].now = 5.0
+        s.song.parts[part].effects[3].kind = "tremble"
+        s.song.parts[part].effects[3].places[0] = live.Place { knob: .Some(slot), at: 0.0 }
+        let spec = visuals.SpectrumAnalyzer.new()
+        s.playing = true
+        for i in 1..4u64 { s.sync_audio(i * 800, spec) }
+        assert !is_astray(s, s.song.parts[part], s.song.parts[part].effects[3])
+        s.song.parts[part].knobs[slot].now = 6.0
+        s.sync_audio(3200, spec)
+        assert is_astray(s, s.song.parts[part], s.song.parts[part].effects[3])
+        // Back at the old speed it is still not where the picture would put it.
+        s.song.parts[part].knobs[slot].now = 5.0
+        s.sync_audio(4000, spec)
+        assert is_astray(s, s.song.parts[part], s.song.parts[part].effects[3])
+        s.sync_audio(0, spec)
+        assert !is_astray(s, s.song.parts[part], s.song.parts[part].effects[3])
+        // A line that moves it by very little at a time.
+        for i in 1..30u64 { s.song.parts[part].knobs[slot].now = 5.0 + i.to_f64() * 0.0005; s.sync_audio(i * 800, spec) }
+        assert is_astray(s, s.song.parts[part], s.song.parts[part].effects[3])
+    }
+}
+
+fn ep_wave(k: u64, hz: f32) -> f32 { tremble_at(((k.to_f32() / 1000.0 - 1.0) * TREMBLE_SECONDS * hz).to_f64(), 0.7, 0.0) }
+
+test "a faster tremolo has more waves: always one second, and the time stands under it" {
+    provide { std.sys.Host } {
+        let s = ct_desk()?
+        let p = s.song.parts[s.selected_part]
+        let e = p.effects[3].same()
+        e.kind = "tremble"
+        for hz in [1.0f32, 5.0, 12.0, 20.0] {
+            e.places[0] = live.still(hz)
+            let marks = effect_marks(s, p, e)
+            assert marks.len() == 4 && marks[1].0 == "0.5 s ago" && marks[1].1 == 0.5 && marks[3].0 == "now"
+            // So many times it is softest in what is drawn.
+            let low = 0u64
+            for i in 1..1000u64 {
+                if ep_wave(i, hz) < ep_wave(i - 1u64, hz) && ep_wave(i, hz) <= ep_wave(i + 1u64, hz) { low = low + 1u64 }
+            }
+            std.test.assert_eq("waves at $hz Hz", low, hz.to_u64())
+            // The drawn line reaches every bottom, and all of it fits on the canvas.
+            for turns in [0.0f64, 0.37, 100.21] { for big in [true, false] {
+                let us: [f32; 124] = [0.0; 124]
+                let n = tremble_places(turns, hz, big, mut us)
+                assert n <= 123u64 && us[0] == 0.0 && us[n - 1u64] == 1.0
+                let bottoms = 0u64
+                for i in 0..n { if ep_near(tremble_at(turns - (TREMBLE_SECONDS * hz).to_f64() + (us[i] * hz).to_f64(), 0.7, 0.0), 0.3) { bottoms = bottoms + 1u64 } }
+                assert bottoms >= hz.to_u64()
+            } }
+        }
+    }
+}

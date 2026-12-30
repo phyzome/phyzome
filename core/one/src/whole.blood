@@ -1,0 +1,40 @@
+namespace one
+
+// A song that sounds: its plan, its player and its recordings, in one hand. Linear, and private to this
+// package, since it holds counted recordings: whoever plays it can neither lose it nor take it apart.
+// Only `unmake` ends it, on the side of the hand. Between two threads it travels in a box.
+pub linear struct Song { priv plan: Plan, priv player: Player, priv shelf: takes.Shelf }
+
+/// Takes all memory it will ever need. The shelf is that of the plan's recordings, in their order.
+pub fn Song.new(move plan: Plan, move shelf: takes.Shelf, use_made: bool) -> Song {
+    let player = player_ready(plan, use_made)
+    Song { plan: move plan, player: move player, shelf: move shelf }
+}
+/// Lets it go, with its handles. Never on the playing side.
+pub fn Song.unmake(move s: Song, w: takes.Watch) {
+    let Song { shelf, .. } = move s
+    shelf.unmake(w)
+}
+pub fn Song.fill(mut s: Song, mut l: [f32], mut r: [f32]) { fill_with(mut s.player, s.plan, s.shelf, mut l, mut r) }
+pub fn Song.seek(mut s: Song, frame: u64) { one.seek(mut s.player, s.plan, frame) }
+/// How many jumps have been heard, see `arrived`.
+pub fn Song.arrived(s: Song) -> u64 { one.arrived(s.player) }
+/// The number it will have once the last jump is heard, see `arrives`.
+pub fn Song.arrives(s: Song) -> u64 { one.arrives(s.player) }
+pub fn Song.go_round(mut s: Song, on: bool, from: u64, to: u64) -> bool { one.go_round(mut s.player, s.plan, on, from, to) }
+/// The frame here on which the same beat lies as on `frame` of the other.
+pub fn Song.same_beat(s: Song, frame: u64, other: Song) -> u64 { one.same_beat(frame, other.plan.bpm, s.plan.bpm) }
+pub fn Song.place(s: Song) -> u64 { one.place(s.player) }
+
+/// Goes on where the one before is, on the same beat and in the same loop: all that has not changed sounds
+/// on as if nothing had happened, and what has goes over in 4 ms. For the playing side: it takes no memory
+/// and lets none go. The old song is used up; it has to go back to the hand, but nothing in it is needed
+/// any more. Only when `may_go`.
+pub fn Song.takes_over(mut s: Song, mut old: Song) { take_over_with(mut s.player, s.plan, s.shelf, mut old.player, old.plan, old.shelf) }
+/// What a window sees of an effect one has open: see `watch` and `look`.
+pub fn Song.eye(s: Song, part: str, first: str, last: str) -> Option<Eye> { eye_of(s.plan, part, first, last) }
+pub fn Song.watch(mut s: Song, n: u64, eye: Eye) -> bool { one.watch(mut s.player, s.plan, n, eye) }
+pub fn Song.unwatch(mut s: Song, n: u64) { one.unwatch(mut s.player, n) }
+pub fn Song.look(mut s: Song, n: u64, mut wave: [f32]) -> Seen { one.look(mut s.player, s.plan, n, mut wave) }
+/// Whether another one may take over from it: for 4 ms after a change of groups it may not.
+pub fn Song.may_go(s: Song) -> bool { may_take_over(s.player) }

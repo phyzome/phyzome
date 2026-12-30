@@ -1,0 +1,64 @@
+namespace app
+
+// Report a Problem: a text the person reads, adds to, copies and sends in a way of their own. The program sends nothing. No name
+// gets in, not of a song, a part, a file, a device or a person: of the lines in the bar only the kind is told, and that comes
+// from the table below, never from the line.
+
+/// How a line of the bar begins, and what is told of it.
+priv const KINDS: [(str, str); 33] = [
+    ("Your last step was not saved", "a step gave way to another program"),
+    ("Not saved", "something was not saved"), ("Not opened", "something was not opened"), ("Not copied", "something was not copied"),
+    ("Not pasted", "something was not pasted"), ("Not renamed", "a new name was not taken"), ("Not refused", "a change was not refused"),
+    ("Not heard", "something could not be heard"), ("Not played", "something could not be played"), ("Not done", "a step could not be done"),
+    ("No new song", "no new song could be made"), ("The song cannot be saved", "the song cannot be saved"),
+    ("Cannot undo", "Undo was not possible"), ("Cannot redo", "Redo was not possible"),
+    ("Nothing to undo", "there was nothing to undo"), ("Nothing to redo", "there was nothing to redo"),
+    ("Undid ", "Undo"), ("Redid ", "Redo"), ("Saved as version", "a version was saved"), ("Saved ", "a step was saved"),
+    ("Kept external", "a change from outside was kept"), ("Restored previous", "a change from outside was refused"),
+    ("Your step builds", "a step built on a change from outside"), ("Changed by another", "another program changed the song"),
+    ("The file changed", "the song's file was changed from outside"), ("Copied to ", "the song was copied"), ("Copied ", "something was copied"),
+    ("Choose an input", "an input was asked for"), ("The input is not open", "the input was not open yet"),
+    ("You no longer hear yourself", "Hear myself was switched off"), ("Put on headphones", "headphones were asked for"),
+    ("A sound broke", "a sound broke"), ("Put back", "a take was put back"),
+]
+priv const KINDS_MOST: u64 = 12
+
+fn kind_of(line: str) -> str {
+    // How many steps stands before it.
+    if line.contains(" not saved: another program") { return KINDS[0].1.clone() }
+    if line.contains(" not saved. ") { return KINDS[1].1.clone() }
+    for (begins, kind) in KINDS { if line.starts_with(begins) { return kind.clone() } }
+    "another line"
+}
+
+/// The last kinds of line that stood in the bar, the newest last.
+struct SaidKinds { last: str = "", kinds: Vec<str> = [] }
+
+fn SaidKinds.sees(mut k: SaidKinds, line: str) {
+    if line == k.last { return }
+    k.last = line.clone()
+    if line == "" { return }
+    if k.kinds.len() >= KINDS_MOST { let _ = try { k.kinds.remove(0u64)?; true } catch { std.NotFound { .. } => false } }
+    k.kinds.push(kind_of(line))
+}
+
+fn report_text(app: app_ui.StudioState, said: SaidKinds, machine: str) -> str {
+    let s = app.song
+    let takes = 0u64
+    for p in s.parts { takes = takes + p.pieces.len() }
+    let out = "What happened, and what did you do just before?\n\n\n\n${machine}\n"
+    out.push("The song: ${s.parts.len()} tracks, ${takes} pieces of takes, ${(s.beats / 4.0).ceil().to_u64()} bars\n")
+    out.push("Playing: ${if app.playing { "yes" } else { "no" }}. An input is open: ${if app.rec.input != "" { "yes" } else { "no" }}. Recording: ${if app.rec.busy() { "yes" } else { "no" }}.\n")
+    out.push("Another program's change waits for an answer: ${if app.has_external_changes { "yes" } else { "no" }}. The song's file is broken: ${if app.file_broken { "yes" } else { "no" }}.\n")
+    out.push("\nThe last lines at the top, only by their kind:\n")
+    if said.kinds.is_empty() { out.push("- none\n") }
+    for k in said.kinds { out.push("- $k\n") }
+    out
+}
+
+/// What is told of the program, the Mac and the window: see `pz_menu_report_machine`.
+fn machine_lines() -> str needs { Frame } {
+    let at: [u8; 512] = [0u8; 512]
+    let n = Frame.report_machine(mut at[0..512])
+    try { std.bytes.to_str(at[0..n])? } catch { std.Malformed { .. } => "" }
+}

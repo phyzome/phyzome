@@ -1,0 +1,129 @@
+namespace app_ui
+
+priv fn sp_at(mut app: StudioState, mut w: ui.Scene<StudioMsg>, mut sh: ui.Window, x: f32, y: f32) -> SideThing {
+    w.input(mut app, ui.Input.Move { x, y })
+    rows_come(mut app, mut w, mut sh)
+    app.side_asked = true
+    app.side_click(w)
+}
+priv fn sp_on(mut app: StudioState, mut w: ui.Scene<StudioMsg>, mut sh: ui.Window, id: ui.Id) -> SideThing {
+    let r = w.rect_of(id) ?? ui.Rect.zero()
+    sp_at(mut app, mut w, mut sh, r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+priv fn sp_row(app: StudioState, t: SideThing, id: u64) -> str {
+    for r in side_rows(app, t, menu_rows(app, "", "")) { if r.id == id { return if r.on { r.title.clone() } else { "grey" } } }
+    "none"
+}
+
+test "a right click has a menu on the overview, the tempo, a sound's name and knobs, its window, the piano and beside the notes" {
+    provide { std.sys.Host } {
+        let app = new_open("growl", .Light)?
+        app.panel.wish = .Some(true)
+        app.instrument_open = true
+        app.active_stage = "Main"
+        app.notes.open = true
+        app.settling = false
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        rows_come(mut app, mut w, mut sh)
+        let chassis = ui.key("window").child("root").child("chassis")
+        // A knob of the open sound: its value goes back as with two clicks, and another side of the sound has nothing of it.
+        let dial = knobs_at(app).child("knobs_row").index(0u64).child("dialbox")
+        assert sp_on(mut app, mut w, mut sh, dial) is .Knob && sp_row(app, .Knob, MENU_HOME) == "grey"
+        for (phase, y) in [(0u8, 200.0f32), (1u8, 155.0f32), (2u8, 155.0f32)] { ui.App.on(mut app, StudioMsg.InstKnobDrag { slot: 0u64, phase, x: 100.0, y, fine: false }, mut ui.Cmds.new<StudioMsg>()) }
+        rows_come(mut app, mut w, mut sh)
+        assert sp_on(mut app, mut w, mut sh, dial) is .Knob && sp_row(app, .Knob, MENU_HOME) == "Reset Value"
+        let held = app.side_held(.Knob)
+        assert app.side_again(held)
+        app.active_stage = "Space"
+        assert !app.side_again(held)
+        app.active_stage = "Main"
+        ui.App.on(mut app, menu_step(app, MENU_HOME) ?? .Quit, mut ui.Cmds.new<StudioMsg>())
+        assert sp_row(app, .Knob, MENU_HOME) == "grey"
+        assert sp_at(mut app, mut w, mut sh, (w.rect_of(window_id()) ?? ui.Rect.zero()).x + 3.0, (w.rect_of(window_id()) ?? ui.Rect.zero()).y + 3.0) is .Window
+        assert sp_row(app, .Window, 43) == "Show Sound" && sp_row(app, .Knob, MENU_HOME) == "none"
+        ui.App.on(mut app, StudioMsg.CloseInstrument, mut ui.Cmds.new<StudioMsg>())
+        rows_come(mut app, mut w, mut sh)
+        for (id, want) in [(chassis.child("strip").child("ovbox").child("overview"), SideThing.View), (tempo_place(), .Tempo), (panel_part("sound", "knob0"), .Knob), (panel_part("level", "volume"), .Volume)] {
+            let got = sp_on(mut app, mut w, mut sh, id)
+            std.test.assert_eq("there", side_word(got), side_word(want))
+            assert !side_rows(app, got, menu_rows(app, "", "")).is_empty()
+        }
+        // The volume goes back in one step, and is grey where it is that.
+        app.part_gain[selected_index(app)] = 0.5
+        assert sp_row(app, .Volume, MENU_HOME) == "Volume to 0 dB"
+        let asked = app.pending_commits.len()
+        ui.App.on(mut app, menu_step(app, MENU_HOME) ?? .Quit, mut ui.Cmds.new<StudioMsg>())
+        assert app.pending_commits.len() == asked + 1u64 && sp_row(app, .Volume, MENU_HOME) == "grey"
+        // In the notes: beside a note one can be written, as the pencil does, and the tool in the hand stays.
+        let area = chassis.child("notes_drawer").child("body").child("roll_area")
+        let r = w.rect_of(area.child("roll")) ?? ui.Rect.zero()
+        let (x, y, found) = (0.0f32, 0.0f32, false)
+        for i in 0..40u64 {
+            x = r.x + r.w * (0.05 + 0.022 * i.to_f32())
+            y = r.y + r.h - 12.0
+            if sp_at(mut app, mut w, mut sh, x, y) is .Roll && sp_row(app, .Roll, MENU_NOTE) == "New Note" { found = true; break }
+        }
+        assert found
+        let (tool, notes, steps) = (tool_word(app.notes.tool), app.song.parts[selected_index(app)].notes.len(), app.pending_commits.len())
+        ui.App.on(mut app, menu_step(app, MENU_NOTE) ?? .Quit, mut ui.Cmds.new<StudioMsg>())
+        assert app.song.parts[selected_index(app)].notes.len() == notes + 1u64 && app.pending_commits.len() == steps + 1u64 && tool_word(app.notes.tool) == tool && !app.notes_held()
+        // Now a note lies there, and there is no room for another.
+        assert sp_at(mut app, mut w, mut sh, x, y) is .Note && sp_row(app, .Roll, MENU_NOTE) == "none"
+        let piano = w.rect_of(area.child("piano")) ?? ui.Rect.zero()
+        assert piano.w > 0.0 && sp_at(mut app, mut w, mut sh, piano.x + 8.0, piano.y + 60.0) is .Piano && sp_row(app, .Piano, 58) == "Fit Notes"
+    }
+}
+
+test "a right click in the panel is about the whole track, also with a take or bars picked: what Cut says is what it cuts" {
+    provide { std.sys.Host } {
+        for bars in [false, true] {
+            let app = if bars { new_open("growl", .Light)? } else { ph_desk()? }
+            app.panel.wish = .Some(true)
+            app.instrument_open = false
+            app.settling = false
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+            w.prefer(.Instant)
+            rows_come(mut app, mut w, mut sh)
+            let i = selected_index(app)
+            if bars {
+                app.block_pick = .Some(BlockPick { id: app.song.parts[i].id.clone(), from: 0.0, to: app.song.beats })
+                app.only_picks(.Bars)
+            } else {
+                app.show_piece(app.song.parts[i].id, "one")
+                app.only_picks(.Take)
+            }
+            assert sp_row(app, .Track, 25) == (if bars { "Cut Bars" } else { "Cut Take" })
+            let r = w.rect_of(panel_id()) ?? ui.Rect.zero()
+            assert sp_at(mut app, mut w, mut sh, r.x + 110.0, r.y + 10.0) is .Track
+            let held = app.side_held(.Track)
+            let said = sp_row(app, .Track, 25)
+            assert app.side_again(held)
+            std.test.assert_eq("said, and meant when it is done", said, sp_row(app, .Track, 25))
+            std.test.assert_eq("the menu", said, "Cut Track")
+            assert app.clip_from() is .Part
+        }
+    }
+}
+
+test "with two sounds beside each other the menu of their window has nothing that would have to say which of them" {
+    provide { std.sys.Host } {
+        let app = new_open("growl", .Light)?
+        app.instrument_open = true
+        app.settling = false
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        let first = selected_index(app)
+        assert app.open_beside_part(if first == 0u64 { 1u64 } else { 0u64 })
+        rows_come(mut app, mut w, mut sh)
+        let r = w.rect_of(window_id()) ?? ui.Rect.zero()
+        for x in [r.x + 6.0, r.x + r.w - 6.0] {
+            assert sp_at(mut app, mut w, mut sh, x, r.y + r.h - 4.0) is .Window
+            let rows = side_rows(app, .Window, menu_rows(app, "", ""))
+            assert rows.len() == 1u64 && rows[0].id == 43u64 && selected_index(app) == first
+        }
+    }
+}

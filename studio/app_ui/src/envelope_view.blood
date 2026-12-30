@@ -1,0 +1,39 @@
+namespace app_ui
+
+// The sounding notes of the open part, for the dots on its pictures.
+
+const RATE_MS: f32 = 48.0
+/// A release this far away is not known yet: the note is held by hand.
+const HELD_FRAMES: f32 = 1.0e9
+/// The way along sustain of a note held by hand, whose end is not known: two seconds, then the dot waits at the last corner.
+const BY_HAND_FRAMES: f32 = 96000.0
+
+/// One sounding note as the engine has it: frames since it began, frames from there to its release, its level, its number.
+@derive(Copy)
+pub struct LiveNote {
+    pub age: f32, pub gate: f32, pub level: f32, pub id: f32,
+    /// Its end was not known while it was held.
+    pub by_hand: bool = false
+}
+
+/// The sounding notes of one open part, newest first.
+@derive(Copy)
+pub struct LiveNotes { pub part: u64, pub n: u64, pub notes: [LiveNote; 8] }
+
+pub fn no_notes() -> LiveNotes { LiveNotes { part: 0u64, n: 0u64, notes: [LiveNote { age: 0.0, gate: 0.0, level: 0.0, id: 0.0 }; 8] } }
+
+/// From four numbers for each note, as they come from the engine.
+pub fn StudioState.sync_notes(mut s: StudioState, part: u64, n: u64, from: [f32]) {
+    let to = no_notes()
+    to.part = part
+    to.n = std.num.min(n, std.num.min(8u64, from.len() / 4u64))
+    let known = part == selected_index(s) && part < s.song.parts.len()
+    for i in 0..to.n {
+        let n = LiveNote { age: from[4u64 * i], gate: from[4u64 * i + 1u64], level: from[4u64 * i + 2u64], id: from[4u64 * i + 3u64] }
+        let was: Option<LiveNote> = .None
+        if s.live_notes.part == part { for k in 0..s.live_notes.n { let old = s.live_notes.notes[k]; if old.id == n.id && old.age <= n.age { was = .Some(old) } } }
+        if known { n.by_hand = n.gate >= HELD_FRAMES || (if was is .Some(old) { old.by_hand } else { false }) }
+        to.notes[i] = n
+    }
+    s.live_notes = to
+}

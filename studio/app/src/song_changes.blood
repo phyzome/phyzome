@@ -1,0 +1,46 @@
+namespace app
+
+// What is different between two songs, for the marks in the window and in words.
+
+pub fn diff_to_fresh_marks(diff: live.SongDiff) -> (Vec<app_ui.FreshNoteMark>, Vec<app_ui.FreshNoteMark>) {
+    let fresh = Vec.with_capacity<app_ui.FreshNoteMark>(diff.added_notes.len())
+    for an in diff.added_notes {
+        fresh.push(app_ui.FreshNoteMark {
+            part_idx: an.part_idx,
+            beat: an.beat,
+            len: an.len,
+            key: an.key,
+        })
+    }
+    let removed = Vec.with_capacity<app_ui.FreshNoteMark>(diff.removed_notes.len())
+    for rn in diff.removed_notes {
+        removed.push(app_ui.FreshNoteMark {
+            part_idx: rn.part_idx,
+            beat: rn.beat,
+            len: rn.len,
+            key: rn.key,
+        })
+    }
+    (move fresh, move removed)
+}
+
+const BAR_LETTERS: u64 = 110
+
+pub fn format_diff_summary(diff: live.SongDiff) -> str {
+    if diff.summaries.is_empty() {
+        return "External file change"
+    }
+    let b = std.bytes.Bytes.new()
+    // All of it, as far as the bar is wide: one more word says how many tracks are left.
+    let (shown, long) = (0u64, 0u64)
+    while shown < diff.summaries.len() && (shown == 0u64 || long + diff.summaries[shown].len() <= BAR_LETTERS) { long = long + diff.summaries[shown].len() + 3u64; shown = shown + 1u64 }
+    for i in 0..shown {
+        if i > 0u64 { b.push_str(" · ") }
+        b.push_str(diff.summaries[i])
+    }
+    if diff.summaries.len() > shown {
+        let extra = diff.summaries.len() - shown
+        b.push_str(" (+${extra} more)")
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "External file change" }
+}

@@ -1,0 +1,713 @@
+namespace one
+
+priv const SONG: str = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":4,\"sounds\":{\"growl\":{\"title\":\"Growl bass\",\"knobs\":{\"cutoff\":{\"name\":\"Cutoff\",\"unit\":\"Hz\",\"low\":60,\"high\":9000,\"start\":700,\"scale\":\"log\",\"ends\":[\"dark\",\"bright\"]},\"fm\":{\"name\":\"FM amount\",\"low\":0,\"high\":4,\"start\":0.8,\"ends\":[\"pure\",\"metal\"]},\"ratio\":{\"name\":\"FM ratio\",\"low\":0.5,\"high\":8,\"start\":1.5,\"scale\":\"log\",\"by\":[\"hand\"],\"ends\":[\"low\",\"high\"]},\"resonance\":{\"name\":\"Resonance\",\"low\":0,\"high\":1,\"start\":0.62,\"ends\":[\"round\",\"whistling\"]},\"drive\":{\"name\":\"Drive\",\"low\":0,\"high\":1,\"start\":0.5,\"ends\":[\"clean\",\"torn\"]},\"detune\":{\"name\":\"Detune\",\"unit\":\"cents\",\"low\":0,\"high\":50,\"start\":14,\"by\":[\"hand\"]},\"wear\":{\"name\":\"Tape wear\",\"low\":0,\"high\":1,\"start\":0.15,\"ends\":[\"new\",\"worn\"]},\"level\":{\"name\":\"Level\",\"low\":0,\"high\":1,\"start\":0.35}},\"main\":[\"cutoff\",\"fm\",\"ratio\",\"resonance\",\"drive\"],\"words\":{\"growl\":{\"knobs\":{\"cutoff\":{\"o\":240,\"a\":5200,\"b\":3200,\"c\":7000,\"d\":4200},\"fm\":{\"o\":0.35,\"a\":1.7,\"b\":1.7,\"c\":1.7,\"d\":1.7}},\"each\":\"o@0 *@0.42 o@1-0.012\"}},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\",\"attack\":3,\"release\":35},{\"as\":\"mod\",\"do\":\"sine\",\"times\":\"ratio\"},{\"as\":\"tone\",\"do\":\"saw\",\"detune\":\"detune\"},{\"as\":\"body\",\"do\":\"sine\",\"shift\":\"mod * fm\"},{\"as\":\"sub\",\"do\":\"sine\",\"times\":0.5},{\"as\":\"open\",\"do\":\"low\",\"in\":\"tone * 0.5 + body * 0.6\",\"cutoff\":\"cutoff\",\"resonance\":\"resonance\"},{\"as\":\"torn\",\"do\":\"drive\",\"in\":\"open\",\"amount\":\"drive\"}],\"out\":\"(torn + sub * 0.4) * amp * (0.3 + 0.7 * vel) * level\",\"ends\":\"amp\",\"after\":[{\"as\":\"tape\",\"do\":\"worn_tape\",\"wobble\":\"wear\",\"drive\":\"wear\",\"rate\":0.8}]},\"drum\":{\"title\":\"Kick drum\",\"knobs\":{\"tune\":{\"name\":\"Tune\",\"unit\":\"keys\",\"low\":-12,\"high\":12,\"start\":0,\"ends\":[\"deep\",\"high\"]},\"fall\":{\"name\":\"Fall\",\"unit\":\"keys\",\"low\":0,\"high\":60,\"start\":36,\"ends\":[\"flat\",\"laser\"]},\"speed\":{\"name\":\"Fall time\",\"unit\":\"ms\",\"low\":4,\"high\":200,\"start\":22,\"scale\":\"log\"},\"length\":{\"name\":\"Length\",\"unit\":\"ms\",\"low\":30,\"high\":900,\"start\":170,\"scale\":\"log\",\"ends\":[\"short\",\"long\"]},\"click\":{\"name\":\"Click\",\"low\":0,\"high\":1,\"start\":0.3,\"ends\":[\"soft\",\"sharp\"]},\"level\":{\"name\":\"Level\",\"low\":0,\"high\":1,\"start\":0.7}},\"main\":[\"tune\",\"fall\",\"speed\",\"length\",\"click\"],\"voice\":[{\"as\":\"amp\",\"do\":\"fall\",\"time\":\"length\"},{\"as\":\"drop\",\"do\":\"fall\",\"time\":\"speed\"},{\"as\":\"tick\",\"do\":\"fall\",\"time\":3},{\"as\":\"body\",\"do\":\"sine\",\"pitch\":\"key + tune + fall * drop\"},{\"as\":\"hiss\",\"do\":\"noise\"},{\"as\":\"snap\",\"do\":\"high\",\"in\":\"hiss\",\"cutoff\":3000}],\"out\":\"(body * amp + snap * tick * click) * vel * level\",\"ends\":\"amp\"}},\"lines\":{\"low\":[[0,1,33,110,\"ab\"],[1,1,36,90,\"c\"],[2.5,1,31,100]],\"beat\":[[0,0.5,33,120],[1,0.5,33,120],[2,0.5,33,120],[3,0.5,33,120]]},\"parts\":{\"bass\":{\"sound\":\"growl\",\"line\":\"low\"},\"kick\":{\"sound\":\"drum\",\"line\":\"beat\"}}}"
+
+// Numbers by chance, the same ones each time.
+@overflow(wrap)
+priv fn sm_noise(mut state: u64) -> f32 {
+    state = state + 0x9e3779b97f4a7c15u64
+    let z = (state ^ (state >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    let bits = ((z ^ (z >> 31)) >> 40).to_i32()
+    (if bits >= 8388608 { bits - 16777216 } else { bits }).to_f32() / 8388608.0
+}
+priv fn song() -> std.json.Value { std.json.Value.parse(SONG) catch { _ => .Null } }
+priv fn change(text: str) -> std.json.Value { std.json.Value.parse(text) catch { _ => .Null } }
+priv fn plan(v: std.json.Value) -> Plan fails { Wrong } { plan_of(v)? }
+
+priv fn play(mut player: Player, p: Plan, frames: u64, block: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let l: Vec<f32> = Vec.filled(block, 0.0f32)
+    let r: Vec<f32> = Vec.filled(block, 0.0f32)
+    let at = 0u64
+    while at < frames {
+        let n = std.num.min(block, frames - at)
+        fill(mut player, p, mut l[0..n], mut r[0..n])
+        for i in 0..n { out.push(l[i]); out.push(r[i]) }
+        at = at + n
+    }
+    out
+}
+
+test "the size of the blocks changes no sample" {
+    let p = plan(song())?
+    let a = player_new(p, false)
+    let b = player_new(p, false)
+    let c = player_new(p, false)
+    let x = play(mut a, p, p.frames, 256)
+    assert(x == play(mut b, p, p.frames, 1))
+    assert(x == play(mut c, p, p.frames, 997))
+}
+
+test "every change is taken back to the last byte" {
+    let first = song()
+    let now = song()
+    let backs: Vec<std.json.Value> = []
+    for text in [
+        "{\"set\":\"bass.cutoff\",\"to\":900}", "{\"set\":\"bass.fm\",\"to\":2}", "{\"set\":\"bass.cutoff\",\"to\":400.5}",
+        "{\"drop\":\"bass.cutoff\"}", "{\"set\":\"low@2.5.word\",\"to\":\"abcd\"}", "{\"set\":\"low@1.key\",\"to\":40}",
+        "{\"add\":\"low\",\"note\":[1,1,45,80]}", "{\"drop\":\"low@1:40\"}", "{\"set\":\"bpm\",\"to\":90}",
+        "{\"set\":\"sounds.growl.voice.open.cutoff\",\"to\":\"cutoff * (1 + amp)\"}", "{\"drop\":\"sounds.growl.main.1\"}", "{\"add\":\"sounds.growl.main\",\"item\":\"wear\",\"at\":0}", "{\"drop\":\"sounds.growl.after.tape\"}",
+        "{\"add\":\"sounds.growl.voice\",\"item\":{\"as\":\"more\",\"do\":\"noise\"},\"at\":3}", "{\"set\":\"sounds.growl.out\",\"to\":\"(torn / 2 + more * side * -0.1) * amp\"}", "{\"drop\":\"sounds.growl.main\"}",
+        "{\"set\":\"kick.drawn.tune\",\"to\":[[0,0],[2,7,\"smooth\"]]}", "{\"add\":\"kick.drawn.tune\",\"item\":[1,3],\"at\":1}", "{\"drop\":\"kick.drawn.tune.0\"}", "{\"set\":\"kick.mix.gain\",\"to\":0.5}", "{\"set\":\"kick.mix.pan\",\"to\":-0.5}", "{\"drop\":\"kick.mix.gain\"}", "{\"set\":\"parts.kick.mix\",\"to\":{\"width\":0}}", "{\"set\":\"kick.drawn.mix.gain\",\"to\":[[0,1],[2,0.5]]}", "{\"add\":\"kick.drawn.mix.gain\",\"item\":[1,2],\"at\":1}", "{\"drop\":\"kick.drawn.mix.gain.0\"}", "{\"set\":\"bass.drawn.mix.bigger\",\"to\":[[0,1]]}", "{\"drop\":\"parts.kick.mix\"}", "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"hall\",\"do\":\"room\"},\"at\":0}", "{\"set\":\"sounds.growl.after.hall.time\",\"to\":3}", "{\"drop\":\"kick.drawn.mix.gain\"}",
+        "{\"drop\":\"parts.kick\"}", "{\"drop\":\"sounds.drum\"}",
+    ] {
+        let (next, back, _) = changed(now, change(text))?
+        assert(next.encode() != now.encode())
+        now = move next
+        backs.push(move back)
+    }
+    while backs.try_pop() is .Some(back) {
+        let (next, _, _) = changed(now, back)?
+        now = move next
+    }
+    std.test.assert_eq("as said", now.encode(), first.encode())
+}
+
+priv fn refused(text: str) -> str {
+    try { let _ = changed(song(), change(text))?; "taken" } catch { Wrong { at, why } => "$at: $why" }
+}
+
+test "a wrong change is refused with its place and the reason" {
+    std.test.assert_eq("as said", refused("{\"set\":\"bass.cutoff\",\"to\":20000}"), "parts.bass.set.cutoff: is 20000.0, outside 60.0 to 9000.0 Hz")
+    std.test.assert_eq("as said", refused("{\"set\":\"low@0.5.key\",\"to\":40}"), "low@0.5.key: no such note; the nearest beat with one is 0.0")
+    std.test.assert_eq("as said", refused("{\"set\":\"low@0.word\",\"to\":\"xy\"}"), "lines.low.0.word: no part playing this line knows the word xy")
+    assert(refused("{\"set\":\"sounds.growl.voice.open.cutoff\",\"to\":\"cutof * 2\"}").starts_with("sounds.growl.voice.open.cutoff: cutof is not known here"))
+    assert(refused("{\"set\":\"bass.wide\",\"to\":1}").starts_with("parts.bass.set.wide: is not a knob of growl"))
+    assert(refused("{\"set\":\"low@0.word\",\"to\":\"é\"}").contains("knows the word é"))
+    assert(refused("{\"set\":\"é\",\"to\":1}").contains("names no part"))
+    assert(refused("{\"set\":\"sounds.growl.after.tape.wobble\",\"to\":3}").contains("outside 0.0 to 1.0"))
+    assert(refused("{\"set\":\"sounds.growl.out\",\"to\":\"amp * 1e39\"}").contains("too large"))
+    assert(refused("{\"set\":\"sounds.growl.words.growl.each\",\"to\":\"o@nan\"}").contains("times must rise"))
+    assert(refused("{\"set\":\"=parts.bpm\",\"to\":{\"sound\":\"growl\",\"line\":\"low\"}}").contains("a word of the song itself"))
+    assert(refused("{\"add\":\"low\",\"note\":[9,1,40,80]}").contains("outside the song"))
+}
+
+// Where the knobs of the bass are, every 64 frames.
+priv fn seen(p: Plan, knob: u64) -> Vec<f32> {
+    let player = player_new(p, false)
+    let l: [f32; 64] = [0.0; 64]
+    let r: [f32; 64] = [0.0; 64]
+    let out: Vec<f32> = []
+    for _ in 0..600 { fill(mut player, p, mut l[..], mut r[..]); out.push(player.parts[0].shown[knob]) }
+    out
+}
+
+test "a turned knob moves the line and keeps its shape" {
+    let first = seen(plan(song())?, 0)
+    let (_, _, up) = changed(song(), change("{\"set\":\"bass.cutoff\",\"to\":900}"))?
+    let later = seen(up, 0)
+    let most = 0.0f32
+    let least = 100000.0f32
+    for n in 0..first.len() {
+        most = std.f32.max(most, first[n])
+        least = std.f32.min(least, first[n])
+        assert(((later[n] / first[n]) * 700.0 / 900.0 - 1.0).abs() < 0.0001)
+    }
+    assert(most > 5000.0 && least < 245.0)
+    // Half as far: the square root of the way, on a log scale.
+    let (_, _, half) = changed(song(), change("{\"set\":\"bass.growl\",\"to\":0.5}"))?
+    let small = seen(half, 0)
+    for n in 0..first.len() { assert((small[n] / std.f32.sqrt(first[n] * 700.0) - 1.0).abs() < 0.0005) }
+}
+
+test "a turned knob is heard in the next block" {
+    let p = plan(song())?
+    for part in 0..p.parts.len() {
+        let s = p.sounds[p.parts[part].sound]
+        for k in 0..s.knobs.len() {
+            if !s.knobs[k].hand { continue }
+            let a = player_new(p, false)
+            let b = player_new(p, false)
+            let _ = play(mut a, p, 25600, 256)
+            let _ = play(mut b, p, 25600, 256)
+            turn(mut b, p, part, k, s.knobs[k].high)?
+            let x = play(mut a, p, 256, 256)
+            let y = play(mut b, p, 256, 256)
+            assert(x != y)
+        }
+    }
+}
+
+test "the same song again changes nothing, and a new voice ends without a click" {
+    let p = plan(song())?
+    let a = player_new(p, false)
+    let whole = play(mut a, p, 60000, 256)
+    let b = player_new(p, false)
+    let head = play(mut b, p, 20480, 256)
+    let c = player_bare(p, false)
+    take_over(mut c, p, mut b, p)
+    for x in play(mut c, p, 60000 - 20480, 256) { head.push(x) }
+    assert(head == whole)
+    let (_, _, other) = changed(song(), change("{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp * 0.2\"}"))?
+    let d = player_new(p, false)
+    let old = play(mut d, p, 20480, 256)
+    let e = player_bare(other, false)
+    take_over(mut e, other, mut d, p)
+    let more = play(mut e, other, 1024, 256)
+    // It goes on where it was, and is gone after 4 ms but for the drum.
+    let steady = player_new(p, false)
+    let on = play(mut steady, p, 20672, 256)
+    for n in 0..8u64 { assert((more[2 * n] - on[2 * (20480 + n)]).abs() < 0.05) }
+    let _ = old.len()
+}
+
+test "a preset plays the same in another song, beside a sound of the same name" {
+    let (with, _, _) = changed(song(), change("{\"set\":\"bass.cutoff\",\"to\":900}"))?
+    let (alone, _, a) = changed(with, change("{\"drop\":\"parts.kick\"}"))?
+    let preset = change(preset_of(alone, "bass")?)
+    // Another song: another growl, no bass, the drum silent.
+    let (one, _, _) = changed(song(), change("{\"set\":\"sounds.growl.knobs.cutoff.start\",\"to\":300}"))?
+    let (two, _, _) = changed(one, change("{\"drop\":\"parts.bass\"}"))?
+    let (three, _, b) = changed(two, change("{\"set\":\"kick.level\",\"to\":0}"))?
+    let _ = three.is_null()
+    for text in taken(three, preset, "lead", "low")? { let (next, _, p) = changed(three, change(text))?; three = move next; b = move p }
+    std.test.assert_eq("as said", b.names[b.parts[1].sound], "growl2")
+    let x = player_new(a, false)
+    let y = player_new(b, false)
+    assert(play(mut x, a, a.frames, 256) == play(mut y, b, b.frames, 256))
+}
+
+// The furthest step between two samples of the left side.
+priv fn step(x: [f32]) -> f32 {
+    let most = 0.0f32
+    for n in 1..x.len / 2 { most = std.f32.max(most, (x[2 * n] - x[2 * n - 2]).abs()) }
+    most
+}
+
+test "no change while it plays makes a click" {
+    // A soft low tone, whose own steps are small.
+    let (soft, _, p) = changed(song(), change("{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp * level\"}"))?
+    let (soft2, _, q) = changed(soft, change("{\"drop\":\"parts.kick\"}"))?
+    let _ = p.frames
+    let calm = player_new(q, false)
+    let own = step(play(mut calm, q, 30000, 256))
+    for text in [
+        "{\"drop\":\"sounds.growl.after.tape\"}", "{\"set\":\"sounds.growl.after.tape.mix\",\"to\":0}", "{\"set\":\"low@0.word\",\"to\":\"dd\"}",
+        "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"t\",\"do\":\"worn_tape\",\"wobble\":0.1,\"rate\":0,\"drive\":0}}", "{\"set\":\"bpm\",\"to\":97}",
+        "{\"set\":\"sounds.growl.knobs.level.high\",\"to\":10}", "{\"set\":\"sounds.growl.out\",\"to\":\"0 - sub * amp * level\"}",
+        "{\"set\":\"bass.drawn.level\",\"to\":[[0,1]]}", "{\"drop\":\"low@0\"}", "{\"set\":\"bass.level\",\"to\":1}",
+    ] {
+        let (_, _, other) = changed(soft2, change(text))?
+        let a = player_new(q, false)
+        let out = play(mut a, q, 9999, 256)
+        let b = player_bare(other, false)
+        take_over(mut b, other, mut a, q)
+        for x in play(mut b, other, 20001, 256) { out.push(x) }
+        let most = step(out)
+        let where = 0u64
+        for n in 1..out.len() / 2 { if (out[2 * n] - out[2 * n - 2]).abs() == most { where = n } }
+        if most >= 3.0 * own + 0.01 { std.test.assert_eq(text, "$where: $most", "own $own") }
+    }
+}
+
+test "a knob turned by hand stays through a change elsewhere" {
+    let p = plan(song())?
+    let a = player_new(p, false)
+    turn(mut a, p, 0, 5, 40.0)?
+    let _ = play(mut a, p, 1024, 256)
+    let (_, _, other) = changed(song(), change("{\"set\":\"title\",\"to\":\"x\"}"))?
+    let b = player_bare(other, false)
+    take_over(mut b, other, mut a, p)
+    let _ = play(mut b, other, 1024, 256)
+    std.test.assert_eq("detune", b.parts[0].shown[5], 40.0)
+}
+
+test "a list names only values the engine takes" {
+    let p = plan(song())?
+    for s in p.sounds { for k in s.knobs {
+        for x in [0.0f32, 0.3, 1.0] { let v = one_value(k, x); assert(v >= k.low && v <= k.high) }
+    } }
+}
+
+test "a sum without an end is held, and two parts have two noises" {
+    let (_, _, p) = changed(song(), change("{\"set\":\"sounds.growl.out\",\"to\":\"amp * (sub / 0)\"}"))?
+    let a = player_new(p, false)
+    for x in play(mut a, p, 20000, 256) { assert(x.abs() <= 5.0) }
+    let q = plan(song())?
+    assert(noise_from(0.5, 3, q.parts[0].seed) != noise_from(0.5, 3, q.parts[1].seed))
+}
+
+test "a second change while an effect is still let in makes no click" {
+    let (loud, _, _) = changed(song(), change("{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp * level\"}"))?
+    let (both, _, _) = changed(loud, change("{\"drop\":\"parts.kick\"}"))?
+    let (soft, _, p) = changed(both, change("{\"drop\":\"sounds.growl.after.tape\"}"))?
+    let calm = player_new(p, false)
+    let own = step(play(mut calm, p, 30000, 256))
+    let (added, _, q) = changed(soft, change("{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"t\",\"do\":\"worn_tape\",\"wobble\":0.1,\"rate\":0,\"drive\":0}}"))?
+    for text in ["{\"set\":\"sounds.growl.after.t.mix\",\"to\":0.99}", "{\"set\":\"low@1.key\",\"to\":40}", "{\"set\":\"bpm\",\"to\":97}"] {
+        let (_, _, r) = changed(added, change(text))?
+        for gap in [0u64, 1, 64, 128, 191, 256] {
+            let a = player_new(p, false)
+            let out = play(mut a, p, 9999, 256)
+            let b = player_bare(q, false)
+            take_over(mut b, q, mut a, p)
+            for x in play(mut b, q, gap, 64) { out.push(x) }
+            let c = player_bare(r, false)
+            take_over(mut c, r, mut b, q)
+            for x in play(mut c, r, 20000, 256) { out.push(x) }
+            let most = step(out)
+            if most >= 3.0 * own + 0.01 { std.test.assert_eq("$text after $gap", "$most", "own $own") }
+        }
+    }
+}
+
+test "at a new tempo every note begins once" { once_each([(120u64, 400u64)][..])? }
+test "at a new tempo every note begins once, two" { once_each([(97u64, 240u64)][..])? }
+test "at a new tempo every note begins once, slower" { once_each([(140u64, 97u64)][..])? }
+test "at a new tempo every note begins once, four" { once_each([(133u64, 271u64)][..])? }
+priv fn once_each(tempos: [(u64, u64)]) needs { std.test.Asserts } fails { Wrong } {
+    for (from, to) in tempos {
+        let (first, _, q) = changed(song(), change("{\"set\":\"bpm\",\"to\":$from}"))?
+        let (_, _, p) = changed(first, change("{\"set\":\"bpm\",\"to\":$to}"))?
+        for hit in q.parts[1].hits { for off in 0..5u64 {
+            let at = hit.start + off
+            if at < 2 { continue }
+            let a = player_new(q, false)
+            let _ = play(mut a, q, at - 2, 977)
+            let b = player_bare(p, false)
+            take_over(mut b, p, mut a, q)
+            // A second change before anything was heard of the first.
+            if off % 2 == 1 {
+                let c = player_bare(p, false)
+                take_over(mut c, p, mut b, p)
+                b = c
+            }
+            let _ = play(mut b, p, p.frames, 977)
+            std.test.assert_eq("$from to $to at ${at - 2}", b.parts[1].hits + b.parts[0].hits, q.parts[0].hits.len() + q.parts[1].hits.len())
+        } }
+    }
+}
+
+test "a sounding note ends on its beat at a new tempo" {
+    let (first, _, q) = changed(song(), change("{\"set\":\"bpm\",\"to\":120}"))?
+    let (_, _, p) = changed(first, change("{\"set\":\"bpm\",\"to\":60}"))?
+    let a = player_new(q, false)
+    let _ = play(mut a, q, 12000, 256)
+    let b = player_bare(p, false)
+    take_over(mut b, p, mut a, q)
+    // Half of the first beat is over; the other half now lasts 24000 frames.
+    std.test.assert_eq("frames to go", b.parts[0].notes[0].gate - b.parts[0].notes[0].age, 24000u64)
+}
+
+// A sum worked out as it was written, with one number for each thing in it.
+priv fn plainly(ops: Vec<Op>, knobs: [f64], wires: [f64]) -> f64 {
+    let stack: Vec<f64> = []
+    for op in ops {
+        if op.code == .Number { stack.push(op.x.to_f64()) }
+        else if op.code == .Knob { stack.push(knobs[op.n]) }
+        else if op.code == .Wire { stack.push(wires[op.n]) }
+        else {
+            let b = stack.try_pop() ?? 0.0
+            let a = stack.try_pop() ?? 0.0
+            stack.push(if op.code == .Add { a + b } else if op.code == .Take { a - b } else if op.code == .Times { a * b } else if op.code == .Over { a / b } else if op.code == .Least { std.f64.min(a, b) } else { std.f64.max(a, b) })
+        }
+    }
+    stack.try_pop() ?? 0.0
+}
+priv fn in_two(s: Sum, knobs: [f64], wires: [f64]) -> (f64, u64) {
+    let slow: Vec<f64> = []
+    let most = 0u64
+    for p in s.slows { slow.push(plainly(p.ops, knobs, wires)); most = std.num.max(most, deepest(p.ops)) }
+    if s.fast.is_empty() { return (slow[0], most) }
+    let stack: Vec<f64> = []
+    for op in s.fast {
+        if op.code == .Ramp { stack.push(slow[op.n]) }
+        else if op.code == .Wire { stack.push(wires[op.n]) }
+        else if op.code == .Scale { let a = stack.try_pop() ?? 0.0; stack.push(a * slow[op.n]) }
+        else {
+            let b = stack.try_pop() ?? 0.0
+            let a = stack.try_pop() ?? 0.0
+            stack.push(if op.code == .Mix { a + b * slow[op.n] } else if op.code == .Under { a * slow[op.n] + b } else { plainly([Op { code: .Number, n: 0, x: 0.0 }, Op { code: .Knob, n: 0, x: 0.0 }, Op { code: .Knob, n: 1, x: 0.0 }, op], [a, b], wires) })
+        }
+        most = std.num.max(most, stack.len())
+    }
+    (stack.try_pop() ?? 0.0, most)
+}
+priv fn deepest(ops: Vec<Op>) -> u64 {
+    let (now, most) = (0u64, 0u64)
+    for op in ops { if op.code == .Add || op.code == .Take || op.code == .Times || op.code == .Over || op.code == .Least || op.code == .Most { now = now - 1 } else { now = now + 1; most = std.num.max(most, now) } }
+    most
+}
+
+test "a sum taken apart gives what was written" {
+    let p = plan(song())?
+    // Of the growl: 0 is a gate and slow, 1 to 5 are sounds.
+    let steps = p.sounds[p.parts[0].sound].steps.view_of()
+    let knobs: [f64; 3] = [0.7, 2.3, -1.9]
+    let wires: [f64; 6] = [0.6, -0.8, 1.7, 0.45, -1.3, 0.9]
+    let codes: [Code; 6] = [.Add, .Take, .Times, .Over, .Least, .Most]
+    let rng = 77u64
+    let most = 0u64
+    for _ in 0..20000u64 {
+        let ops: Vec<Op> = []
+        let deep = 0u64
+        let size = 2 + (std.f32.abs(sm_noise(mut rng)) * 9.0).to_u64()
+        let left = size
+        while left > 0 || deep > 1 {
+            let x = std.f32.abs(sm_noise(mut rng))
+            let y = std.f32.abs(sm_noise(mut rng))
+            if deep >= 2 && (left == 0 || deep == 8 || x < 0.45) { ops.push(Op { code: codes[(y * 5.99).to_u64()], n: 0, x: 0.0 }); deep = deep - 1; continue }
+            left = left - 1
+            deep = deep + 1
+            ops.push(if x < 0.6 { Op { code: .Number, n: 0, x: y * 3.0 + 0.1 } } else if x < 0.75 { Op { code: .Knob, n: (y * 2.99).to_u64(), x: 0.0 } } else { Op { code: .Wire, n: (y * 5.99).to_u64(), x: 0.0 } })
+        }
+        let want = plainly(ops, knobs[..], wires[..])
+        let (got, high) = in_two(split(ops, steps), knobs[..], wires[..])
+        most = std.num.max(most, high)
+        if std.f64.is_finite(want) && want.abs() < 100000.0 { assert((got - want).abs() <= 0.000001 * (1.0 + want.abs())) }
+    }
+    std.test.assert_eq("room on the stack of 9", most <= 9, true)
+}
+
+priv fn with(text: str) -> Plan fails { Wrong } { let (_, _, p) = changed(song(), change(text))?; p }
+
+test "sixteen notes sound at once wherever they begin" {
+    let notes = "[[0,4,33,100]"
+    for n in 1..17u64 { notes.push(",[${n.to_f64() * 0.0173},4,${33 + n},100]") }
+    let p = with("{\"set\":\"lines.beat\",\"to\":$notes]}")?
+    let i = 0u64
+    while p.parts[i].id != "kick" { i = i + 1 }
+    let (_, _, long) = changed(song(), change("{\"set\":\"lines.low\",\"to\":$notes]}"))?
+    let j = 0u64
+    while long.parts[j].id != "bass" { j = j + 1 }
+    let a = player_new(long, false)
+    let _ = play(mut a, long, 9600, 256)
+    std.test.assert_eq("sounding", a.parts[j].hits, 17u64)
+    std.test.assert_eq("lost", a.parts[j].missed, 0u64)
+    std.test.assert_eq("the oldest went", a.parts[j].cut, 1u64)
+}
+
+test "what is no number is silence, and does not stay" {
+    let p = with("{\"set\":\"sounds.growl.out\",\"to\":\"(tone - tone) / (body - body)\"}")?
+    let (_, _, q) = changed(song(), change("{\"set\":\"sounds.growl.voice.open.in\",\"to\":\"tone / max(body, 0)\"}"))?
+    let a = player_new(p, false)
+    let l: [f32; 256] = [0.0; 256]
+    let r: [f32; 256] = [0.0; 256]
+    fill(mut a, p, mut l[..], mut r[..])
+    assert(a.parts[0].loud == 0.0)
+    let b = player_new(q, false)
+    for x in play(mut b, q, 48000, 256) { assert(x.abs() < 9.0) }
+}
+
+test "a gate steered by a wave is refused" {
+    assert(refused("{\"add\":\"sounds.growl.voice\",\"item\":{\"as\":\"e\",\"do\":\"fall\",\"time\":\"100 + tone * 10\"},\"at\":7}").contains("moves too fast here"))
+}
+
+// ---- the room and the mix of a part
+
+// The bass alone, without its tape.
+priv fn bare_song() -> std.json.Value fails { Wrong } { after(song(), ["{\"drop\":\"parts.kick\"}", "{\"drop\":\"sounds.growl.after.tape\"}"])? }
+priv fn after(v: std.json.Value, texts: [str]) -> std.json.Value fails { Wrong } {
+    let now = v.clone()
+    for text in texts { let (next, _, _) = changed(now, change(text))?; now = move next }
+    now
+}
+priv fn heard(p: Plan, block: u64) -> Vec<f32> { let a = player_new(p, false); play(mut a, p, p.frames, block) }
+priv fn far(a: [f32], b: [f32]) -> f32 { let most = 0.0f32; for n in 0..std.num.min(a.len, b.len) { most = std.f32.max(most, (a[n] - b[n]).abs()) }; most }
+priv const HALL: str = "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"hall\",\"do\":\"room\",\"add\":0.5,\"time\":2,\"damp\":0.3}}"
+priv const SIDE: str = "{\"set\":\"sounds.growl.out\",\"to\":\"(torn + sub * side * 0.4) * amp * level\"}"
+priv const AIR: str = "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"air\",\"do\":\"space\",\"add\":0.4}}"
+priv const BACK: str = "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"back\",\"do\":\"echo\",\"add\":0.6,\"beats\":0.75,\"again\":0.6,\"cross\":1}}"
+
+test "room, width, Bigger, pan and gain do to a part what they do on their own, in that order" {
+    let dry = after(bare_song()?, [SIDE])?
+    let mixed_one = after(dry, [HALL, "{\"set\":\"parts.bass.mix\",\"to\":{\"gain\":0.7,\"pan\":0.3,\"width\":1.6,\"bigger\":0.5}}"])?
+    let x = heard(plan(dry)?, 256)
+    let y = heard(plan(mixed_one)?, 256)
+    let (room, width, bigger) = (space.room_new(), space.width_new(), space.bigger_new())
+    let turn_by = 1.3f32 * 0.7853982
+    let (gl, gr) = (0.7 * 1.4142135 * std.f32.cos(turn_by), 0.7 * 1.4142135 * std.f32.sin(turn_by))
+    let most = 0.0f32
+    for b in 0..x.len() / 128 {
+        let l: [f32; 64] = [0.0; 64]
+        let r = l
+        for n in 0..64u64 { l[n] = x[128 * b + 2 * n]; r[n] = x[128 * b + 2 * n + 1] }
+        let (hl, hr) = (l, r)
+        space.room_play(mut room, hl[..], hr[..], [0.5f32; 64], [2.0f32; 64], [0.3f32; 64], mut l[..], mut r[..])
+        space.width_play(mut width, [1.6f32; 64], mut l[..], mut r[..])
+        space.bigger_play(mut bigger, [0.5f32; 64], mut l[..], mut r[..])
+        for n in 0..64u64 { most = std.f32.max(most, std.f32.max((l[n] * gl - y[128 * b + 2 * n]).abs(), (r[n] * gr - y[128 * b + 2 * n + 1]).abs())) }
+    }
+    if most > 0.000001 { std.test.assert_eq("furthest $most", 0u64, 1u64) }
+    assert(far(x, y) > 0.05)
+}
+
+test "the space of a part is what it is on its own" {
+    let dry = after(bare_song()?, [SIDE])?
+    let x = heard(plan(dry)?, 256)
+    let p = plan(after(dry, [AIR])?)?
+    let y = heard(p, 256)
+    let air = space.air_new()
+    let most = 0.0f32
+    for b in 0..x.len() / 128 {
+        let l: [f32; 64] = [0.0; 64]
+        let r = l
+        for n in 0..64u64 { l[n] = x[128 * b + 2 * n]; r[n] = x[128 * b + 2 * n + 1] }
+        let (hl, hr) = (l, r)
+        space.air_play(mut air, hl[..], hr[..], [0.4f32; 64], (p.bpm / 60.0).to_f32(), mut l[..], mut r[..])
+        for n in 0..64u64 { most = std.f32.max(most, std.f32.max((l[n] - y[128 * b + 2 * n]).abs(), (r[n] - y[128 * b + 2 * n + 1]).abs())) }
+    }
+    if most > 0.000001 { std.test.assert_eq("furthest $most", 0u64, 1u64) }
+    assert(far(x, y) > 0.01)
+}
+
+test "a room hears what came in, or what it is told to" {
+    let dry = bare_song()?
+    let one = "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"small\",\"do\":\"room\",\"add\":0.6,\"time\":0.4}}"
+    let x = heard(plan(dry)?, 256)
+    let a = heard(plan(after(dry, [one.clone()])?)?, 256)
+    let b = heard(plan(after(dry, [HALL])?)?, 256)
+    let chain = heard(plan(after(dry, [one.clone(), HALL])?)?, 256)
+    let named = heard(plan(after(dry, [one.clone(), HALL, "{\"set\":\"sounds.growl.after.hall.hears\",\"to\":\"small\"}"])?)?, 256)
+    let beside = heard(plan(after(dry, [one.clone(), HALL, "{\"set\":\"sounds.growl.after.hall.hears\",\"to\":\"dry\"}"])?)?, 256)
+    assert(chain == named)
+    let sum: Vec<f32> = []
+    for n in 0..x.len() { sum.push(a[n] + b[n] - x[n]) }
+    assert(far(beside, sum) < 0.00001)
+    assert(far(beside, chain) > 0.01)
+    for (text, why) in [
+        ("{\"set\":\"sounds.growl.after.tape.hears\",\"to\":\"dry\"}", "is not known here"), ("{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"hall\",\"do\":\"room\",\"hears\":\"hall\"}}", "is no earlier block of after"), ("{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"dry\",\"do\":\"room\"}}", "what the first effect hears"), ("{\"set\":\"bass.mix.gain\",\"to\":5}", "outside 0.0 to 4.0"), ("{\"set\":\"bass.mix.wide\",\"to\":1}", "is not known here"), ("{\"set\":\"bass.drawn.mix.pan\",\"to\":[[0,2]]}", "outside -1.0 to 1.0"),
+    ] { std.test.assert_eq("$text: ${refused(text)}", refused(text).contains(why), true) }
+}
+
+priv fn all_moving() -> std.json.Value fails { Wrong } {
+    after(song(), [SIDE, BACK, HALL, AIR, "{\"set\":\"sounds.growl.after.back.beats\",\"to\":\"(0.2 + wear) * tempo\"}", "{\"set\":\"sounds.growl.after.hall.time\",\"to\":\"0.5 + 3 * wear\"}", "{\"set\":\"bass.drawn.wear\",\"to\":[[0,0.15],[2,1]]}", "{\"set\":\"bass.drawn.mix.gain\",\"to\":[[0,1],[1,0.4],[2,1.5]]}", "{\"set\":\"bass.drawn.mix.pan\",\"to\":[[0,-1],[3,1]]}", "{\"set\":\"bass.drawn.mix.width\",\"to\":[[0,0],[1,2],[1.5,2],[2,1],[2.5,1],[3,2]]}", "{\"set\":\"bass.drawn.mix.bigger\",\"to\":[[0,0],[1,1],[2,0],[2.5,0],[3,0.6]]}", "{\"set\":\"kick.mix.bigger\",\"to\":0.7}"])?
+}
+
+test "with everything moving the size of the blocks changes no sample" {
+    let p = plan(all_moving()?)?
+    let x = heard(p, 256)
+    for block in [1u64, 16, 17, 64, 997] { std.test.assert_eq("$block", x == heard(p, block), true) }
+    for v in x { assert(v.abs() < 9.0) }
+}
+
+test "a drawn gain is times the gain that is set" {
+    let v = after(bare_song()?, ["{\"set\":\"bass.mix.gain\",\"to\":0.5}", "{\"set\":\"bass.drawn.mix.gain\",\"to\":[[0,1.5,\"hold\"],[2,0]]}"])?
+    let x = heard(plan(bare_song()?)?, 256)
+    let y = heard(plan(v)?, 256)
+    for n in 0..x.len() { let want = if n / 2 < 47984 { 0.75 * x[n] } else if n / 2 >= 48016 { 0.0 } else { continue }; assert((y[n] - want).abs() < 0.000001) }
+}
+
+test "a hand turns the mix, and back at its start nothing is left of it" {
+    let p = plan(bare_song()?)?
+    let own = p.sounds[p.parts[0].sound].knobs.len()
+    let no = player_new(p, false)
+    let word = try { turn(mut no, p, 0, own + BIGGER, 0.5)?; "" } catch { Wrong { at, why } => "$at $why" }
+    std.test.assert_eq("without a place for it", word, "bass.mix.bigger was not made ready for a hand")
+    turned_and_back(p)?
+    // The drum has no line: once its knobs stand, nothing is worked out anew.
+    turned_and_back(plan(after(song(), ["{\"drop\":\"parts.bass\"}"])?)?)?
+}
+
+priv fn turned_and_back(p: Plan) needs { std.test.Asserts } fails { Wrong } {
+    let own = p.sounds[p.parts[0].sound].knobs.len()
+    for k in 0..MIXES {
+        for to in [p.parts[0].knobs[own + k].low, p.parts[0].knobs[own + k].high] {
+            let calm = player_new(p, false)
+            let a = player_new(p, false)
+            for_hands(mut a, p)
+            let _ = play(mut a, p, 9600, 256)
+            let _ = play(mut calm, p, 9600, 256)
+            turn(mut a, p, 0, own + k, to)?
+            let (x, y) = (play(mut calm, p, 9600, 256), play(mut a, p, 9600, 256))
+            // Mono stays mono, and Bigger is at 0 already.
+            if !(k == BIGGER && to == 0.0) && !(k == WIDTH && to == 0.0) { assert(far(x, y) > 0.01) }
+            turn(mut a, p, 0, own + k, p.parts[0].knobs[own + k].start)?
+            let _ = play(mut calm, p, 256, 256)
+            let _ = play(mut a, p, 256, 256)
+            std.test.assert_eq("${p.parts[0].knobs[own + k].id} to $to and back", far(play(mut calm, p, 9600, 256), play(mut a, p, 9600, 256)) == 0.0, true)
+        }
+    }
+}
+
+test "a width that jumps back up begins anew" {
+    let x = heard(plan(after(bare_song()?, ["{\"set\":\"bass.drawn.mix.width\",\"to\":[[0,2,\"hold\"],[1,1,\"hold\"],[2,2]]}"])?)?, 256)
+    let y = heard(plan(after(bare_song()?, ["{\"set\":\"bass.drawn.mix.width\",\"to\":[[0,1,\"hold\"],[2,2]]}"])?)?, 256)
+    assert(x != y)
+    std.test.assert_eq("same", far(x[96000..x.len()], y[96000..y.len()]) == 0.0, true)
+}
+
+test "what rings goes on when a note far ahead is changed" {
+    let v = after(bare_song()?, [SIDE, BACK, HALL, AIR, "{\"set\":\"parts.bass.mix\",\"to\":{\"width\":1.7,\"bigger\":0.6,\"pan\":0.2}}"])?
+    let p = plan(v)?
+    let whole = heard(p, 256)
+    let last = "${p.parts[0].hits[p.parts[0].hits.len() - 1].beat}"
+    let begins = p.parts[0].hits[p.parts[0].hits.len() - 1].start
+    for text in ["{\"set\":\"low@$last.strength\",\"to\":60}", "{\"set\":\"title\",\"to\":\"x\"}"] {
+        let q = plan(after(v, [text.clone()])?)?
+        for at in [9999u64, 30000] {
+            let a = player_new(p, false)
+            let out = play(mut a, p, at, 256)
+            let b = player_bare(q, false)
+            take_over(mut b, q, mut a, p)
+            for x in play(mut b, q, begins - at, 256) { out.push(x) }
+            let d = far(out, whole[0..out.len()])
+            if d > 0.00001 { std.test.assert_eq("$text at $at: $d", 0u64, 1u64) }
+        }
+    }
+}
+
+test "a change of the room or the mix makes no click" {
+    let soft = after(bare_song()?, ["{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp * level\"}", BACK, HALL, AIR, "{\"set\":\"parts.bass.mix\",\"to\":{\"width\":1.7,\"bigger\":0.6}}"])?
+    let p = plan(soft)?
+    let own = step(heard(p, 256))
+    for text in ["{\"drop\":\"sounds.growl.after.hall\"}", "{\"set\":\"sounds.growl.after.hall.time\",\"to\":0.3}", "{\"drop\":\"sounds.growl.after.back\"}", "{\"set\":\"sounds.growl.after.back.beats\",\"to\":0.5}", "{\"set\":\"sounds.growl.after.back.add\",\"to\":0}", "{\"set\":\"sounds.growl.after.back\",\"to\":{\"as\":\"back\",\"do\":\"room\"}}", "{\"set\":\"sounds.growl.after.hall.add\",\"to\":0}", "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"small\",\"do\":\"room\",\"add\":1},\"at\":0}", "{\"drop\":\"parts.bass.mix\"}", "{\"set\":\"bass.mix.width\",\"to\":0}", "{\"set\":\"bass.mix.pan\",\"to\":-1}", "{\"set\":\"bass.mix.gain\",\"to\":0}", "{\"set\":\"bass.drawn.mix.gain\",\"to\":[[0,0]]}", "{\"set\":\"bpm\",\"to\":97}", "{\"drop\":\"low@0\"}"] {
+        let q = plan(after(soft, [text.clone()])?)?
+        for at in [9999u64, 20480] {
+            let a = player_new(p, false)
+            let out = play(mut a, p, at, 256)
+            let b = player_bare(q, false)
+            take_over(mut b, q, mut a, p)
+            for x in play(mut b, q, 20000, 256) { out.push(x) }
+            let most = step(out)
+            let where = 0u64
+            for n in 1..out.len() / 2 { if (out[2 * n] - out[2 * n - 2]).abs() == most { where = n } }
+            if most >= 3.0 * own + 0.01 { std.test.assert_eq("$text at $at: $most at $where, own $own", 0u64, 1u64) }
+        }
+    }
+}
+
+test "a part rests when its room does, and not before" {
+    let v = after(bare_song()?, [HALL, "{\"set\":\"beats\",\"to\":32}", "{\"set\":\"lines.low\",\"to\":[[0,0.5,40,100],[24,0.5,40,100]]}", "{\"set\":\"parts.bass.mix\",\"to\":{\"width\":1.5,\"bigger\":0.5}}"])?
+    let p = plan(v)?
+    let a = player_new(p, false)
+    let ring = play(mut a, p, 48000, 256)
+    let most = 0.0f32
+    for n in 80000..96000u64 { most = std.f32.max(most, ring[n].abs()) }
+    assert(most > 0.0001)
+    assert(!a.parts[0].rests)
+    let _ = play(mut a, p, 48000 * 9, 256)
+    assert(a.parts[0].rests)
+    let later = play(mut a, p, 48000 * 3, 256)
+    let again = later[2 * 2 * 48000..later.len()]
+    // The same note once more: loud, and close to the first.
+    let loud = 0.0f32
+    for x in again { loud = std.f32.max(loud, x.abs()) }
+    assert(loud > 0.05)
+    std.test.assert_eq("size of the blocks", heard(p, 256) == heard(p, 1000), true)
+}
+
+test "a room rings out to its end, however long the part is silent" {
+    let short = after(bare_song()?, ["{\"set\":\"beats\",\"to\":24}", "{\"set\":\"lines.low\",\"to\":[[0,0.5,40,100],[20,0.5,40,100]]}"])?
+    let x = heard(plan(short)?, 256)
+    let y = heard(plan(after(short, [HALL])?)?, 256)
+    let room = space.room_new()
+    let most = 0.0f32
+    for b in 0..x.len() / 128 {
+        let l: [f32; 64] = [0.0; 64]
+        let r = l
+        for n in 0..64u64 { l[n] = x[128 * b + 2 * n]; r[n] = x[128 * b + 2 * n + 1] }
+        let (hl, hr) = (l, r)
+        space.room_play(mut room, hl[..], hr[..], [0.5f32; 64], [2.0f32; 64], [0.3f32; 64], mut l[..], mut r[..])
+        for n in 0..64u64 { most = std.f32.max(most, std.f32.max((l[n] - y[128 * b + 2 * n]).abs(), (r[n] - y[128 * b + 2 * n + 1]).abs())) }
+    }
+    if most > 0.000001 { std.test.assert_eq("furthest $most", 0u64, 1u64) }
+}
+
+test "an echo comes at its beat, at any tempo, and in seconds with tempo" {
+    let short = after(bare_song()?, ["{\"set\":\"lines.low\",\"to\":[[0,0.25,40,100]]}", "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"back\",\"do\":\"echo\",\"add\":1,\"beats\":1,\"again\":0,\"cutoff\":16000}}"])?
+    for (text, bpm, frames) in [("{\"set\":\"title\",\"to\":\"x\"}", 120u64, 24000u64), ("{\"set\":\"title\",\"to\":\"x\"}", 90, 32000), ("{\"set\":\"sounds.growl.after.back.beats\",\"to\":\"0.3 * tempo\"}", 90, 14400)] {
+        let wet = after(short, ["{\"set\":\"bpm\",\"to\":$bpm}", text.clone()])?
+        let x = heard(plan(after(wet, ["{\"drop\":\"sounds.growl.after.back\"}"])?)?, 256)
+        let y = heard(plan(wet)?, 256)
+        // The echo alone against the note, moved: right only at the right place.
+        let (own, other, both) = (0.0f64, 0.0f64, 0.0f64)
+        for n in 0..12000u64 {
+            let at = 2 * (n + frames)
+            let (a, b) = (x[2 * n].to_f64(), (y[at] - x[at]).to_f64())
+            own = own + a * a
+            other = other + b * b
+            both = both + a * b
+        }
+        let alike = both / std.f64.sqrt(own * other)
+        if !(alike > 0.99) { std.test.assert_eq("$text $bpm: $alike", 0u64, 1u64) }
+    }
+    std.test.assert_eq("too long", refused("{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"back\",\"do\":\"echo\",\"beats\":\"4.5 * tempo\"}}").contains("an echo holds 4"), true)
+}
+
+test "a change just before a note begins leaves the note where it is" {
+    let v = after(bare_song()?, ["{\"set\":\"beats\",\"to\":12}", "{\"set\":\"lines.low\",\"to\":[[0,0.25,40,100],[6,1,40,100],[10,1,45,90]]}", "{\"set\":\"parts.bass.mix\",\"to\":{\"gain\":0.8}}"])?
+    let p = plan(v)?
+    let q = plan(after(v, ["{\"set\":\"low@10.strength\",\"to\":60}"])?)?
+    let whole = heard(p, 256)
+    for ahead in [1u64, 16, 33, 96, 150, 191, 200] {
+        let at = p.parts[0].hits[1].start - ahead
+        let a = player_new(p, false)
+        let out = play(mut a, p, at, 256)
+        let b = player_bare(q, false)
+        take_over(mut b, q, mut a, p)
+        for x in play(mut b, q, 24000, 256) { out.push(x) }
+        let d = far(out, whole[0..out.len()])
+        if d > 0.00001 { std.test.assert_eq("$ahead before: $d", 0u64, 1u64) }
+    }
+}
+
+test "a song brought over is as loud as before in the middle and at the sides" {
+    // PHYZOME 0.7 gave the sides cos and sin of a quarter turn. One that is brought over has its gains times 0.7071.
+    let dry = after(bare_song()?, [SIDE])?
+    let x = heard(plan(dry)?, 256)
+    for pan in [-1.0f64, -0.5, 0.0, 0.6, 1.0] {
+        let y = heard(plan(after(dry, ["{\"set\":\"parts.bass.mix\",\"to\":{\"gain\":0.565685424,\"pan\":$pan}}"])?)?, 256)
+        let turn_by = (1.0 + pan) * 0.7853981633974483
+        let (l, r) = ((0.8 * std.f64.cos(turn_by)).to_f32(), (0.8 * std.f64.sin(turn_by)).to_f32())
+        let most = 0.0f32
+        for n in 0..x.len() / 2 { most = std.f32.max(most, std.f32.max((x[2 * n] * l - y[2 * n]).abs(), (x[2 * n + 1] * r - y[2 * n + 1]).abs())) }
+        std.test.assert_eq("$pan: $most", most < 0.00001, true)
+    }
+}
+
+priv fn gate_level(ms: f32, ends: f32) -> f32 {
+    gate_at(lanes.k4(ms * 48.0), lanes.k4(ends * 48.0), lanes.k4(10.0), lanes.k4(20.0), lanes.k4(3600000.0), lanes.k4(100.0), lanes.k4(0.4)).lane(0)
+}
+test "a gate sinks to its sustain and closes from where it is" {
+    assert((gate_level(10.0, 1000.0) - 1.0).abs() < 0.00001)
+    assert((gate_level(60.0, 1000.0) - 0.7).abs() < 0.00001)
+    assert((gate_level(500.0, 1000.0) - 0.4).abs() < 0.00001)
+    // Let go halfway down: half closed 10 ms later, and no lower for the decay.
+    assert((gate_level(70.0, 60.0) - 0.35).abs() < 0.00001)
+    std.test.assert_eq("closed", gate_level(80.0, 60.0), 0.0)
+}
+
+test "a high saw is the sum of its sines, a low one beside it stays as it was" {
+    let saws = saws_new()
+    let by = std.simd.f32x4.from_array([1000.0 / 48000.0, 3000.0 / 48000.0, 100.0 / 48000.0, 9000.0 / 48000.0])
+    let t = turn_again(by, lanes.k4(1.0) / by)
+    let most = [18u64, 4u64, 0u64, 2u64]
+    for n in 0..97u64 {
+        let p = lanes.k4(n.to_f32() / 97.0)
+        let got = saw_at(p, t, saws[..], t.high)
+        for i in 0..4u64 {
+            if i == 2 { std.test.assert_eq("low", got.lane(i), saw_at(p, t, saws[..], false).lane(i)); continue }
+            let sum = 0.0
+            for k in 1..most[i] + 1 { sum = sum + std.f64.sin(6.283185307179586 * (k * n).to_f64() / 97.0) / k.to_f64() }
+            assert((got.lane(i).to_f64() + 0.6366197723675814 * sum).abs() < 0.0005)
+        }
+    }
+}
+
+test "sections are read in their order, checked, changed and taken back, and nothing sounds other" {
+    let (long, _, _) = changed(song(), change("{\"set\":\"beats\",\"to\":12}"))?
+    let with_them = "{\"set\":\"sections\",\"to\":{\"drop\":[2,2],\"intro\":[1,1]}}"
+    let (next, back, p) = changed(long, change(with_them))?
+    let beats = number_of(next, "", "beats")?
+    let all = sections_of(next, beats)?
+    assert(all.len() == 2 && all[0].id == "intro" && all[1].id == "drop" && all[1].first == 2 && all[1].last == 2)
+    let bare = plan_of(long)?
+    let (a, b) = (player_new(p, false), player_new(bare, false))
+    assert(play(mut a, p, 24000, 256) == play(mut b, bare, 24000, 256))
+    let (home, _, _) = changed(next, back)?
+    assert(home.encode() == long.encode())
+    // One more, one moved, one gone; each with its way back.
+    for text in ["{\"drop\":\"sections.intro\"}", "{\"set\":\"sections.intro\",\"to\":[3,3]}", "{\"set\":\"=sections.end\",\"to\":[3,3]}"] {
+        let (then, undo, _) = changed(next, change(text))?
+        assert(then.encode() != next.encode())
+        let (was, _, _) = changed(then, undo)?
+        assert(was.encode() == next.encode())
+    }
+    let wrong: Vec<(str, str)> = [("[1]", "must be [first"), ("[2,1]", "must be two whole"), ("[0,1]", "must be two whole"), ("[1.5,2]", "must be two whole"), ("[2,3]", "lies over drop"), ("[1,1000]", "goes on behind"), ("\"a\"", "must be [first")]
+    for (to, says) in wrong {
+        let why = try { let _ = changed(next, change("{\"set\":\"sections.intro\",\"to\":$to}"))?; "" } catch { Wrong { at, why } => "$at $why" }
+        std.test.assert_eq("$to: $why", why.starts_with("sections.intro $says"), true)
+    }
+}

@@ -1,0 +1,345 @@
+namespace space
+
+// One knob that makes any sound bigger, from 0, where every sample stays as it
+// is, to 1. It does four things, each along its own line:
+//   wide    what lies above 150 Hz gets wide, what lies below goes to the middle
+//   room    a room around it that grows, without anything below 150 Hz
+//   weight  the octave and the twelfth of what lies below 150 Hz: a small
+//           speaker plays those, and an ear then hears the low note under them
+//   level   all of it is turned down by as much as the three have added
+// It is told nothing about the sound: a sub has nothing to widen and gets
+// weight, a pad has no low end and gets wide and roomy.
+pub const WIDE: f32 = 0.85
+pub const ROOM: f32 = 0.55
+pub const OCTAVE: f32 = 0.22
+pub const TWELFTH: f32 = 0.14
+priv const DAMP: f32 = 0.45
+
+@inline(always)
+priv fn wide_of(b: f32) -> f32 { WIDE * b * (2.0 - b) }
+@inline(always)
+priv fn room_of(b: f32) -> f32 { ROOM * b * (0.4 + 0.6 * b) }
+// What goes into the room fades on the way to 0, or a quick turn there and
+// back would leave a click in it.
+@inline(always)
+priv fn sent_of(b: f32) -> f32 {
+    let u = std.f32.min(2.0 * b, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+@inline(always)
+priv fn time_of(b: f32) -> f32 { 0.6 + 1.2 * b }
+// About how much power all of it adds, as a share of the sound's own.
+@inline(always)
+priv fn added_of(b: f32) -> f32 {
+    let (w, r) = (wide_of(b), room_of(b) * sent_of(b));
+    COPY * COPY * w * w + 0.5 * r * r + 0.03 * b * b
+}
+
+pub struct Bigger {
+    priv high: High, priv copy: Copy, priv room: Room, priv run: u32,
+    // How high the low end swings, and what came of it, above 60 and below 700 Hz.
+    priv swing: f32, priv dull: f32, priv slow: f32, priv slower: f32,
+    // Takes the rest of the low end out of what goes into the copy and the room.
+    priv rest: f32, priv rest_side: f32,
+    // A hit is where the sound is far above what it was just now.
+    priv quick: f32, priv lazy: f32,
+    // How much wider it may get: 1 for a mono sound, 0 for one that has as much
+    // difference as middle. Beyond that it would be hollow in mono.
+    priv apart: f32, priv air_from: f32, priv air_to: f32,
+    // The ear's own filter, for the middle and the difference, before and after.
+    priv ear: [simd<f32, 8>; 3],
+    priv sum: simd<f32, 8>, priv count: u64,
+    // Power before, what was added for each part of `added_of`, a quick look
+    // at the power, and over how many cells.
+    priv own: f32, priv more: f32, priv now: f32, priv then: f32, priv cells: f32,
+    // For how many cells the sound itself has been quieter than what is learned.
+    priv calm: f32,
+    priv from: f32, priv to: f32,
+    // The last it heard, and for how many frames more that dies away.
+    priv last_l: f32, priv last_r: f32, priv seam: u64,
+}
+
+/// Makes `to` the same as `from`. Takes no memory.
+pub fn bigger_into(from: Bigger, mut to: Bigger) {
+    copy_into(from.copy, mut to.copy)
+    room_into(from.room, mut to.room)
+    to.high = from.high; to.run = from.run; to.swing = from.swing; to.dull = from.dull; to.slow = from.slow; to.slower = from.slower
+    to.rest = from.rest; to.rest_side = from.rest_side; to.quick = from.quick; to.lazy = from.lazy; to.apart = from.apart; to.air_from = from.air_from
+    to.air_to = from.air_to; to.ear = from.ear; to.sum = from.sum; to.count = from.count; to.own = from.own; to.more = from.more
+    to.now = from.now; to.then = from.then; to.cells = from.cells; to.calm = from.calm; to.from = from.from; to.to = from.to
+    to.last_l = from.last_l; to.last_r = from.last_r; to.seam = from.seam
+}
+
+pub fn bigger_new() -> Bigger {
+    let none = std.simd.f32x8.splat(0.0)
+    Bigger { high: high_new(), copy: copy_new(), room: room_new(), run: 0, swing: 0.0, dull: 0.0, slow: 0.0, slower: 0.0, rest: 0.0, rest_side: 0.0, quick: 0.0, lazy: 0.0, apart: 0.0, air_from: 0.7, air_to: 0.7, ear: [none; 3],
+        sum: none, count: 0, own: 0.0, more: 0.0, now: 0.0, then: 0.0, cells: 0.0, calm: 0.0, from: 1.0, to: 1.0, last_l: 0.0, last_r: 0.0, seam: 0 }
+}
+
+priv fn is_empty(g: Bigger) -> bool {
+    high_rests(g.high) && g.swing == 0.0 && g.dull == 0.0 && g.slow == 0.0 && g.slower == 0.0 && g.quick == 0.0 && g.lazy == 0.0 && g.now == 0.0
+        && copy_rests(g.copy) && room_rests(g.room)
+}
+
+/// Whether nothing sounds in it any more: then it may be left out until the
+/// next sound. At 0 only its room counts, since it begins anew.
+pub fn bigger_rests(g: Bigger) -> bool { if g.run == 0 { room_rests(g.room) } else { is_empty(g) } }
+
+/// Silences it at once, as if it had never been played.
+pub fn bigger_hush(mut g: Bigger) { room_hush(mut g.room); bigger_fresh(mut g) }
+
+/// As if it had never been played, when nothing sounds in it any more.
+pub fn bigger_fresh(mut g: Bigger) {
+    let none = std.simd.f32x8.splat(0.0)
+    room_fresh(mut g.room); copy_clear(mut g.copy)
+    g.high = high_new(); g.run = 0; g.swing = 0.0; g.dull = 0.0; g.slow = 0.0; g.slower = 0.0; g.rest = 0.0; g.rest_side = 0.0
+    g.quick = 0.0; g.lazy = 0.0; g.apart = 0.0; g.air_from = 0.7; g.air_to = 0.7; g.ear = [none; 3]; g.sum = none; g.count = 0
+    g.own = 0.0; g.more = 0.0; g.now = 0.0; g.then = 0.0; g.cells = 0.0; g.calm = 0.0; g.from = 1.0; g.to = 1.0
+    g.last_l = 0.0; g.last_r = 0.0; g.seam = 0
+}
+
+/// Makes `left` and `right` bigger by `much`, 0 to 1.
+pub fn bigger_play(mut g: Bigger, much: [f32], mut left: [f32], mut right: [f32]) {
+    let count = std.num.min(std.num.min(left.len, right.len), much.len)
+    let from = 0u64
+    // Stretches of one kind, so that the size of the blocks changes no sample.
+    while from < count {
+        let on = much[from] > 0.0
+        let to = from + 1
+        // Never past the end of a cell, where what was learned takes hold.
+        let most = if on && g.run > 0 { CELL - g.count } else { CELL }
+        while to < count && to - from < most && (much[to] > 0.0) == on { to = to + 1 }
+        if on { grown(mut g, much[from..to], mut left[from..to], mut right[from..to]) } else { faded(mut g, to - from) }
+        from = to
+    }
+}
+
+// At 0 nothing is heard of it; what still rings in the room dies away unheard.
+priv fn faded(mut g: Bigger, count: u64) {
+    g.run = 0
+    if room_rests(g.room) { return }
+    let none: [f32; 64] = [0.0; 64]
+    let (a, b) = (none, none)
+    let (time, damp) = ([time_of(0.0); 64], [DAMP; 64])
+    room_play(mut g.room, none[0..count], none[0..count], none[0..count], time[0..count], damp[0..count], mut a[0..count], mut b[0..count])
+}
+
+priv fn begin(mut g: Bigger) {
+    room_anew(mut g.room)
+    g.high = high_new()
+    copy_clear(mut g.copy)
+    g.swing = 0.0
+    g.dull = 0.0
+    g.slow = 0.0
+    g.slower = 0.0
+    g.rest = 0.0
+    g.rest_side = 0.0
+    g.quick = 0.0
+    g.lazy = 0.0
+    g.ear = [all(0.0); 3]
+    g.sum = all(0.0)
+    g.count = 0
+}
+
+priv fn grown(mut g: Bigger, much: [f32], mut left: [f32], mut right: [f32]) {
+    if g.run == 0 { begin(mut g) }
+    let count = std.num.min(std.num.min(left.len, right.len), std.num.min(much.len, 64))
+    let mid: [f32; 64] = [0.0; 64]
+    let (side, high, side_high, low, copy) = (mid, mid, mid, mid, mid)
+    let (l, r, b, add, time, damp) = (mid, mid, mid, mid, mid, [DAMP; 64])
+    for n in 0..count {
+        mid[n] = 0.5 * (left[n] + right[n])
+        side[n] = 0.5 * (left[n] - right[n])
+        b[n] = std.f32.min(much[n], 1.0)
+        add[n] = room_of(b[n])
+        time[n] = time_of(b[n])
+    }
+    let asleep = is_empty(g) && loudest(mid[..]) + loudest(side[..]) == 0.0
+    if asleep {
+        // Only its clocks go on.
+        copy_play(mut g.copy, mid[0..count], mut copy[0..count])
+        room_play(mut g.room, mid[0..count], mid[0..count], add[0..count], time[0..count], damp[0..count], mut left[0..count], mut right[0..count])
+        g.run = std.num.min(g.run + count.to_u32(), SOFT)
+        g.count = (g.count + count) & (CELL - 1)
+        g.ear = [all(0.0); 3]
+        g.sum = all(0.0)
+        g.from = g.to
+        g.air_from = g.air_to
+        return
+    }
+    let ends = g.count + count == CELL
+    let still = high_rests(g.high) && g.swing == 0.0 && loudest(mid[..]) + loudest(side[..]) == 0.0
+    if !still { high_part(mut g.high, mid[0..count], side[0..count], mut high[0..count], mut side_high[0..count], mut low[0..count], ends) }
+    // It sets in softly, or it would start with a click.
+    let soft: [f32; 64] = [1.0; 64]
+    if g.run < SOFT {
+        for n in 0..count { soft[n] = std.num.min(g.run + n.to_u32(), SOFT).to_f32() / SOFT.to_f32() }
+        g.run = std.num.min(g.run + count.to_u32(), SOFT)
+        for n in 0..64u64 { high[n] = high[n] * soft[n]; side_high[n] = side_high[n] * soft[n]; low[n] = low[n] * soft[n] }
+    }
+    if !still { steeper(mut g, high[0..count], side_high[0..count], mut l[0..count], mut r[0..count], ends) }
+    copy_play(mut g.copy, l[0..count], mut copy[0..count])
+    for n in 0..64u64 {
+        let (m, s, by) = (l[n], r[n], sent_of(b[n]))
+        l[n] = by * (m + s)
+        r[n] = by * (m - s)
+    }
+    if !still { weight(mut g, mut low[0..count], ends) }
+    let (x, y) = ([0.0f32; 64], [0.0f32; 64])
+    for n in 0..64u64 {
+        let w = wide_of(b[n]) * (g.air_from + (g.air_to - g.air_from) * (g.count + n + 1).to_f32() / 64.0)
+        let m = mid[n] + b[n] * low[n]
+        let s = (1.0 - w) * side[n] + 2.0 * w * side_high[n] + COPY * w * copy[n]
+        x[n] = m + s
+        y[n] = m - s
+    }
+    room_play(mut g.room, l[0..count], r[0..count], add[0..count], time[0..count], damp[0..count], mut x[0..count], mut y[0..count])
+    level(mut g, b[0..count], mid[0..count], side[0..count], mut x[0..count], mut y[0..count])
+    for n in 0..count { left[n] = x[n]; right[n] = y[n] }
+}
+
+// Another filter, 6 dB for each octave below 250 Hz.
+@inline(always)
+priv fn steeper(mut g: Bigger, high: [f32], side: [f32], mut a: [f32], mut b: [f32], ends: bool) {
+    let (p, q) = (g.rest, g.rest_side)
+    let count = std.num.min(std.num.min(high.len, side.len), std.num.min(a.len, b.len))
+    for n in 0..count {
+        p = p + 0.0322 * (high[n] - p)
+        q = q + 0.0322 * (side[n] - q)
+        a[n] = high[n] - p
+        b[n] = side[n] - q
+    }
+    g.rest = if ends { tiny(p) } else { p }
+    g.rest_side = if ends { tiny(q) } else { q }
+}
+
+// Turns the low end into its octave and twelfth, as loud as they should be for
+// a low end of any loudness.
+@inline(always)
+priv fn weight(mut g: Bigger, mut low: [f32], ends: bool) {
+    let (swing, dull, slow, slower) = (g.swing, g.dull, g.slow, g.slower)
+    for n in 0..low.len {
+        // Falls by half in 40 ms.
+        swing = std.f32.max(low[n].abs(), 0.99964 * swing)
+        let s = low[n] / (swing + 1.0e-6)
+        let x = swing * (OCTAVE * (2.0 * s * s - 1.0) + TWELFTH * s * (4.0 * s * s - 3.0))
+        dull = dull + 0.0876 * (x - dull)
+        slow = slow + 0.00782 * (dull - slow)
+        let y = dull - slow
+        slower = slower + 0.00782 * (y - slower)
+        low[n] = y - slower
+    }
+    g.swing = if ends { tiny(swing) } else { swing }
+    g.dull = if ends { tiny(dull) } else { dull }
+    g.slow = if ends { tiny(slow) } else { slow }
+    g.slower = if ends { tiny(slower) } else { slower }
+}
+
+// Holds it as loud as it came. An average over about two seconds of sound, so
+// that it does not breathe: what the knob does is known at once, how this
+// sound takes it is learned.
+@inline(always)
+priv fn level(mut g: Bigger, b: [f32], mid: [f32], side: [f32], mut x: [f32], mut y: [f32]) {
+    let count = std.num.min(std.num.min(b.len, std.num.min(mid.len, side.len)), std.num.min(x.len, y.len))
+    let (e0, e1, e2) = (g.ear[0], g.ear[1], g.ear[2])
+    let (sum, quick, lazy) = (g.sum, g.quick, g.lazy)
+    let hit: [f32; 64] = [0.0; 64]
+    for n in 0..count {
+        let v = std.simd.f32x8.from_array([mid[n], side[n], 0.5 * (x[n] + y[n]), 0.5 * (x[n] - y[n]), 0.0, 0.0, 0.0, 0.0])
+        // Two filters at 38 Hz, and 4 dB more from 1700 Hz on.
+        e0 = e0 + all(0.00496) * (v - e0)
+        let u = v - e0
+        e1 = e1 + all(0.00496) * (u - e1)
+        let t = u - e1
+        e2 = e2 + all(0.2) * (t - e2)
+        let k = t + all(0.585) * (t - e2)
+        sum = sum + k * k
+        // A hit goes through as loud as it came: what is added comes after it.
+        quick = std.f32.max(mid[n].abs() + side[n].abs(), 0.998 * quick)
+        lazy = lazy + 0.0006 * (quick - lazy)
+        hit[n & 63] = std.f32.min(2.0 * lazy / (quick + 1.0e-9), 1.0)
+    }
+    g.ear = [e0, e1, e2]
+    g.sum = sum
+    g.quick = quick
+    g.lazy = lazy
+    for n in 0..count {
+        let u = (g.count + n + 1).to_f32() / 64.0
+        let by = 1.0 / std.f32.sqrt(1.0 + hit[n & 63] * added_of(b[n]) * (g.from + (g.to - g.from) * u))
+        x[n] = by * x[n]
+        y[n] = by * y[n]
+    }
+    g.count = g.count + count
+    if g.count == CELL { g.quick = tiny(quick); g.lazy = tiny(lazy); g.count = 0; learn(mut g, added_of(b[count - 1])) }
+}
+
+priv fn learn(mut g: Bigger, share: f32) {
+    let k = std.simd.f32x8.to_array(g.sum)
+    let (before, side, after) = ((k[0] + k[1]) / 64.0, k[1] / 64.0, (k[2] + k[3]) / 64.0)
+    g.sum = all(0.0)
+    if before + after < 1.0e-24 { g.ear = [all(0.0); 3] }
+    g.from = g.to
+    g.air_from = g.air_to
+    if !(before < 4096.0 && after < 4096.0) { g.ear = [all(0.0); 3]; return }
+    g.now = tiny(g.now + 0.05 * (before - g.now))
+    g.then = tiny(g.then + 0.05 * (after - g.then))
+    // Cells that teach nothing let the old ones count for less, or a sound with
+    // long gaps would take for ever to be learned after another one.
+    let fewer = if g.cells > 300.0 { g.cells - 1.0 } else { g.cells }
+    if before < 1.0e-9 || share < 1.0e-5 { g.cells = fewer; return }
+    if g.now < 0.2 * g.own {
+        // In a gap mostly the room is heard, and that says nothing about the
+        // sound. But if the sound itself was heard for a fifth of a second since
+        // it was last loud, it got quieter, and what was learned of the louder one must not outweigh it.
+        if g.then - g.now > 4.0 * share * g.now { g.cells = fewer; return }
+        g.calm = g.calm + 1.0
+        if g.calm < 150.0 { g.cells = fewer; return }
+        let by = g.now / g.own
+        g.own = by * g.own
+        g.more = by * g.more
+        g.apart = by * g.apart
+        g.cells = std.f32.min(g.cells, 75.0)
+    }
+    g.calm = 0.0
+    g.cells = std.f32.min(g.cells + 1.0, 1500.0)
+    g.own = g.own + (before - g.own) / g.cells
+    g.more = g.more + ((after - before) / share - g.more) / g.cells
+    g.apart = g.apart + (side - g.apart) / g.cells
+    let free = std.f32.max(1.0 - 2.0 * g.apart / g.own, 0.0)
+    g.air_to = (75.0 * 0.7 + g.cells * free) / (75.0 + g.cells)
+    // The first tenth of a second trusts what most sounds do.
+    let learned = std.f32.min(std.f32.max(g.more / g.own, -1.0), 6.0)
+    g.to = (75.0 + g.cells * learned) / (75.0 + g.cells)
+}
+
+/// `to`, which is empty, becomes what `from` is, in the memory it has.
+pub fn bigger_over(mut to: Bigger, from: Bigger) {
+    bigger_stands(mut to, from)
+    room_over(mut to.room, from.room)
+}
+/// What it hears breaks off here: the last of that dies away over 4 ms, or its copy gives the edge out again later.
+pub fn bigger_breaks(mut g: Bigger) { g.seam = SEAM }
+/// Before `bigger_play`, for one that may break off.
+pub fn bigger_hears(mut g: Bigger, count: u64, mut left: [f32], mut right: [f32]) {
+    if g.seam > 0 { for n in 0..count { if g.seam > 0 {
+        g.seam = g.seam - 1
+        let much = g.seam.to_f32() / SEAM.to_f32()
+        left[n] = left[n] + much * g.last_l
+        right[n] = right[n] + much * g.last_r
+    } } } else if count > 0 { g.last_l = left[count - 1]; g.last_r = right[count - 1] }
+}
+priv const SEAM: u64 = 192
+/// Lending, as with a room.
+pub fn bigger_stood(mut to: Bigger, from: Bigger) { bigger_stands(mut to, from); room_stood(mut to.room, from.room) }
+pub fn bigger_lends(mut from: Bigger, mut s: Store) { room_lends(mut from.room, mut s) }
+pub fn bigger_fetches(mut from: Bigger, mut s: Store) { room_fetches(mut from.room, mut s) }
+pub fn bigger_back(mut to: Bigger, mut from: Bigger) { room_back(mut to.room, mut from.room) }
+// All but the room. Every field has to stand here.
+priv fn bigger_stands(mut to: Bigger, from: Bigger) {
+    copy_over(mut to.copy, from.copy)
+    to.high = from.high; to.run = from.run; to.swing = from.swing; to.dull = from.dull; to.slow = from.slow; to.slower = from.slower; to.rest = from.rest
+    to.rest_side = from.rest_side; to.quick = from.quick; to.lazy = from.lazy; to.apart = from.apart; to.air_from = from.air_from; to.air_to = from.air_to; to.ear = from.ear
+    to.sum = from.sum; to.count = from.count; to.own = from.own; to.more = from.more; to.now = from.now; to.then = from.then; to.cells = from.cells
+    to.calm = from.calm; to.from = from.from; to.to = from.to
+    to.last_l = from.last_l; to.last_r = from.last_r; to.seam = from.seam
+}

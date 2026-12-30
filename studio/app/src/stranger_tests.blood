@@ -1,0 +1,470 @@
+namespace app
+
+// Song folders that come from strangers. All they name lies in a folder that the test makes itself.
+
+priv fn st_bed(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, live.LiveError } {
+    let dir = "${ss_resolve_path(["../tmp", "../../tmp", "../../../tmp"])?}/stranger-$name-${std.perf.now_ns()}"
+    std.sys.Fs.remove_tree(dir)?
+    std.sys.Fs.make_dir_all("$dir/got")?
+    std.sys.Fs.resolve(dir)?
+}
+priv fn st_song() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    read_song_file("studio/tests/studio/new-song.json")?
+}
+priv fn st_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+/// A folder that is nobody else's, with one file. What `st_seen` says of it must stay.
+priv fn st_private(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = "$dir/private"
+    std.sys.Fs.make_dir_all(at)?
+    std.sys.Fs.write("$at/mine.txt", std.bytes.of_str("mine\n"))?
+    st_mode(at, 448u32)?
+    at
+}
+priv fn st_seen(at: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = "${std.sys.Fs.stat(at)?.mode & 511u16}"
+    for f in std.sys.Fs.list(at)? { out.push(" ${f.name}=${std.sys.Fs.read_text("$at/${f.name}")?}") }
+    out
+}
+priv fn st_same(at: str, was: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let now = st_seen(at)?
+    if now != was { std.sys.Stdio.eprintln("WAS $was\nNOW ${now[0..std.num.min(now.len(), 900u64)]}") }
+    assert now == was
+}
+/// One step of the hand as the window does it; what the window says then.
+priv fn st_step(mut sess: SongSession, gain: f64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let d = new_desk(sess.current_info)
+    let id = "pad"
+    d.app.pending_commits.push(ss_make_edit(ss_find_part(sess.current_info, id), id, "gain", gain))
+    sess.hand = sess.hand + 1u64
+    let _ = drain_pending_commits(mut sess, mut d.app)
+    // As the window's turn goes on.
+    say_trouble(mut d.app, mut sess)
+    d.app.notice_text.clone()
+}
+/// A line of versions.jsonl that checks out. `more`: the fields from `size` on.
+priv fn st_line(n: str, more: str) -> str {
+    let body = "{\"n\":$n,\"time\":\"2026-12-24T00:00:00Z\",\"who\":\"x\",\"made\":\"edit\",\"join\":false,\"never\":[],\"label\":\"l\",\"what\":\"w\",$more"
+    "$body,\"check\":\"${body.len()} ${std.hash.crc32c(body)}\"}\n"
+}
+priv fn st_whole(n: str, name: str, text: str) -> str { st_line(n, "\"size\":${text.len()},\"sum\":${std.hash.crc32c(text)},\"whole\":\"$name\",\"cuts\":[]") }
+
+test "a folder of versions that is a link: nothing is written where it leads, and the window says it" { provide { std.sys.Host } { st_case1()? } }
+priv fn st_case1() needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    for dangling in [false, true] {
+        let dir = st_bed("folder-link")?
+        let path = "$dir/got/song.json"
+        atomic_write_text(path, st_song()?)?
+        st_mode(path, 438u32)?
+        let private = st_private(dir)?
+        let was = st_seen(private)?
+        std.sys.Fs.symlink(if dangling { "$private/more" } else { private.clone() }, "$dir/got/song versions")?
+        let sess = SongSession.open(path, .None)?
+        st_same(private, was)?
+        assert sess.trouble.contains("link")
+        let before = read_song_file(path)?
+        let said = st_step(mut sess, 0.21)
+        std.sys.Stdio.eprintln("SAID $said")
+        assert said.contains("link") && said.contains("song versions") && said.len() <= NOTICE_MOST
+        assert st_seen(private)? == was
+        // A song whose versions cannot be kept is not saved, and says so.
+        assert read_song_file(path)? == before && sess.history.current_json() == read_song_file(path)?
+        // The link is gone: all goes on.
+        std.sys.Fs.remove("$dir/got/song versions")?
+        let _ = sess.take_trouble()
+        assert st_step(mut sess, 0.22).starts_with("Saved") && read_song_file(path)? != before
+        assert std.sys.Fs.lstat("$dir/got/song versions")?.kind is .Dir && st_seen(private)? == was
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a link put there while the song is open, or a pipe in the place of the log: refused as well" {
+    provide { std.sys.Host } {
+        for pipe in [false, true] {
+            let dir = st_bed("later")?
+            let path = "$dir/got/song.json"
+            atomic_write_text(path, st_song()?)?
+            let private = st_private(dir)?
+            let was = st_seen(private)?
+            let sess = SongSession.open(path, .None)?
+            assert sess.trouble == "" && st_step(mut sess, 0.21).starts_with("Saved")
+            let folder = "$dir/got/song versions"
+            let before = read_song_file(path)?
+            if pipe {
+                std.sys.Fs.remove("$folder/versions.jsonl")?
+                st_pipe("$folder/versions.jsonl")?
+            } else {
+                std.sys.Fs.rename(folder, "$dir/away")?
+                std.sys.Fs.symlink(private, folder)?
+            }
+            let said = st_step(mut sess, 0.22)
+            assert said.contains(if pipe { "moved away: versions.jsonl" } else { "link is gone: song versions" })
+            assert read_song_file(path)? == before
+            st_same(private, was)?
+            // Opened like that, it does not wait for the pipe.
+            assert SongSession.open(path, .None)?.trouble != ""
+            // Put right again, the window goes on.
+            if pipe { std.sys.Fs.remove_tree(folder)? } else { std.sys.Fs.remove(folder)?; std.sys.Fs.rename("$dir/away", folder)? }
+            assert st_step(mut sess, 0.23).starts_with("Saved")
+            let now = read_song_file(path)?
+            assert pipe || (sess.undo() is .Some(_) && read_song_file(path)? != now)
+            std.sys.Fs.remove_tree(dir)?
+        }
+        // The song itself: a pipe is no song, and nobody waits for it.
+        let dir = st_bed("pipe")?
+        st_pipe("$dir/got/song.json")?
+        assert no_song("$dir/got/song.json") == "it is not an ordinary file"
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+priv fn st_pipe(path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/mkfifo")
+    cmd.args = [path.clone()]
+    let _ = std.sys.Process.run_status(cmd)?
+}
+
+test "a log that is a link: no line goes into the file it leads to" { provide { std.sys.Host } { st_case2()? } }
+priv fn st_case2() needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let dir = st_bed("log-link")?
+    let path = "$dir/got/song.json"
+    atomic_write_text(path, st_song()?)?
+    let private = st_private(dir)?
+    let was = st_seen(private)?
+    std.sys.Fs.make_dir_all("$dir/got/song versions")?
+    std.sys.Fs.symlink("$private/mine.txt", "$dir/got/song versions/versions.jsonl")?
+    let sess = SongSession.open(path, .None)?
+    st_same(private, was)?
+    assert sess.trouble.contains("link")
+    let said = st_step(mut sess, 0.21)
+    assert said.contains("link") && said.contains("versions.jsonl") && said.len() <= NOTICE_MOST
+    assert st_seen(private)? == was
+    std.sys.Fs.remove_tree(dir)?
+}
+
+test "a version names only a plain file of its own folder" { provide { std.sys.Host } { st_case3()? } }
+priv fn st_case3() needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let dir = st_bed("whole")?
+    let path = "$dir/got/song.json"
+    let text = st_song()?
+    atomic_write_text(path, text)?
+    let folder = "$dir/got/song versions"
+    std.sys.Fs.make_dir_all("$folder/whole 5.json")?
+    for at in ["$dir/away.json", "$folder/whole 1.json", "$folder/other.txt"] { std.sys.Fs.write(at, std.bytes.of_str(text))? }
+    std.sys.Fs.symlink("$dir/away.json", "$folder/whole 2.json")?
+    let log = "${st_whole("1", "whole 1.json", text)}${st_whole("2", "whole 2.json", text)}${st_whole("3", "../../away.json", text)}${st_whole("4", "$dir/away.json", text)}${st_whole("5", "whole 5.json", text)}${st_whole("6", "whole /../../../away.json", text)}${st_whole("7", ".", text)}${st_whole("8", "other.txt", text)}"
+    std.sys.Fs.write("$folder/versions.jsonl", std.bytes.of_str(log))?
+    let read = ""
+    for n in 1..9u64 { if versions.version_text(folder, n)?.is_some() { read.push("$n ") } }
+    if read != "1 " { std.sys.Stdio.eprintln("READ $read") }
+    assert read == "1 "
+    // It opens, and goes on.
+    let sess = SongSession.open(path, .None)?
+    assert st_step(mut sess, 0.21).starts_with("Saved")
+    std.sys.Fs.remove_tree(dir)?
+}
+
+test "a versions file with absurd numbers opens, says so where it can, and is gone on with" { provide { std.sys.Host } { st_case4()? } }
+priv fn st_case4() needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let text = st_song()?
+    let rest = "\"sum\":1,\"whole\":\"\",\"cuts\":[\"0 0 x\"]"
+    let good = st_whole("1", "whole 1.json", text)
+    let logs: Vec<str> = [
+        st_whole("18446744073709551615", "whole 1.json", text),
+        "$good${st_whole("18446744073709551615", "whole 1.json", text)}",
+        "$good${st_whole("18446744073709551614", "whole 1.json", text)}${st_whole("18446744073709551615", "whole 1.json", text)}",
+        "$good${st_whole("1000000000", "whole 1.json", text)}${st_whole("1000000001", "whole 1.json", text)}",
+        "$good${st_whole("-1", "whole 1.json", text)}${st_whole("1e30", "whole 1.json", text)}",
+        "$good${st_line("2", "\"size\":18446744073709551615,$rest")}",
+        "$good${st_line("2", "\"size\":4611686018427387904,$rest")}",
+        "$good${st_line("2", "\"size\":-5,$rest")}",
+        "$good${st_line("2", "\"size\":5,\"sum\":1,\"whole\":\"\",\"cuts\":[\"18446744073709551615 18446744073709551615 x\"]")}",
+        "$good${st_line("2", "\"size\":5,\"sum\":1,\"whole\":\"\",\"cuts\":[\"5 18446744073709551611 x\",\"-1 2 x\",\"99999999999999999999 0 \"]")}",
+    ]
+    for i in 0..logs.len() {
+        let dir = st_bed("numbers")?
+        let path = "$dir/got/song.json"
+        atomic_write_text(path, text)?
+        let folder = "$dir/got/song versions"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write("$folder/whole 1.json", std.bytes.of_str(text))?
+        std.sys.Fs.write("$folder/versions.jsonl", std.bytes.of_str(logs[i]))?
+        let sess = SongSession.open(path, .None)?
+        let _ = sess.take_trouble()
+        assert st_step(mut sess, 0.21).starts_with("Saved")
+        let one = read_song_file(path)?
+        assert st_step(mut sess, 0.22).starts_with("Saved")
+        // What was kept is there after a new start, and Undo leads to it.
+        sess = SongSession.open(path, .None)?
+        let back = sess.undo() is .Some(_)
+        if !back || read_song_file(path)? != one { std.sys.Stdio.eprintln("LOG $i undone $back ${sess.not_written}"); std.sys.Stdio.eprintln(std.sys.Fs.read_text("$folder/versions.jsonl")?) }
+        assert back && read_song_file(path)? == one
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a versions file of absurd length is not read, and the window says what is in the way" { provide { std.sys.Host } { st_case5()? } }
+priv fn st_case5() needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let dir = st_bed("long")?
+    let path = "$dir/got/song.json"
+    let text = st_song()?
+    atomic_write_text(path, text)?
+    let folder = "$dir/got/song versions"
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write("$folder/whole 1.json", std.bytes.of_str(text))?
+    std.sys.Fs.write("$folder/versions.jsonl", std.bytes.of_str(st_whole("1", "whole 1.json", text)))?
+    // Nearly all of it is a hole: it takes no room on the disk.
+    st_long("$folder/versions.jsonl", 300000000u64)?
+    let sess = SongSession.open(path, .None)?
+    assert std.sys.Fs.stat("$folder/versions.jsonl")?.len == 300000000u64
+    assert sess.trouble.contains("too large") && sess.trouble.len() <= NOTICE_MOST
+    assert st_step(mut sess, 0.21).contains("too large")
+    std.sys.Fs.remove_tree(dir)?
+}
+priv fn st_long(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, len)?
+}
+
+priv fn st_folder(dir: str, song: str, log: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/got/song.json"
+    atomic_write_text(path, song)?
+    std.sys.Fs.make_dir_all("$dir/got/song versions")?
+    std.sys.Fs.write("$dir/got/song versions/versions.jsonl", std.bytes.of_str(log))?
+    path
+}
+priv fn st_kept(dir: str, n: u64, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/got/song versions")?
+    std.sys.Fs.write("$dir/got/song versions/whole $n.json", std.bytes.of_str(text))?
+    st_whole("$n", "whole $n.json", text)
+}
+
+test "versions that cannot be played cost one reading of the log at opening, and an end" {
+    provide { std.sys.Host } {
+        let dir = st_bed("many")?
+        let song = st_song()?
+        std.sys.Fs.make_dir_all("$dir/got/song versions")?
+        std.sys.Fs.write("$dir/got/song versions/whole 1.json", std.bytes.of_str("ab"))?
+        let log = ""
+        for n in 1..401u64 { log.push(st_whole("$n", "whole 1.json", "ab")) }
+        let sess = SongSession.open(st_folder(dir, song, log)?, .None)?
+        std.sys.Stdio.eprintln("LOGS ${sess.says.logs} TRIED ${sess.says.tried}")
+        assert sess.says.logs == 1u64 && sess.says.tried == 1u64
+        assert !sess.can_undo() && sess.undo() is .None && sess.not_written == "Nothing to undo"
+        // All of them different: at some number it ends, and the next look does not begin again.
+        std.sys.Fs.remove_tree("$dir/got")?
+        log = ""
+        for n in 1..1500u64 { log.push(st_kept(dir, n, "no song $n")?) }
+        sess = SongSession.open(st_folder(dir, song, log)?, .None)?
+        assert sess.says.logs == 1u64 && sess.says.tried == 1000u64
+        // Undo can be pressed, so that the window can say why it leads nowhere.
+        assert sess.can_undo() && sess.undo() is .None && sess.not_written == "The versions before this cannot be played" && sess.says.logs == 0u64
+        // A step of one's own is still taken back, and there it ends again without another reading.
+        let before = read_song_file(sess.path)?
+        assert st_step(mut sess, 0.21).starts_with("Saved") && sess.can_undo()
+        assert sess.undo() is .Some(_) && read_song_file(sess.path)? == before && sess.says.logs == 0u64 && sess.can_redo()
+        assert sess.undo() is .None && sess.not_written == "The versions before this cannot be played" && read_song_file(sess.path)? == before
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "numbers that go down in the log cost none of the person's own versions" {
+    provide { std.sys.Host } {
+        let dir = st_bed("down")?
+        let text = st_song()?
+        std.sys.Fs.make_dir_all("$dir/got/song versions")?
+        std.sys.Fs.write("$dir/got/song versions/whole 1.json", std.bytes.of_str(text))?
+        let log = ""
+        for n in ["1", "1000000000", "1000000001", "6", "5"] { log.push(st_whole(n, "whole 1.json", text)) }
+        let path = st_folder(dir, text, log)?
+        let own: Vec<str> = []
+        let sess = SongSession.open(path, .None)?
+        for g in [0.21f64, 0.22, 0.23] { assert st_step(mut sess, g).starts_with("Saved"); own.push(read_song_file(path)?) }
+        sess = SongSession.open(path, .None)?
+        assert !sess.trouble.contains("damaged")
+        for k in [1u64, 0u64] {
+            assert sess.undo() is .Some(_)
+            assert read_song_file(path)? == own[k]
+        }
+        assert sess.undo() is .Some(_) && read_song_file(path)? == text
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a song that is a link out of its folder says at opening which file is changed" {
+    provide { std.sys.Host } {
+        let dir = st_bed("song-link")?
+        let home = "$dir/a folder with a long name, long enough to be cut off somewhere/größer"
+        std.sys.Fs.make_dir_all("$dir/other")?
+        std.sys.Fs.make_dir_all(home)?
+        for real in ["$dir/other/mine.json", "$home/mine.json", "$dir/other/${"long name ".repeat(9u64)}.json"] {
+            atomic_write_text(real, st_song()?)?
+            let path = "$dir/got/song.json"
+            std.sys.Fs.symlink(real, path)?
+            let sess = SongSession.open(path, .None)?
+            std.sys.Stdio.eprintln("SAID ${sess.adds}")
+            assert sess.adds.contains("link") && sess.adds.contains(if real.contains("long name ") { ".json" } else if real.contains("other") { "other/mine.json" } else { "größer/mine.json" })
+            assert sess.adds.len() <= NOTICE_MOST && !sess.adds.contains(dir)
+            assert st_step(mut sess, 0.21).starts_with("Saved") && read_song_file(real)? == sess.history.current_json()
+            std.sys.Fs.remove(path)?
+        }
+        // A link beside the song, and a plain song, need no words.
+        std.sys.Fs.symlink("other.json", "$dir/got/song.json")?
+        atomic_write_text("$dir/got/other.json", st_song()?)?
+        assert SongSession.open("$dir/got/song.json", .None)?.adds == "" && SongSession.open("$dir/got/other.json", .None)?.adds == ""
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a copy that cannot be written whole leaves no folder behind" {
+    let left = 0u64
+    let failed = 0u64
+    for kind in [0u64, 1u64] { for at in 1..60u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/m/a/song audio")?
+            write_new("/m/a/song audio/v.wav", "made up ".repeat(40u64))?
+            let json = "{\"recordings\":{\"v\":{\"file\":\"v.wav\"}},\"more\":\"${"x".repeat(600u64)}\"}"
+            std.sim.Disk.faults(if kind == 0u64 { std.sim.SimFsFaults { eio_at: 0u64, space: at * 25u64 } } else { std.sim.SimFsFaults { eio_at: at, space: 0u64 } })
+            let bad = song_into("/m/b", json, "/m/a/song.json") is .Err(_)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            if bad { failed = failed + 1u64; if std.sys.Fs.exists("/m/b")? { left = left + 1u64 } }
+            else { assert std.sys.Fs.read_text("/m/b/song.json")? == json && std.sys.Fs.read_text("/m/b/song audio/v.wav")?.len() == 320u64 }
+        }
+    } }
+    assert failed > 10u64 && left == 0u64
+}
+
+test "a copy takes a protected recording along, and none that fills the disk" {
+    provide { std.sys.Host } {
+        let dir = st_bed("copies")?
+        let from = "$dir/got/song.json"
+        std.sys.Fs.make_dir_all("$dir/got/song audio")?
+        write_new("$dir/got/song audio/v.wav", "made up")?
+        st_mode("$dir/got/song audio/v.wav", 292u32)?
+        let json = "{\"recordings\":{\"v\":{\"file\":\"v.wav\"}}}"
+        assert song_into("$dir/b", json, from) is .Ok(_)
+        assert std.sys.Fs.read_text("$dir/b/song audio/v.wav")? == "made up"
+        write_new("$dir/got/song audio/long.wav", "")?
+        st_long("$dir/got/song audio/long.wav", 600000000u64)?
+        // More than half an hour of one take is a recording still.
+        assert song_into("$dir/d", "{\"recordings\":{\"v\":{\"file\":\"long.wav\"}}}", from) is .Ok(_)
+        std.sys.Fs.remove_tree("$dir/d")?
+        st_long("$dir/got/song audio/long.wav", 1200000000u64)?
+        assert song_into("$dir/c", "{\"recordings\":{\"v\":{\"file\":\"long.wav\"}}}", from) is .Err(why) && why.contains("too large")
+        assert !std.sys.Fs.exists("$dir/c")?
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+// A short song with one note at this beat.
+priv fn st_one(beat: str) -> str {
+    "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":8,\"sounds\":{\"s\":{\"title\":\"S\",\"knobs\":{\"length\":{\"name\":\"Length\",\"unit\":\"ms\",\"low\":30,\"high\":900,\"start\":170,\"scale\":\"log\"}},\"main\":[\"length\"],\"voice\":[{\"as\":\"amp\",\"do\":\"fall\",\"time\":\"length\"},{\"as\":\"body\",\"do\":\"sine\"}],\"out\":\"body * amp * vel\",\"ends\":\"amp\"}},\"lines\":{\"l\":[[$beat,1,40,100]]},\"parts\":{\"a\":{\"sound\":\"s\",\"line\":\"l\"}}}"
+}
+
+test "a file with an absurd beat can be put right from the window, and is never written over unkept" {
+    provide { std.sys.Host } {
+        let dir = st_bed("put-back")?
+        let path = "$dir/got/song.json"
+        let (first, far) = (st_one("0"), st_one("1e300"))
+        atomic_write_text(path, first)?
+        let sess = SongSession.open(path, .None)?
+        atomic_write_text(path, far)?
+        assert sess.poll_external(1u64, true) is .None && sess.outside_why.contains("beat")
+        assert sess.poll_external(5000000000u64, true) is .None && sess.file_broken
+        for n in 1..1000u64 { std.sys.Fs.write(if n == 1u64 { "$dir/got/song broken.json" } else { "$dir/got/song broken $n.json" }, [])? }
+        let said = sess.put_back()
+        assert read_song_file(path)? == far && !said.starts_with("Your song is back")
+        std.sys.Fs.remove("$dir/got/song broken 7.json")?
+        assert sess.put_back().starts_with("Your song is back") && read_song_file(path)? == first
+        assert std.sys.Fs.read_text("$dir/got/song broken 7.json")? == far
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "versions told as changes to one that cannot be played are each tried once" {
+    provide { std.sys.Host } {
+        let dir = st_bed("changes")?
+        let log = st_kept(dir, 1u64, "ab")?
+        let text = "ab"
+        for n in 2..301u64 {
+            let cut = "${text.len()} 0 x"
+            text.push("x")
+            log.push(st_line("$n", "\"size\":${text.len()},\"sum\":${std.hash.crc32c(text)},\"whole\":\"\",\"cuts\":[\"$cut\"]"))
+        }
+        let sess = SongSession.open(st_folder(dir, st_song()?, log)?, .None)?
+        assert sess.says.logs == 1u64 && sess.says.tried == 300u64 && !sess.can_undo()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "long versions that cannot be played end the search in good time" {
+    provide { std.sys.Host } {
+        let dir = st_bed("long-ones")?
+        let song = st_song()?
+        let log = ""
+        for n in 1..41u64 { log.push(st_kept(dir, n, "{\"one\":1,\"n\":$n,\"x\":[${"1.25,".repeat(800000u64)}0]}")?) }
+        let path = st_folder(dir, song, log)?
+        let from = std.perf.now_ns()
+        let sess = SongSession.open(path, .None)?
+        let took = (std.perf.now_ns() - from) / 1000000u64
+        std.sys.Stdio.eprintln("LONG ONES $took ms, tried ${sess.says.tried}")
+        assert sess.says.tried == 34u64 && took < 15000u64 && sess.can_undo()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "Undo finds the good version behind a hundred and twenty that cannot be played" {
+    provide { std.sys.Host } {
+        let dir = st_bed("behind")?
+        let song = st_song()?
+        let good = song.replace("\"bpm\": 140.0", "\"bpm\": 141.0")
+        assert good != song
+        let log = st_kept(dir, 1u64, good)?
+        for n in 2..122u64 { log.push(st_kept(dir, n, song.replace("\"bpm\": 140.0", "\"bpm\": \"$n\""))?) }
+        let from = std.perf.now_ns()
+        let sess = SongSession.open(st_folder(dir, song, log)?, .None)?
+        std.sys.Stdio.eprintln("BEHIND ${(std.perf.now_ns() - from) / 1000000u64} ms, tried ${sess.says.tried}")
+        assert sess.says.back && sess.undo() is .Some(_) && read_song_file(sess.path)? == good
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a song whose ten thousand undo lines lead nowhere opens soon" {
+    provide { std.sys.Host } {
+        let dir = st_bed("nowhere")?
+        let song = st_song()?
+        let log = ""
+        for n in 1..20001u64 {
+            let body = "{\"n\":$n,\"time\":\"2026-12-24T00:00:00Z\",\"who\":\"x\",\"made\":\"${if n > 10000u64 { "undo" } else { "edit" }}\",\"never\":[],\"what\":\"w\",\"size\":2,\"sum\":$n,\"whole\":\"whole 1.json\",\"cuts\":[]"
+            log.push("$body,\"check\":\"${body.len()} ${std.hash.crc32c(body)}\"}\n")
+        }
+        let path = st_folder(dir, song, log)?
+        let from = std.perf.now_ns()
+        let sess = SongSession.open(path, .None)?
+        let took = (std.perf.now_ns() - from) / 1000000u64
+        std.sys.Stdio.eprintln("NOWHERE $took ms")
+        assert sess.history.current_json() == song && took < 3000u64
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a file far too long in the song's place can be put right from the window" {
+    provide { std.sys.Host } {
+        let dir = st_bed("too-long")?
+        let path = "$dir/got/song.json"
+        let first = st_song()?
+        atomic_write_text(path, first)?
+        st_mode(path, 384u32)?
+        let sess = SongSession.open(path, .None)?
+        // Nearly all of it is a hole: copied, it would fill the disk.
+        st_long(path, 40000000000u64)?
+        assert sess.poll_external(1u64, true) is .None && !sess.file_broken
+        assert sess.poll_external(5000000000u64, true) is .None && sess.file_broken
+        assert sess.put_back().starts_with("Your song is back") && read_song_file(path)? == first && !sess.file_broken
+        assert std.sys.Fs.stat("$dir/got/song broken.json")?.len == 40000000000u64 && (std.sys.Fs.stat(path)?.mode & 511u16) == 384u16
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

@@ -1,0 +1,81 @@
+namespace app
+
+// A track keeps its colour whatever comes, goes or moves beside it, and nothing about colours is written into the song.
+
+priv fn tc_of(path: str) -> Vec<(str, u64)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let out: Vec<(str, u64)> = []
+    for p in read_song(read_song_file(path)?)?.parts { out.push((p.id.clone(), p.colour)) }
+    out
+}
+/// Who of `was` has another colour now.
+priv fn tc_changed(was: Vec<(str, u64)>, now: Vec<(str, u64)>) -> str {
+    let out = ""
+    for (id, colour) in was { for (other, q) in now { if id == other && colour != q { out = "$out $id" } } }
+    out
+}
+priv fn tc_alike(now: Vec<(str, u64)>) -> str {
+    let out = ""
+    for i in 1..now.len() { if now[i].1 == now[i - 1].1 { out = "$out ${now[i].0}" } }
+    out
+}
+
+test "every new, copied, pasted, cut, renamed and deleted track leaves the colours of the others, and none is like its neighbour" {
+    provide { std.sys.Host } {
+        let path = es_new("track-colours")?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        assert put(mut sess, es_part(sess.part_now, "new|0")) == ""
+        let first = sess.part_now.clone()
+        // Always behind the first, so that all others move down.
+        for k in 0..20u64 {
+            let was = tc_of(path)?
+            assert put(mut sess, es_part(first, if k % 3 == 2 { "copy" } else { "new|${k % (live.NEW_SOUNDS.len() + 1)}" })) == ""
+            let now = tc_of(path)?
+            std.test.assert_eq("$k", (tc_changed(was, now), tc_alike(now), now.len()), ("", "", was.len() + 1))
+            // The first eight are all different.
+            if now.len() <= 8 { for a in 0..now.len() { for b in 0..a { assert now[a].1 != now[b].1 } } }
+        }
+        let was = tc_of(path)?
+        let (fifth, last) = (was[4].clone(), was[was.len() - 1].0.clone())
+        // Renamed: the same colour under the other name.
+        assert put(mut sess, es_part(fifth.0, "name|other")) == ""
+        let now = tc_of(path)?
+        assert tc_changed(was, now) == "" && now[4].0 == "other" && now[4].1 == fifth.1
+        // Cut and put in elsewhere, as a track is moved.
+        let clip = part_text(std.json.Value.parse(read_song_file(path)?)?, "other")
+        assert put(mut sess, es_part("other", "delete")) == ""
+        assert tc_changed(now, tc_of(path)?) == ""
+        assert put(mut sess, es_part(last, "paste|$clip")) == ""
+        let moved = tc_of(path)?
+        assert tc_changed(now, moved) == "" && moved.len() == now.len() && moved[moved.len() - 1].0 == "other" && moved[moved.len() - 1].1 == fifth.1
+        // Undo, and opened anew.
+        assert sess.undo().is_some() && sess.undo().is_some() && tc_changed(now, tc_of(path)?) == "" && tc_of(path)?.len() == now.len()
+        let again = SongSession.open(path, .None)?
+        for i in 0..now.len() { std.test.assert_eq("opened anew", again.current_info.parts[i].colour, now[i].1) }
+    }
+}
+
+test "a track that another program adds, moves or renames leaves all colours, also in the oldest songs" {
+    let song = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":8,\"sounds\":{\"a\":${NEW_VOICES[0].1},\"b\":${NEW_VOICES[1].1},\"g\":{\"title\":\"g\",\"knobs\":{},\"after\":[]}},\"lines\":{\"low\":[[0,1,40,90]],\"high\":[[0,1,60,90]],\"above\":[[0,1,64,90]]},\"parts\":{PARTS}}"
+    let (bass, keys, group) = ("\"bass\":{\"sound\":\"a\",\"line\":\"low\"}", "\"keys\":{\"sound\":\"b\",\"line\":\"high\"}", "\"all\":{\"sound\":\"g\"}")
+    let was = read_song(song.replace("{PARTS}", "{$bass,$keys,$group}"))?.parts
+    let second = "\"second\":{\"sound\":\"b\",\"line\":\"above\"}"
+    let more = read_song(song.replace("{PARTS}", "{$second,$group,${keys.replace("\"keys\"", "\"bells\"")},$bass}"))?.parts
+    assert more[3].id == "bass" && more[3].colour == was[0].colour && more[2].id == "bells" && more[2].colour == was[1].colour && more[1].colour == was[2].colour
+    // Two tracks of one sound with notes of their own are told apart; another sound for the same notes changes nothing.
+    assert more[0].colour == live.track_colour("above") && more[0].colour != more[2].colour
+    let other = read_song(song.replace("{PARTS}", "{$bass,${keys.replace("\"b\"", "\"a\"")}}"))?.parts
+    assert other[1].colour == was[1].colour
+    // A copy of what the window holds has them too.
+    let info = read_song(song.replace("{PARTS}", "{$bass,$keys}"))?
+    assert clone_song_info(info).parts[1].colour == was[1].colour
+}
+
+test "the names that are usual give colours that differ" {
+    let usual = ["voice", "guitar", "bass", "drums", "keys", "pad", "lead", "kick", "snare", "hat"]
+    let seen: Vec<u64> = []
+    for n in usual { let c = live.track_colour("${n}_line"); assert c < 8; if !seen.contains(c) { seen.push(c) } }
+    assert seen.len() >= 6
+    // Fixed for good: another number here would change the colours of every song.
+    std.test.assert_eq("fixed", (live.track_colour("voice_line"), live.track_colour("bass_line"), live.track_colour("low"), live.track_colour("")), (7u64, 0u64, 7u64, 4u64))
+}

@@ -1,0 +1,595 @@
+namespace one
+
+// Every effect at its worst: each block that may stand in a chain, each pedal, amp and voice chain that stands ready,
+// and the four knobs of the mix. The list and the ends of the knobs come from the engine's own tables (`blocks`,
+// `ready_all`, `mix_knobs`), so what is new there is tried here by itself.
+//
+//   1. every pair of knobs at its two ends, all others where they start;
+//   2. each effect in blocks of 1 to 4096 frames, turned, jumped, stopped and started, looped: the same to the bit;
+//   3. chains of one to four by chance, all knobs by chance, half of them with a line drawn on a knob, the same
+//      handling, also as a strip somebody plays into.
+//
+// It looks for: what is no number, a sound beyond its bound, one that rises while nothing comes in or never ends,
+// memory taken while it plays, another sound with other blocks. Not for clicks (chains_tests, clip_tests, moved_tests
+// and others do) and not for how it sounds.
+//
+// More of 3, as long as one likes, 25 songs and about a second for each seed; it ends at the first that fails:
+//   BLOOD_TEST_TIMEOUT_MS=3600000 scripts/test.sh -k "torture: chains" --seeds 100:500
+// What it says holds all that is needed to do it again: the seed, or the card and its settings.
+
+/// Known limits: the card, how the fault begins, how much of it is known, and in words what
+/// happens. Such a fault does not stop the tests, more of it does. That each still happens is asked at the end of this
+/// file: once one is mended, that test says so, and it is taken out here.
+priv const TOR_KNOWN: [(str, str, f32, str); 3] = [
+    // The top goes over its 24 dB in twelve rows, and it is less than one row: 2 dB, a fifth of a full sound, and in the
+    // same time a release of 5 ms gives back a sixteenth. Heard so far: 0.11 (seed 590).
+    ("ceiling", "blocks:", 0.27, "front_knobs in ceiling.blood reads its two knobs at the end of what was worked out last, a whole row or, with blocks that end inside one, a part of it: turned while it plays, they are heard up to 15 frames sooner or later"),
+    // The same sound swaying from another place on. How far apart depends on what stands behind it: 1.9 alone, 24 with an echo
+    // that comes back at 0.92 and `squeeze` 30 dB up (seed 1815, song 13). How loud it may get is held elsewhere, by tor_bound.
+    ("worn_tape", "blocks:", 100.0, "hushed while the song stands, its clock begins again with the first block that is no whole number of rows (`rests` set in as_opened, `silence` in play.blood steps over whole rows): from then on it sways from another place"),
+    // Heard so far: 0.008, with Bigger and the gain at 4; 0.0007 with a tone.
+    ("any", "blocks:", 100.0, "the same for every card and Bigger, where a knob was still on its 4 ms way when the hush came: it gets there in the silence or only when the song goes on, and what moves in Bigger begins at another moment"),
+]
+/// Whether this is one of them. `names`: the cards in the chain.
+priv fn tor_known(names: str, fault: str, much: f32, deeds: Vec<TorDeed>) -> bool {
+    let (stood, glides) = tor_stood(deeds)
+    for (card, begins, most, _) in TOR_KNOWN {
+        if !fault.starts_with(begins) || much > most { continue }
+        if card == "any" { if glides { return true } } else if names.contains(card) && (card == "ceiling" || stood) { return true }
+    }
+    false
+}
+
+/// For whoever works on this: the tests fail and say how much they did, and how near the bounds it came.
+priv const TOR_SAY: bool = false
+
+// ---- what goes in: 48000 frames a second, both sides different
+priv const TOR_CLICK: u64 = 2400
+priv const TOR_TONE: u64 = 9600
+priv const TOR_HISS: u64 = 21600
+priv const TOR_SOFT: u64 = 33600
+priv const TOR_FLAT: u64 = 43200
+priv const TOR_END: u64 = 55200
+/// Silence, one full click, silence, a tone at full level, hiss at full level, a tone at -80 dB, a constant.
+priv fn tor_input() -> (Vec<f32>, Vec<f32>) {
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(TOR_END, 0.0f32), Vec.filled(TOR_END, 0.0f32))
+    l[TOR_CLICK] = 1.0
+    r[TOR_CLICK] = -1.0
+    let wild = 7u64
+    for i in TOR_TONE..TOR_END {
+        let t = i.to_f64() / 48000.0
+        // Sung at key 51.6, 0.8 above where the guide of `retune` starts here: it pulls nothing that is further off.
+        let (low, high) = (std.f64.sin(6.283185307179586 * std.f64.fract(t * 161.1)), std.f64.sin(6.283185307179586 * std.f64.fract(t * 2637.0)))
+        let (a, b) = ((0.8 * low + 0.2 * high).to_f32(), (0.7 * low - 0.3 * high).to_f32())
+        if i < TOR_HISS { l[i] = a; r[i] = b }
+        else if i < TOR_SOFT { for side in 0..2u64 { wild = (wild * 1103515245 + 12345) % 2147483648; let x = (wild.to_f64() / 1073741824.0 - 1.0).to_f32(); if side == 0 { l[i] = x } else { r[i] = x } } }
+        else if i < TOR_FLAT { l[i] = 0.0001 * a; r[i] = 0.0001 * b }
+        else { l[i] = 0.8; r[i] = -0.6 }
+    }
+    (move l, move r)
+}
+priv fn tor_shelf() -> takes.Shelf { let (l, r) = tor_input(); on_shelf([takes.Tape { sum: "a", of: takes.Facts.none(), l: move l, r: move r }]) }
+
+// ---- the cards
+/// `sound`: a sound without a voice that holds only this card. `mix`: no card but the knobs every part has.
+priv struct TorCard { id: str, sound: str, master: bool, mix: bool }
+priv fn tor_cards() -> Vec<TorCard> fails { Wrong } {
+    let all: Vec<TorCard> = []
+    for b in blocks() {
+        if !b.after { continue }
+        let (knobs, takes_) = ("", "")
+        for x in b.inputs {
+            let start = x.default ?? (x.low + 0.4 * (x.high - x.low))
+            if knobs != "" { knobs.push(",") }
+            knobs.push("\"k_${x.name}\":{\"name\":\"${x.name}\",\"low\":${x.low},\"high\":${x.high},\"start\":$start}")
+            takes_.push(",\"${x.name}\":\"k_${x.name}\"")
+        }
+        all.push(TorCard { id: b.name.clone(), sound: "{\"title\":\"${b.name}\",\"knobs\":{$knobs},\"after\":[{\"as\":\"it\",\"do\":\"${b.name}\"$takes_}]}", master: b.of_master, mix: false })
+    }
+    for r in ready_all()? { all.push(TorCard { id: "ready_${r.id}", sound: r.recipe.clone(), master: false, mix: false }) }
+    all.push(TorCard { id: "mix", sound: TOR_PLAIN.clone(), master: false, mix: true })
+    move all
+}
+priv const TOR_PLAIN: str = "{\"title\":\"Plain\",\"knobs\":{},\"after\":[]}"
+
+/// A song of the recording through this sound, 30 seconds long. `own`: more for the part that has the sound.
+priv fn tor_song(sound: str, master: bool, bpm: u64, own: str) -> str {
+    let (plain, sum) = ("{\"sound\":\"mine\",\"line\":\"riff\"$own}", "a".repeat(64))
+    let parts = if master { "\"lead\":{\"sound\":\"plain\",\"line\":\"riff\"},\"master\":{\"sum\":true,\"sound\":\"mine\"$own}" } else { "\"lead\":$plain" }
+    "{\"one\":1,\"title\":\"t\",\"bpm\":$bpm,\"beats\":${4 * (bpm / 8 + 1)},\"sounds\":{\"mine\":$sound,\"plain\":$TOR_PLAIN},\"recordings\":{\"memo\":{\"file\":\"memo.wav\",\"sha256\":\"$sum\",\"rate\":48000,\"channels\":2,\"frames\":$TOR_END,\"peak\":0}},\"lines\":{\"riff\":[{\"as\":\"a\",\"at\":0,\"of\":\"memo\",\"from\":0,\"to\":1.15,\"fades\":[0,0]}]},\"parts\":{$parts}}"
+}
+priv fn tor_plan(text: str) -> Plan fails { Wrong } { plan_of(std.json.Value.parse(text) catch { _ => fail Wrong { at: "torture", why: "made no JSON: $text" } })? }
+/// The part whose effects are tried.
+priv fn tor_part(p: Plan) -> u64 { for i in 0..p.parts.len() { if p.parts[i].id == "lead" && p.sounds[p.parts[i].sound].title != "Plain" { return i } }; for i in 0..p.parts.len() { if !p.sounds[p.parts[i].sound].after.is_empty() { return i } }; 0 }
+priv fn tor_own(p: Plan) -> u64 { p.parts[tor_part(p)].knobs.len() - MIXES }
+
+// ---- listening
+priv struct TorHeard { bad: u64, top: f32, hash: u64, took: u64 }
+priv fn tor_none() -> TorHeard { TorHeard { bad: 0, top: 0.0, hash: 14695981039346656037, took: 0 } }
+@overflow(wrap)
+priv fn tor_hears(mut h: TorHeard, l: [f32], r: [f32]) {
+    for n in 0..l.len {
+        let (a, b) = (l[n], r[n])
+        // Asked this way round, what is no number does not pass.
+        if a.abs() < 1.0e30 && b.abs() < 1.0e30 { h.top = std.f32.max(h.top, std.f32.max(a.abs(), b.abs())) } else { h.bad = h.bad + 1 }
+        h.hash = ((h.hash ^ (a + 0.0).to_bits().to_u64()) * 1099511628211) ^ (b + 0.0).to_bits().to_u64()
+    }
+}
+priv fn tor_play(mut a: Player, p: Plan, shelf: takes.Shelf, frames: u64, block: u64, mut l: Vec<f32>, mut r: Vec<f32>, mut h: TorHeard) {
+    let at = 0u64
+    while at < frames {
+        let n = std.num.min(block, frames - at)
+        // Another program's leavings: `fill` has to write, not to add.
+        for i in 0..n { l[i] = 0.0; r[i] = 0.0 }
+        let before = tor_memory()
+        fill_with(mut a, p, shelf, mut l[0..n], mut r[0..n])
+        h.took = h.took + tor_memory() - before
+        tor_hears(mut h, l[0..n], r[0..n])
+        at = at + n
+    }
+}
+priv fn tor_memory() -> u64 { std.perf.heap_allocs() + std.perf.buffer_copies() }
+
+/// Between which values the knobs of the part are while it plays.
+priv struct TorSpan { least: Vec<f32>, most: Vec<f32> }
+priv fn tor_span(p: Plan) -> TorSpan {
+    let i = tor_part(p)
+    let all: Vec<f32> = []
+    for k in 0..p.parts[i].knobs.len() { all.push(one_value(p.parts[i].knobs[k], p.parts[i].places[k])) }
+    let span = TorSpan { least: all.clone(), most: move all }
+    // What a line moves, on top of a hand, may be anywhere.
+    for lane in p.parts[i].lanes { let k = p.parts[i].knobs[lane.knob].clone(); span.least[lane.knob] = k.low; span.most[lane.knob] = k.high }
+    span
+}
+priv fn tor_turns(mut s: TorSpan, knob: u64, value: f32) { s.least[knob] = std.f32.min(s.least[knob], value); s.most[knob] = std.f32.max(s.most[knob], value) }
+/// The most an input of a block is told, over all that its knobs are: each at the end that gives more.
+priv fn tor_told(p: Plan, step: Step, input: u64, x: Input, span: TorSpan) -> f32 {
+    let tempo = (p.bpm / 60.0).to_f32()
+    let at: [simd<f32, 4>; 48] = [lanes.k4(0.0); 48]
+    let own = tor_own(p)
+    for k in 0..own { at[k] = lanes.k4(span.most[k]) }
+    let best = slow_at(step.inputs[input].slows[0].ops, pair_new(), tempo, lanes.k4(0.0), [], at[..], false).lane(0)
+    for k in 0..own {
+        at[k] = lanes.k4(span.least[k])
+        let now = slow_at(step.inputs[input].slows[0].ops, pair_new(), tempo, lanes.k4(0.0), [], at[..], false).lane(0)
+        if now > best { best = now } else { at[k] = lanes.k4(span.most[k]) }
+    }
+    bounded(best, x.low, x.high)
+}
+/// How loud these effects may get, for an input of 1. A filter at full resonance lifts a tone at its corner to
+/// four times, and a step or hiss that meets it adds half of that: six, for each card in a row (c0_, c1_ and so on). On
+/// top come the decibels its blocks are told to add, and where one feeds back, the sum of all repeats of a steady
+/// sound, 1 / (1 - again). A block that is new counts by itself: decibels are what is called `db` or `up`, or goes as
+/// far below 0 as above. Bigger, at its end, makes what differs between the sides nearly twice as large and adds a room.
+/// A part all to one side is 3 dB louder there (`sides` in row_effects.blood).
+priv fn tor_bound(p: Plan, span: TorSpan) -> f32 {
+    let (most, i, table) = (6.0f64, tor_part(p), blocks())
+    let after = p.sounds[p.parts[i].sound].after
+    for n in 1..4u64 { for step in after { if step.id.starts_with("c${n}_") { most = most * 6.0; break } } }
+    for step in after { for b in table { if b.kind == step.kind { for k in 0..b.inputs.len() {
+        let x = b.inputs[k].clone()
+        if x.name == "db" || x.name == "up" || (x.low < 0.0 && x.low == 0.0 - x.high && x.high > 2.0) { most = most * std.f64.pow(10.0, std.f32.max(0.0, tor_told(p, step, k, x, span)).to_f64() / 20.0) }
+        if x.name == "again" { most = most * (1.0 + 1.0 / (1.0 - tor_told(p, step, k, x, span).to_f64())) }
+    } } } }
+    let own = tor_own(p)
+    if span.least[own + PAN] < 0.0 || span.most[own + PAN] > 0.0 { most = most * 1.4142135 }
+    (most * std.f64.max(1.0, span.most[own + GAIN].to_f64()) * std.f64.max(1.0, span.most[own + WIDTH].to_f64()) * (1.0 + std.f64.max(0.0, span.most[own + BIGGER].to_f64()))).to_f32()
+}
+/// Whether something in it is meant to ring: `rings_long` of the engine, and Bigger, which is a room.
+priv fn tor_rings(p: Plan, span: TorSpan) -> bool {
+    let i = tor_part(p)
+    if span.most[tor_own(p) + BIGGER] > 0.0 { return true }
+    for step in p.sounds[p.parts[i].sound].after { if rings_long(step.kind) { return true } }
+    false
+}
+
+/// What is heard once nothing comes in any more, stretch by stretch: what rings (see `tor_rings`) in stretches longer
+/// than the longest echo, so that each holds every repeat of the one before; all else in half seconds.
+///   Nothing is ever louder than the bound, which also holds the first stretch: there a compressor opens.
+///   `alone`, one card and no knob turned: what rings must not rise; all else loses half every half second. (The
+///   slowest there is, `bell_eq` at 20 Hz with its lowest q and -24 dB, falls to a fifth in that time.)
+///   Otherwise: an echo whose time was turned rings in two lines of different length, and their repeats, each softer than
+///   its last, may meet: twice as loud. One that goes from side to side, with the part panned, is soft in every other
+///   stretch, so it is held against the louder of the last two. Where a compressor opens over what rings, only the bound is left. What does not
+///   ring is over after eight seconds, or still falls by a quarter in each half (a filter at 20 Hz behind 48 dB).
+priv struct TorEnd { rings: bool, alone: bool, opens: bool, last: f32, before: f32, n: u64 }
+priv fn tor_end(p: Plan, span: TorSpan, alone: bool, bound: f32) -> TorEnd {
+    let opens = false
+    for step in p.sounds[p.parts[tor_part(p)].sound].after { if step.kind == .Press || step.kind == .Squeeze { opens = true } }
+    TorEnd { rings: tor_rings(p, span), alone: alone, opens: opens, last: bound, before: bound, n: 0 }
+}
+priv fn tor_stretch(e: TorEnd) -> u64 { if e.rings { 196800 } else { 24000 } }
+/// None: listen on. Else what is wrong, "" if nothing is.
+priv fn tor_ends(mut e: TorEnd, bound: f32, h: TorHeard) -> Option<str> {
+    let (n, last) = (e.n, e.last)
+    e.n = n + 1
+    let louder = std.f32.max(last, e.before)
+    e.before = last
+    e.last = h.top
+    if h.bad > 0 { return .Some("nan: ${h.bad} frames after the input") }
+    if h.took > 0 { return .Some("memory: taken ${h.took} times after the input") }
+    let most = if n == 0 { bound } else if e.alone { last * 1.01 } else if e.rings && !e.opens { louder * 2.0 } else { bound }
+    if h.top > most + 0.000001 { return .Some("rises: ${h.top} after ${if e.alone { last } else { louder }}, $n stretches after the input") }
+    if h.top < 0.00001 { return .Some("") }
+    if !e.rings && ((e.alone && n > 0 && h.top > 0.5 * last) || (n == 15 && h.top > 0.75 * last)) { return .Some("stays: ${h.top} after $last, $n half seconds after the input") }
+    if n == (if e.rings { 3 } else { 15 }) { .Some("") } else { .None }
+}
+priv fn tor_silence(mut a: Player, p: Plan, shelf: takes.Shelf, bound: f32, move e: TorEnd, mut l: Vec<f32>, mut r: Vec<f32>) -> str {
+    let end = move e
+    while true {
+        let h = tor_none()
+        tor_play(mut a, p, shelf, tor_stretch(end), 256, mut l, mut r, mut h)
+        if tor_ends(mut end, bound, h) is .Some(said) { return said }
+    }
+    ""
+}
+
+priv struct TorFault { card: str, fault: str, how: str }
+priv fn tor_fault(card: str, fault: str, how: str) -> TorFault { TorFault { card: card.clone(), fault: fault.clone(), how: how.clone() } }
+/// All faults as one text, the first forty in full.
+priv fn tor_verdict(found: Vec<TorFault>) -> str {
+    let text = ""
+    for n in 0..std.num.min(found.len(), 40) { text = "$text\n  ${found[n].card} ${found[n].fault} [${found[n].how}]" }
+    if found.len() > 40 { "$text\n  and ${found.len() - 40} more" } else { text }
+}
+
+// ---- 1. every pair of knobs at its ends
+priv fn tor_set(card: TorCard, p: Plan, first: u64, values: [f32]) -> str {
+    let t = ""
+    for k in 0..values.len {
+        if t != "" { t.push(",") }
+        let id = p.parts[tor_part(p)].knobs[first + k].id.clone()
+        t.push("\"${if card.mix { id.replace("mix.", "") } else { id }}\":${values[k]}")
+    }
+    ",\"${if card.mix { "mix" } else { "set" }}\":{$t}"
+}
+priv struct TorPairs { cards: u64, pairs: u64, runs: u64, tops: str }
+priv fn tor_pairs(share: u64, of: u64) needs { std.test.Asserts } fails { Wrong } {
+    let shelf = tor_shelf()
+    let found: Vec<TorFault> = []
+    let sum = TorPairs { cards: 0, pairs: 0, runs: 0, tops: "" }
+    let all = try { tor_cards()? } catch { Wrong { at, why } => { off(move shelf); std.test.fail_msg("$at $why"); return } }
+    for c in 0..all.len() {
+        if c % of != share { continue }
+        try { tor_card(all[c], shelf, mut found, mut sum)? } catch { Wrong { at, why } => found.push(tor_fault(all[c].id, "refused: $at $why", "")) }
+    }
+    off(move shelf)
+    if TOR_SAY { std.test.fail_msg("${sum.cards} effects, ${sum.pairs} pairs of knobs, ${sum.runs} settings; loudest of its bound:${sum.tops}") }
+    let text = tor_verdict(found)
+    std.test.assert_eq(text, text == "", true)
+}
+priv fn tor_card(card: TorCard, shelf: takes.Shelf, mut found: Vec<TorFault>, mut sum: TorPairs) fails { Wrong } {
+    let bpm = 240u64
+    let bare = tor_plan(tor_song(card.sound, card.master, bpm, ""))?
+    let own = tor_own(bare)
+    let (first, count) = if card.mix { (own, MIXES) } else { (0u64, own) }
+    let (starts, moves): (Vec<f32>, Vec<bool>) = ([], [])
+    for k in 0..count { starts.push(bare.parts[tor_part(bare)].knobs[first + k].start); moves.push(false) }
+    let (l, r) = (Vec.filled(4096, 0.0f32), Vec.filled(4096, 0.0f32))
+    let (most, runs, usual) = (0.0f32, 0u64, 0u64)
+    let knobs = bare.parts[tor_part(bare)].knobs.clone()
+    // All where they start, each alone at its ends, then every two together: (knob, its end, other knob, its end).
+    let corners: [u64; 4] = [0; 4]
+    let tries: Vec<(u64, bool, u64, bool)> = [(0, false, 0, false)]
+    for i in 0..count { tries.push((i, false, i, false)); tries.push((i, true, i, true)) }
+    for i in 0..count { for j in i + 1..count { for ends in 0..4u64 { tries.push((i, ends % 2 == 1, j, ends >= 2)) } } }
+    for t in 0..tries.len() {
+        let (i, up, j, high) = tries[t]
+        let values = starts.clone()
+        if t > 0 { for (k, top) in [(i, up), (j, high)] { values[k] = if top { knobs[first + k].high } else { knobs[first + k].low } } }
+        let set = tor_set(card, bare, first, values[..])
+        let p = tor_plan(tor_song(card.sound, card.master, bpm, set))?
+        let a = player_with(p, shelf, false)
+        let (h, before) = (tor_none(), tor_none())
+        tor_play(mut a, p, shelf, 1920, 256, mut l, mut r, mut before)
+        tor_play(mut a, p, shelf, TOR_END - 1920, 256, mut l, mut r, mut h)
+        runs = runs + 1
+        if t == 0 { usual = h.hash } else if i == j { if h.hash != usual { moves[i] = true } } else {
+            // Also those that only count beside another, as the place of a middle that is not turned.
+            let four = (t - 1 - 2 * count) % 4
+            corners[four] = h.hash
+            if four == 3 {
+                if corners[0] != corners[1] || corners[2] != corners[3] { moves[i] = true }
+                if corners[0] != corners[2] || corners[1] != corners[3] { moves[j] = true }
+            }
+        }
+        let bound = tor_bound(p, tor_span(p))
+        most = std.f32.max(most, h.top / bound)
+        if h.bad + before.bad > 0 { found.push(tor_fault(card.id, "nan: ${h.bad + before.bad} frames", set.clone())) }
+        if h.top > bound { found.push(tor_fault(card.id, "wild: ${h.top} over $bound", set.clone())) }
+        if before.top > 0.00001 { found.push(tor_fault(card.id, "noise: ${before.top} out of silence", set.clone())) }
+        if h.took + before.took > 0 { found.push(tor_fault(card.id, "memory: taken ${h.took + before.took} times", set.clone())) }
+        let fault = tor_silence(mut a, p, shelf, bound, tor_end(p, tor_span(p), true, bound), mut l, mut r)
+        if fault != "" { found.push(tor_fault(card.id, fault, set.clone())) }
+    }
+    for k in 0..count { if !moves[k] { found.push(tor_fault(card.id, "unreached: ${bare.parts[tor_part(bare)].knobs[first + k].id} changes nothing", "")) } }
+    // A card without a knob is played as it is.
+    if count == 0 { found.push(tor_fault(card.id, "unreached: it has no knob", "")) }
+    sum.cards = sum.cards + 1
+    sum.pairs = sum.pairs + count * (std.num.max(count, 1) - 1) / 2
+    sum.runs = sum.runs + runs
+    sum.tops.push(" ${card.id} ${(most * 100.0).round()}%")
+}
+
+test "torture: every pair of knobs at its ends, first quarter" { tor_pairs(0, 4)? }
+test "torture: every pair of knobs at its ends, second quarter" { tor_pairs(1, 4)? }
+test "torture: every pair of knobs at its ends, third quarter" { tor_pairs(2, 4)? }
+test "torture: every pair of knobs at its ends, last quarter" { tor_pairs(3, 4)? }
+
+// ---- handling: what a hand and a window do while it plays
+@overflow(wrap)
+priv fn tor_chance(mut s: u64) -> u64 { s = s ^ (s << 13); s = s ^ (s >> 7); s = s ^ (s << 17); (s * 2685821657736338717) >> 32 }
+priv fn tor_below(mut s: u64, n: u64) -> u64 { tor_chance(mut s) % n }
+/// A quarter of them at either end, the others anywhere between.
+priv fn tor_value(mut s: u64, k: Knob) -> f32 {
+    let way = tor_below(mut s, 4)
+    if way == 0 { return k.low }
+    if way == 1 { return k.high }
+    std.f32.min(k.high, k.low + (k.high - k.low) * (tor_below(mut s, 10001).to_f32() / 10000.0))
+}
+/// So many frames on, then one of these: 0 to 4 turn `knob`, 5 and 6 go to `frame`, 7 stop, 8 on, 9 a loop, 10 no loop,
+/// 11 silent, 12 heard, 13 hushed.
+@derive(Copy)
+priv struct TorDeed { gap: u64, what: u64, knob: u64, value: f32, frame: u64 }
+priv fn tor_deed(gap: u64, what: u64, knob: u64, value: f32) -> TorDeed { TorDeed { gap: gap, what: what, knob: knob, value: value, frame: 0 } }
+priv fn tor_deeds(mut s: u64, p: Plan, many: u64) -> Vec<TorDeed> {
+    let all: Vec<TorDeed> = []
+    let knobs = p.parts[tor_part(p)].knobs.clone()
+    for _ in 0..many {
+        let k = tor_below(mut s, knobs.len())
+        all.push(TorDeed { gap: 1 + tor_below(mut s, 7000), what: tor_below(mut s, 14), knob: k, value: tor_value(mut s, knobs[k]), frame: tor_below(mut s, TOR_END) })
+    }
+    move all
+}
+/// Whether it was hushed while the song stood, and whether less than 4 ms after something was set in motion.
+priv fn tor_stood(deeds: Vec<TorDeed>) -> (bool, bool) {
+    let (stands, since, stood, glides) = (false, EASE, false, false)
+    for d in deeds {
+        since = since + d.gap
+        if d.what == 13 { if stands { stood = true; if since < EASE { glides = true } } }
+        else if d.what == 7 { stands = true } else if d.what == 8 { stands = false }
+        if d.what < 9 { since = 0 }
+    }
+    (stood, glides)
+}
+priv fn tor_said(d: TorDeed, p: Plan) -> str {
+    let k = p.parts[tor_part(p)].knobs[d.knob].id.clone()
+    "+${d.gap} ${if d.what < 5 { "$k=${d.value}" } else if d.what < 7 { "to ${d.frame}" } else if d.what == 7 { "stop" } else if d.what == 8 { "on" } else if d.what == 9 { "loop ${d.frame}" } else if d.what == 10 { "no loop" } else if d.what == 11 { "mute" } else if d.what == 12 { "unmute" } else { "hush" }}"
+}
+/// Between which values each knob is, by the song and by the hand.
+priv fn tor_done(p: Plan, deeds: Vec<TorDeed>) -> TorSpan { let span = tor_span(p); for d in deeds { if d.what < 5 { tor_turns(mut span, d.knob, d.value) } }; span }
+/// Plays all that, then the silence behind the input. What was heard, and what is wrong, "" if nothing is.
+priv fn tor_handled(p: Plan, shelf: takes.Shelf, deeds: Vec<TorDeed>, block: u64, silence: bool, mut keep: Vec<f32>, keeps: bool) -> (TorHeard, str) {
+    let i = tor_part(p)
+    let a = player_with(p, shelf, false)
+    for_hands(mut a, p)
+    let (l, r, h) = (Vec.filled(4096, 0.0f32), Vec.filled(4096, 0.0f32), tor_none())
+    for d in deeds {
+        if keeps { for x in hear(mut a, p, shelf, d.gap, block) { keep.push(x) } } else { tor_play(mut a, p, shelf, d.gap, block, mut l, mut r, mut h) }
+        let before = tor_memory()
+        if d.what < 5 { turn(mut a, p, i, d.knob, d.value) catch { _ => { h.bad = h.bad + 1 } } }
+        else if d.what < 7 { seek(mut a, p, d.frame) }
+        else if d.what == 7 { stand(mut a) }
+        else if d.what == 8 { go(mut a, p) }
+        else if d.what == 9 { let _ = go_round(mut a, p, true, d.frame, d.frame + 2000 + d.gap) }
+        else if d.what == 10 { let _ = go_round(mut a, p, false, 0, 0) }
+        else if d.what < 13 { mute(mut a, i, d.what == 11) }
+        else { hush(mut a) }
+        h.took = h.took + tor_memory() - before
+    }
+    if !silence { return (h, "") }
+    let bound = tor_bound(p, tor_done(p, deeds))
+    if h.bad > 0 { return (h, "nan: ${h.bad} frames") }
+    if h.took > 0 { return (h, "memory: taken ${h.took} times") }
+    if h.top > bound { return (h, "wild: ${h.top} over $bound") }
+    let _ = go_round(mut a, p, false, 0, 0)
+    mute(mut a, i, false)
+    go(mut a, p)
+    seek(mut a, p, TOR_END)
+    (h, tor_silence(mut a, p, shelf, bound, tor_end(p, tor_done(p, deeds), false, bound), mut l, mut r))
+}
+/// How far another size of blocks is from 256, and where first.
+priv fn tor_apart(p: Plan, shelf: takes.Shelf, deeds: Vec<TorDeed>, block: u64) -> (str, f32) {
+    let (x, y): (Vec<f32>, Vec<f32>) = ([], [])
+    let _ = tor_handled(p, shelf, deeds, 256, false, mut x, true)
+    let _ = tor_handled(p, shelf, deeds, block, false, mut y, true)
+    let (most, first, many) = (0.0f32, x.len(), 0u64)
+    for n in 0..x.len() { if x[n] != y[n] { most = std.f32.max(most, (x[n] - y[n]).abs()); many = many + 1; if first == x.len() { first = n } } }
+    ("blocks: of $block give another sound than of 256, by $most, $many samples, first at frame ${first / 2}", most)
+}
+/// Of all that was done, only what it takes to be as far apart as `much`, near enough.
+priv fn tor_less(p: Plan, shelf: takes.Shelf, deeds: Vec<TorDeed>, block: u64, much: f32) -> Vec<TorDeed> {
+    let less = deeds.clone()
+    let k = less.len()
+    while k > 0 {
+        k = k - 1
+        let (trial, more): (Vec<TorDeed>, u64) = ([], 0)
+        for i in 0..less.len() { let d = less[i]; if i == k { more = d.gap; continue }; trial.push(TorDeed { gap: d.gap + more, what: d.what, knob: d.knob, value: d.value, frame: d.frame }); more = 0 }
+        let (_, now) = tor_apart(p, shelf, trial, block)
+        if now > 0.3 * much { less = move trial }
+    }
+    less
+}
+priv fn tor_how(p: Plan, deeds: Vec<TorDeed>) -> str {
+    let i = tor_part(p)
+    let t = "bpm ${p.bpm};"
+    for k in 0..p.parts[i].knobs.len() { t.push(" ${p.parts[i].knobs[k].id}=${one_value(p.parts[i].knobs[k], p.parts[i].places[k])}") }
+    for lane in p.parts[i].lanes { t.push(" ${p.parts[i].knobs[lane.knob].id} has a line") }
+    t.push(";")
+    for d in deeds { t.push(" ${tor_said(d, p)}") }
+    t
+}
+
+// ---- 2. blocks of every size
+priv const TOR_BLOCKS: [u64; 7] = [1, 7, 16, 64, 333, 1024, 4096]
+priv fn tor_values(mut s: u64, card: TorCard, p: Plan) -> str {
+    let own = tor_own(p)
+    let (first, count) = if card.mix { (own, MIXES) } else { (0u64, own) }
+    let values: Vec<f32> = []
+    for k in 0..count { values.push(tor_value(mut s, p.parts[tor_part(p)].knobs[first + k])) }
+    tor_set(card, p, first, values[..])
+}
+priv fn tor_blocks(share: u64, of: u64) needs { std.test.Asserts } fails { Wrong } {
+    let (found, all): (Vec<TorFault>, Vec<TorCard>) = ([], tor_cards()?)
+    let shelf = tor_shelf()
+    let none: Vec<f32> = []
+    for c in 0..all.len() {
+        if c % of != share { continue }
+        let s = 88172645463325252u64 + c
+        for _ in 0..3u64 {
+            try {
+                let bare = tor_plan(tor_song(all[c].sound, all[c].master, 240, ""))?
+                let p = tor_plan(tor_song(all[c].sound, all[c].master, 240, tor_values(mut s, all[c], bare)))?
+                let deeds = tor_deeds(mut s, p, 14)
+                let (want, fault) = tor_handled(p, shelf, deeds, 256, true, mut none, false)
+                if fault != "" { found.push(tor_fault(all[c].id, fault, tor_how(p, deeds))) }
+                for block in TOR_BLOCKS {
+                    let (h, _) = tor_handled(p, shelf, deeds, block, false, mut none, false)
+                    if h.hash != want.hash { let (fault, much) = tor_apart(p, shelf, deeds, block); if !tor_known(all[c].id, fault, much, deeds) { found.push(tor_fault(all[c].id, fault, tor_how(p, tor_less(p, shelf, deeds, block, much)))) } }
+                }
+            } catch { Wrong { at, why } => found.push(tor_fault(all[c].id, "refused: $at $why", "")) }
+        }
+    }
+    off(move shelf)
+    let text = tor_verdict(found)
+    std.test.assert_eq(text, text == "", true)
+}
+test "torture: every effect in blocks of 1 to 4096, handled while it plays, first third" { tor_blocks(0, 3)? }
+test "torture: every effect in blocks of 1 to 4096, handled while it plays, second third" { tor_blocks(1, 3)? }
+test "torture: every effect in blocks of 1 to 4096, handled while it plays, last third" { tor_blocks(2, 3)? }
+
+// ---- 3. by chance: one to four cards, one after the other
+/// The seed of a run, stirred: neighbours have nothing in common.
+@overflow(wrap)
+priv fn tor_seed(seed: u64) -> u64 { let s = (seed + 1) * 11400714819323198485; for _ in 0..8u64 { let _ = tor_chance(mut s) }; s }
+/// A sound with cards by chance, and what they are. Full is full: 32 blocks or 40 knobs are not a fault.
+priv fn tor_chain(mut s: u64, all: Vec<TorCard>, master: bool) -> (str, str, bool) fails { Wrong } {
+    let (song, names) = (h_json(tor_song(TOR_PLAIN, false, 240, "")), "")
+    for n in 0..1 + tor_below(mut s, 4) {
+        let card = all[tor_below(mut s, all.len())].clone()
+        if card.master || card.mix { continue }
+        try {
+            let (changes, _) = card_added(song, "mine", h_json(card.sound), "c$n", if card.id == "ready_near" || card.id == "ready_wide" || card.id == "ready_raw" { "voice" } else { "pedal" }, "")?
+            let (next, _) = changed_all(song, changes)?
+            let _ = plan_of(next)?
+            song = move next
+            names.push(" ${card.id}")
+        } catch { Wrong { at, why } => { if !(why.contains("40") || why.contains("32")) { fail Wrong { at: "${card.id} behind$names: $at", why: why } } } }
+    }
+    // Only the Master has a ceiling. One that comes out late, as a push, it refuses: that stays on a part.
+    if master {
+        for card in all { if card.master {
+            let v = h_sound(song)
+            let (knobs, after) = ((v.get_view("knobs") ?? h_json("{}")).encode(), (v.get_view("after") ?? h_json("[]")).encode())
+            let own = h_json(card.sound)
+            let (more, step) = ((own.get_view("knobs") ?? h_json("{}")).encode(), (own.get_view("after") ?? h_json("[]")).encode())
+            let full = if knobs == "{}" { more.clone() } else { "${knobs[0..knobs.len - 1]},${more[1..more.len]}" }
+            let row = if after == "[]" { step.clone() } else { "${after[0..after.len - 1]},${step[1..step.len]}" }
+            let sound = c_with(h_json(c_with(v, "knobs", full)), "after", row)
+            try { let _ = tor_plan(tor_song(sound, true, 240, ""))?; return (sound, "$names ${card.id} on the Master", true) } catch { Wrong { at, why } => { if !(why.contains("40") || why.contains("32") || why.contains("the Master cannot have such an effect yet")) { fail Wrong { at: "$names ${card.id}: $at", why: why } } } }
+        } }
+    }
+    (h_sound(song).encode(), names, false)
+}
+priv fn tor_by_chance(seed: u64, many: u64) -> str fails { Wrong } {
+    let (s, all, shelf, found) = (tor_seed(seed), tor_cards()?, tor_shelf(), Vec.new<TorFault>())
+    let none: Vec<f32> = []
+    for n in 0..many {
+        let wants = tor_below(mut s, 5) == 0
+        let names = ""
+        try {
+            let (sound, called, master) = tor_chain(mut s, all, wants)?
+            names = called
+            let bpm = 40 + tor_below(mut s, 261)
+            let bare = tor_plan(tor_song(sound, master, 240, ""))?
+            let set = tor_values(mut s, TorCard { id: "", sound: "", master: master, mix: false }, bare)
+            // Every other song has a line drawn on one of its knobs, over the first second and a half.
+            let line = tor_below(mut s, 2 * std.num.max(tor_own(bare), 1))
+            if line < tor_own(bare) {
+                let k = bare.parts[tor_part(bare)].knobs[line].clone()
+                set.push(",\"drawn\":{\"${k.id}\":[[0,${tor_value(mut s, k)}],[0.7,${tor_value(mut s, k)}],[1.1,${tor_value(mut s, k)}],[3,${tor_value(mut s, k)}]]}")
+            }
+            // An echo holds four seconds; where the beats are too slow for it, the song is refused, and played faster.
+            let p = tor_plan(tor_song(sound, master, bpm, set)) catch { Wrong { at, why } => { if !why.contains("an echo holds 4") { fail Wrong { at: at, why: why } }; tor_plan(tor_song(sound, master, 240, set))? } }
+            let deeds = tor_deeds(mut s, p, 20)
+            let block = [256u64, 512, 441, 128][tor_below(mut s, 4)]
+            let (want, fault) = tor_handled(p, shelf, deeds, block, true, mut none, false)
+            if fault != "" { found.push(tor_fault("chain", "$fault, seed $seed, song $n:$names", tor_how(p, deeds))) }
+            for other in [256u64, 1 + tor_below(mut s, 40), 41 + tor_below(mut s, 4056)] {
+                let (h, _) = tor_handled(p, shelf, deeds, other, false, mut none, false)
+                if h.hash != want.hash {
+                    let size = if other == 256 { block } else { other }
+                    let (fault, much) = tor_apart(p, shelf, deeds, size)
+                    if !tor_known(names, fault, much, deeds) { found.push(tor_fault("chain", fault, "seed $seed, song $n:$names; ${tor_how(p, tor_less(p, shelf, deeds, size, much))}")) }
+                }
+            }
+            if !master {
+                let fault = tor_strip(mut s, p, tor_song(sound, false, 240, set))?
+                if fault != "" { found.push(tor_fault("strip", "$fault, seed $seed, song $n:$names", set)) }
+            }
+        } catch { Wrong { at, why } => found.push(tor_fault("chain", "refused: $at $why", "seed $seed, song $n:$names")) }
+    }
+    off(move shelf)
+    tor_verdict(found)
+}
+/// The same sound as somebody plays into it, with a sound card that now and then gives what is no number.
+priv fn tor_strip(mut s: u64, p: Plan, song: str) -> str fails { Wrong } {
+    let q = strip_of(h_json(strip_text(h_json(song), "lead", "")?))?
+    let (hands, (x, _)) = (strip_hands(q), tor_input())
+    let (h, l, r, at) = (tor_none(), [0.0f32; 16], [0.0f32; 16], 0u64)
+    let span = tor_span(p)
+    let stands = false
+    for row in 0..TOR_END / 16 {
+        if row % 64 == 0 && !hands.is_empty() {
+            let (id, knob, _, _) = hands[tor_below(mut s, hands.len())]
+            for k in 0..p.parts[tor_part(p)].knobs.len() { if p.parts[tor_part(p)].knobs[k].id == id {
+                let value = tor_value(mut s, p.parts[tor_part(p)].knobs[k])
+                tor_turns(mut span, k, value)
+                strip_turn(mut q, knob, value)?
+            } }
+        }
+        if row % 300 == 299 { let way = tor_below(mut s, 3); if way == 0 { stands = !stands } else if way == 1 { at = 16 * tor_below(mut s, 40000) } }
+        let y = [0.0f32; 16]
+        for n in 0..16u64 { y[n] = x[16 * row + n] }
+        if row % 500 == 250 { y[3] = std.f32.NAN; y[7] = std.f32.INFINITY; y[9] = -1.0e30 }
+        tor_row(mut q, y, if stands { .None } else { .Some(at) }, mut l, mut r, mut h)
+        at = at + 16
+    }
+    let bound = tor_bound(p, span)
+    if h.bad > 0 { return "nan: ${h.bad} frames" }
+    if h.took > 0 { return "memory: taken ${h.took} times" }
+    if h.top > bound { return "wild: ${h.top} over $bound" }
+    let end = tor_end(p, span, false, bound)
+    while true {
+        let g = tor_none()
+        for _ in 0..tor_stretch(end) / 16 { tor_row(mut q, [0.0f32; 16], .Some(at), mut l, mut r, mut g); at = at + 16 }
+        if tor_ends(mut end, bound, g) is .Some(said) { return said }
+    }
+    ""
+}
+priv fn tor_row(mut q: Strip, y: [f32; 16], at: Option<u64>, mut l: [f32; 16], mut r: [f32; 16], mut h: TorHeard) {
+    let before = tor_memory()
+    strip_row(mut q, y, at, mut l, mut r)
+    h.took = h.took + tor_memory() - before
+    tor_hears(mut h, l[..], r[..])
+}
+test "torture: chains by chance" (seed: u64) { let text = tor_by_chance(seed, 25)?; std.test.assert_eq(text, text == "", true) }
+
+// ---- the known limits, each at its plainest
+test "torture: what stands in TOR_KNOWN still happens; if not, take it out there" {
+    let (all, shelf, text) = (tor_cards()?, tor_shelf(), "")
+    for (card, begins, most, _) in TOR_KNOWN {
+        let there = false
+        for c in all {
+            if c.id != (if card == "any" { "mix" } else { card }) { continue }
+            // Knob 0 of the ceiling is its top, knob 3 of a part without cards is Bigger.
+            let deeds: Vec<TorDeed> = if card == "ceiling" { [tor_deed(11001, 0, 0, -24.0), tor_deed(4000, 10, 0, 0.0)] }
+                else if card == "worn_tape" { [tor_deed(12000, 7, 0, 0.0), tor_deed(4000, 13, 0, 0.0), tor_deed(6416, 8, 0, 0.0), tor_deed(3000, 10, 0, 0.0)] }
+                else { [tor_deed(6427, 7, 0, 0.0), tor_deed(16647, 0, 3, 1.0), tor_deed(16, 13, 0, 0.0), tor_deed(33310, 8, 0, 0.0), tor_deed(6951, 10, 0, 0.0)] }
+            let said = try { let (t, much) = tor_apart(tor_plan(tor_song(c.sound, c.master, 247, ""))?, shelf, deeds, 7); there = much > 0.0 && much <= most; move t } catch { Wrong { at, why } => "$at $why" }
+            if !there { text = "$text $card '$begins' is not as it was: $said;" }
+        }
+    }
+    off(move shelf)
+    std.test.assert_eq(text, text == "", true)
+}

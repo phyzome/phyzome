@@ -1,0 +1,354 @@
+namespace app
+
+// The made-up voice sings on while whoever writes the take stands still.
+
+priv fn beside_song(name: str) -> (str, SongSession, app_ui.StudioState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let dir = "${ss_resolve_path(["../tmp", "../../tmp"])?}/$name"
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "$dir/song.json"
+    atomic_write_text(path, read_song_file("studio/tests/studio/new-song.json")?)?
+    let sess = SongSession.open(path, .None)?
+    let _ = sess.commit_edit(app_ui.PendingFileEdit { part_idx: 0u64, part_id: sess.current_info.parts[0].id.clone(), param_key: app_ui.PART_EDIT_KEY, is_word: true, num_val: 0.0, word_val: "new|${live.NEW_SOUNDS.len()}", off_mask: 0u32 })?
+    let app = app_ui.StudioState.new(sess.current_info.clone(), .Light, false)
+    (path, move sess, move app)
+}
+
+test "the disk stands still for longer than the ring holds: nothing sung is lost, and the window never waited" {
+    provide { std.sys.Host, record.RealDrive, input.Input, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (path, sess, app) = beside_song("take-beside-slow")?
+        defer { let _ = try { std.sys.Fs.remove_tree(path[0..path.len() - 10])? } catch { std.sys.IoError { .. } => () } }
+        let m = Pretend { on: true, beside: true }
+        defer m.close()
+        m.part = sess.part_now.clone()
+        m.beat = 4.0
+        assert m.paper(mut app, sess) == "" && m.away is .Writes && m.at_work()
+        // Nobody writes yet. 25 s are sung; the ring holds ten.
+        for i in 0..25u64 * 48000u64 { m.sung.push(made_voice(i)) }
+        for _ in 0..100u64 { assert m.gives_sung(0u64) }
+        assert m.fed == 480000u64 && m.queue.with({ q => q.runs() }) == 1u64
+        let back = std.sync.Channel.new<TakeBack>(1u64)
+        let jobs = std.sync.Channel.new<TakeJob>(1u64)
+        if std.mem.replace(mut m.job, .None) is .Some(j) { match jobs.try_send(move j) { .Ok(_) => {}, .Err(.Full { item }) => lets_lie(move item), .Err(.Closed { item }) => lets_lie(move item) } }
+        scope {
+            let writer = fork { if jobs.try_recv() is .Ok(j) { match back.try_send(does(move j)) { .Ok(_) => {}, .Err(.Full { item }) => let_lie_back(move item), .Err(.Closed { item }) => let_lie_back(move item) } } }
+            assert m.keep(mut app, sess) == "" && m.away is .Ends && m.hands
+            for _ in 0..20000u64 { if !m.hands { break }; m.hands_over(); std.time.sleep(std.time.millis(1)) }
+            std.tasks.Task.join_ok(move writer)
+        }
+        std.sync.Channel.close_drain(move jobs) { move j => lets_lie(move j) }
+        assert !m.hands
+        match back.try_recv() { .Ok(b) => { std.test.assert_eq("lands", m.comes_back(move b, mut app, sess), "") }, .Err(_) => { assert false } }
+        std.sync.Channel.close_drain(move back) { move b => let_lie_back(move b) }
+        let _ = drain_pending_commits(mut sess, mut app)
+        let all = player.recordings(read_song_file(path)?)
+        std.test.assert_eq("frames", "${all.len()} ${if all.is_empty() { 0u64 } else { all[0].frames }}", "1 ${25u64 * 48000u64}")
+    }
+}
+
+test "a take that cannot begin says why, and one that is stopped before it began leaves nothing" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = beside_song("take-beside-not")?
+        defer { let _ = try { std.sys.Fs.remove_tree(path[0..path.len() - 10])? } catch { std.sys.IoError { .. } => () } }
+        let m = Pretend { on: true, beside: true }
+        defer m.close()
+        m.part = sess.part_now.clone()
+        assert m.paper(mut app, sess) == ""
+        m.early = true
+        assert m.keep(mut app, sess) == ""
+        m.hands_over()
+        if std.mem.replace(mut m.job, .None) is .Some(j) { std.test.assert_eq("early", m.comes_back(does(move j), mut app, sess), "Stopped before it began: nothing is recorded") }
+        assert !m.at_work() && std.sys.Fs.list("${path[0..path.len() - 10]}/song audio")?.is_empty()
+        std.sys.Fs.rename(path, "$path.away")?
+        assert m.paper(mut app, sess) == ""
+        if std.mem.replace(mut m.job, .None) is .Some(j) { assert m.comes_back(does(move j), mut app, sess) == "" }
+        assert m.not_begun == NOT_WHERE && !m.at_work()
+    }
+}
+
+test "a take that does not come back: that is known after ten seconds, and not while somebody sings" {
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, _) = pr_open("take-hangs")?
+        defer away(path)
+        let m = Pretend { on: true, beside: true }
+        defer m.close()
+        assert m.stands(sess) == .Rests
+        m.goes_away(.Ends)
+        assert m.stands(sess) == .Works
+        m.away_at = std.perf.now_ns() - HANGS_NS - 1u64
+        assert m.stands(sess) == .Hangs
+        // While somebody sings it is no news that it lasts.
+        m.goes_away(.Writes)
+        m.away_at = 0u64
+        assert m.stands(sess) == .Works
+        m.away = .Nothing
+        let _ = m.misses("The take lies beside the song, not in it: why")
+        assert m.stands(sess) == .Beside
+    }
+}
+
+// Record is pressed while another program changes the song without a rest, and each of its songs takes a round to be made. `turns`: each at another tempo.
+priv fn pressed_under_change(mut m: Pretend, mut app: app_ui.StudioState, mut p: player.Player, sess: SongSession, rounds: u64, turns: bool) -> str needs { player.Desk, std.sys.Fs, std.sys.Clock, record.Drive, input.Input, Mic } {
+    let (side, made): (UiSide, Option<player.Made>) = (UiSide { playing: false, clicks: false }, .None)
+    let (json, was) = (sess.history.current_json(), app.song.bpm)
+    app.rec.asks.push(app_ui.RecAsk.Begin { part: sess.part_now.clone(), beat: 0.0, clicks: 2u64 })
+    for k in 1..rounds {
+        m.turn(mut app, mut p, mut side, sess, false, std.perf.now_ns())
+        if !(m.phase is .Goes || m.phase is .Begins) { break }
+        if app.seek_requested is .Some(_) { app.seek_requested = .None; p.seek(0u64) }
+        if turns { app.song.bpm = was + (k % 7u64 + 1u64).to_f64() }
+        let new = "$json${" ".repeat(k)}"
+        p.song_at(if turns { new.replace("\"bpm\": 120", "\"bpm\": ${app.song.bpm}") } else { new }, sess.current_info, 1.0)
+        if std.mem.replace(mut made, .None) is .Some(x) { let _ = p.take(x) }
+        if p.job() is .Some(j) { made = .Some(player.make(j)) }
+        p.pull(768u64)
+        let _ = p.look()
+        if m.job.is_some() { if std.mem.replace(mut m.job, .None) is .Some(j) { lets_lie(move j) }; let _ = m.queue.with({ q => q.ready.store(1u64, .Release) }) }
+        // Until the bar says something: so many rounds take three seconds, or more than the ten after which it is given up, as busy as the Mac is.
+        if turns && app.notice_text != "" { break }
+        std.time.sleep(std.time.millis(2))
+    }
+    if made is .Some(x) { player.unmake(x) }
+    app.notice_text.clone()
+}
+test "Record begins although another program changes the song all the time, and the newest song waits for the end of the take" {
+    provide { std.sys.Host, record.RealDrive, input.Input, player.Desk, Mic } {
+        let (path, sess, app) = beside_song("take-under-change")?
+        defer { let _ = try { std.sys.Fs.remove_tree(path[0..path.len() - 10])? } catch { std.sys.IoError { .. } => () } }
+        let p = player.Player.open(sess.history.current_json(), sess.current_info)?
+        let m = Pretend { on: true, beside: true }
+        defer m.close()
+        std.test.assert_eq("says", pressed_under_change(mut m, mut app, mut p, sess, 2000u64, false), "")
+        assert m.phase is .Counts && p.takes_now() && p.waits_for_take() && p.counting() > 0u64
+        p.close()
+    }
+}
+test "a tempo that another program changes all the time is no song to sing to: that is said, and nothing is left behind" {
+    provide { std.sys.Host, record.RealDrive, input.Input, player.Desk, Mic } {
+        let (path, sess, app) = beside_song("take-under-tempo")?
+        defer { let _ = try { std.sys.Fs.remove_tree(path[0..path.len() - 10])? } catch { std.sys.IoError { .. } => () } }
+        let p = player.Player.open(sess.history.current_json(), sess.current_info)?
+        let m = Pretend { on: true, beside: true }
+        defer m.close()
+        let from = std.perf.now_ns()
+        let said = pressed_under_change(mut m, mut app, mut p, sess, 100000u64, true)
+        assert m.phase is .Begins && !p.takes_now() && m.song_from > 0u64 && std.perf.now_ns() - from > WAITS_SAID
+        std.test.assert_eq("told soon", said, COUNT_WAITS)
+        assert app.tells_of_take()
+        m.song_from = m.song_from - READY_MOST
+        app.rec.asks = []
+        m.turn(mut app, mut p, mut UiSide { playing: false, clicks: false }, sess, false, std.perf.now_ns())
+        assert m.phase is .Rests && app.notice_text == NO_REST && app_ui.must_be_read(NO_REST) && NO_REST.char_count() <= NOTICE_MOST && app.tells_of_take()
+        p.close()
+    }
+}
+test "a song that never gets to its place: that is said soon, then Record is over, and no file was begun" {
+    provide { std.sys.Host, record.RealDrive, input.Input, player.Desk, Mic } {
+        let (path, sess, app) = beside_song("take-no-place")?
+        defer { let _ = try { std.sys.Fs.remove_tree(path[0..path.len() - 10])? } catch { std.sys.IoError { .. } => () } }
+        let p = player.Player.open(sess.history.current_json(), sess.current_info)?
+        let m = Pretend { on: true, beside: true }
+        defer m.close()
+        // Asked to go there, and the sound does not come round.
+        p.seek(48000u64)
+        app.rec.asks.push(app_ui.RecAsk.Begin { part: sess.part_now.clone(), beat: 2.0, clicks: 2u64 })
+        for (back, says) in [(0u64, ""), (0u64, ""), (WAITS_SAID, COUNT_WAITS), (READY_MOST, NO_REST)] {
+            if m.song_from > back { m.song_from = m.song_from - back }
+            m.turn(mut app, mut p, mut UiSide { playing: false, clicks: false }, sess, false, std.perf.now_ns())
+            app.rec.asks = []
+            if says != "" { std.test.assert_eq("says", app.notice_text, says) }
+        }
+        assert m.phase is .Rests && !m.at_work() && m.job.is_none()
+        p.close()
+    }
+}
+
+// One round of the window with the made-up voice; the sound is made at once. What the helper has to write goes to `papers`, as its tempo, and stays with `job`.
+priv fn take_round(mut m: Pretend, mut app: app_ui.StudioState, mut p: player.Player, sess: SongSession, json: str) needs { player.Desk, std.sys.Fs, std.sys.Clock, record.Drive, input.Input, Mic } {
+    if app.seek_requested is .Some(b) { app.seek_requested = .None; p.seek(p.counted(live.song_frame_at_beat(app.song, b), per_beat(app))) }
+    p.song_at(json, app.song, 1.0)
+    if p.job() is .Some(j) { let _ = p.take(player.make(j)) }
+    p.pull(768u64)
+    let _ = p.look()
+    m.turn(mut app, mut p, mut UiSide { playing: false, clicks: false }, sess, false, std.perf.now_ns())
+}
+test "the tempo changes while the paper of a take is written: there is another paper, and it says what is counted in" {
+    provide { std.sys.Host, record.RealDrive, input.Input, player.Desk, Mic } {
+        let (path, sess, app) = beside_song("take-other-tempo")?
+        defer { let _ = try { std.sys.Fs.remove_tree(path[0..path.len() - 10])? } catch { std.sys.IoError { .. } => () } }
+        for often in [1u64, 9u64] {
+            let json = sess.history.current_json()
+            let was = app.song.bpm
+            let other = read_song(json.replace("\"bpm\": $was", "\"bpm\": 70"))?
+            let p = player.Player.open(json, sess.current_info)?
+            let m = Pretend { on: true, beside: true }
+            defer m.close()
+            app.rec.asks.push(app_ui.RecAsk.Begin { part: sess.part_now.clone(), beat: 4.0, clicks: 2u64 })
+            let (tempos, changed, held): (Vec<f64>, u64, Option<TakeJob>) = ([], 0u64, .None)
+            for _ in 0..400u64 {
+                take_round(mut m, mut app, mut p, sess, json.replace("\"bpm\": $was", "\"bpm\": ${app.song.bpm}"))
+                if !(m.phase is .Goes || m.phase is .Begins) { break }
+                if std.mem.replace(mut m.job, .None) is .Some(j) {
+                    if j is .Take { want, .. } { tempos.push(want.bpm); assert want.start == 4.0 }
+                    match std.mem.replace(mut held, .Some(move j)) { .Some(old) => lets_lie(move old), .None => {} }
+                    // The disk is slow, and meanwhile another program writes.
+                    if changed < often { changed = changed + 1u64; app.song = clone_song_info(if app.song.bpm == 70.0 { sess.current_info } else { other }) }
+                    let _ = m.queue.with({ q => q.ready.store(1u64, .Release) })
+                }
+                // Taken back: whoever writes it brings it to its end.
+                if m.away is .Ends { if std.mem.replace(mut held, .None) is .Some(j) { std.test.assert_eq("says", m.comes_back(does(move j), mut app, sess), "") } }
+            }
+            if often == 1u64 {
+                assert m.phase is .Counts && p.takes_now() && tempos == [was, 70.0] && (p.per_beat - 2880000.0 / 70.0).abs() < 0.01
+                std.test.assert_eq("nothing is said", app.notice_text, "")
+            } else { assert m.phase is .Rests && tempos.len() == PAPERS_MOST && app.notice_text == NO_SONG && app_ui.must_be_read(NO_SONG) && NO_SONG.char_count() <= NOTICE_MOST && app.tells_of_take() }
+            m.queue.with({ q => q.stop() })
+            match move held { .Some(j) => lets_lie(move j), .None => {} }
+            app.rec.asks = []
+            app.seek_requested = .None
+            app.song = read_song(json)?
+            p.close()
+        }
+    }
+}
+test "Record past the old end of a song that has just got longer: it begins there, and not at the old end" {
+    provide { std.sys.Host, record.RealDrive, input.Input, player.Desk, Mic } {
+        let (path, sess, app) = beside_song("take-longer")?
+        defer { let _ = try { std.sys.Fs.remove_tree(path[0..path.len() - 10])? } catch { std.sys.IoError { .. } => () } }
+        let json = sess.history.current_json()
+        let long = json.replace("\"beats\": ${app.song.beats}", "\"beats\": ${app.song.beats + 64.0}")
+        assert long != json
+        let p = player.Player.open(json, sess.current_info)?
+        let beat = app.song.beats + 8.0
+        app.song = read_song(long)?
+        sess.history = live.EditHistory.new(long.clone())
+        let m = Pretend { on: true, beside: true }
+        defer m.close()
+        app.rec.asks.push(app_ui.RecAsk.Begin { part: sess.part_now.clone(), beat, clicks: 2u64 })
+        // The sound has the short song for some rounds yet.
+        for k in 0..200u64 {
+            take_round(mut m, mut app, mut p, sess, if k < 20u64 { json } else { long })
+            if m.job.is_some() { if std.mem.replace(mut m.job, .None) is .Some(j) { lets_lie(move j) }; let _ = m.queue.with({ q => q.ready.store(1u64, .Release) }) }
+            if m.phase is .Counts { break }
+        }
+        std.test.assert_eq("${m.phase is .Begins} ${p.at_its_place()} ${p.has_newest()} ${p.is_as_long(per_beat(app), app.song.score_frames)} ${p.frame} ${app.song.score_frames} ${app.notice_text} ${m.papers}", m.phase is .Counts, true)
+        std.test.assert_eq("begins at", p.frame, live.song_frame_at_beat(app.song, beat))
+        p.close()
+    }
+}
+test "a paper that took the disk long: its time is not the song's, and that the disk does not answer is said no longer than that" {
+    provide { std.sys.Host, record.RealDrive, input.Input, player.Desk, Mic } {
+        let (path, sess, app) = beside_song("take-slow-paper")?
+        defer { let _ = try { std.sys.Fs.remove_tree(path[0..path.len() - 10])? } catch { std.sys.IoError { .. } => () } }
+        let json = sess.history.current_json()
+        let p = player.Player.open(json, sess.current_info)?
+        let m = Pretend { on: true, beside: true }
+        defer m.close()
+        app.has_external_changes = true
+        app.rec.asks.push(app_ui.RecAsk.Begin { part: sess.part_now.clone(), beat: 4.0, clicks: 2u64 })
+        for _ in 0..200u64 { take_round(mut m, mut app, mut p, sess, json); if m.job.is_some() { break } }
+        if std.mem.replace(mut m.job, .None) is .Some(j) { lets_lie(move j) }
+        m.queue.with({ q => q.start() })
+        // Twelve seconds, and the song had been waited for before.
+        m.song_from = std.perf.now_ns() - 12000000000u64
+        m.away_at = m.song_from
+        take_round(mut m, mut app, mut p, sess, json)
+        assert app.notice_text == "$NO_ANSWER The take waits for it" && app.change_summary == app.notice_text
+        let _ = m.queue.with({ q => q.ready.store(1u64, .Release) })
+        // The sound is on its way to its place just now.
+        p.seek(0u64)
+        m.turn(mut app, mut p, mut UiSide { playing: false, clicks: false }, sess, false, std.perf.now_ns())
+        m.turn(mut app, mut p, mut UiSide { playing: false, clicks: false }, sess, false, std.perf.now_ns())
+        assert m.phase is .Begins && app.notice_text == "" && app.change_summary == STILL_ASKED
+        for _ in 0..50u64 { take_round(mut m, mut app, mut p, sess, json) }
+        assert m.phase is .Counts
+        p.close()
+    }
+}
+test "the track is taken away while the paper of its take is written: the bar says that the song changed, in no words of the file" {
+    provide { std.sys.Host, record.RealDrive, input.Input, player.Desk, Mic } {
+        let (path, sess, app) = beside_song("take-no-track")?
+        defer { let _ = try { std.sys.Fs.remove_tree(path[0..path.len() - 10])? } catch { std.sys.IoError { .. } => () } }
+        let json = sess.history.current_json()
+        let gone = with_changes(json, ["{\"drop\":\"=parts.${sess.part_now}\"}"])?
+        let without = read_song(gone)?
+        let p = player.Player.open(json, sess.current_info)?
+        let m = Pretend { on: true, beside: true }
+        defer m.close()
+        let held: Option<TakeJob> = .None
+        app.rec.asks.push(app_ui.RecAsk.Begin { part: sess.part_now.clone(), beat: 4.0, clicks: 2u64 })
+        for _ in 0..400u64 {
+            take_round(mut m, mut app, mut p, sess, sess.history.current_json())
+            if !(m.phase is .Goes || m.phase is .Begins) { break }
+            if std.mem.replace(mut m.job, .None) is .Some(j) {
+                match std.mem.replace(mut held, .Some(move j)) { .Some(old) => lets_lie(move old), .None => {} }
+                app.song = clone_song_info(without)
+                sess.history = live.EditHistory.new(gone.clone())
+                let _ = m.queue.with({ q => q.ready.store(1u64, .Release) })
+            }
+            if m.away is .Ends { if std.mem.replace(mut held, .None) is .Some(j) { std.test.assert_eq("says", m.comes_back(does(move j), mut app, sess), "") } }
+        }
+        match move held { .Some(j) => lets_lie(move j), .None => {} }
+        std.test.assert_eq("bar", app.notice_text, NO_SONG)
+        assert m.phase is .Rests && !m.at_work() && m.papers == 1u64
+        p.close()
+    }
+}
+test "what the engine says of a song that takes no take is not put into the bar" {
+    std.test.assert_eq("raw", in_plain_words("The song does not take it: parts.x.line must be a short name. It lies in its folder as x.wav."), "the song does not take it")
+    std.test.assert_eq("plain", in_plain_words("its track is gone"), "its track is gone")
+    provide { std.sys.Host, record.RealDrive, input.Input } {
+        let (path, sess, app) = beside_song("take-odd-song")?
+        defer { let _ = try { std.sys.Fs.remove_tree(path[0..path.len() - 10])? } catch { std.sys.IoError { .. } => () } }
+        let m = Pretend { on: true, beside: true }
+        defer m.close()
+        m.part = sess.part_now.clone()
+        m.beat = 4.0
+        // Whole, but with a word in it that no song has.
+        let json = sess.history.current_json()
+        sess.history = live.EditHistory.new("{\"nonsense\":1,${json[1..json.len()]}")
+        std.test.assert_eq("bar", m.paper(mut app, sess), NOT_TAKEN)
+        assert !m.at_work() && NOT_TAKEN.char_count() <= NOTICE_MOST
+    }
+}
+test "that the disk answers again is said until the take is written up to where it is sung, and that it does not is said no longer than the take" {
+    provide { std.sys.Host, record.RealDrive, input.Input, player.Desk } {
+        let (path, sess, app) = beside_song("take-answers")?
+        defer { let _ = try { std.sys.Fs.remove_tree(path[0..path.len() - 10])? } catch { std.sys.IoError { .. } => () } }
+        let m = Pretend { on: true, beside: true }
+        defer m.close()
+        let (sung, first): (Vec<f32>, u64) = ([], 9000000000u64)
+        for i in 0..4800u64 { sung.push(made_voice(i)) }
+        m.queue.with({ q => q.start() })
+        m.away = .Writes
+        m.phase = .Counts
+        app.has_external_changes = true
+        assert m.writes_slowly(mut app, first) == "" && m.queue.with({ q => q.hears(sung[..], sung[0..0], 0u64) })
+        let _ = m.writes_slowly(mut app, first)
+        let no = m.writes_slowly(mut app, first + SLOW_NS)
+        assert no.starts_with(NO_ANSWER)
+        app.notice_text = no.clone()
+        // Whoever writes takes the first piece, and not the rest.
+        m.queue.with({ q => q.got.store(100u64, .Release) })
+        let yes = m.writes_slowly(mut app, first + 2u64 * SLOW_NS)
+        assert yes == DISK_BACK
+        app.notice_text = yes.clone()
+        app.change_summary = yes
+        assert m.writes_slowly(mut app, first + 2u64 * SLOW_NS + 2000000000u64) == "" && app.notice_text == DISK_BACK
+        m.queue.with({ q => q.got.store(q.put.load(.Acquire), .Release) })
+        // Read first: it stands for a second at least.
+        m.answered = first + 3u64 * SLOW_NS
+        assert m.writes_slowly(mut app, m.answered + 500000000u64) == "" && app.notice_text == DISK_BACK
+        assert m.writes_slowly(mut app, m.answered + 1500000000u64) == "" && app.notice_text == "" && app.change_summary == STILL_ASKED
+        // The take ended meanwhile: neither of the two stays.
+        for said in [no, DISK_BACK] {
+            m.waiting = said.clone()
+            app.notice_text = said.clone()
+            m.phase = .Rests
+            m.away = .Ends
+            assert m.writes_slowly(mut app, first + 5u64 * SLOW_NS) == "" && app.notice_text != ""
+            m.away = .Nothing
+            assert m.writes_slowly(mut app, first + 5u64 * SLOW_NS) == "" && app.notice_text == ""
+        }
+    }
+}

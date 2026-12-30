@@ -1,0 +1,48 @@
+namespace app_ui
+
+// What a drive makes of a wave, for the pictures.
+
+priv fn tanh_approx(x: f32) -> f32 {
+    let xc = x.clamp(-12.0, 12.0)
+    let ep = std.f32.exp(xc)
+    let em = std.f32.exp(-xc)
+    (ep - em) / (ep + em)
+}
+
+priv fn drive_core_sample(u: f32, drive: f32, color: f32) -> f32 {
+    let d = drive.clamp(0.0, 1.0)
+    let y = if d > 0.001 {
+        u * (1.0 + 0.46 * d) / std.f32.sqrt(1.0 + 1.48 * d * d * u * u)
+    } else {
+        u
+    }
+    let mix = color.clamp(0.0, 1.0)
+    if mix > 0.001 {
+        y = (1.0 - mix) * y + mix * tanh_approx(3.5 * y) / 3.5
+    }
+    y
+}
+
+priv fn drive_transfer_sample(x: f32, drive: f32, color: f32, fold: f32, hard_clip: f32) -> f32 {
+    let u = x * 3.0
+    let ref1 = drive_core_sample(3.0, drive, color)
+    let norm = if ref1.abs() > 1.0e-4 { ref1.abs() } else { 1.0 }
+    let y = drive_core_sample(u, drive, color) / norm
+    if fold > 0.001 {
+        let a = fold.clamp(0.0, 1.0).to_f64()
+        let rest = 1.0 - a
+        let f_drive = std.f64.exp2(1.5 * a * (1.0 + a))
+        let f_bend = 1.0 - rest * rest * rest
+        let v = f_drive * y.abs().to_f64()
+        let rem = (v + 1.0) - 4.0 * ((v + 1.0) / 4.0).floor()
+        let tri = 1.0 - (rem - 2.0).abs()
+        let sine = std.f64.sin(1.5707963267948966 * v)
+        let sgn_y: f32 = if y < 0.0 { -1.0 } else { 1.0 }
+        y = (tri + f_bend * (sine - tri)).to_f32() * sgn_y
+    }
+    if hard_clip > 0.001 {
+        let cd = std.f32.pow(10.0, 0.6 * hard_clip.clamp(0.0, 1.0) * (3.0 - hard_clip.clamp(0.0, 1.0)))
+        y = (cd * y).clamp(-1.0, 1.0)
+    }
+    y.clamp(-1.0, 1.0)
+}

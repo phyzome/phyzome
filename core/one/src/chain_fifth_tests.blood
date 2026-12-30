@@ -1,0 +1,112 @@
+namespace one
+
+// Late groups changed closely, with something else going on.
+priv const C5_PUSH: str = "{\"as\":\"bend\",\"do\":\"push\",\"amount\":0.4}"
+priv const C5_ECHO: str = ",{\"as\":\"back\",\"do\":\"echo\",\"beats\":0.25,\"again\":0.5}"
+priv const C5_ROOM: str = ",{\"as\":\"hall\",\"do\":\"room\",\"time\":1,\"add\":0.3}"
+// p, q, p, q, each `wait` after the one before, or p all along; `event` falls behind the first change, half way to the second.
+// 1 a jump, 2 a loop's turn, 3 Stop and Play, 4 a jump before the first change.
+priv fn c5_run(p: Plan, q: Plan, changes: u64, wait: u64, event: u64) -> Vec<f32> { c5_run_of(p, q, changes, wait, event, 220.0) }
+fn c5_run_of(p: Plan, q: Plan, changes: u64, wait: u64, event: u64, hz: f64) -> Vec<f32> {
+    let shelf = h_tone_of(hz)
+    let a = player_with(p, shelf, false)
+    if event == 2 { let _ = go_round(mut a, p, true, 20000, 40000 + wait + 8) }
+    let x = hear(mut a, p, shelf, 40000, 16)
+    if event == 4 { seek(mut a, p, 60000); for y in hear(mut a, p, shelf, wait, 16) { x.push(y) } }
+    let now = p.clone()
+    for k in 0..3u64 {
+        if k < changes {
+            let next = if k % 2 == 0 { q.clone() } else { p.clone() }
+            let b = c2_next(mut a, now, next, shelf)
+            a = move b
+            now = next.clone()
+        }
+        for y in hear(mut a, now, shelf, wait / 2, 16) { x.push(y) }
+        if k == 0 && event == 1 { seek(mut a, now, 60000) }
+        if k == 0 && event == 3 { stand(mut a) }
+        for y in hear(mut a, now, shelf, wait - wait / 2, 16) { x.push(y) }
+        if k == 2 && event == 3 { go(mut a, now) }
+    }
+    for y in hear(mut a, now, shelf, 30000, 64) { x.push(y) }
+    off(move shelf)
+    x
+}
+priv fn c5_pair(own: str, row: str, group: bool) -> (Plan, Plan) fails { Wrong } {
+    let v = if group { c2_late(own, "[[0,1]]", row) } else { c2_late(row, "[[0,1]]", "") }
+    (plan_of(v)?, plan_of(h_after(v, ["{\"set\":\"${if group { "g" } else { "lead" }}.off\",\"to\":[\"bend\"]}"])?)?)
+}
+// The largest step from `p` to `q` and back, by that of the two alone, and where, counted from the first change.
+priv fn c5_step(p: Plan, q: Plan, many: u64, wait: u64, event: u64) -> (f32, i64) {
+    let end = 40000 + 3 * wait + 14000
+    let (x, one_, two_) = (c5_run(p, q, many, wait, event), c5_run(p, p, 0, wait, event), c5_run(q, q, 0, wait, event))
+    let (most, at) = (0.0f32, 0u64)
+    for n in 30000u64..end { let d = (x[2 * n + 2] - x[2 * n]).abs(); if d > most { most = d; at = n } }
+    ((most / std.f32.max(h_step(one_, 30000, end), h_step(two_, 30000, end)) * 100.0).round() / 100.0, at.to_i64() - 40000)
+}
+test "one push switched on in a group with an echo makes no step" {
+    let text = ""
+    for (name, own, row, group) in [("part", THIRD_NO, "$C5_PUSH$C5_ECHO", false), ("group", THIRD_NO, "$C5_PUSH$C5_ECHO", true), ("late part", THIRD_TUNE, "$C5_PUSH$C5_ECHO", true), ("echo first", THIRD_NO, "{\"as\":\"up\",\"do\":\"lift\",\"db\":0}$C5_ECHO,$C5_PUSH", true)] {
+        let (p, q) = c5_pair(own, row, group)?
+        let (on, at) = c5_step(q, p, 1, 4000, 0)
+        let (off_, _) = c5_step(p, q, 1, 4000, 0)
+        if on > 1.3 || off_ > 1.3 { text = "$text $name on x$on at $at off x$off_;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "two changes of a group with Stop between them, as close as may_take_over allows: no step" {
+    let (p, q) = c5_pair(THIRD_NO, C5_PUSH, true)?
+    let text = ""
+    for wait in [208u64, 400] { let (more, at) = c5_step(p, q, 2, wait, 3); if more > 1.3 { text = "$text $wait: x$more at $at;" } }
+    std.test.assert_eq(text, text == "", true)
+}
+test "three changes of a group without an echo, beside a jump and a turn: no step" {
+    let (text, worst) = ("", 0.0f32)
+    for (own, row) in [(THIRD_NO, "$C5_PUSH$C5_ROOM"), (THIRD_TUNE, C5_PUSH.clone())] {
+        let (p, q) = c5_pair(own, row, true)?
+        for wait in [32u64, 64, 160, 208, 400] { for event in [0u64, 1, 2, 4] {
+            let (more, at) = c5_step(p, q, 3, wait, event)
+            worst = std.f32.max(worst, more)
+            if more > 1.35 { text = "$text $wait e$event x$more at $at;" }
+        } }
+    }
+    std.test.assert_eq("worst $worst:$text", text == "", true)
+}
+test "a late group changed twice takes no memory while it plays, nor in the change once the one before has said its last" {
+    let (text, sound) = ("", 0u64)
+    let v = c2_late(THIRD_TUNE, "[[0,1]]", "$C5_PUSH$C5_ECHO$C5_ROOM")
+    let (p, q) = (plan_of(v)?, plan_of(h_after(v, ["{\"set\":\"g.off\",\"to\":[\"bend\"]}"])?)?)
+    let shelf = h_tone()
+    for wait in [80u64, 208, 400, 1008] {
+        let a = player_ready(p, false)
+        let _ = hear(mut a, p, shelf, 40000, 16)
+        let now = p.clone()
+        for k in 0..4u64 {
+            let next = if k % 2 == 0 { q.clone() } else { p.clone() }
+            let b = player_ready(next, false)
+            let may = may_take_over(a)
+            let before = std.perf.heap_allocs() + std.perf.buffer_copies()
+            take_over_with(mut b, next, shelf, mut a, now, shelf)
+            let took = std.perf.heap_allocs() + std.perf.buffer_copies() - before
+            if may { sound = sound + 1; if took > 0 { text = "$text $wait change $k took $took;" } }
+            a = move b
+            now = next.clone()
+            let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+            before = std.perf.heap_allocs() + std.perf.buffer_copies()
+            for _ in 0..wait / 16 { fill_with(mut a, now, shelf, mut l[..], mut r[..]) }
+            took = std.perf.heap_allocs() + std.perf.buffer_copies() - before
+            if took > 0 { text = "$text $wait after $k took $took;" }
+        }
+    }
+    off(move shelf)
+    std.test.assert_eq("$sound:$text", text == "" && sound >= 8, true)
+}
+test "cues: a group in which nothing sounds, one with its line, a part that joins it" {
+    let v = c2_late(THIRD_NO, "[[0,1]]", THIRD_NO)
+    let text = ""
+    for (what, first, then) in [("{\"set\":\"parts.g.mute\",\"to\":false}", "true", "true"), ("{\"set\":\"parts.g.mix\",\"to\":{\"gain\":0}}", "false", "false"), ("{\"set\":\"lines.riff\",\"to\":[]}", "false", "false"), ("{\"set\":\"g.mute\",\"to\":true}", "false", "false")] {
+        let w = h_after(v, [what.clone()])?
+        let parts = q_items(q_get(h_json(cues_of(w, 4)?), "parts"))
+        if q_get(parts[0], "audible").encode() != first || q_get(parts[1], "audible").encode() != then { text = "$text [$what];" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}

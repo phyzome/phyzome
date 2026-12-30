@@ -1,0 +1,183 @@
+// The vector math of the engine.
+namespace lanes
+
+// Minimax and Pade approximations.
+
+pub const MAGIC_ROUND: f32 = 12582912.0
+
+// ---- SIMD splat & FMA helpers ----
+
+@inline(always)
+pub fn k4(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+
+@inline(always)
+pub fn fma4(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.fma(a, b, c)
+}
+
+@inline(always)
+pub fn round4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let m = k4(MAGIC_ROUND)
+    (x + m) - m
+}
+
+// As in the library, which leaves these as calls in a large function; a call
+// puts every register away.
+@inline(always)
+priv fn float_i4(v: simd<i32, 4>) -> simd<f32, 4> {
+    let x = v.to_array()
+    std.simd.f32x4.from_array([x[0].to_f32(), x[1].to_f32(), x[2].to_f32(), x[3].to_f32()])
+}
+@inline(always)
+@overflow(wrap)
+priv fn add_i4(a: simd<i32, 4>, b: simd<i32, 4>) -> simd<i32, 4> { a + b }
+
+@inline(always)
+pub fn floor4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let r = float_i4(std.simd.f32x4.to_i32(x))
+    std.simd.f32x4.select(r > x, r - k4(1.0), r)
+}
+
+@inline(always)
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    std.f32.min(hi, std.f32.max(lo, x))
+}
+
+// ---- Fast minimax sin(2*pi*t) in turns ----
+
+@inline(always)
+pub fn sin7_scalar(t: f32) -> f32 {
+    let r = t - (t + MAGIC_ROUND - MAGIC_ROUND)
+    let a = r.abs()
+    let f = std.f32.min(a, 0.5 - a)
+    let z = f * f
+    let q = (((-70.99343350093191f32 * z + 81.34076891515842f32) * z
+        - 41.3371423721287f32) * z) + 6.283164044317601f32
+    let p = f * q
+    if r < 0.0 { -p } else { p }
+}
+
+@inline(always)
+pub fn sin7_4(t: simd<f32, 4>) -> simd<f32, 4> {
+    let r = t - round4(t)
+    let a = std.simd.f32x4.abs(r)
+    let f = std.simd.f32x4.min(a, k4(0.5) - a)
+    let z = f * f
+    let q = fma4(z, fma4(z, fma4(z, k4(-70.99343350093191), k4(81.34076891515842)),
+        k4(-41.3371423721287)), k4(6.283164044317601))
+    let p = f * q
+    std.simd.f32x4.select(r < k4(0.0), std.simd.f32x4.neg(p), p)
+}
+
+// ---- Fast minimax exp2(x) degree-4 ----
+
+@inline(always)
+priv fn pow2_mem4(n: simd<f32, 4>) -> simd<f32, 4> {
+    let ki = std.simd.f32x4.to_i32(n)
+    let bits = add_i4(ki, std.simd.i32x4.splat(127)) << std.simd.i32x4.splat(23)
+    let buf: [u8; 16] = [0u8; 16]
+    std.simd.i32x4.store(bits, mut buf[..], 0)
+    std.simd.f32x4.load(buf[..], 0)
+}
+
+@inline(always)
+pub fn exp2_d4_4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let xc = std.simd.f32x4.clamp(x, -126.0, 126.0)
+    let n = round4(xc)
+    let f = xc - n
+    let p = fma4(f, fma4(f, fma4(f, fma4(f, k4(0.009570105489979072), k4(0.05591786287850048)),
+        k4(0.24024744704790954)), k4(0.6931218142051812)), k4(0.9999992615477634))
+    p * pow2_mem4(n)
+}
+
+@inline(always)
+pub fn exp2_d4_scalar(x: f32) -> f32 {
+    let xc = clamp_f32(x, -126.0, 126.0)
+    let n = (xc + MAGIC_ROUND) - MAGIC_ROUND
+    let f = xc - n
+    let p = (((0.009570105489979072f32 * f + 0.05591786287850048f32) * f
+        + 0.24024744704790954f32) * f + 0.6931218142051812f32) * f + 0.9999992615477634f32
+    let ki = n.to_i32()
+    let bits = ((ki + 127i32) << 23i32).to_u32()
+    p * std.f32.from_bits(bits)
+}
+
+// ---- Fast Pade (5/4) tan(x) ----
+
+@inline(always)
+pub fn fast_tan_scalar(x: f32) -> f32 {
+    let z = x * x
+    let num = 945.0 + z * (-105.0 + z)
+    let den = 945.0 + z * (-420.0 + 15.0 * z)
+    x * num / den
+}
+
+@inline(always)
+pub fn fast_tan_4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let z = x * x
+    let num = fma4(z, z + k4(-105.0), k4(945.0))
+    let den = fma4(z, fma4(z, k4(15.0), k4(-420.0)), k4(945.0))
+    x * num / den
+}
+
+// ---- Remez rational (3/3) tanh(x) & warm saturator ----
+
+@inline(always)
+pub fn tanh_r33_4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let c = std.simd.f32x4.clamp(x, -5.0, 5.0)
+    let z = c * c
+    let num = fma4(z, fma4(z, k4(0.0016218276950439598), k4(0.116373648641783)), k4(0.999991635061159))
+    let den = fma4(z, fma4(z, fma4(z, k4(6.348681254746443e-05), k4(0.01821321375539853)),
+        k4(0.4496765528943929)), k4(1.0))
+    c * num / den
+}
+
+@inline(always)
+pub fn warm_4(x: simd<f32, 4>, k1: simd<f32, 4>, k2: simd<f32, 4>) -> simd<f32, 4> {
+    (x * k1) / std.simd.f32x4.sqrt(fma4(x * x, k2, k4(1.0)))
+}
+
+// ---- 7-tap halfband decimator (2x OS drive) ----
+
+@inline(always)
+pub fn halfband4(b: simd<f32, 4>, a1: simd<f32, 4>, b1: simd<f32, 4>,
+    b2: simd<f32, 4>, b3: simd<f32, 4>) -> simd<f32, 4>
+{
+    fma4(a1, k4(0.5), fma4(b1 + b2, k4(0.28125), (b + b3) * k4(-0.03125)))
+}
+
+// ---- PolyBLEP ----
+
+@inline(always)
+pub fn blep_4(p: simd<f32, 4>, dt: simd<f32, 4>, inv_dt: simd<f32, 4>, omdt: simd<f32, 4>) -> simd<f32, 4> {
+    let one = k4(1.0)
+    let raw = fma4(k4(2.0), p, k4(-1.0))
+    let lo_m = p < dt
+    let hi_m = p > omdt
+    let d_lo = one - p * inv_dt
+    let d_hi = one + (p - one) * inv_dt
+    let corr = std.simd.f32x4.select(lo_m, d_lo * d_lo,
+        std.simd.f32x4.select(hi_m, -(d_hi * d_hi), k4(0.0)))
+    raw + corr
+}
+
+// ---- Memory that is there
+
+/// So many zeros, for a buffer that the sound goes through. The system hands zeroed memory over only when somebody first
+/// writes into it, page by page, and whoever that is waits. That must not be the thread of the sound card, when a part
+/// sounds for the first time in the middle of a song. So each page is written to here, twice, or the write could be left
+/// out as one that changes nothing. For the long buffers of what plays. It takes memory, so it belongs
+/// where a player is made, not where it sounds.
+pub fn zeros(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.filled(n, 0.0f32)
+    pages_say(mut v[..], 1.0)
+    pages_say(mut v[..], 0.0)
+    move v
+}
+// 4 KB is the smallest page of the systems it runs on.
+@inline(never)
+priv fn pages_say(mut v: [f32], x: f32) {
+    let at = 0u64
+    while at < v.len { v[at] = x; at = at + 1024 }
+    if v.len > 0 { v[v.len - 1] = x }
+}

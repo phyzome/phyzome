@@ -1,0 +1,63 @@
+namespace app
+
+// Where a step of Undo or Redo did something: the track, and from which beat to which.
+
+struct Place { part: str = "", whole: bool = false, from: f64 = 0.0, to: f64 = 0.0, notes: bool = false }
+
+priv fn has_note(all: Vec<live.NoteInfo>, n: live.NoteInfo) -> bool {
+    for m in all { if m.key == n.key && m.vel == n.vel && (m.beat - n.beat).abs() < 0.001 && (m.len - n.len).abs() < 0.001 { return true } }
+    false
+}
+priv fn piece_stands(all: Vec<live.PieceInfo>, x: live.PieceInfo) -> bool {
+    for y in all { if y.id == x.id && (y.at - x.at).abs() < 0.001 && (y.from - x.from).abs() < 0.001 && (y.to - x.to).abs() < 0.001 { return true } }
+    false
+}
+priv fn Place.takes_in(mut p: Place, from: f64, to: f64) {
+    if p.to <= p.from { p.from = from; p.to = to } else { p.from = std.f64.min(p.from, from); p.to = std.f64.max(p.to, to) }
+}
+
+// What is another one on this track; an empty name: nothing.
+priv fn place_on(was: live.PartInfo, now: live.PartInfo) -> Place {
+    let p = Place {}
+    // What came shows the place. Only when nothing came, it is where something went.
+    for n in now.notes { if !has_note(was.notes, n) { p.takes_in(n.beat.to_f64(), (n.beat + n.len).to_f64()) } }
+    for x in now.pieces { if !piece_stands(was.pieces, x) { p.takes_in(x.at, x.at + x.beats) } }
+    if p.to <= p.from {
+        for n in was.notes { if !has_note(now.notes, n) { p.takes_in(n.beat.to_f64(), (n.beat + n.len).to_f64()) } }
+        for x in was.pieces { if !piece_stands(now.pieces, x) { p.takes_in(x.at, x.at + x.beats) } }
+    }
+    if p.to > p.from { p.part = now.id.clone(); p.notes = !now.records }
+    p
+}
+
+/// The picked track first, then from the top. `changed`: the tracks where anything is another one, by their place in the song now.
+fn place_undone(was: live.SongInfo, now: live.SongInfo, changed: [bool; 32], picked: str) -> Place {
+    let order: Vec<u64> = []
+    for i in 0..now.parts.len() { if now.parts[i].id == picked { order.push(i) } }
+    for i in 0..now.parts.len() { if now.parts[i].id != picked { order.push(i) } }
+    for i in order {
+        let known = false
+        for q in was.parts { if q.id == now.parts[i].id { known = true; let p = place_on(q, now.parts[i]); if p.part != "" { return move p } } }
+        if !known { return Place { part: now.parts[i].id.clone(), whole: true } }
+    }
+    if was.parts.len() == now.parts.len() { for i in order { if i < 32u64 && changed[i] { return Place { part: now.parts[i].id.clone(), whole: true } } } }
+    Place {}
+}
+
+/// After the song is there: what came back is in the hand, on whichever track it lies, and its place is lit.
+fn came_back(mut app: app_ui.StudioState, back: str, take: Option<(str, str)>, place: Place, undone: bool) {
+    // A volume was pulled: what was picked before is, and its track is only lit.
+    if app.mix_hand_back(undone) { if place.part != "" { app.lights(place.part, place.whole, place.from, place.to) }; return }
+    if back != "" { app.show_part(back); app.picks_new_track() }
+    else if take is .Some((part, id)) { app.picks_take(part, id) }
+    else {
+        // A block of notes that is there again is the picked one.
+        if place.notes && !app.notes.open && !(app.last_pick is .Card) && !(app.last_pick is .Master) {
+            for i in 0..app.song.parts.len() { if app.song.parts[i].id == place.part {
+                if app.block_at(i, place.from) is .Some((from, to)) { if place.to <= to + 0.001 { app.show_bars(place.part, from, to) } }
+            } }
+        }
+        app.fills_the_hand()
+    }
+    if place.part != "" { app.lights(place.part, place.whole, place.from, place.to) }
+}

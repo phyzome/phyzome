@@ -1,0 +1,202 @@
+namespace retune
+
+// A made-up voice on keys that change at places, with vibrato `wide` keys to each side.
+priv fn sung_keys(keys: [(u64, f64)], wide: f64, count: u64) -> Vec<f32> {
+    let x: Vec<f32> = Vec.with_capacity(count)
+    let (p, at) = (0.0f64, 0u64)
+    for n in 0..count {
+        while at + 1 < keys.len && keys[at + 1].0 <= n { at = at + 1 }
+        let key = keys[at].1 + wide * std.f64.sin(2.0 * std.f64.PI * 5.5 * n.to_f64() / 48000.0)
+        p = p + 440.0 * std.f64.exp2((key - 69.0) / 12.0) / 48000.0
+        let v = 0.0f64
+        for k in 1..6u64 { v = v + std.f64.sin(2.0 * std.f64.PI * k.to_f64() * p) / k.to_f64() }
+        x.push((0.1 * v).to_f32())
+    }
+    x
+}
+// The key of a stretch, by counting where a smoothed wave goes up through 0.
+priv fn key_of(x: [f32]) -> f64 {
+    let (a, b, first, last, n) = (0.0f64, 0.0f64, -1.0f64, 0.0f64, 0u64)
+    for i in 1..x.len {
+        let was = b
+        a = a + 0.02 * (x[i].to_f64() - a)
+        b = b + 0.02 * (a - b)
+        if was <= 0.0 && b > 0.0 {
+            let t = i.to_f64() - b / (b - was)
+            if first < 0.0 { first = t } else { n = n + 1 }
+            last = t
+        }
+    }
+    69.0 + 12.0 * std.f64.log2(n.to_f64() * 48000.0 / (last - first) / 440.0)
+}
+priv fn run(mut s: State, x: Vec<f32>, to: Vec<f32>, amount: f32) -> Vec<f32> {
+    let (l, r) = (x.clone(), x.clone())
+    play(mut s, to, Vec.filled(x.len(), amount), mut l, mut r)
+    for n in 0..x.len() { assert l[n] == r[n] }
+    l
+}
+
+test "a note comes to the guide, all of the way or half" {
+    for key in [45.35f64, 57.3, 63.6, 74.75] {
+        let x = sung_keys([(0u64, key)][..], 0.0, 96000)
+        let to = key.round()
+        let whole = key_of(run(mut new(), x, Vec.filled(96000, to.to_f32()), 1.0)[48000..96000])
+        let half = key_of(run(mut new(), x, Vec.filled(96000, to.to_f32()), 0.5)[48000..96000])
+        assert (whole - to).abs() < 0.07
+        assert (half - 0.5 * (key + to)).abs() < 0.07
+    }
+}
+
+test "without a guide, or none of the way, the same samples later" {
+    let x = sung_keys([(0u64, 57.3f64)][..], 0.3, 48000)
+    let a = run(mut new(), x, Vec.filled(48000, 0.0f32), 1.0)
+    let b = run(mut new(), x, Vec.filled(48000, 57.0f32), 0.0)
+    for n in LATE..48000 { assert a[n] == x[n - LATE] && b[n] == x[n - LATE] }
+    for n in 0..LATE { assert a[n] == 0.0 }
+}
+
+test "a guide that comes early or late does not pull the note beside it" {
+    let x = sung_keys([(0u64, 57.0f64), (72000, 58.0)][..], 0.0, 144000)
+    for off in [-4800i64, 0, 4800] {
+        let to: Vec<f32> = []
+        for n in 0..144000i64 { to.push(if n < 72000 + off { 57.0 } else { 58.0 }) }
+        let y = run(mut new(), x, to, 1.0)
+        // 100 ms before the change and after it, as sung. A jump this sudden, which no voice makes, is blurred by 25 ms.
+        assert (key_of(y[72000 + LATE - 6000..72000 + LATE - 1200]) - 57.0).abs() < 0.05
+        assert (key_of(y[72000 + LATE + 1200..72000 + LATE + 6000]) - 58.0).abs() < 0.05
+    }
+}
+
+test "rows of any length, the same samples" {
+    let x = sung_keys([(0u64, 57.3f64), (20000, 59.7)][..], 0.3, 48000)
+    let to = Vec.filled(48000, 57.0f32)
+    for n in 20000..48000u64 { to[n] = 60.0 }
+    let whole = run(mut new(), x, to, 1.0)
+    let much = Vec.filled(48000, 1.0f32)
+    let (s, l, r) = (new(), x.clone(), x.clone())
+    let i = 0u64
+    let size = 1u64
+    while i < 48000 {
+        let n = std.num.min(size, 48000 - i)
+        play(mut s, to[i..i + n], much[i..i + n], mut l[i..i + n], mut r[i..i + n])
+        i = i + n
+        size = size * 7 % 613 + 1
+    }
+    for n in 0..48000u64 { assert l[n] == whole[n] }
+}
+
+test "it comes to rest, fresh is as new, and nothing bad stays" {
+    let x = sung_keys([(0u64, 57.3f64)][..], 0.2, 48000)
+    let to = Vec.filled(48000, 57.0f32)
+    let s = new()
+    let first = run(mut s, x, to, 1.0)
+    assert !rests(s)
+    let none = Vec.filled(48000, 0.0f32)
+    let _ = run(mut s, none, to, 1.0)
+    assert rests(s)
+    fresh(mut s)
+    let again = run(mut s, x, to, 1.0)
+    for n in 0..48000u64 { assert first[n] == again[n] }
+    x[1000] = 0.0 / 0.0
+    to[2000] = 0.0 / 0.0
+    to[3000] = 1.0 / 0.0
+    let y = run(mut new(), x, to, 0.0 / 0.0)
+    let z = run(mut new(), x, to, 1.0)
+    for n in 0..48000u64 { assert y[n].abs() < 1.0 && z[n].abs() < 1.0 }
+}
+
+// Partials of 1/k, up to 6 kHz: a clear voice.
+priv fn clear(key: f64, wide: f64, count: u64) -> Vec<f32> {
+    let x: Vec<f32> = Vec.with_capacity(count)
+    let p = 0.0f64
+    let hz = 440.0 * std.f64.exp2((key - 69.0) / 12.0)
+    let most = std.num.min((6000.0 / hz).floor().to_u64(), 30)
+    for n in 0..count {
+        p = p + hz * std.f64.exp2(wide * std.f64.sin(2.0 * std.f64.PI * 5.5 * n.to_f64() / 48000.0) / 12.0) / 48000.0
+        let v = 0.0f64
+        for k in 1..most + 1 { v = v + std.f64.sin(2.0 * std.f64.PI * k.to_f64() * p) / k.to_f64() }
+        x.push((0.1 * v).to_f32())
+    }
+    x
+}
+
+test "no clear voice is taken for one an octave lower" {
+    for i in 0..80u64 {
+        let key = 43.0 + 0.5 * i.to_f64() + 0.13
+        let s = sung.voice_new()
+        for v in clear(key, 0.0, 9600) { sung.hear(mut s, v) }
+        assert (69.0 + 12.0 * std.f64.log2(sung.pitch_near(s, 7000.0) / 440.0) - key).abs() < 0.1
+    }
+}
+
+test "vibrato, however wide, is moved as a whole" {
+    for wide in [0.3f64, 0.6, 1.0] {
+        let x = clear(57.4, wide, 192000)
+        let s = new()
+        let (l, r) = (x.clone(), x.clone())
+        let (to, much) = (Vec.filled(100, 57.0f32), Vec.filled(100, 1.0f32))
+        let (lo, hi) = (9.0f64, -9.0f64)
+        for i in 0..1920u64 {
+            play(mut s, to, much, mut l[i * 100..i * 100 + 100], mut r[i * 100..i * 100 + 100])
+            if i > 480 { lo = std.f64.min(lo, moved(s)); hi = std.f64.max(hi, moved(s)) }
+        }
+        assert lo > -0.4 - 0.12 && hi < -0.4 + 0.12
+    }
+}
+
+test "high notes do not creep off their marks" {
+    for key in [76.4f64, 79.3, 81.4, 83.35] {
+        let y = run(mut new(), clear(key, 0.0, 192000), Vec.filled(192000, key.round().to_f32()), 1.0)
+        assert (key_of(y[96000..192000]) - key.round()).abs() < 0.06
+    }
+}
+
+test "amount back to 0 in a held note: soon the voice itself again" {
+    let x = clear(57.4, 0.2, 192000)
+    let (l, r, s) = (x.clone(), x.clone(), new())
+    let much: Vec<f32> = []
+    for n in 0..192000u64 { much.push(if n < 72000 { 1.0 } else { 0.0 }) }
+    play(mut s, Vec.filled(192000, 57.0f32), much, mut l, mut r)
+    assert l[60000] != x[60000 - LATE]
+    for n in 144000..192000u64 { assert l[n] == x[n - LATE] }
+}
+
+test "it does not rest while something is still to come out" {
+    let (s, l, r) = (new(), clear(57.0, 0.0, 4800), clear(57.0, 0.0, 4800))
+    play(mut s, Vec.filled(4800, 57.0f32), Vec.filled(4800, 1.0f32), mut l, mut r)
+    let last = 0u64
+    let rested = 0u64
+    for n in 0..20000u64 {
+        let (a, b): ([f32; 1], [f32; 1]) = ([0.0], [0.0])
+        play(mut s, [57.0f32; 1][..], [1.0f32; 1][..], mut a[..], mut b[..])
+        if a[0] != 0.0 { last = n }
+        if rested == 0 && rests(s) { rested = n }
+    }
+    assert last > LATE - 200 && rested > last
+}
+
+test "after a pause a phrase is tuned as the first time, sample for sample" {
+    // Whoever plays it on through the pause, and whoever stops as soon as it rests.
+    let x = sung_keys([(0u64, 57.3f64)][..], 0.2, 30000)[1..].to_vec()
+    let to = Vec.filled(29999, 57.0f32)
+    let first = run(mut new(), x, to, 1.0)
+    for pause in [8192u64, 20011] {
+        let s = new()
+        let _ = run(mut s, x, to, 1.0)
+        let _ = run(mut s, Vec.filled(pause, 0.0f32), Vec.filled(pause, 57.0f32), 1.0)
+        while !rests(s) { let _ = run(mut s, [0.0f32].to_vec(), [57.0f32].to_vec(), 1.0) }
+        assert run(mut s, x, to, 1.0) == first
+    }
+}
+
+test "the guide is heard in step with the voice, not 40 ms beside it" {
+    // It sets in within a held note: until there the voice as it came, and from there on it moves,
+    // gently: the first two or three looks at 10 ms each move it by less than is laid anew.
+    let (x, from) = (clear(57.0, 0.0, 60000), 30000u64)
+    let to = Vec.filled(60000, 0.0f32)
+    for n in from..60000 { to[n] = 57.4 }
+    let y = run(mut new(), x, to, 1.0)
+    let first = LATE
+    while first < 60000 && y[first] == x[first - LATE] { first = first + 1 }
+    std.test.assert_eq("it moves from $first", first > from + LATE && first < from + LATE + 2400, true)
+}

@@ -1,0 +1,191 @@
+namespace app
+
+// What is wrong with keeping a song reaches the bar: `sess.trouble` carries it, `say_trouble` says it, once. A song that
+// could not be saved, and said nothing, would be lost at the end of the day. check-saving.py sees the same in Studio itself.
+
+priv fn tr_bed(name: str) -> (SongSession, NewDesk, str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let path = saved_as("trouble-$name", read_song_file("studio/tests/studio/new-song.json")?)?
+    let sess = SongSession.open(path, .None)?
+    let d = new_desk(sess.current_info)
+    (move sess, move d, path)
+}
+
+test "a song whose versions cannot be kept says at opening that it cannot be saved, once" {
+    provide { std.sys.Host } {
+        let (_, _, path) = tr_bed("opening")?
+        defer away(path)
+        let folder = versions.versions_folder(path)
+        std.sys.Fs.remove_tree(folder)?
+        std.sys.Fs.symlink("nowhere", folder)?
+        let sess = SongSession.open(path, .None)?
+        assert sess.trouble.starts_with(CANNOT_SAVE) && sess.trouble.contains("link")
+        let d = new_desk(sess.current_info)
+        say_trouble(mut d.app, mut sess)
+        assert d.app.notice_text.starts_with(CANNOT_SAVE) && d.app.notice_text.contains("link")
+        // Said once: the next word of the window stands.
+        d.app.notice_text = "Copied"
+        say_trouble(mut d.app, mut sess)
+        assert d.app.notice_text == "Copied" && sess.trouble == ""
+        std.sys.Fs.remove(folder)?
+    }
+}
+
+test "that a song was not opened stays in the bar, and what is wrong with the one that opened comes with the next step" {
+    provide { std.sys.Host } {
+        let (sess, d, path) = tr_bed("behind")?
+        defer away(path)
+        let first = "Not opened: ${from_early("My First")}"
+        d.app.notice_text = first.clone()
+        sess.trouble = "$CANNOT_SAVE until the link is gone"
+        sess.later = "Not played yet: bass"
+        say_trouble(mut d.app, mut sess)
+        std.test.assert_eq("the bar", d.app.notice_text, first)
+        assert sess.trouble == "" && sess.next_line() == "$CANNOT_SAVE until the link is gone" && sess.next_line() == "Not played yet: bass" && sess.next_line() == ""
+    }
+}
+
+test "a change from outside that could not be kept as a version is said, but not over a song that was not saved" {
+    provide { std.sys.Host } {
+        let (sess, d, path) = tr_bed("outside")?
+        defer away(path)
+        let first = read_song_file(path)?
+        let folder = versions.versions_folder(path)
+        std.sys.Fs.remove_tree(folder)?
+        std.sys.Fs.symlink("nowhere", folder)?
+        atomic_write_text(path, first.replace("\"bpm\": 140.0", "\"bpm\": 141.0"))?
+        assert read_song_file(path)? != first
+        let got = sess.poll_external(0u64, true)
+        assert got is .Some(_)
+        std.test.assert_eq("what waits to be said", sess.trouble, "The change is here, but it could not be kept as a version")
+        // The worse news stays, and this one is not said later in its place.
+        for worse in ["save failed: the disk is full", "$CANNOT_SAVE until the link is gone"] {
+            sess.trouble = "The change is here, but it could not be kept as a version"
+            d.app.notice_text = worse.clone()
+            say_trouble(mut d.app, mut sess)
+            assert d.app.notice_text == worse && sess.trouble == ""
+        }
+        sess.trouble = "The change is here, but it could not be kept as a version"
+        d.app.notice_text = "Saved Gain"
+        say_trouble(mut d.app, mut sess)
+        assert d.app.notice_text == "The change is here, but it could not be kept as a version"
+        std.sys.Fs.remove(folder)?
+    }
+}
+
+test "another program holds the versions while its song is taken in: whether that is a version is asked, and what is none is kept as one" {
+    provide { std.sys.Host } {
+        for keeps in [true, false] {
+            let (sess, d, path) = tr_bed("held-outside")?
+            defer away(path)
+            let first = sess.history.current_json()
+            let other = versions.Versions.open(path)?
+            let (theirs, holds) = (Holds {}, Holds {})
+            defer theirs.ends()
+            defer holds.ends()
+            if std.mem.replace(mut theirs.fd, .Some(other.keeps_out()?)) is .Some(q) { std.sys.Fs.close_quiet(move q) }
+            let new = read_song_file(path)?.replace("\"bpm\": 140.0", "\"bpm\": 141.0")
+            atomic_write_text(path, new)?
+            let log: Option<versions.Versions> = .Some(versions.Versions.of(path))
+            let seen = looks(path, first, first, "", mut log, mut holds)
+            assert seen is .New { .. }
+            if seen is .New { why, .. } { std.test.assert_eq("not known yet", why, "") }
+            assert !holds.owed.is_empty()
+            if keeps { if theirs.fd is .Some(fd) { let _ = other.see_held(fd, first, new)? } }
+            theirs.lets_go()
+            std.test.assert_eq("then", holds.asks(path), "")
+            assert holds.owed.is_empty()
+            std.test.assert_eq("so many versions", so_often(path, new)?, 1u64)
+        }
+    }
+}
+priv fn so_often(path: str, text: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let v = versions.Versions.look(path)?
+    let n = 0u64
+    for e in v.list() { if v.text(e.n)? == Option<str>.Some(text.clone()) { n = n + 1u64 } }
+    n
+}
+test "two songs of another program one after the other, and it holds the versions all the while: both are versions afterwards, whoever kept them" {
+    provide { std.sys.Host } {
+        for keeps in [true, false] {
+            let (sess, _, path) = tr_bed("held-twice")?
+            defer away(path)
+            let first = sess.history.current_json()
+            let other = versions.Versions.open(path)?
+            let (theirs, holds) = (Holds {}, Holds {})
+            defer theirs.ends()
+            defer holds.ends()
+            if std.mem.replace(mut theirs.fd, .Some(other.keeps_out()?)) is .Some(q) { std.sys.Fs.close_quiet(move q) }
+            let (was, log): (str, Option<versions.Versions>) = (first.clone(), .Some(versions.Versions.of(path)))
+            let song = read_song_file(path)?
+            let songs: Vec<str> = []
+            for n in [141u64, 142u64] {
+                let new = song.replace("\"bpm\": 140.0", "\"bpm\": $n.0")
+                atomic_write_text(path, new)?
+                assert looks(path, was, was, "", mut log, mut holds) is .New { .. }
+                if keeps { if theirs.fd is .Some(fd) { let _ = other.see_held(fd, was, new)? } }
+                was = new.clone()
+                songs.push(new)
+            }
+            // It goes on for longer than anybody who asks would look back.
+            if keeps { for n in 150..165u64 {
+                let next = song.replace("\"bpm\": 140.0", "\"bpm\": $n.0")
+                if theirs.fd is .Some(fd) { let _ = other.save_held(fd, was, next, "edit", versions.Edit { who: "test", what: "$n", changes: [], hand: 0u64 }, 0u64)? }
+                was = next
+            } }
+            std.test.assert_eq("held", holds.asks(path), "")
+            assert !holds.owed.is_empty()
+            theirs.lets_go()
+            std.test.assert_eq("then", holds.asks(path), "")
+            assert holds.owed.is_empty()
+            // Behind one that the other wrote over stands once more what the song is.
+            std.test.assert_eq("so many versions, kept by them: $keeps", "${so_often(path, songs[0])?} ${so_often(path, songs[1])?}", if keeps { "1 1" } else { "1 2" })
+            // The song is as they left it, and Undo knows it.
+            assert read_song_file(path)? == was
+            assert versions.Versions.look(path)?.stands_at() > 0u64
+        }
+    }
+}
+test "a song of another program that cannot be kept as a version is said to be none, after some tries" {
+    provide { std.sys.Host } {
+        let (sess, _, path) = tr_bed("never-kept")?
+        defer away(path)
+        let first = sess.history.current_json()
+        let folder = versions.versions_folder(path)
+        std.sys.Fs.remove_tree(folder)?
+        std.sys.Fs.symlink("nowhere", folder)?
+        atomic_write_text(path, read_song_file(path)?.replace("\"bpm\": 140.0", "\"bpm\": 141.0"))?
+        let (log, holds): (Option<versions.Versions>, Holds) = (.Some(versions.Versions.of(path)), Holds {})
+        defer holds.ends()
+        assert looks(path, first, first, "", mut log, mut holds) is .New { .. }
+        let (said, tries) = ("", 0u64)
+        while !holds.owed.is_empty() && tries < 100u64 { said = holds.asks(path); tries = tries + 1u64 }
+        std.test.assert_eq("says", said, NO_VERSION)
+        assert tries > 1u64 && tries < 20u64
+        std.sys.Fs.remove(folder)?
+    }
+}
+test "songs that are owed do not keep the versions from others for long: one after the other, and none is left out" {
+    provide { std.sys.Host } {
+        let (sess, _, path) = tr_bed("owed-in-turn")?
+        defer away(path)
+        let song = read_song_file(path)?
+        let (was, owed, songs): (str, Vec<Owed>, Vec<str>) = (sess.history.current_json(), [], [])
+        for n in [141u64, 142u64, 143u64] {
+            let new = song.replace("\"bpm\": 140.0", "\"bpm\": $n.0")
+            owed.push(Owed { text: new.clone(), had: was.clone(), newest: 0u64 })
+            songs.push(new.clone())
+            was = new
+        }
+        atomic_write_text(path, was)?
+        for left in [2u64, 1u64, 0u64] {
+            let again = try { keeps_owed(path, mut owed, 0u64)?; false } catch { std.sys.IoError { kind, .. } => kind is .WouldBlock }
+            std.test.assert_eq("$left left", again, left > 0u64)
+            assert owed.len() == left
+            // Nobody holds them now.
+            let v = versions.Versions.open(path)?
+            let fd = v.keeps_out()?
+            std.sys.Fs.close_quiet(move fd)
+        }
+        for t in songs { assert so_often(path, t)? > 0u64 }
+    }
+}

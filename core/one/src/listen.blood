@@ -1,0 +1,107 @@
+namespace one
+
+// A stretch of a song, or some of its parts, played silently and kept: for a file, for its numbers, or for both at once. The song is played from its
+// first beat, so echoes and long notes from before the stretch are in it, as they are in the whole song.
+
+pub struct Listened {
+    pub l: Vec<f32>, pub r: Vec<f32>,
+    /// The top of each part inside the stretch, on its way to the mix.
+    pub tops: Vec<f32>,
+    /// It still sounded 12 seconds behind the last beat, and its last second fades out.
+    pub faded: bool,
+}
+
+/// From the frame `from` to `to`. `only`: these parts, all if there are none. `ring`: also what sounds behind the last beat, when `to` is the end.
+pub fn listened(p: Plan, shelf: takes.Shelf, only: Vec<u64>, from: u64, to: u64, ring: bool) -> Listened {
+    let player = player_with(p, shelf, true)
+    for i in only { heard_alone(mut player, p, i) }
+    let end = std.num.min(to, p.frames)
+    let begin = std.num.min(from, end)
+    let room = end - begin + (if ring && end == p.frames { RING_MOST } else { 0 })
+    let (all_l, all_r): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(room), Vec.with_capacity(room))
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32))
+    let tops: Vec<f32> = Vec.filled(p.parts.len(), 0.0f32)
+    let at = 0u64
+    while at < end {
+        let n = std.num.min(256, (if at < begin { begin } else { end }) - at)
+        fill_with(mut player, p, shelf, mut l[0..n], mut r[0..n])
+        if at < begin { for i in 0..player.parts.len() { player.parts[i].loud = 0.0 } }
+        else { tops_of(mut player, mut tops); for i in 0..n { all_l.push(l[i]); all_r.push(r[i]) } }
+        at = at + n
+    }
+    let faded = false
+    if ring && end == p.frames {
+        let (more_l, more_r) = (Vec.filled(RING_MOST, 0.0f32), Vec.filled(RING_MOST, 0.0f32))
+        at = 0
+        while at < RING_MOST {
+            let n = std.num.min(256, RING_MOST - at)
+            fill_with(mut player, p, shelf, mut more_l[at..at + n], mut more_r[at..at + n])
+            at = at + n
+        }
+        let told = ring_ends(mut more_l, mut more_r)
+        faded = told.faded
+        for i in 0..told.frames { all_l.push(more_l[i]); all_r.push(more_r[i]) }
+    }
+    Listened { l: move all_l, r: move all_r, tops: move tops, faded }
+}
+
+/// Exactly so many frames: cut, or with silence behind. The last `fade` of them go down to nothing.
+pub fn as_long_as(mut l: Vec<f32>, mut r: Vec<f32>, frames: u64, fade: u64) {
+    if l.len() > frames { l = l.slice(0, frames); r = r.slice(0, frames) }
+    // The end of the sound, not of the silence behind it, is what fades.
+    fades_out(mut l, mut r, fade)
+    while l.len() < frames { l.push(0.0); r.push(0.0) }
+}
+pub fn fades_out(mut l: Vec<f32>, mut r: Vec<f32>, fade: u64) {
+    let (all, n) = (l.len(), std.num.min(fade, l.len()))
+    for i in 0..n {
+        let g = (0.5 + 0.5 * std.f64.cos(std.f64.PI * (i + 1).to_f64() / n.to_f64())).to_f32()
+        l[all - n + i] = l[all - n + i] * g
+        r[all - n + i] = r[all - n + i] * g
+    }
+    if n > 0 { l[all - 1] = 0.0; r[all - 1] = 0.0 }
+}
+/// A stretch cut out of the middle begins and ends without a click.
+pub fn eased(mut l: Vec<f32>, mut r: Vec<f32>, start: bool, end: bool) {
+    let n = std.num.min(240, l.len())
+    if start { for i in 0..n { let g = i.to_f32() / 240.0; l[i] = l[i] * g; r[i] = r[i] * g } }
+    if end { fades_out(mut l, mut r, 240) }
+}
+
+pub fn meter_of(l: Vec<f32>, r: Vec<f32>) -> Loudness {
+    let m = loudness_new()
+    loudness_hears(mut m, l[..], r[..])
+    loudness_ends(mut m)
+    m
+}
+
+/// What `measure` says of a whole song, of samples that lie here: JSON. Beats count from the first of them.
+pub fn listened_said(l: Vec<f32>, r: Vec<f32>, bpm: f64) -> str {
+    let m = meter_of(l, r)
+    let (overs, first) = (0u64, 0u64)
+    for i in 0..l.len() { if cut_off(l[i]) || cut_off(r[i]) { if overs == 0 { first = i }; overs = overs + 1 } }
+    let t = "{\"lufs\":${lufs_text(loudness_all(m))}"
+    if highest_point(m) is .Some((db, at)) { t.push(",\"peak_db\":${hundredths(db)},\"peak_at\":${beat_at(at, bpm)}") } else { t.push(",\"peak_db\":null") }
+    t.push(",\"cut_off\":$overs")
+    if loudness_broken(m) > 0 { t.push(",\"broken\":${loudness_broken(m)}") }
+    if overs > 0 { t.push(",\"cut_off_at\":${beat_at(first, bpm)}") }
+    t.push(sound_said(l, r, bpm))
+    t.push("}")
+    t
+}
+/// The last bar of the song.
+pub fn sections_reach(p: Plan) -> u64 { (p.frames.to_f64() / 48000.0 * p.bpm / 60.0 / BAR.to_f64()).ceil().to_u64() }
+/// The loudness of each section that lies whole in the bars `from` to `to`, both of them in; the samples begin with bar `from`.
+pub fn sections_said(l: Vec<f32>, r: Vec<f32>, song: std.json.Value, from: u64, to: u64) -> str fails { Wrong } {
+    let m = meter_of(l, r)
+    let bpm = number_of(song, "", "bpm")?
+    let begin = frame_of(((from - 1) * BAR).to_f64(), bpm)
+    let t = "["
+    for s in sections_of(song, number_of(song, "", "beats")?)? {
+        if s.first < from || s.last > to { continue }
+        if t.len() > 1 { t.push(",") }
+        t.push("{\"section\":${std.json.encode(s.id)},\"bars\":\"${s.first}-${s.last}\",\"lufs\":${lufs_text(loudness_in(m, frame_of(((s.first - 1) * BAR).to_f64(), bpm) - begin, frame_of((s.last * BAR).to_f64(), bpm) - begin))}}")
+    }
+    t.push("]")
+    t
+}

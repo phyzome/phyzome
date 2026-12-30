@@ -1,0 +1,114 @@
+namespace app_ui
+
+// Delete with a track picked last, and with everything else picked last.
+
+priv fn td_key(mut s: StudioState) -> str {
+    let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+    let sh = ui.Window.headless(.Light)
+    let _ = w.step(s, mut sh, ui.OutlineText { advance: 7.5 })
+    s.pending_commits.clear()
+    s.notice_text = ""
+    w.input(mut s, ui.Input.Key { key: .Backspace, mods: ui.Mods {} })
+    let out = ""
+    for e in s.pending_commits { out.push("${e.param_key} ${e.word_val};") }
+    s.pending_commits.clear()
+    out
+}
+priv fn td_title(s: StudioState) -> str { for r in menu_rows(s, "", "") { if r.id == 23u64 { return "${r.title}${if r.on { "" } else { " (grey)" }}" } }; "" }
+priv const TD_AWAY: str = "__part__ delete;"
+priv const TD_HOW: str = "Nothing is picked. To delete a track, click its name first"
+
+test "Delete takes the track away that was picked by its name or with the arrows, once" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        let i = selected_index(s)
+        // Nobody picked the one that is lit when a song opens.
+        assert td_key(mut s) == "" && s.notice_text == TD_HOW && td_title(s) == "Delete Notes (grey)"
+        for phase in [0u8, 2u8] { rc_send(mut s, StudioMsg.LaneHand { index: i, phase, x: 40.0, y: 100.0, name: true }) }
+        assert s.picked_track() == .Some(i) && td_title(s) == "Delete Track" && td_key(mut s) == TD_AWAY
+        assert td_key(mut s) == ""
+        rc_send(mut s, StudioMsg.SelectPrev)
+        assert td_key(mut s) == TD_AWAY
+        rc_send(mut s, StudioMsg.SelectPart { index: i })
+        // Listening and looking take nothing out of the hand.
+        for m in [StudioMsg.TogglePlay, .Stop, .ZoomIn, .ToggleAll, .ToggleMuteSelected, .ToggleMuteSelected] { rc_send(mut s, m) }
+        assert td_key(mut s) == TD_AWAY
+        rc_send(mut s, StudioMsg.SelectPart { index: i })
+        s.song.parts[i].locked = true
+        assert td_key(mut s) == "" && s.notice_text.contains("is locked")
+    }
+}
+
+test "Delete never means the track when a note, a block, a take, an effect or a knob was the last thing in the hand" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        let i = selected_index(s)
+        // A take: it goes, and the next press is about nothing.
+        rc_send(mut s, StudioMsg.SelectPart { index: i })
+        for phase in [0u8, 2u8] { rc_send(mut s, StudioMsg.LaneHand { index: i, phase, x: 450.0, y: 100.0, ratio: 0.45, wide: 1000.0 }) }
+        assert td_key(mut s) == "__piece__ delete|two;" && td_key(mut s) == "" && td_key(mut s) == ""
+        // Beside the takes: the line goes there, and that is all.
+        rc_send(mut s, StudioMsg.SelectPart { index: i })
+        for phase in [0u8, 2u8] { rc_send(mut s, StudioMsg.LaneHand { index: i, phase, x: 800.0, y: 100.0, ratio: 0.8, wide: 1000.0 }) }
+        assert td_key(mut s) == "" && s.notice_text == TD_HOW
+        // Bars, notes, a card, the Master, a knob, the sound's window.
+        let g = 0u64
+        for k in 0..s.song.parts.len() { if !s.lane_blocks[k].is_empty() && k != i && !s.song.parts[k].is_group { g = k } }
+        assert g != i && !s.lane_blocks[g].is_empty()
+        rc_send(mut s, StudioMsg.SelectPart { index: g })
+        s.press_block(g, ((s.lane_blocks[g][0].from_beat + 0.5) / 100.0))
+        s.last_pick = .Bars
+        assert s.picked_block().is_some() && td_key(mut s).contains("delete|") && td_key(mut s) == ""
+        rc_send(mut s, StudioMsg.SelectPart { index: g })
+        s.notes.open = true
+        rc_send(mut s, StudioMsg.NotesPickAll)
+        assert !td_key(mut s).contains("__part__") && td_key(mut s) == "" && td_key(mut s) == ""
+        s.notes.open = false
+        for m in [StudioMsg.InstPickKnob { slot: 1u64 }, .PartName] {
+            rc_send(mut s, StudioMsg.SelectPart { index: g })
+            rc_send(mut s, m)
+            if s.naming.is_some() { rc_send(mut s, StudioMsg.PartNamed { keep: false }) }
+            assert td_key(mut s) == ""
+        }
+        // Its sound opened and its fader touched: the track is still the one that is picked, and looks so.
+        for m in [StudioMsg.OpenInstrument { index: g }, .SetGainCommit { index: g, gain: 0.5 }] {
+            rc_send(mut s, StudioMsg.SelectPart { index: g })
+            rc_send(mut s, m)
+            assert s.picked_track() == .Some(g) && td_key(mut s).contains(TD_AWAY)
+        }
+        for pick in [LastPick.Card, .Master, .Notes, .Bars, .Take, .Nothing] {
+            rc_send(mut s, StudioMsg.SelectPart { index: g })
+            s.last_pick = pick
+            assert !td_key(mut s).contains("__part__")
+        }
+    }
+}
+
+test "a track that is picked lets go of the bars and notes that were outlined, and after a Delete of those none is picked" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        let g = 0u64
+        for k in 0..s.song.parts.len() { if !s.lane_blocks[k].is_empty() && !s.song.parts[k].records && !s.song.parts[k].is_group { g = k } }
+        rc_send(mut s, StudioMsg.SelectPart { index: g })
+        s.press_block(g, (s.lane_blocks[g][0].from_beat + 0.5) / 100.0)
+        s.block = no_block()
+        s.last_pick = .Bars
+        // The bars first; the row that was picked before them is not in the hand any more.
+        assert s.picked_block().is_some() && !td_key(mut s).contains("__part__") && td_key(mut s) == ""
+        s.press_block(g, (s.lane_blocks[g][0].from_beat + 0.5) / 100.0)
+        s.block = no_block()
+        rc_send(mut s, StudioMsg.SelectPart { index: g })
+        assert s.picked_block().is_none() && td_key(mut s) == TD_AWAY && td_key(mut s) == ""
+        s.notes.open = true
+        rc_send(mut s, StudioMsg.NotesPickAll)
+        assert s.picked_notes() > 0u64
+        rc_send(mut s, StudioMsg.SelectPart { index: g })
+        assert s.picked_notes() == 0u64 && td_key(mut s) == TD_AWAY
+        // Over open notes the arrows pick no track for Delete.
+        rc_send(mut s, StudioMsg.SelectPrev)
+        assert td_key(mut s) == "" && s.notice_text == TD_HOW
+        s.notes.open = false
+        rc_send(mut s, StudioMsg.SelectNext)
+        assert td_key(mut s) == TD_AWAY
+    }
+}

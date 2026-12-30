@@ -1,0 +1,230 @@
+namespace app
+
+// Studio and another program on one song at the same time: neither loses what the other did. A step of the hand that comes second is made
+// on the song the other one wrote, and what comes from outside waits until the hand lets go.
+
+/// The other one may be faster many times in a row. After so long the window goes on, and the step has its turn at the next look.
+const TURN_NS: u64 = 15_000_000
+/// A step that had to wait gets a longer look, up to this, and in every third one both pieces: one who hardly rests cannot keep it waiting.
+priv const LONG_TURN_NS: u64 = 45_000_000
+/// The last look before Studio closes, or an Undo that waits for the step: there is no next look for it.
+priv const LAST_TURN_NS: u64 = 1_000_000_000
+/// The hand holds something so long at most, and then what the other one did comes in all the same.
+const HOLD_MOST_NS: u64 = 30_000_000_000
+/// Each look waits up to a second for the versions. So many in a row with nothing new in the song: whoever has them hangs.
+priv const HANGS_AFTER: u64 = 5
+const WAITS_FOR_IT: str = "Another program is writing this song. Your step waits for it"
+const LETS_NOT_GO: str = "Not saved: another program holds this song"
+
+/// How it stands between the two programs. All false: nobody waits for anybody.
+struct Together {
+    /// The hand holds something: a song that is read again would end the pull and lose it.
+    hand_holds: bool = false,
+    held_since: u64 = 0u64,
+    /// A step waits for its turn, and the window shows it already.
+    put_off: bool = false,
+    /// So many looks long.
+    waited: u64 = 0u64,
+    /// The other's song was taken in on the way, and the window has not been told.
+    untold: bool = false,
+    /// What this step changes in the song the hand saw, and that it would change something else in the other's.
+    mine: Option<Vec<str>> = .None,
+    other: bool = false,
+    /// So many times in a row the song in the file could not be taken in.
+    deaf: u64 = 0u64,
+    /// The versions could not be reached just now: another program had them.
+    busy: bool = false,
+    /// So many looks in a row, with this song in the file all the while; and it was given up in this look, for every step that is left.
+    stuck: u64 = 0u64,
+    stands: str = "",
+    given_up: bool = false,
+    /// The tracks as the look began.
+    tracks: Vec<str> = [],
+    /// Of each step that was put off, the movement of the hand it belongs to: it stays one Undo with the others of it.
+    hands: Vec<u64> = [],
+    /// Nothing can be put off any more.
+    last_look: bool = false
+}
+
+enum Turn { Mine, Theirs, Later }
+
+/// Whether what is new in the file has to wait. It is asked with the time of the look.
+fn Together.waits(mut t: Together, now_ns: u64) -> bool {
+    if t.put_off { return true }
+    if !t.hand_holds { t.held_since = 0u64; return false }
+    if t.held_since == 0u64 { t.held_since = std.num.max(now_ns, 1u64) }
+    now_ns < t.held_since || now_ns - t.held_since < HOLD_MOST_NS
+}
+
+fn Together.sees(mut t: Together, app: app_ui.StudioState) {
+    t.hand_holds = app.hand_holds()
+    if app.pending_commits.is_empty() { t.put_off = false; t.mine = .None; t.other = false; t.deaf = 0u64; t.waited = 0u64; t.hands = [] }
+}
+
+/// One step into the file, or in words why not.
+fn committed(mut sess: SongSession, edit: app_ui.PendingFileEdit) -> Result<CommitResult, str> needs { std.sys.Fs, std.sys.Clock } {
+    if sess.together.given_up { return .Err(LETS_NOT_GO) }
+    try {
+        .Ok(sess.commit_edit(edit)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            sess.together.busy = kind is .WouldBlock
+            .Err(new_save_failed(sess.path, kind))
+        },
+        std.Malformed { .. } => .Err("save failed: invalid UTF-8"),
+        live.LiveError { why } => .Err(fits("Not done: ${why}", NOTICE_MOST)),
+    }
+}
+
+/// After a step was tried. `Mine`: nobody was in the way, or it cannot be made on the other's song: `res` says it. `Theirs`: it stands on the
+/// other's song, or `res` says why not, and the window shows that song. `Later`: it has to be asked again at the next look.
+/// `before`: the song this step was made on.
+fn after_try(mut sess: SongSession, mut app: app_ui.StudioState, edit: app_ui.PendingFileEdit, mut before: live.SongInfo, mut res: Result<CommitResult, str>) -> Turn needs { std.sys.Fs, std.sys.Clock } {
+    let began = std.perf.now_ns()
+    let last = sess.together.last_look || app.undo_requested || app.redo_requested
+    let most = if last { LAST_TURN_NS } else { std.num.min(TURN_NS * (1u64 + sess.together.waited), LONG_TURN_NS) }
+    sess.together.put_off = false
+    // The other one is writing at this moment, for longer than the store waits, as with a disk that has much to do: not refused, only later.
+    if held_up(mut sess, mut app, last, mut res) { return puts_off(mut sess, mut app) }
+    // The other's song is taken in, and the step is made: each is short, and there may be a look between the two.
+    let again = false
+    // A step may bring its own track, as a sound file does: that one is in neither song yet.
+    let had = sess.together.tracks.contains(edit.part_id)
+    while res is .Ok(.Stale { .. }) && !sess.together.other && goes_on_theirs(mut sess, edit) {
+        // Not made before an Undo of it, or before Studio closes: then it is said not to be saved. Else its turn is at the next look.
+        if again && std.perf.now_ns() - began > most { if last { break }; return puts_off(mut sess, mut app) }
+        if sess.poll_external(std.perf.now_ns(), true).is_some() { sess.together.untold = true; before = clone_song_info(sess.current_info); sess.together.deaf = 0u64 }
+        // What they wrote is no whole song: nothing can be made on that, and the bar says that the file is broken.
+        else { sess.together.deaf = sess.together.deaf + 1u64; if sess.together.deaf > 2u64 { break } }
+        if had && !still_there(sess.current_info, edit) { break }
+        again = true
+        if !last && sess.together.waited % 3u64 != 2u64 && std.perf.now_ns() - began > most { return puts_off(mut sess, mut app) }
+        res = committed(mut sess, edit)
+        if held_up(mut sess, mut app, last, mut res) { return puts_off(mut sess, mut app) }
+    }
+    sess.together.mine = .None
+    sess.together.other = false
+    sess.together.deaf = 0u64
+    sess.together.waited = 0u64
+    if !sess.together.untold { return .Mine }
+    if res is .Ok(.Stale { .. }) { res = .Ok(.Stale { why: outside_words(true, false) }) }
+    shows_theirs(mut sess, mut app)
+    .Theirs
+}
+
+priv fn still_there(info: live.SongInfo, edit: app_ui.PendingFileEdit) -> bool { edit.part_idx < info.parts.len() && info.parts[edit.part_idx].id == edit.part_id }
+
+/// Another program had the versions, and the step waits for it. One that hangs is not waited for without end: then `res` says so.
+priv fn held_up(mut sess: SongSession, mut app: app_ui.StudioState, last: bool, mut res: Result<CommitResult, str>) -> bool needs { std.sys.Fs } {
+    if sess.together.given_up { return false }
+    if !std.mem.replace(mut sess.together.busy, false) {
+        sess.together.stuck = 0u64
+        if app.notice_text == WAITS_FOR_IT { app.notice_text = "" }
+        return false
+    }
+    if last { sess.together.given_up = true; res = .Err(LETS_NOT_GO); return false }
+    // Who goes on writing does not hang, however slow the disk is.
+    let now = try { live.json_revision_hash(read_song_file(sess.path)?) } catch { _ => "" }
+    if now != sess.together.stands { sess.together.stands = move now; sess.together.stuck = 0u64 }
+    sess.together.stuck = std.num.min(sess.together.stuck + 1u64, HANGS_AFTER)
+    if sess.together.stuck < HANGS_AFTER {
+        if !app.tells_of_take() { app.notice_text = WAITS_FOR_IT.clone() }
+        return true
+    }
+    sess.together.given_up = true
+    res = .Err(LETS_NOT_GO)
+    false
+}
+
+priv fn puts_off(mut sess: SongSession, mut app: app_ui.StudioState) -> Turn {
+    // With other tracks than the window shows nothing may be asked of it by their places.
+    if sess.together.untold && !same_tracks(app.song, sess.current_info) { shows_theirs(mut sess, mut app) }
+    sess.together.put_off = true
+    sess.together.waited = sess.together.waited + 1u64
+    .Later
+}
+
+/// Asked before a step is written on the other's song: it has to change the same as it did on the one the hand saw.
+fn Together.differs(mut t: Together, changes: Vec<str>) -> bool {
+    let .Some(mine) = t.mine else { return false }
+    let same = mine.len() == changes.len()
+    for i in 0..mine.len() { if same && mine[i] != changes[i] { same = false } }
+    t.other = !same
+    !same
+}
+
+priv fn shows_theirs(mut sess: SongSession, mut app: app_ui.StudioState) {
+    sess.together.untold = false
+    apply_session_reload_to_app(mut app, sess, clone_song_info(sess.current_info), [false; 32], Vec.new(), Vec.new(), "", "")
+    // The bar says what the other one changed.
+    sess.asks_again = sess.has_external_changes
+}
+
+priv fn same_tracks(a: live.SongInfo, b: live.SongInfo) -> bool {
+    if a.parts.len() != b.parts.len() { return false }
+    for i in 0..a.parts.len() { if a.parts[i].id != b.parts[i].id { return false } }
+    true
+}
+
+/// Another program was faster than this step. Whether it can be made on the other's song just as well: the two did not touch the same
+/// thing. That it comes to the same there is asked when it is made. A note is found by where it is and what it is, so notes of both have room
+/// in one line.
+priv fn goes_on_theirs(mut sess: SongSession, edit: app_ui.PendingFileEdit) -> bool needs { std.sys.Fs } {
+    if sess.brought_from != "" { return false }
+    let theirs = try { read_song_file(sess.path)? } catch { _ => return false }
+    fits_on(mut sess.together, sess.history.current_json(), sess.current_info, theirs, edit)
+}
+/// The same for a step that was made on the song `here`, with what is in that.
+fn fits_on(mut t: Together, here: str, info: live.SongInfo, theirs: str, edit: app_ui.PendingFileEdit) -> bool {
+    // It changed back, or was taken in already.
+    if theirs == here || edit.param_key == app_ui.NOTES_EDIT_KEY { return true }
+    if !is_new_song(theirs) { return false }
+    try {
+        if t.mine.is_none() { t.mine = .Some(new_edit(here, info, edit)?.changes.clone()) }
+        let a = std.json.Value.parse(here) catch { _ => return false }
+        let b = std.json.Value.parse(theirs) catch { _ => return false }
+        let sure = true
+        for c in t.mine ?? [] {
+            match place_named(c) {
+                .Some(path) => {
+                    let was = word_at(a, path[..])
+                    if was != word_at(b, path[..]) { return false }
+                    // A sound that is new belongs to this step alone.
+                    if path[0] == "sounds" && path.len() == 2u64 && was != "" { sure = false }
+                },
+                .None => { sure = false },
+            }
+        }
+        if sure { return true }
+        // A place inside a list, or in a sound that several tracks may have: the two songs are put together and looked at whole.
+        let mine = new_edit(here, info, edit)?.json
+        let there = new_edit(theirs, read_song(theirs)?, edit)?.json
+        let .Some(both) = also_there(theirs, here, mine) else { return false }
+        let x = std.json.Value.parse(both) catch { _ => return false }
+        let y = std.json.Value.parse(there) catch { _ => return false }
+        plain(x) == plain(y)
+    } catch { live.LiveError { .. } => false }
+}
+
+/// The place a change names in full, if that is all it touches: something of a track, the tempo, a line, a recording, a whole sound.
+priv fn place_named(change: str) -> Option<Vec<str>> {
+    let v = std.json.Value.parse(change) catch { _ => return .None }
+    for what in ["set", "drop", "add"] {
+        if v.get_view(what) is .Some(x) {
+            let at = (x.as_str() ?? "").clone()
+            if at == "bpm" || at == "title" || at == "beats" { return .Some([at]) }
+            if at.starts_with("=parts.") || at.starts_with("=lines.") || at.starts_with("=recordings.") || at == "=bpm" || at == "=beats" { return .Some(at_dots(at, 1u64)) }
+            // Nobody hears the look of a sound: what tracks are called stands there.
+            if at.starts_with("=sounds.") { let path = at_dots(at, 1u64); if path.len() == 2u64 || path.len() == 3u64 && path[2] == "look" { return .Some(move path) } }
+            return .None
+        }
+    }
+    .None
+}
+priv fn at_dots(at: str, from: u64) -> Vec<str> {
+    let all = ""
+    all.push(at[from..at.len()])
+    let out: Vec<str> = []
+    for x in all.split(".") { let own = ""; own.push(x); out.push(move own) }
+    move out
+}

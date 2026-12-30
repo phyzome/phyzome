@@ -1,0 +1,39 @@
+namespace one
+
+const SF_VOICE: str = r#"{"title":"Evening","rules":2,"knobs":{"bark":{"name":"Bark","low":0,"high":1,"start":0.4}},"voice":[{"as":"amp","do":"gate","attack":4,"release":300},{"as":"w","do":"saw"}],"out":"w * bark * 0.1","ends":"amp"}"#
+const SF_ROW: str = r#"{"title":"Row","rules":2,"knobs":{"wear":{"name":"Wear","low":0,"high":1,"start":0.4},"low":{"name":"Low","low":20,"high":400,"start":90}},"after":[{"as":"a","do":"lift","db":"wear * 6"},{"as":"b","do":"cut","from":"low"},{"as":"c","do":"lift","db":-3}]}"#
+priv fn sf_song(sound: str, part: str) -> std.json.Value { std.json.Value.parse("{\"one\":1,\"title\":\"x\",\"bpm\":120,\"beats\":32,\"sounds\":{\"s\":$sound},\"lines\":{\"low\":[[9,1,40,100],[10,20,41,90],[30,1,42,90]]},\"parts\":{\"p\":{\"sound\":\"s\"$part}}}") catch { _ => .Null } }
+priv fn sf_why(v: std.json.Value) -> str { try { let _ = shared_sound(v, "p")?; "" } catch { Wrong { at, why } => "$at $why" } }
+
+test "a sound for others: knobs as they stand, four bars from the first note, a knob in front" {
+    let it = shared_sound(sf_song(SF_VOICE, ",\"line\":\"low\",\"set\":{\"bark\":0.7}"), "p")?
+    assert it.kind == "sound" && it.title == "Evening" && it.mark == "gate saw"
+    std.test.assert_eq(it.preset, it.preset.contains("[2,14,41,90]"), true)
+    assert it.preset.contains("\"bark\":0.7") && it.preset.contains("\"main\":[\"bark\"]")
+    assert it.preset.contains("\"beats\":16,\"notes\":[[1,1,40,100],[2,14,41,90]]")
+    let text = sound_file(it, "Mine", "June", "", "/sounds/s0123456789a/3", [])?
+    assert text.contains("\"theirs\":{\"title\":\"Mine\",\"maker\":\"June\"}") && text.contains("\"title\":\"Mine\",\"rules\"") && !text.contains("Evening") && !text.contains("fits")
+}
+
+test "effects for others: as they sound, without those that are off, and nothing where there is nothing" {
+    let it = shared_sound(sf_song(SF_ROW, ",\"set\":{\"wear\":0.9},\"off\":[\"c\"]"), "p")?
+    std.test.assert_eq("${it.mark}: ${it.preset}", it.mark == "lift cut lift", true)
+    assert it.mark == "lift cut lift" && it.preset.contains("\"start\":0.9") && !it.preset.contains("phrase")
+    assert sf_why(sf_song(SF_ROW, ",\"off\":[\"a\",\"b\",\"c\"]")).contains("switched off")
+    assert sf_why(sf_song("{\"title\":\"Recording, as it is\",\"rules\":2,\"knobs\":{},\"after\":[]}", "")).contains("no effects")
+    assert sf_why(sf_song(SF_VOICE, ",\"line\":\"always\"")) != ""
+}
+
+test "without notes a few strikes of the key it is made for" {
+    assert phrase_of(sf_song(SF_VOICE, ",\"line\":\"low\""), "p", 41.0)?.contains("[2,14,41,90]")
+    let empty = std.json.Value.parse(sf_song(SF_VOICE, ",\"line\":\"none\"").encode().replace("\"low\":[[9", "\"none\":[],\"low\":[[9")) catch { _ => .Null }
+    assert phrase_of(empty, "p", 41.0)?.contains("[0,0.5,41,100]") && phrase_of(empty, "p")?.contains("[0,0.5,60,100]")
+    let bare = std.json.Value.parse("{\"preset\":1,\"name\":\"x\",\"set\":{},\"about\":{\"keys\":[28,55]},\"sound\":$SF_VOICE}") catch { _ => .Null }
+    assert with_phrase(bare)?.encode().contains("[0,0.5,41,100]") && with_phrase(with_phrase(bare)?)? == with_phrase(bare)?
+}
+
+test "the name of a knob fits into a file" {
+    for (long, short) in [("First compressor from", "First compressor from"), ("Second compressor from a side", "2nd compressor from a"), ("Usual voice, for the cutoff", "Usual voice"), ("Bark", "Bark"), ("A name of many more words", "A name of many more")] {
+        assert s_short_name(long) == short
+    }
+}

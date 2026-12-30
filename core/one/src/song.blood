@@ -1,0 +1,472 @@
+namespace one
+
+@derive(Copy)
+pub struct Hit { pub start: u64, pub stop: u64, pub key: f32, pub vel: f32, pub beat: f64, pub chance: f32 }
+@derive(Copy, Eq)
+pub enum Curve { Hold, Even, Smooth }
+@derive(Copy)
+pub struct Point { pub beat: f64, pub frame: u64, pub value: f32, pub place: f32, pub curve: Curve }
+/// A knob that moves by itself. `depth` is the knob that says how far.
+/// `base` is the place its knob starts from.
+pub struct Lane { pub knob: u64, pub depth: Option<u64>, pub base: f32, pub points: Vec<Point> }
+pub struct PartPlan { pub id: str, pub sound: u64, pub places: Vec<f32>, pub hits: Vec<Hit>,
+    /// For a sound with `glide`: when each note ends, in order, and which it is.
+    pub stops: Vec<(u64, u64)>, pub lanes: Vec<Lane>, pub print: u64, pub seed: u64,
+    /// Those of its sound, and behind them those of its mix.
+    pub knobs: Vec<Knob>,
+    /// Without notes: it hears the parts that go `into` it.
+    pub group: bool, pub into: Option<u64>,
+    /// The part it gives way to, and whether another one gives way to it.
+    pub duck: Option<Duck>, pub is_key: bool,
+    pub mute: bool,
+    /// One note from the first beat to the last.
+    pub always: bool,
+    /// For a part whose sound comes out late, see `late.blood`: so much earlier
+    /// is it worked out, so long held back; so much earlier does its group hear
+    /// it. `reach` is how far ahead its key is, `asks` how far back it hears the
+    /// key it gives way to.
+    pub early: u64, pub holds: u64, pub lead: u64, pub reach: u64, pub asks: u64,
+    /// Without a voice, and its line holds these, in the order in which they begin.
+    pub recorded: bool, pub pieces: Vec<Cut>,
+    /// A factor behind the last effect, before the mix: so that all sounds are equally loud.
+    pub even: f32,
+    /// For a kit: one for each drum.
+    pub drums: Vec<PartPlan> }
+/// How far a part goes down, in dB, and in which time, in ms.
+@derive(Copy)
+pub struct Duck { pub by: u64, pub down: f64, pub attack: f64, pub release: f64 }
+/// `sum` is the part everything runs through, the Master. It is always there: one the song does not write is at rest.
+pub struct Plan { pub bpm: f64, pub frames: u64, pub names: Vec<str>, pub sounds: Vec<Sound>, pub parts: Vec<PartPlan>, pub sum: u64, pub sum_written: bool, pub recordings: Vec<takes.Recording> }
+
+/// What the Master is called in a song, and here where a song has none.
+pub const MASTER: str = "master"
+
+priv struct Note { beat: f64, len: f64, key: f64, vel: f64, say: str, at: str }
+
+/// The mix of a part is four knobs more, called `mix.gain` and so on. They
+/// belong to the part and not to its sound.
+pub const GAIN: u64 = 0
+pub const PAN: u64 = 1
+pub const WIDTH: u64 = 2
+pub const BIGGER: u64 = 3
+pub const MIXES: u64 = 4
+fn mix_knobs() -> [Knob; 4] {
+    [mix_knob("mix.gain", "Gain", 0.0, 4.0, 1.0, ("silent", "loud")), mix_knob("mix.pan", "Pan", -1.0, 1.0, 0.0, ("left", "right")),
+        mix_knob("mix.width", "Width", 0.0, 2.0, 1.0, ("mono", "wide")), mix_knob("mix.bigger", "Bigger", 0.0, 1.0, 0.0, ("as it is", "bigger"))]
+}
+priv fn mix_knob(id: str, name: str, low: f32, high: f32, start: f32, ends: (str, str)) -> Knob {
+    Knob { id: id.clone(), name: name.clone(), unit: "", low: low, high: high, start: start, log: false, hand: true, words: true, ends: (ends.0.clone(), ends.1.clone()) }
+}
+
+pub fn frame_of(beat: f64, bpm: f64) -> u64 { (std.f64.max(beat, 0.0) * 60.0 * 48000.0 / bpm).round().to_u64() }
+
+priv fn notes_of(v: std.json.Value, at: str, beats: f64) -> Vec<Note> fails { Wrong } {
+    let .List { items } = v else { fail Wrong { at: at.clone(), why: "must be a list of notes" } }
+    if items.len() > 16384 { fail Wrong { at: at.clone(), why: "may hold 16384 notes at most" } }
+    let notes: Vec<Note> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let .List { items: row } = items[i] else { fail Wrong { at: "$at.$i", why: "must be [beat, length, key, strength, word]" } }
+        if row.len() != 4 && row.len() != 5 { fail Wrong { at: "$at.$i", why: "must be [beat, length, key, strength, word]" } }
+        let beat = number(row[0], "$at.$i.beat")?
+        let len = number(row[1], "$at.$i.length")?
+        let key = number(row[2], "$at.$i.key")?
+        let vel = number(row[3], "$at.$i.strength")?
+        if beat < 0.0 || beat >= beats { fail Wrong { at: "$at.$i.beat", why: "is $beat, outside the song of $beats beats" } }
+        if len <= 0.0 { fail Wrong { at: "$at.$i.length", why: "must be above 0" } }
+        if key < 0.0 || key > 127.0 { fail Wrong { at: "$at.$i.key", why: "is $key, outside 0 to 127" } }
+        if vel < 1.0 || vel > 127.0 { fail Wrong { at: "$at.$i.strength", why: "is $vel, outside 1 to 127" } }
+        if notes.len() > 0 && notes[notes.len() - 1].beat > beat { fail Wrong { at: "$at.$i.beat", why: "comes before the note above it; notes stand in order" } }
+        let say = ""
+        if row.len() == 5 {
+            let .Some(word) = row[4].as_str() else { fail Wrong { at: "$at.$i.word", why: "must be a text" } }
+            say = move word
+        }
+        notes.push(Note { beat: beat, len: len, key: key, vel: vel, say: move say, at: "$at.$i.word" })
+    }
+    notes
+}
+
+priv fn points_of(v: std.json.Value, at: str, k: Knob, bpm: f64) -> Vec<Point> fails { Wrong } {
+    let .List { items } = v else { fail Wrong { at: at.clone(), why: "must be a list of [beat, value, curve]" } }
+    if items.len() == 0 || items.len() > 16384 { fail Wrong { at: at.clone(), why: "must hold 1 to 16384 points" } }
+    let points: Vec<Point> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let .List { items: row } = items[i] else { fail Wrong { at: "$at.$i", why: "must be [beat, value, curve]" } }
+        if row.len() != 2 && row.len() != 3 { fail Wrong { at: "$at.$i", why: "must be [beat, value, curve]" } }
+        let beat = number(row[0], "$at.$i.beat")?
+        let value = number(row[1], "$at.$i.value")?.to_f32()
+        if value < k.low || value > k.high { fail Wrong { at: "$at.$i.value", why: "is $value, outside ${k.low} to ${k.high}" } }
+        if beat < 0.0 || (points.len() > 0 && points[points.len() - 1].beat >= beat) { fail Wrong { at: "$at.$i.beat", why: "must rise from point to point" } }
+        let curve: Curve = .Even
+        if row.len() == 3 {
+            let name = row[2].as_str() ?? ""
+            if name == "hold" { curve = .Hold } else if name == "smooth" { curve = .Smooth } else if name != "even" { fail Wrong { at: "$at.$i.curve", why: "must be hold, even or smooth" } }
+        }
+        points.push(Point { beat: beat, frame: frame_of(beat, bpm), value: value, place: knob_place(k, value), curve: curve })
+    }
+    points
+}
+
+// A line of an echo holds four seconds.
+priv fn echoes_hold(after: [Step], knobs: Vec<Knob>, places: Vec<f32>, own: u64, bpm: f64, at: str, part: str) fails { Wrong } {
+    for step in after {
+        if step.kind != .Echo { continue }
+        let stand: [simd<f32, 4>; 48] = [lanes.k4(0.0); 48]
+        for k in 0..own { stand[k] = lanes.k4(one_value(knobs[k], places[k])) }
+        let tempo = (bpm / 60.0).to_f32()
+        let far = slow_at(step.inputs[1].slows[0].ops, pair_new(), tempo, lanes.k4(0.0), [], stand[..], false).lane(0) / tempo
+        if far > 4.0 { fail Wrong { at: "$at.${step.id}.beats", why: "is $far seconds at this tempo in the part $part; an echo holds 4" } }
+    }
+}
+
+priv const ALWAYS: str = "always"
+priv fn part_called(ids: buf<str>, name: str, at: str) -> u64 fails { Wrong } {
+    for n in 0..ids.len() { if ids[n] == name { return n } }
+    let there: Vec<str> = []
+    for n in 0..ids.len() { there.push(ids[n].clone()) }
+    fail Wrong { at: at.clone(), why: "$name is not a part of this song; there are ${listed(there)}" }
+}
+priv fn within(v: std.json.Value, at: str, name: str, low: f64, high: f64, start: Option<f64>) -> f64 fails { Wrong } {
+    if v.get_view(name).is_none() { if start is .Some(x) { return x } }
+    let x = number_of(v, at, name)?
+    if !(x >= low && x <= high) { fail Wrong { at: "$at.$name", why: "is $x, outside $low to $high" } }
+    x
+}
+
+/// A stretch of the song with a name, in bars: the first and the last one, the song's first being 1. Nothing sounds
+/// other because of it; it says where one is.
+pub struct Section { pub id: str, pub first: u64, pub last: u64 }
+
+/// How many beats a bar has.
+pub const BAR: u64 = 4
+
+/// The sections of a song, the earliest first. None is fine.
+pub fn sections_of(v: std.json.Value, beats: f64) -> Vec<Section> fails { Wrong } {
+    let out: Vec<Section> = []
+    let .Some(given) = v.get_view("sections") else { return out }
+    let .Object { keys, values } = given else { fail Wrong { at: "sections", why: "must be written as { }" } }
+    if keys.len() > 256 { fail Wrong { at: "sections", why: "may be 256 at most" } }
+    for i in 0..keys.len() {
+        let at = "sections.${keys[i]}"
+        an_id(keys[i], at)?
+        let .List { items } = values[i] else { fail Wrong { at: at.clone(), why: "must be [first bar, last bar]" } }
+        if items.len() != 2 { fail Wrong { at: at.clone(), why: "must be [first bar, last bar]" } }
+        let (first, last) = (number(items[0], at)?, number(items[1], at)?)
+        if first.floor() != first || last.floor() != last || first < 1.0 || last < first { fail Wrong { at: at.clone(), why: "must be two whole bars from 1 on, the first one first" } }
+        if (last - 1.0) * BAR.to_f64() >= beats { fail Wrong { at: at.clone(), why: "goes on behind the end of the song" } }
+        let next = Section { id: keys[i].clone(), first: first.to_u64(), last: last.to_u64() }
+        for s in out {
+            if s.id == next.id { fail Wrong { at: at.clone(), why: "is there twice" } }
+            if s.first <= next.last && next.first <= s.last { fail Wrong { at: at.clone(), why: "lies over ${s.id}" } }
+        }
+        let place = 0u64
+        while place < out.len() && out[place].first < next.first { place = place + 1 }
+        try { out.insert(place, move next)? } catch { std.NotFound { .. } => {} }
+    }
+    out
+}
+
+// The effects this part switches off, by their names in `after`.
+priv fn off_of_part(part: std.json.Value, at: str, sound: std.json.Value, wanted: str) -> Vec<str> fails { Wrong } {
+    let out: Vec<str> = []
+    let .Some(given) = part.get_view("off") else { return out }
+    let .List { items } = given else { fail Wrong { at: "$at.off", why: "must be a list of effects" } }
+    let there: Vec<str> = []
+    if sound.get_view("after") is .Some(list) { if list is .List { items: steps } { for s in 0..steps.len() { if steps[s].get_view("as") is .Some(name) { there.push((name.as_str() ?? "").clone()) } } } }
+    let blocks = there.len()
+    if sound.get_view("pieces") is .Some(all) { if all is .Object { keys, values: _ } { for k in 0..keys.len() { there.push(keys[k].clone()) } } }
+    for i in 0..items.len() {
+        let name = (items[i].as_str() ?? "").clone()
+        let known = false
+        for t in there { if t == name { known = true } }
+        if !known { fail Wrong { at: "$at.off.$i", why: "is no effect of $wanted; there are ${listed(there)}" } }
+        for n in 0..i { if (items[n].as_str() ?? "") == name { fail Wrong { at: "$at.off.$i", why: "$name is there twice" } } }
+        // A piece: all its blocks.
+        for t in blocks..there.len() { if there[t] == name { if sound.get_view("after") is .Some(list) { if list is .List { items: steps } { for s in 0..steps.len() {
+            if steps[s].get_view("piece") is .Some(p) { if (p.as_str() ?? "") == name { if steps[s].get_view("as") is .Some(id) { let own = (id.as_str() ?? "").clone(); if !out.contains(own) { out.push(move own) } } } }
+        } } } } }
+        if !out.contains(name) { out.push(move name) }
+    }
+    out
+}
+
+priv fn no_effects() -> Sound fails { Wrong } { sound_of(std.json.Value.parse("{\"title\":\"Master\",\"knobs\":{},\"after\":[]}") catch { _ => .Null }, "master")? }
+
+/// Read and check a whole song.
+pub fn plan_of(v: std.json.Value) -> Plan fails { Wrong } {
+    only(v, "", ["one", "title", "bpm", "beats", "sections", "sounds", "recordings", "sessions", "takes", "lines", "parts"])?
+    if number_of(v, "", "one")? != 1.0 { fail Wrong { at: "one", why: "must be 1, the version of this form" } }
+    let bpm = number_of(v, "", "bpm")?
+    if bpm < 20.0 || bpm > 400.0 { fail Wrong { at: "bpm", why: "is $bpm, outside 20 to 400" } }
+    let beats = number_of(v, "", "beats")?
+    if beats <= 0.0 || beats > 4096.0 { fail Wrong { at: "beats", why: "is $beats, outside 0 to 4096" } }
+    let _ = sections_of(v, beats)?
+    let names: Vec<str> = []
+    let sounds: Vec<Sound> = []
+    let .Some(given) = v.get_view("sounds") else { fail Wrong { at: "sounds", why: "is missing" } }
+    let .Object { keys, values } = given else { fail Wrong { at: "sounds", why: "must be written as { }" } }
+    for i in 0..keys.len() {
+        an_id(keys[i], "sounds.${keys[i]}")?
+        for n in names { if n == keys[i] { fail Wrong { at: "sounds.${keys[i]}", why: "is there twice" } } }
+        names.push(keys[i].clone())
+        sounds.push(sound_of(values[i], "sounds.${keys[i]}")?)
+    }
+    let .Some(lines) = v.get_view("lines") else { fail Wrong { at: "lines", why: "is missing" } }
+    let .Object { keys: line_names, values: line_lists } = lines else { fail Wrong { at: "lines", why: "must be written as { }" } }
+    let recordings = recordings_of(v)?
+    let (late, levels) = lateness_of(v, recordings, beats)?
+    let notes: Vec<Vec<Note>> = []
+    let pieces: Vec<Vec<Cut>> = []
+    let lines_there: Vec<str> = []
+    for i in 0..line_names.len() { lines_there.push(line_names[i].clone()) }
+    let heard: Vec<Vec<bool>> = []
+    // A line keeps its words when no sound that knows any plays it.
+    let asked: Vec<bool> = Vec.filled(line_names.len(), false)
+    for i in 0..line_names.len() {
+        an_id(line_names[i], "lines.${line_names[i]}")?
+        if line_names[i] == ALWAYS { fail Wrong { at: "lines.always", why: "is the word for a part that sounds from the first beat to the last" } }
+        let recorded = holds_pieces(line_lists[i])
+        pieces.push(if recorded { pieces_of(line_lists[i], "lines.${line_names[i]}", beats, bpm, mut recordings, late)? } else { [] })
+        let list: Vec<Note> = if recorded { [] } else { notes_of(line_lists[i], "lines.${line_names[i]}", beats)? }
+        heard.push(Vec.filled(list.len(), false))
+        notes.push(move list)
+    }
+    let .Some(all) = v.get_view("parts") else { fail Wrong { at: "parts", why: "is missing" } }
+    let .Object { keys: ids, values: bodies } = all else { fail Wrong { at: "parts", why: "must be written as { }" } }
+    if ids.len() == 0 || ids.len() > 256 { fail Wrong { at: "parts", why: "must hold 1 to 256 parts" } }
+    let parts: Vec<PartPlan> = []
+    // Behind the sounds of the song come those of parts with effects switched off.
+    let named = names.len()
+    let sum = ids.len()
+    for i in 0..ids.len() {
+        let at = "parts.${ids[i]}"
+        an_id(ids[i], at)?
+        if bodies[i].get_view("sum") is .Some(said) {
+            if !(said.as_bool() ?? false) { fail Wrong { at: "$at.sum", why: "must be true, or left out" } }
+            if ids[i] != MASTER { fail Wrong { at: "$at.sum", why: "only the part called $MASTER is the one everything runs through" } }
+            for field in ["line", "into", "duck", "mute", "even"] { if bodies[i].get_view(field).is_some() { fail Wrong { at: "$at.$field", why: "is not for the Master: everything runs through it, it is always heard" } } }
+            sum = i
+        }
+        for n in ["one", "title", "bpm", "beats", "sections", "sounds", "recordings", "sessions", "takes", "lines", "parts"] { if n == ids[i] { fail Wrong { at: at.clone(), why: "is a word of the song itself; a change could not tell them apart" } } }
+        for n in 0..i { if ids[n] == ids[i] { fail Wrong { at: at.clone(), why: "is there twice" } } }
+        for n in 0..line_names.len() { if line_names[n] == ids[i] { fail Wrong { at: at.clone(), why: "is the name of a line too; a change could not tell them apart" } } }
+        only(bodies[i], at, ["sum", "sound", "line", "set", "mix", "drawn", "into", "duck", "mute", "off", "locked", "even"])?
+        // The Master may do without a sound: then it has no effects.
+        let bare = sum == i && bodies[i].get_view("sound").is_none()
+        if bare { sounds.push(no_effects()?); names.push(MASTER.clone()) }
+        let wanted = if bare { MASTER.clone() } else { text_of(bodies[i], at, "sound")? }
+        let sound = if bare { names.len() - 1 } else { named }
+        if !bare { for n in 0..named { if names[n] == wanted { sound = n } } }
+        if !bare && sound == named { fail Wrong { at: "$at.sound", why: "$wanted is not a sound of this song; there are ${listed(names[0..named])}" } }
+        if bodies[i].get_view("locked") is .Some(said) { if said.as_bool().is_none() { fail Wrong { at: "$at.locked", why: "must be true or false" } } }
+        if bare && bodies[i].get_view("off").is_some() { fail Wrong { at: "$at.off", why: "names effects, and there is no sound here that has any" } }
+        let off: Vec<str> = if bare { [] } else { off_of_part(bodies[i], at, values[sound], wanted)? }
+        if sum == i {
+            if !sounds[sound].group { fail Wrong { at: "$at.sound", why: "$wanted has a voice; the Master only has effects" } }
+            // One that holds everything back needs all of the song earlier, and a way past it for what is played live.
+            for step in sounds[sound].after { if late_of(step.kind) > 0 && !off.contains(step.id) { fail Wrong { at: "sounds.$wanted.after.${step.id}", why: "comes out late, and the Master cannot have such an effect yet" } } }
+        }
+        if !off.is_empty() {
+            // The same sound with fewer effects: one of its own for this part.
+            sounds.push(sound_without(values[sound], "sounds.$wanted", off)?)
+            names.push(wanted.clone())
+            sound = names.len() - 1
+        }
+        ceiling_stands(sounds[sound], sum == i, wanted)?
+        let places: Vec<f32> = []
+        let knobs = sounds[sound].knobs.clone()
+        let own = knobs.len()
+        for k in mix_knobs() { knobs.push(k.clone()) }
+        for k in knobs { places.push(knob_place(k, k.start)) }
+        if bodies[i].get_view("mix") is .Some(mix) {
+            only(mix, "$at.mix", ["gain", "pan", "width", "bigger"])?
+            let .Object { keys: which, values: numbers } = mix else { fail Wrong { at: "$at.mix", why: "must be written as { }" } }
+            for s in 0..which.len() {
+                for k in own..knobs.len() {
+                    if knobs[k].id != "mix.${which[s]}" { continue }
+                    let value = number(numbers[s], "$at.mix.${which[s]}")?.to_f32()
+                    knob_takes(knobs[k], value, "$at.mix.${which[s]}")?
+                    places[k] = knob_place(knobs[k], value)
+                }
+            }
+        }
+        if bodies[i].get_view("set") is .Some(set) {
+            let .Object { keys: which, values: numbers } = set else { fail Wrong { at: "$at.set", why: "must be written as { }" } }
+            for s in 0..which.len() {
+                let spot = "$at.set.${which[s]}"
+                let found = false
+                for k in 0..sounds[sound].knobs.len() {
+                    if sounds[sound].knobs[k].id == which[s] {
+                        let value = number(numbers[s], spot)?.to_f32()
+                        knob_takes(sounds[sound].knobs[k], value, spot)?
+                        places[k] = knob_place(sounds[sound].knobs[k], value)
+                        found = true
+                    }
+                }
+                if !found && bare { fail Wrong { at: move spot, why: "is not a knob of the Master: it has no sound yet, only its mix" } }
+                if !found {
+                    let there: Vec<str> = []
+                    for k in sounds[sound].knobs { there.push(k.id.clone()) }
+                    fail Wrong { at: move spot, why: "is not a knob of $wanted; there are ${listed(there)}" }
+                }
+            }
+        }
+        echoes_hold(sounds[sound].after, knobs, places, own, bpm, "sounds.$wanted.after", ids[i])?
+        for d in sounds[sound].kit { echoes_hold(d.sound.after, knobs, places, own, bpm, "sounds.$wanted.kit.${d.key}.after", ids[i])? }
+        let recorded = sounds[sound].group && bodies[i].get_view("line").is_some()
+        let group = sounds[sound].group && !recorded
+        let line = if group { "" } else { text_of(bodies[i], at, "line")? }
+        let always = line == ALWAYS
+        if always && !sounds[sound].kit.is_empty() { fail Wrong { at: "$at.line", why: "is always, and $wanted is a kit: it plays the notes of a line" } }
+        if !sounds[sound].group && sounds[sound].kit.is_empty() && !always && sounds[sound].ends == sounds[sound].steps.len() { fail Wrong { at: "sounds.$wanted.ends", why: "is missing; only a part whose line is always can do without" } }
+        let which = line_names.len()
+        for n in 0..line_names.len() { if line_names[n] == line { which = n } }
+        // An empty line may be either: the last piece can be dropped.
+        if recorded && (always || (which < notes.len() && !notes[which].is_empty())) { fail Wrong { at: "$at.line", why: "$wanted has no voice and plays no notes: without a line this part is a group, and with pieces of recordings a recorded one" } }
+        if !sounds[sound].group && which < pieces.len() && !pieces[which].is_empty() { fail Wrong { at: "$at.line", why: "$line holds pieces of recordings, and $wanted has a voice; a sound without one plays them" } }
+        if which == line_names.len() && !group && !always { fail Wrong { at: "$at.line", why: "$line is not a line of this song; there are ${listed(lines_there)}" } }
+        let many = if which < notes.len() { notes[which].len() } else { 0 }
+        let hits: Vec<Hit> = Vec.with_capacity(many)
+        let stops: Vec<(u64, u64)> = []
+        let lanes: Vec<Lane> = []
+        let spoken: Vec<Vec<(f64, u64)>> = []
+        if !sounds[sound].moves.is_empty() && which < notes.len() { asked[which] = true }
+        for _ in sounds[sound].moves { spoken.push([]) }
+        for n in 0..many {
+            let note = notes[which][n]
+            hits.push(Hit { start: frame_of(note.beat, bpm), stop: frame_of(note.beat + note.len, bpm), key: note.key.to_f32(), vel: (note.vel / 127.0).to_f32(), beat: note.beat, chance: chance_of(frame_of(note.beat, bpm), note.key) })
+            if sounds[sound].glide.is_some() {
+                if n > 0 && notes[which][n - 1].beat == note.beat { fail Wrong { at: "lines.$line", why: "has two notes on beat ${note.beat}, and $wanted has glide: it plays one at a time" } }
+                let stop = (std.num.max(hits[n].stop, hits[n].start + 1), note_id(note.beat))
+                let at_ = stops.len()
+                stops.push(stop)
+                while at_ > 0 && stops[at_ - 1].0 > stop.0 { stops[at_] = stops[at_ - 1]; at_ = at_ - 1 }
+                stops[at_] = stop
+            }
+            if note.say.len == 0 { continue }
+            if move_for(sounds[sound].moves, note.say) is .Some(m) {
+                heard[which][n] = true
+                for (beat, stop) in say_word(sounds[sound].moves[m], note.say, note.beat, note.len) {
+                    // The later word wins where two touch.
+                    while spoken[m].len() > 0 && spoken[m][spoken[m].len() - 1].0 > beat - 0.0005 { spoken[m].truncate(spoken[m].len() - 1) }
+                    spoken[m].push((beat, stop))
+                }
+            }
+        }
+        if always {
+            hits.push(Hit { start: 0, stop: frame_of(beats, bpm), key: 60.0, vel: 1.0, beat: 0.0, chance: chance_of(0, 60.0) })
+            if sounds[sound].glide.is_some() { stops.push((hits[0].stop, note_id(0.0))) }
+        }
+        for m in 0..sounds[sound].moves.len() {
+            if spoken[m].is_empty() { continue }
+            for f in sounds[sound].moves[m].follows {
+                let points: Vec<Point> = Vec.with_capacity(spoken[m].len())
+                for s in spoken[m] {
+                    let value = f.values[s.1]
+                    points.push(Point { beat: s.0, frame: frame_of(s.0, bpm), value: value, place: knob_place(sounds[sound].knobs[f.knob], value), curve: .Smooth })
+                }
+                lanes.push(Lane { knob: f.knob, depth: .Some(sounds[sound].moves[m].depth), base: knob_place(knobs[f.knob], knobs[f.knob].start), points: move points })
+            }
+        }
+        let mute = false
+        if bodies[i].get_view("mute") is .Some(said) {
+            let .Some(value) = said.as_bool() else { fail Wrong { at: "$at.mute", why: "must be true or false" } }
+            mute = value
+        }
+        let seed = 14695981039346656037u64
+        stir(mut seed, ids[i])
+        // What this part would sound like, its settings aside. A look is not heard: a change of it changes no part.
+        let print = sounds[sound].mark
+        if given.get_view(wanted) is .Some(whole) { stir(mut print, without_look(whole)) }
+        for name in off { stir(mut print, "off $name") }
+        if always { stir(mut print, "always $beats") } else if lines.get_view(line) is .Some(whole) { stir(mut print, whole.encode()) }
+        if recorded { stir(mut print, "recorded"); if which < pieces.len() { for p in pieces[which] { stir(mut print, "${recordings[p.of].mark()} ${p.from} ${p.count}"); let front = front_of(sounds[sound].made_for, levels[p.of]); if front != 1.0 { stir(mut print, "front $front") } } } }
+        if bodies[i].get_view("drawn") is .Some(drawn) {
+            stir(mut print, drawn.encode())
+            let .Object { keys: which_knob, values: lists } = drawn else { fail Wrong { at: "$at.drawn", why: "must be written as { }" } }
+            for d in 0..which_knob.len() {
+                let spot = "$at.drawn.${which_knob[d]}"
+                let knob = knobs.len()
+                for k in 0..knob { if knobs[k].id == which_knob[d] { knob = k } }
+                if knob == knobs.len() { fail Wrong { at: move spot, why: "is not a knob of $wanted" } }
+                let far = false
+                for m in sounds[sound].moves { if m.depth == knob { far = true } }
+                if !knobs[knob].words && !far { fail Wrong { at: spot.clone(), why: "does not let a line move it" } }
+                for l in lanes { if l.knob == knob { fail Wrong { at: spot.clone(), why: "is moved by a word already" } } }
+                let lane = Lane { knob: knob, depth: .None, base: knob_place(knobs[knob], knobs[knob].start), points: points_of(lists[d], spot, knobs[knob], bpm)? }
+                // How far a movement goes has to be known before it moves.
+                if far { try { lanes.insert(0, move lane)? } catch { std.NotFound { .. } => {} } } else { lanes.push(move lane) }
+            }
+        }
+        let drums = drum_plans(sounds[sound], ids[i], seed, hits, places, knobs, lanes)
+        parts.push(PartPlan { id: ids[i].clone(), sound: sound, places: move places, hits: move hits, stops: move stops, lanes: move lanes, print: print, seed: seed, knobs: move knobs,
+            group: group, into: .None, duck: .None, is_key: false, mute: mute, always: always, early: 0, holds: 0, lead: 0, reach: 0, asks: 0, recorded: recorded, pieces: if recorded && which < pieces.len() { pieces_for(pieces[which], levels, sounds[sound].made_for) } else { [] },
+            even: within(bodies[i], at, "even", 0.01, 32.0, .Some(1.0))?.to_f32(), drums: move drums })
+    }
+    // Which part goes where, once all are known.
+    for i in 0..ids.len() {
+        let at = "parts.${ids[i]}"
+        if bodies[i].get_view("into").is_some() {
+            let name = text_of(bodies[i], at, "into")?
+            let g = part_called(ids, name, "$at.into")?
+            if g == sum { fail Wrong { at: "$at.into", why: "is the Master; everything runs through it anyway" } }
+            if parts[i].group { fail Wrong { at: "$at.into", why: "is a group itself; a group in a group is not possible" } }
+            if !parts[g].group { fail Wrong { at: "$at.into", why: "$name is no group: its sound has a voice" } }
+            parts[i].into = .Some(g)
+        }
+        let .Some(given_duck) = bodies[i].get_view("duck") else { continue }
+        only(given_duck, "$at.duck", ["by", "down", "attack", "release"])?
+        let name = text_of(given_duck, "$at.duck", "by")?
+        let by = part_called(ids, name, "$at.duck.by")?
+        if by == i { fail Wrong { at: "$at.duck.by", why: "is the part itself" } }
+        if by == sum { fail Wrong { at: "$at.duck.by", why: "is the Master; name one of the parts" } }
+        if parts[by].group { fail Wrong { at: "$at.duck.by", why: "$name is a group; name one of its parts" } }
+        parts[i].duck = .Some(Duck { by: by, down: within(given_duck, "$at.duck", "down", 0.0, 48.0, .None)?, attack: within(given_duck, "$at.duck", "attack", 0.1, 100.0, .Some(1.0))?, release: within(given_duck, "$at.duck", "release", 1.0, 2000.0, .Some(90.0))? })
+        parts[by].is_key = true
+    }
+    for l in 0..notes.len() {
+        if !asked[l] { continue }
+        for n in 0..notes[l].len() {
+            if notes[l][n].say.len > 0 && !heard[l][n] { fail Wrong { at: notes[l][n].at.clone(), why: "no part playing this line knows the word ${notes[l][n].say}" } }
+        }
+    }
+    let written = sum < ids.len()
+    if !written {
+        // One that is written has this name. If another part has it, the song can have no Master, and this one stays at rest.
+        let called = MASTER.clone()
+        for n in 0..ids.len() { if ids[n] == MASTER { called = "$MASTER." } }
+        sounds.push(no_effects()?)
+        names.push(MASTER.clone())
+        let knobs: Vec<Knob> = []
+        let places: Vec<f32> = []
+        for k in mix_knobs() { places.push(knob_place(k, k.start)); knobs.push(k.clone()) }
+        let print = sounds[sounds.len() - 1].mark
+        let seed = 14695981039346656037u64
+        stir(mut seed, called)
+        parts.push(PartPlan { id: move called, sound: sounds.len() - 1, places: move places, hits: [], stops: [], lanes: [], print: print, seed: seed, knobs: move knobs,
+            group: true, into: .None, duck: .None, is_key: false, mute: false, always: false, early: 0, holds: 0, lead: 0, reach: 0, asks: 0, recorded: false, pieces: [], even: 1.0, drums: [] })
+    }
+    set_early(sounds[..], mut parts)
+    Plan { sum: sum, sum_written: written, bpm: bpm, frames: frame_of(beats, bpm), names: move names, sounds: move sounds, parts: move parts, recordings: move recordings }
+}
+
+/// Which note of a joined line this is, at any tempo. A key pressed by hand is
+/// its number instead, and lies below `SONGS`.
+@overflow(wrap)
+pub fn note_id(beat: f64) -> u64 { beat.to_bits() + SONGS }
+pub const SONGS: u64 = 8589934592
+pub fn key_id(key: f32) -> u64 { key.to_bits().to_u64() }
+
+// The same number for the same note, every time: 0 up to 1.
+@overflow(wrap)
+priv fn chance_of(frame: u64, key: f64) -> f32 {
+    let x = (frame + 1u64) * 0x9e3779b97f4a7c15u64 + key.to_bits()
+    x = (x ^ (x >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    x = (x ^ (x >> 27u64)) * 0x94d049bb133111ebu64;
+    ((x ^ (x >> 31u64)) >> 41u64).to_f32() / 8388608.0
+}
+
+pub fn knob_takes(k: Knob, value: f32, at: str) fails { Wrong } {
+    if !k.hand { fail Wrong { at: at.clone(), why: "is not for turning by hand" } }
+    if !(value >= k.low && value <= k.high) { fail Wrong { at: at.clone(), why: "is $value, outside ${k.low} to ${k.high} ${k.unit}" } }
+}

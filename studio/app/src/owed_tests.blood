@@ -1,0 +1,284 @@
+namespace app
+
+// What the bar says of steps that were refused and are there later, what closing says of a copy that is still being made, and whose words count when nobody
+// could read them.
+
+test "a refusal, and what closing would have lost, are no longer said once all is saved" {
+    for closing in [false, true] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, record.RealDrive, input.Input } {
+        let s = opened(AT)?
+        let (app, k, m, c) = (window(s), nobody_yet(), Pretend { on: true }, Closing {})
+        defer m.close()
+        s.begins_beside()
+        let _ = works(mut s, mut app, mut k, ALL)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 1u64 })
+        assert(does_step(mut s, tempo(101.0)))
+        let _ = works(mut s, mut app, mut k, ALL)
+        assert(app.notice_text.starts_with("save failed") || app.notice_text.starts_with("Not saved"))
+        if closing {
+            c.wants("Close", mut s, mut m, mut app, true, 1u64, 1u64)
+            let _ = works(mut s, mut app, mut k, ALL)
+            for t in [2u64, WARNED_NS + 3u64] { assert(c.turn(mut s, mut m, mut app, false, true, t, t) == .Stays) }
+            assert(app.notice_text.starts_with("1 step is not saved. Close again to go") && app.warning == app.notice_text)
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        s.tries_all()
+        let _ = works(mut s, mut app, mut k, ALL)
+        std.test.assert_eq("after", app.notice_text, "All steps are saved")
+        let _ = c.turn(mut s, mut m, mut app, false, true, 9u64, 9u64)
+        assert(app.warning == "" && s.desk.waiting.is_empty() && s.desk.refused == "")
+        // What gave way to another program is still not in the song, whatever is saved after it.
+        app.notice_text = gave_way_words(2u64)
+        s.desk.refused = "save failed"
+        assert(does_step(mut s, tempo(102.0)))
+        let _ = works(mut s, mut app, mut k, ALL)
+        std.test.assert_eq("gave way", app.notice_text, gave_way_words(2u64))
+    } }
+}
+
+test "steps that gave way are kept once each, however often the disk refuses one of them" {
+    let refused = 0u64
+    for at in 1..60u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let s = opened(AT)?
+        let (app, k) = (window(s), nobody_yet())
+        s.begins_beside()
+        assert(does_step(mut s, tempo(101.0)))
+        let _ = works(mut s, mut app, mut k, ALL)
+        let texts: Vec<str> = []
+        for i in 2..5u64 { assert(does_step(mut s, tempo(100.0 + i.to_f64()))); texts.push(s.history.current_json()) }
+        let _ = theirs(AT, "\"bpm\":101", "\"bpm\":60")?
+        let _ = works(mut s, mut app, mut k, ALL)
+        let _ = s.from_outside(mut app, 1000000u64)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0u64 })
+        let _ = works(mut s, mut app, mut k, ALL)
+        if s.desk.aside > 0u64 { refused = refused + 1u64 }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        for _ in 0..3u64 { s.tries_all(); let _ = works(mut s, mut app, mut k, ALL) }
+        let v = versions.Versions.look(AT)?
+        for t in texts {
+            let n = 0u64
+            for e in v.list() { if v.text(e.n)? == Option<str>.Some(t.clone()) { n = n + 1u64 } }
+            if n != 1u64 { provide { std.sys.Host } { std.sys.Stdio.write_err_bytes("at $at: $n times\n")? } }
+            assert(n == 1u64)
+        }
+    } }
+    assert(refused > 1u64)
+}
+
+test "steps that gave way stand in the menu of the versions, and say why; one of them opens" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Frame } {
+        let s = opened(AT)?
+        let (app, k) = (window(s), nobody_yet())
+        s.begins_beside()
+        assert(does_step(mut s, tempo(101.0)))
+        let _ = works(mut s, mut app, mut k, ALL)
+        for i in 2..4u64 { assert(does_step(mut s, tempo(100.0 + i.to_f64()))) }
+        let lost = s.history.current_json()
+        let _ = theirs(AT, "\"bpm\":101", "\"bpm\":60")?
+        let _ = works(mut s, mut app, mut k, ALL)
+        let _ = s.from_outside(mut app, 1000000u64)
+        // Foretold and written say the same.
+        let foretold = if s.log is .Some(v) { version_list(v.list(), []) } else { [] }
+        let _ = works(mut s, mut app, mut k, ALL)
+        let v = versions.Versions.look(AT)?
+        let (rows, to, n) = (version_list(v.list(), []), 0u64, 0u64)
+        for r in rows { if r.title.ends_with(", not saved: another program changed the song") { n = n + 1u64; if to == 0u64 { to = r.n } } }
+        assert(n == 2u64 && foretold.len() == rows.len() && v.text(to)? == Option<str>.Some(lost.clone()))
+        for i in 0..rows.len() { assert(rows[i].n == foretold[i].n) }
+        assert(!rows[0].title.contains("as it was"))
+        for _ in 0..3u64 { if s.opens_version(to).is_some() { break }; let _ = works(mut s, mut app, mut k, ALL) }
+        let _ = works(mut s, mut app, mut k, ALL)
+        assert(read_song_file(AT)? == lost)
+    }
+}
+
+test "the same song laid out anew is no change from outside: the steps and Undo go on, and it is written over that text" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let s = opened(AT)?
+        let (app, k) = (window(s), nobody_yet())
+        s.begins_beside()
+        for i in 1..3u64 { assert(does_step(mut s, tempo(100.0 + i.to_f64()))) }
+        let _ = works(mut s, mut app, mut k, ALL)
+        for how in [("\"bpm\":", "\n  \"bpm\": "), ("\"bpm\":", "\"bpm\" :")] {
+            // A step waits already, or none does.
+            let _ = theirs(AT, how.0, how.1)?
+            let (ext, says) = s.from_outside(mut app, 900000000u64)
+            assert(ext.is_none() && says == "")
+            let _ = works(mut s, mut app, mut k, ALL)
+            let (ext, says) = s.from_outside(mut app, 1900000000u64)
+            assert(ext.is_none() && says == "" && !s.has_external_changes && s.desk.other.is_none())
+            assert(does_step(mut s, tempo(110.0 + how.0.len().to_f64())))
+            let _ = works(mut s, mut app, mut k, ALL)
+            assert(!s.has_external_changes && s.desk.waiting.is_empty() && read_song_file(AT)? == s.history.current_json())
+            // With a step on its way.
+            assert(does_step(mut s, tempo(120.0)))
+            let _ = theirs(AT, how.0, how.1)?
+            let _ = works(mut s, mut app, mut k, ALL)
+            for t in 1..3u64 { let _ = s.from_outside(mut app, 1900000000u64 + t * 900000000u64); let _ = works(mut s, mut app, mut k, ALL) }
+            assert(!s.has_external_changes && s.desk.waiting.is_empty() && read_song_file(AT)? == s.history.current_json() && s.current_info.bpm == 120.0)
+        }
+        assert(s.undo().is_some())
+        let _ = works(mut s, mut app, mut k, ALL)
+        assert(s.current_info.bpm != 120.0 && read_song_file(AT)? == s.history.current_json())
+        // Another order of the tracks, or another number, is a change.
+        assert(!one_song("{\"a\":9007199254740992}", "{\"a\":9007199254740993}") && one_song("{\"a\":9007199254740991}", "{ \"a\": 9007199254740991.0 }"))
+        assert(one_song("{\"a\":1,\"b\":[2]}", "{ \"a\": 1.0, \"b\": [ 2 ] }\n") && !one_song("{\"a\":1,\"b\":2}", "{\"b\":2,\"a\":1}") && !one_song("{\"a\":1}", "{\"a\":2}") && !one_song("{", "{ "))
+    }
+}
+
+test "a copy that is still being made is named before going, waited for, and left behind only by whoever read that" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, record.RealDrive, input.Input } {
+        let s = opened(AT)?
+        let (app, k, m) = (window(s), nobody_yet(), Pretend { on: true })
+        defer m.close()
+        s.begins_beside()
+        let _ = works(mut s, mut app, mut k, ALL)
+        let t0 = 5000000000u64
+        for way in 0..5u64 {
+            let c = Closing {}
+            s.desk.copies = [(t0, way == 3u64)]
+            s.desk.copy_held = false
+            s.desk.owed = 1u64
+            app.notice_text = ""
+            if way == 1u64 { s.desk.waiting = []; assert(does_step(mut s, tempo(101.0))); s.desk.since = t0 }
+            let again = if way == 4u64 { "Open" } else { "Close" }
+            c.wants(again, mut s, mut m, mut app, true, t0, t0)
+            // A moment is not worth a word.
+            assert(c.turn(mut s, mut m, mut app, false, true, t0, t0) == .Waits && app.warning == "")
+            let late = t0 + WARNED_NS + 1u64
+            if way == 4u64 {
+                assert(c.turn(mut s, mut m, mut app, false, true, late, late) == .Waits)
+                assert(c.turn(mut s, mut m, mut app, false, true, late, t0 + SLOW_NS + 1u64) == .Stays)
+                std.test.assert_eq("another song", app.notice_text, "The copy is not finished. This song stays open")
+                continue
+            }
+            assert(c.turn(mut s, mut m, mut app, false, true, late, late) == .Waits)
+            std.test.assert_eq("way $way", app.warning, ["The copy is not finished. Studio closes when it is. Close again to go without it", "The copy is not finished, and 1 step is not saved. Close again to go without them",
+                "The copy is not finished. Studio closes when it is. Close again to go without it", "The new song is not finished. Studio closes when it is. Close again to go without it"][way])
+            let _ = c.turn(mut s, mut m, mut app, false, true, late, late)
+            let read = late + WARNED_NS
+            assert(c.turn(mut s, mut m, mut app, false, true, read, read) == .Waits)
+            if way == 2u64 {
+                // It could not be made: that is said, and holds once more.
+                let _ = s.hears(mut app, KeepBack.Copied { made: .Err("the disk is full"), opens: false, unsure: false }, read)
+                assert(c.turn(mut s, mut m, mut app, false, true, read, read) == .Stays)
+                std.test.assert_eq("not made", app.warning, "Not copied. Close again to go. The disk is full")
+                s.unsaved = ""
+                continue
+            }
+            if way == 0u64 {
+                let _ = s.hears(mut app, KeepBack.Copied { made: .Ok("/m/b/song.json"), opens: false, unsure: false }, read)
+                assert(c.turn(mut s, mut m, mut app, false, true, read, read) == .Goes)
+                continue
+            }
+            c.wants("Close", mut s, mut m, mut app, true, read, read)
+            assert(c.turn(mut s, mut m, mut app, false, true, read, read) == .Waits)
+            assert(c.turn(mut s, mut m, mut app, false, true, read, read + LAST_NS + 1u64) == .AtOnce)
+            s.desk.waiting = []
+        }
+    }
+}
+
+test "two copies: both are named, the second still counts when the first is there, and one more that was asked for since is said anew" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, record.RealDrive, input.Input } {
+        let s = opened(AT)?
+        let (app, k, m, c) = (window(s), nobody_yet(), Pretend { on: true }, Closing {})
+        defer m.close()
+        s.begins_beside()
+        let _ = works(mut s, mut app, mut k, ALL)
+        let jobs = std.sync.Channel.new<KeepJob>(0u64)
+        for to in ["/m/b", "/m/c"] { s.desk.out.push(KeepJob.Copy { to: to.clone(), json: "x", from: "", inks: "", opens: false }) }
+        s.sends(jobs)
+        let t = std.perf.now_ns() + WARNED_NS + 1u64
+        c.wants("Close", mut s, mut m, mut app, true, t, t)
+        for q in [t, t + WARNED_NS + 1u64] { assert(c.turn(mut s, mut m, mut app, false, true, q, q) == .Waits) }
+        let _ = c.turn(mut s, mut m, mut app, false, true, t + 2u64 * WARNED_NS + 2u64, t)
+        std.test.assert_eq("both", app.warning, "2 copies are not finished. Studio closes when they are. Close again to go without them")
+        let _ = s.hears(mut app, KeepBack.Copied { made: .Ok("/m/b/song.json"), opens: false, unsure: false }, t)
+        let l = loss_now(s, m, app, false, 0u64, t + WARNED_NS + 1u64)
+        assert(l.copy == "the copy" && l.busy && !l.nothing() && c.covers(l))
+        assert(c.turn(mut s, mut m, mut app, false, true, t, t) == .Waits)
+        s.desk.out.push(KeepJob.Copy { to: "/m/d", json: "x", from: "", inks: "", opens: true })
+        s.sends(jobs)
+        let l = loss_now(s, m, app, false, 0u64, t)
+        assert(l.copy == "the copy and the new song" && !c.covers(l))
+        for _ in 0..2u64 { let _ = s.hears(mut app, KeepBack.Copied { made: .Ok("/m/c/song.json"), opens: false, unsure: true }, t) }
+        std.test.assert_eq("bar", app.notice_text, "Copied to c, but the disk did not confirm it")
+        assert(loss_now(s, m, app, false, 0u64, t).nothing())
+        // Asked for while a take is being saved, and not begun.
+        s.desk.copy_wanted = true
+        assert(loss_now(s, m, app, false, 0u64, t).copy == "the copy")
+        std.sync.Channel.close_drain(move jobs) { move j => { let _ = move j } }
+    }
+}
+
+test "a copy with a long name, one where a hundred lie unfinished, and one the disk does not confirm" {
+    provide { std.sys.Host } {
+        let root = "${ss_resolve_path(["../tmp", "../../tmp"])?}/test_copy_names"
+        let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => () }
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => () } }
+        let long = ""
+        for _ in 0..FOLDER_LETTERS { long.push("\u{e4}") }
+        assert(song_into("$root/$long", "x", "") is .Ok(p) && versions.lies_there(p) && std.sys.Fs.list(root)?.len() == 1u64)
+        assert(song_into("$root/${long}s", "x", "") is .Err(why) && why == "the name is too long" && std.sys.Fs.list(root)?.len() == 1u64)
+        for n in 1..HALVES_MOST + 1u64 { std.sys.Fs.make_dir_all("$root/b (not finished${if n == 1u64 { "" } else { " $n" }})/theirs")? }
+        assert(song_into("$root/b", "x", "") is .Err(_) && !std.sys.Fs.exists("$root/b")?)
+        for n in 1..HALVES_MOST + 1u64 { assert(std.sys.Fs.exists("$root/b (not finished${if n == 1u64 { "" } else { " $n" }})/theirs")?) }
+        assert(!versions.lies_there("$root/nowhere/song.json"))
+    }
+}
+
+test "words that nobody could see do not count: a hidden window is called, and they begin when it is there" {
+    let (c, bar) = (Closing {}, "")
+    let l = Loss { steps: 1u64, newest: 1u64, why: "save failed: the disk is full" }
+    c.asks(l, bar, false, 0u64, 0u64)
+    assert c.round(l, mut bar, [], false, 0u64, 0u64) == .Stays && c.calls
+    c.calls = false
+    for t in 1..9u64 {
+        c.asks(l, bar, false, t * WARNED_NS, t * WARNED_NS)
+        assert c.round(l, mut bar, [], false, t * WARNED_NS, t * WARNED_NS) == .Stays && !c.calls
+    }
+    assert c.round(l, mut bar, [], true, 10u64 * WARNED_NS, 0u64) == .Stays && c.told.is_none()
+    assert c.round(l, mut bar, [], true, 11u64 * WARNED_NS, 0u64) == .Stays
+    c.asks(l, bar, true, 11u64 * WARNED_NS, 0u64)
+    assert c.round(l, mut bar, [], true, 11u64 * WARNED_NS, 0u64) == .Without
+}
+
+test "a track that is called what a track is in the file does not hold the window for ever" {
+    provide { std.sys.Host } {
+        let song = read_song(read_song_file("studio/tests/studio/new-song.json")?)?
+        let app = app_ui.StudioState.new(move song, .Light, false)
+        app.song.parts[0].id = "lead_one"
+        app.song.parts[0].called = "lead_one!"
+        let (c, l) = (Closing {}, Loss { gone: "Not saved: lead_one is not there", gone_n: 1u64 })
+        c.asks(l, "", true, 0u64, 0u64)
+        for t in 0..8u64 {
+            let _ = c.round(l, mut app.notice_text, app.song.parts, true, t * 100000000u64, 0u64)
+            app.warning = app.notice_text.clone()
+            // As the window does it with all that is said.
+            let was = app.notice_text.clone()
+            if app.said.text != was { app.notice_text = live.line_read(was, app.song.parts); app.said.text = app.notice_text.clone() }
+        }
+        assert app.notice_text != l.words("Close") && c.told.is_some()
+        c.asks(l, app.notice_text, true, 900000000u64, 0u64)
+        assert c.round(l, mut app.notice_text, app.song.parts, true, 900000000u64, 0u64) == .Without
+    }
+}
+
+test "another song: nobody leaves while a helper is still out, and after a while this one stays" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, record.RealDrive, input.Input } {
+        let s = opened(AT)?
+        let (app, k, m) = (window(s), nobody_yet(), Pretend { on: true })
+        defer m.close()
+        s.begins_beside()
+        let _ = works(mut s, mut app, mut k, ALL)
+        let (c, t0) = (Closing { out: 1u64 }, 5000000000u64)
+        c.wants("Open", mut s, mut m, mut app, true, t0, t0)
+        assert(c.turn(mut s, mut m, mut app, false, true, t0, t0) == .Waits)
+        assert(c.turn(mut s, mut m, mut app, false, true, t0, t0 + SLOW_NS + 1u64) == .Stays && !c.on)
+        std.test.assert_eq("bar", app.notice_text, "The disk does not answer. This song stays open")
+        c.out = 0u64
+        c.wants("Open", mut s, mut m, mut app, true, t0, t0)
+        assert(c.turn(mut s, mut m, mut app, false, true, t0, t0) == .Goes)
+    }
+}

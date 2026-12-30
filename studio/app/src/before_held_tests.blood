@@ -1,0 +1,64 @@
+namespace app
+
+// What the desk says while the hand is on Before: which song is heard, how much louder, and when it is not to be.
+test "Before, while it is held, is the song as it was, equally loud, and only while the question stands and nobody records" {
+    provide { std.sys.Host } {
+        let first = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("before-held", first)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let app = app_ui.StudioState.new(clone_song_info(sess.current_info), .Light, false)
+        let next = sw_after(first, ["{\"set\":\"parts.pad.mix.gain\",\"to\":0.9}"])?
+        let d = HeldDesk {}
+        let loud = loud_desk()
+        app.over = app_ui.SongOver { steps: [], all: .Some(-14.0), of: sess.history.current_revision(), fresh: true }
+        d.round(mut app, sess)
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(next))?
+        let _ = sess.poll_external(5000000000u64, true)
+        assert sess.question is .Some(_)
+        app.has_external_changes = true
+        app.playing = true
+        ui.App.on(mut app, app_ui.StudioMsg.HoldBefore { on: true }, mut ui.Cmds.new<app_ui.StudioMsg>())
+        // How loud the changed one is, is not known yet.
+        d.round(mut app, sess)
+        assert !app.held_before.on && app.notice_text.starts_with("One moment")
+        app.over = app_ui.SongOver { steps: [], all: .Some(-11.0), of: sess.history.current_revision(), fresh: true }
+        ui.App.on(mut app, app_ui.StudioMsg.HoldBefore { on: true }, mut ui.Cmds.new<app_ui.StudioMsg>())
+        d.round(mut app, sess)
+        // The changed one is 3 dB louder: it is turned down, the one before is not turned up.
+        assert app.held_before.on && app.held_before.first && app.before_gain() == 1.0 && app.notice_text.starts_with("Both play equally loud")
+        d.round(mut app, sess)
+        assert app.held_before.on && !app.held_before.first
+        let (text, _) = d.heard(mut loud, mut app, sess, sess.history.current_revision())
+        let .Some(q) = sess.question else { assert false; return }
+        assert text == q.base && text != sess.history.current_json() && d.on
+        // Record waits: the take would lie over the song as it was.
+        ui.App.on(mut app, app_ui.StudioMsg.Record { step: .Press }, mut ui.Cmds.new<app_ui.StudioMsg>())
+        assert !app.rec.busy() && app.notice_text == "Let go of Before, then press Record"
+        // Let go: the changed song, turned down as long as nobody answers.
+        ui.App.on(mut app, app_ui.StudioMsg.HoldBefore { on: false }, mut ui.Cmds.new<app_ui.StudioMsg>())
+        d.round(mut app, sess)
+        assert !app.held_before.on && (app.before_gain() - 0.7079).abs() < 0.001
+        // Stopped, recorded over, or answered: as loud as it is.
+        for way in 0..3u64 {
+            app.held_before.wants = way != 0u64
+            app.held_before.used = true
+            app.playing = way != 0u64
+            app.rec.phase = if way == 1u64 { .Counts } else { .Rests }
+            app.has_external_changes = way != 2u64
+            d.round(mut app, sess)
+            assert !app.held_before.on && !app.held_before.wants && app.before_gain() == 1.0
+            let (text, _) = d.heard(mut loud, mut app, sess, sess.history.current_revision())
+            assert text == sess.history.current_json() && !d.on
+        }
+        assert read_song_file(path)? == next
+        // A changed song of which nothing is heard: not evened, and it says so instead of listening for ever.
+        app.rec.phase = .Rests
+        app.has_external_changes = true
+        app.playing = true
+        d.known = [(sess.history.current_revision(), .None)]
+        ui.App.on(mut app, app_ui.StudioMsg.HoldBefore { on: true }, mut ui.Cmds.new<app_ui.StudioMsg>())
+        d.round(mut app, sess)
+        assert app.held_before.on && app.before_gain() == 1.0 && app.notice_text.starts_with("Before is not evened")
+    }
+}

@@ -1,0 +1,83 @@
+namespace app_ui
+
+// That the song goes on: a thin bar at the right where there are more tracks than the window shows, and one at the foot of
+// the rows where there are more bars. They can be pulled; the wheel, two fingers and the strip move the song too.
+
+priv const BAR_THICK: f32 = 6.0
+priv const BAR_LEAST: f32 = 28.0
+
+/// From where to where a bar of `room` points stands that shows `seen` of `all` from `from` on. Nothing where all is seen.
+pub fn goes_on(from: f32, seen: f32, all: f32, room: f32) -> Option<(f32, f32)> {
+    if !(all > seen + 1.0) || !(room > BAR_LEAST + 4.0) || !(seen > 0.0) { return .None }
+    let long = std.f32.max(BAR_LEAST, room * seen / all)
+    let at = (from / (all - seen)).clamp(0.0, 1.0) * (room - long)
+    .Some((at, at + long))
+}
+
+/// A bar under the hand: where the pointer was, and what the window showed then.
+@derive(Copy)
+pub struct EndsHand { on: bool = false, down: bool = false, at: f32 = 0.0, was: f64 = 0.0, follow: bool = false, pub go: f32 = 0.0 }
+
+priv fn ends_down(s: StudioState) -> Option<(f32, f32)> { let r = s.rows ?? return .None; goes_on(r.top - r.first, r.foot - r.top, rows_h(s), r.foot - r.top - 16.0) }
+priv fn ends_on(s: StudioState, lane_w: f32) -> Option<(f32, f32)> { let all = StudioState.total_beats(s).to_f32(); goes_on(s.view.from_beat.to_f32(), std.f32.min(all, s.view.span_beats.to_f32()), all, lane_w - 16.0) }
+
+fn draw_goes_on(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, lane_w: f32, th: ui.tokens.Theme) {
+    let .Some(r) = s.rows else { return }
+    if ends_down(s) is .Some((a, z)) { draw_end(s, mut v, "goes_down", true, vw - 13.0, r.top + a + 2.0, 13.0, z - a, r.foot - r.top - 16.0 - (z - a), th) }
+    if ends_on(s, lane_w) is .Some((a, z)) { draw_end(s, mut v, "goes_on", false, vw - lane_w + a + 2.0, r.foot - 13.0, z - a, 13.0, lane_w - 16.0 - (z - a), th) }
+}
+
+// `free`: how far the bar can go on its way.
+priv fn draw_end(s: StudioState, mut v: ui.View<StudioMsg>, key: str, down: bool, x: f32, y: f32, w: f32, h: f32, free: f32, th: ui.tokens.Theme) {
+    let held = s.ends.on && s.ends.down == down
+    let over = v.style(ui.Style { blocks_input: false, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    v.stack(key, ui.Box { style: over, w: .Fixed(x + w), h: .Fixed(y + h) }) { mut v =>
+        v.canvas("bar", ui.Size { w, h }) { mut c, _t =>
+            let pen = ui.canvas.StrokeStyle { width: if held { 8.0 } else { BAR_THICK }, ink: ui.Color.from_rgb(if th is .Dark { 0xa39d92u32 } else { 0x635e55u32 }, if held { 0.85 } else { 0.55 }), caps: ui.CAP_ROUND }
+            if down { c.line(ui.canvas.Pt.new(7.0, 4.0), ui.canvas.Pt.new(7.0, h - 4.0), pen) } else { c.line(ui.canvas.Pt.new(4.0, 7.0), ui.canvas.Pt.new(w - 4.0, 7.0), pen) }
+        }
+        v.describe(0u8, if down { "more tracks" } else { "more bars" })
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+            let at = if down { ev.rect.y + ev.y } else { ev.rect.x + ev.x }
+            match ev.kind {
+                .Down { button: .Left, .. } => ui.Reply.Send(StudioMsg.Panel { step: PanelStep.Ends { down, phase: 0u8, at, free } }),
+                .Move => ui.Reply.Send(StudioMsg.Panel { step: PanelStep.Ends { down, phase: 1u8, at, free } }),
+                .Up { .. } => ui.Reply.Send(StudioMsg.Panel { step: PanelStep.Ends { down, phase: 2u8, at, free } }),
+                .Cancel => ui.Reply.Send(StudioMsg.Panel { step: PanelStep.Ends { down, phase: 3u8, at, free } }),
+                _ => ui.Reply.Pass,
+            }
+        })
+    }
+}
+
+/// Phases: 0 pressed, 1 moved, 2 let go, 3 taken away. The list of the rows is moved by `ends_moved`, once a picture.
+fn ends_hand(mut s: StudioState, down: bool, phase: u8, at: f32, free: f32) {
+    let .Some(r) = s.rows else { return }
+    if phase == 0u8 { s.ends = EndsHand { on: true, down, at, was: if down { (r.top - r.first).to_f64() } else { s.view.from_beat }, follow: s.view.follow }; return }
+    if !s.ends.on || s.ends.down != down { return }
+    let far = if phase == 3u8 { 0.0 } else { (at - s.ends.at) / std.f32.max(1.0, free) }
+    if down {
+        let most = std.f32.max(0.0, rows_h(s) - (r.foot - r.top))
+        s.ends.go = (s.ends.was.to_f32() + far * most).clamp(0.0, most) - (r.top - r.first)
+    } else {
+        let most = std.f64.max(0.0, StudioState.total_beats(s) - s.view.span_beats)
+        if phase == 3u8 { s.view.follow = s.ends.follow } else if far != 0.0 { s.view.follow = false }
+        s.view.from_beat = (s.ends.was + far.to_f64() * most).clamp(0.0, most)
+    }
+    if phase >= 2u8 { s.ends.on = false }
+}
+
+/// Called once a picture.
+fn StudioState.ends_moved(mut s: StudioState, mut w: ui.Scene<StudioMsg>, now_ns: u64) {
+    if s.ends.go == 0.0 { return }
+    let .Some(r) = s.rows else { return }
+    let _ = w.eph.scroll_by(ui.key("window").child("root").child("chassis").child("tracks"), s.ends.go, std.f32.max(0.0, rows_h(s) - (r.foot - r.top)), now_ns)
+    s.ends.go = 0.0
+}
+
+/// Minus and plus beside the bar numbers: more bars, fewer bars.
+fn draw_zoom_keys(s: StudioState, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    v.space()
+    bare_key(mut v, "zout", "Show more bars", .Minus, 28.0, 26.0, s.view.shows_all(), th, StudioMsg.ZoomOut)
+    bare_key(mut v, "zin", "Show fewer bars", .Plus, 28.0, 26.0, s.view.span_beats <= MIN_SPAN_BEATS, th, StudioMsg.ZoomIn)
+}

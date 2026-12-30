@@ -1,0 +1,59 @@
+namespace app_ui
+
+// A take or bars of notes in the hand, over the row of another track. Whether they may lie there is said while the hand still
+// holds them; let go over a place that will not do, nothing changes.
+
+/// Where the rows of the tracks are: the top of the first one, scrolled or not, and the stretch of the window they are seen in.
+@derive(Copy)
+pub struct RowsAt { pub first: f32, pub top: f32, pub foot: f32 }
+
+/// So far over the edge of its own row a hand still means that row.
+const ROW_SLACK: f32 = 6.0
+
+/// Called once a picture.
+fn StudioState.rows_seen(mut s: StudioState, w: ui.Scene<StudioMsg>) {
+    let rows = ui.key("window").child("root").child("chassis").child("tracks")
+    if w.rect_of(ui.key("window")) is .Some(all) { s.panel.wide = all.w }
+    s.rows = if w.rect_of(rows) is .Some(r) { .Some(RowsAt { first: r.y - w.scroll_of(rows), top: r.y, foot: r.y + r.h }) } else { .None }
+}
+
+/// The row at this height of the window. One that is recorded is higher.
+fn StudioState.row_at(s: StudioState, y: f32) -> Option<u64> {
+    let .Some(r) = s.rows else { return .None }
+    if y < r.top || y >= r.foot || y < r.first { return .None }
+    let i = row_under(s, y - r.first)
+    if i < s.song.parts.len() { .Some(i) } else { .None }
+}
+
+/// The row under the pulling hand if it is not that of `own`.
+fn StudioState.row_over(s: StudioState, own: u64) -> Option<u64> {
+    let i = s.row_at(s.hand_y) ?? return .None
+    if i == own || s.row_at(s.hand_y - ROW_SLACK) == .Some(own) || s.row_at(s.hand_y + ROW_SLACK) == .Some(own) { return .None }
+    .Some(i)
+}
+
+/// Why no take can lie on this track, or empty.
+pub fn no_takes_on(p: live.PartInfo) -> str {
+    if p.locked { "${p.id} is locked" } else if !p.records { "${p.id} is not a track for recordings" } else { "" }
+}
+/// Why no notes can lie on this track, or empty.
+pub fn no_notes_on(p: live.PartInfo) -> str {
+    if p.locked { "${p.id} is locked" } else if note_part_readonly(p) { "${p.id} is not a track that plays notes" } else { "" }
+}
+
+/// Whether notes of `onto` sound where those of `p` between two beats would sound, `by` later: from the first beat of
+/// the bars to their last, and as long as one of them rings.
+pub fn notes_lie_there(p: live.PartInfo, onto: live.PartInfo, from: f64, to: f64, by: f64) -> bool {
+    let end = to
+    for n in p.notes { if n.beat.to_f64() >= from - 1.0 / 960.0 && n.beat.to_f64() < to - 1.0 / 960.0 { end = std.f64.max(end, n.beat.to_f64() + n.len.to_f64()) } }
+    for n in onto.notes { if n.beat.to_f64() < end + by - 1.0 / 960.0 && n.beat.to_f64() + n.len.to_f64() > from + by + 1.0 / 960.0 { return true } }
+    false
+}
+
+/// The app has written it: these bars are the picked ones, and their track the picked track.
+pub fn StudioState.show_bars(mut s: StudioState, part: str, from: f64, to: f64) {
+    s.show_part(part)
+    s.piece_pick = .None
+    s.block_pick = .Some(BlockPick { id: part.clone(), from, to })
+    s.last_pick = .Bars
+}

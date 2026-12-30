@@ -1,0 +1,244 @@
+namespace one
+
+// Parts whose sound comes out late, see late.blood: another song takes over while they play, and the second set of all that
+// a part remembers.
+
+// A card was pulled past one that holds the sound back: what is still inside that one went through the card already, or
+// never will, up to 40 ms of it. Then it is not the same row going on.
+priv fn past_late(now: [Step], was: [Step]) -> bool {
+    for a in 0..now.len { for b in a + 1..now.len {
+        if late_of(now[a].kind) == 0 && late_of(now[b].kind) == 0 { continue }
+        let (i, j) = (was.len, was.len)
+        for k in 0..was.len { if was[k].id == now[a].id && was[k].kind == now[a].kind { i = k }; if was[k].id == now[b].id && was[k].kind == now[b].kind { j = k } }
+        if i < was.len && j < was.len && i > j { return true }
+    } }
+    false
+}
+
+/// Which late parts of a changed song cannot simply go on at their own clock:
+/// those that are new, at another tempo or late by another time, and all of a
+/// late group that is. While the song `stands`, another tempo moves nothing. They get a run of their own, beside the sound. `anew`: its
+/// notes begin again at their age, since what plays is not at this place. `dead`:
+/// the groups of the song before that go with them.
+fn late_breaks(new: Plan, before: Plan, stands: bool) -> ([bool; 257], [bool; 257], [bool; 257]) {
+    let (broken, anew, dead): ([bool; 257], [bool; 257], [bool; 257]) = ([false; 257], [false; 257], [false; 257])
+    for groups in [true, false] { for i in 0..new.parts.len() {
+        let n = new.parts[i]
+        if n.group != groups { continue }
+        let there = false
+        for j in 0..before.parts.len() {
+            let o = before.parts[j]
+            if !same_part(new, i, before, j) { continue }
+            there = true
+            if n.early == 0 && o.early == 0 { continue }
+            let same = (new.bpm == before.bpm || stands) && n.early == o.early && n.holds == o.holds && n.lead == o.lead && n.reach == o.reach && n.asks == o.asks
+            if same && past_late(new.sounds[n.sound].after, before.sounds[o.sound].after) { same = false }
+            if n.lead > 0 && same {
+                let (g, h) = (n.into ?? 0, o.into ?? 0)
+                same = !broken[g] && same_part(new, g, before, h)
+            }
+            broken[i] = !same
+            anew[i] = !same && (o.early > 0 || new.bpm != before.bpm)
+            // A group that is new comes in with the notes that begin in it; one that went on would be there twice.
+            if !same && n.lead > 0 { if n.into is .Some(g) { if anew[g] { anew[i] = true } } }
+            if groups && !same { dead[j] = true }
+        }
+        if !there { broken[i] = n.early > 0; anew[i] = broken[i] }
+    } }
+    (broken, anew, dead)
+}
+// One that goes on as it was, at its own clock.
+fn late_stays(mut q: Part, mut old: Part) {
+    std.mem.swap(mut q.ahead, mut old.ahead)
+    std.mem.swap(mut q.spot, mut old.spot)
+    q.next = old.next
+    q.next_stop = old.next_stop
+    q.late = old.late
+}
+// A changed one that goes on at its own clock.
+fn late_goes_on(mut q: Part, old: Part) {
+    let a = q.ahead[0]
+    let b = old.ahead[0]
+    let fits = a.ends.len() == b.ends.len() && a.drawn.len() == b.drawn.len() && a.drew.len() == b.drew.len() && a.hold_l.len() == b.hold_l.len()
+    let (long, had) = (a.hold_l.len(), b.hold_l.len())
+    if fits { ahead_into(old.ahead[0], mut q.ahead[0]); q.ahead[0].comes = old.ahead[0].comes; for k in 0..std.num.min(q.ahead[0].wets.len(), old.ahead[0].wets.len()) { q.ahead[0].wets[k] = old.ahead[0].wets[k]; q.ahead[0].whole[k] = old.ahead[0].whole[k] }; return }
+    q.ahead[0].clock = old.ahead[0].clock
+    q.ahead[0].comes = old.ahead[0].comes
+    q.ahead[0].quiet = 0
+    let at = q.ahead[0].at
+    for n in 0..std.num.min(long, had) {
+        q.ahead[0].hold_l[(at - 1 - n) % long] = old.ahead[0].hold_l[(old.ahead[0].at - 1 - n) % had]
+        q.ahead[0].hold_r[(at - 1 - n) % long] = old.ahead[0].hold_r[(old.ahead[0].at - 1 - n) % had]
+    }
+}
+// The last 4 ms of a late part as it was; `held` as it is heard, or as its form
+// after the change takes it in before it is held back.
+fn late_last(mut old: Player, before: Plan, shelf: takes.Shelf, j: u64, held: bool, mut l: [f32], mut r: [f32]) {
+    let (at, round) = (0u64, round_of(old))
+    while at < l.len {
+        steps_on(mut old.parts[j], before.parts[j], before.sounds[before.parts[j].sound], shelf, round, !old.stands, ROW, mut old.desk, mut l[at..at + ROW], mut r[at..at + ROW])
+        if held { held_back(mut old.parts[j].ahead[0], before.parts[j].holds, ROW, mut l[at..at + ROW], mut r[at..at + ROW]) }
+        at = at + ROW
+    }
+}
+// The old place of a jump that goes over just now is played to its end: for each part
+// what it says, before mute and giving way. In a late group its parts say it there.
+fn olds_go(mut old: Player, before: Plan, shelf: takes.Shelf) -> bool {
+    let (r, left) = (round_of(old), old.fades)
+    if left == 0 { return false }
+    for i in 0..before.parts.len() { if before.parts[i].early > 0 && before.parts[i].lead == 0 {
+        old.lasts[i].at = 0
+        for n in 0..EASE { old.lasts[i].l[n] = 0.0; old.lasts[i].r[n] = 0.0 }
+    } }
+    let at = 0u64
+    while at < left {
+        for i in 0..before.parts.len() { if before.parts[i].early > 0 && before.parts[i].group { old.olds_l[i] = [0.0; 16]; old.olds_r[i] = [0.0; 16] } }
+        for k in 0..old.order.len() {
+            let i = old.order[k]
+            let part = before.parts[i]
+            if part.group { old.desk.in_l = old.olds_l[i]; old.desk.in_r = old.olds_r[i] }
+            old.desk.gives = false
+            let (x, y): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+            steps_on(mut old.others[i], part, before.sounds[part.sound], shelf, r, !old.stands, ROW, mut old.desk, mut x[..], mut y[..])
+            held_back(mut old.others[i].ahead[0], part.holds, ROW, mut x[..], mut y[..])
+            if part.lead > 0 {
+                let g = part.into ?? 0
+                let much = says_to(old.parts[i], g) * old.parts[i].down.gain
+                for n in 0..ROW { old.olds_l[g][n] = old.olds_l[g][n] + much * x[n]; old.olds_r[g][n] = old.olds_r[g][n] + much * y[n] }
+                continue
+            }
+            for n in 0..ROW { if at + n < EASE {
+                let much = if left > at + n + 1 { (left - at - n - 1).to_f32() / EASE.to_f32() } else { 0.0 }
+                old.lasts[i].l[at + n] = much * x[n]
+                old.lasts[i].r[at + n] = much * y[n]
+            } }
+        }
+        at = at + ROW
+    }
+    old.fades = 0
+    true
+}
+priv fn part_joins(p: Plan, broken: [bool; 257], i: u64) -> bool { match p.parts[i].into { .Some(g) => p.parts[i].lead > 0 && !broken[g], .None => false } }
+// It has nothing to go over from: what it was says its last by itself. A part without notes was at
+// rest during its last 4 ms, so that nothing had counted this.
+priv fn begins_alone(mut q: Part) { for k in 0..q.opens.len() { q.opens[k] = 0; q.begins[k] = false } }
+priv fn begins_beside(mut q: Part, after: [Step]) {
+    for k in 0..q.opens.len() {
+        let rings = k < after.len && rings_long(after[k].kind)
+        q.opens[k] = if rings { EASE } else { 0 }
+        // One that is new has an empty memory: it comes in from silence.
+        if rings && q.begins[k] { continue }
+        q.begins[k] = false
+        if !rings { continue }
+        for n in 0..EASE { q.before[k][2 * n] = q.ends_on[k].0; q.before[k][2 * n + 1] = q.ends_on[k].1 }
+    }
+}
+// The late parts that cannot simply go on make their run to the present.
+fn late_over(mut fresh: Player, new: Plan, shelf: takes.Shelf, before: Plan, broken: [bool; 257], anew: [bool; 257]) {
+    if fresh.stands { for i in 0..new.parts.len() { if new.parts[i].early > 0 && !broken[i] { fresh.parts[i].ahead[0].clock = fresh.frame } } }
+    // Nobody has run up the old one: the first block does it for all.
+    if !fresh.ran { return }
+    feeds_empty(mut fresh.parts)
+    let goes_on: [bool; 257] = [false; 257]
+    // Parts first: a group hears them go.
+    for groups in [false, true] { for i in 0..new.parts.len() {
+        if !broken[i] || new.parts[i].group != groups { continue }
+        let part = new.parts[i]
+        fresh.parts[i].sends = goes_to(part.into ?? MAIN)
+        fresh.parts[i].plain = false
+        // What goes into a group that comes in anew must not come in twice, nor
+        // notes that begin again: they come in softly by themselves.
+        // One that is late no more, with something that rings on, goes over as a whole.
+        let alone = anew[i] && (part.early > 0 || (!part.group && !rings_on(fresh.parts[i])))
+        let twice = (broken[part.into ?? i] && part.into.is_some()) || alone
+        fresh.parts[i].fade = 0
+        // A group that comes in beside its old form heard nothing before that it could go over from. But what rings
+        // on has the old one's memory, and goes on in it from the frame that was the last there. So also where the
+        // old notes go out in it first.
+        if part.group { begins_beside(mut fresh.parts[i], new.sounds[part.sound].after) }
+        if part.group && !fresh.stands && !fresh.parts[i].big.is_empty() { space.bigger_breaks(mut fresh.parts[i].big[0]) }
+        let ahead = GOING * ROW
+        for o in 0..before.parts.len() { if same_part(new, i, before, o) { ahead = ahead + before.parts[o].early } }
+        // A worn tape goes on, so the row is there at once: it comes in as a whole, and so does the group it goes into.
+        if alone && !fresh.stands && !fresh.parts[i].tapes.is_empty() { goes_on[i] = true }
+        if goes_on[i] { if part.into is .Some(g) { goes_on[g] = true } }
+        fresh.parts[i].winds = if fresh.stands { 0 } else { ahead }
+        fresh.parts[i].stood = 0
+        for o in 0..before.parts.len() { if same_part(new, i, before, o) { fresh.parts[i].stood = stood(new.sounds[part.sound].after, before.sounds[before.parts[o].sound].after) } }
+        // Its run begins where the old one is, and a late card first gives nothing: what rings behind that waits for it.
+        if !anew[i] && part.early > 0 && !fresh.stands { rings_wait(mut fresh.parts[i], new.sounds[part.sound]) }
+        if alone { songs_leave(mut fresh.parts[i]); pieces_leave(mut fresh.parts[i].reader); for n in 0..GOING { songs_go_row(mut fresh.parts, new, shelf, i, n, false, mut fresh.desk) }; begins_alone(mut fresh.parts[i]) }
+        fresh.parts[i].winds = 0
+        fresh.parts[i].fade = if (part.into is .Some(g) && broken[g]) || (twice && !goes_on[i]) { 0 } else { EASE }
+        if anew[i] {
+            if part.early > 0 { fresh.parts[i].ahead[0].still = fresh.parts[i].ahead[0].ran }
+            let ago = if alone { GOING * ROW } else { 0 }
+            for o in 0..before.parts.len() { if same_part(new, i, before, o) { ago = ago + before.parts[o].early } }
+            row_here(mut fresh.parts[i], part, new.sounds[part.sound], fresh.frame)
+            keys_again(mut fresh.parts[i], part, new.sounds[part.sound], ago, mut fresh.desk)
+        }
+        if anew[i] { part_at(mut fresh.parts[i], part, new.sounds[part.sound], fresh.frame, fresh.stands, mut fresh.desk) } else { fresh.parts[i].ahead[0].clock = fresh.frame }
+    } }
+    if fresh.stands { return }
+    for k in 0..fresh.order.len() {
+        let i = fresh.order[k]
+        if !broken[i] { continue }
+        let fade = fresh.parts[i].fade
+        fresh.parts[i].fade = 0
+        runs_up(mut fresh.parts, new, shelf, i, round_of(fresh), mut fresh.desk)
+        // A group that plays on never hears the beginning of this run, where the part came in softly.
+        let joins = if part_joins(new, broken, i) { EASE } else { 0 }
+        fresh.parts[i].ahead[0].comes = std.num.max(fade, joins)
+    }
+}
+
+// ---- a second set
+
+/// Makes `to`, of the same part, the same as `from`. Takes no memory.
+fn part_into(from: Part, mut to: Part) {
+    to.next = from.next; to.top = from.top; to.made = from.made; to.mix0 = from.mix0; to.mix1 = from.mix1; to.always = from.always
+    to.fade = from.fade; to.slides = from.slides; to.pedal = from.pedal; to.look = from.look; to.joined = from.joined; to.lead = from.lead
+    to.next_stop = from.next_stop; to.late = from.late; to.joins = from.joins; to.rests = from.rests; to.quiet = from.quiet; to.wakes = from.wakes
+    to.settled = from.settled; to.calm = from.calm; to.mix_stands = from.mix_stands; to.mix_plain = from.mix_plain; to.tells = from.tells; to.told = from.told
+    to.down = from.down; to.muted = from.muted; to.open = from.open; to.solo = from.solo; to.heard = from.heard; to.alone = from.alone; to.sends = from.sends
+    to.tail.at = EASE; to.rest.at = EASE; to.holds = from.holds; to.even_from = from.even_from; to.even_left = from.even_left
+    let _ = std.slice.copy_from(mut to.others[..], from.others[..])
+    pieces_into(from.reader, mut to.reader)
+    to.plain = false; to.hears = false; to.loud = 0.0; to.hits = from.hits; to.missed = from.missed; to.cut = from.cut
+    to.line = from.line.clone()
+    to.row = from.row.clone()
+    let _ = std.slice.copy_from(mut to.notes[..], from.notes[..])
+    let _ = std.slice.copy_from(mut to.pairs[..], from.pairs[..])
+    let _ = std.slice.copy_from(mut to.now[..], from.now[..])
+    let _ = std.slice.copy_from(mut to.goal[..], from.goal[..])
+    let _ = std.slice.copy_from(mut to.from[..], from.from[..])
+    let _ = std.slice.copy_from(mut to.left[..], from.left[..])
+    let _ = std.slice.copy_from(mut to.still[..], from.still[..])
+    let _ = std.slice.copy_from(mut to.spot[..], from.spot[..])
+    let _ = std.slice.copy_from(mut to.shown[..], from.shown[..])
+    let _ = std.slice.copy_from(mut to.place[..], from.place[..])
+    let _ = std.slice.copy_from(mut to.jump[..], from.jump[..])
+    let _ = std.slice.copy_from(mut to.last_at[..], from.last_at[..])
+    let _ = std.slice.copy_from(mut to.last[..], from.last[..])
+    let _ = std.slice.copy_from(mut to.opens[..], from.opens[..])
+    let _ = std.slice.copy_from(mut to.begins[..], from.begins[..])
+    let _ = std.slice.copy_from(mut to.ends_on[..], from.ends_on[..])
+    to.halves = from.halves
+    for k in 0..from.before.len() { if from.opens[k] > 0 { let _ = std.slice.copy_from(mut to.before[k][..], from.before[k][..]) } }
+    for k in 0..from.tapes.len() { worn_tape.into(from.tapes[k], mut to.tapes[k]) }
+    for k in 0..from.rooms.len() { space.room_into(from.rooms[k], mut to.rooms[k]) }
+    for k in 0..from.echoes.len() { space.echo_into(from.echoes[k], mut to.echoes[k]) }
+    for k in 0..from.airs.len() { space.air_into(from.airs[k], mut to.airs[k]) }
+    for k in 0..from.shapes.len() { to.shapes[k] = from.shapes[k].clone() }
+    for k in 0..from.choruses.len() { chorus_into(from.choruses[k], mut to.choruses[k]) }
+    for k in 0..from.tamers.len() { to.tamers[k] = from.tamers[k].clone() }
+    for k in 0..from.openings.len() { to.openings[k] = from.openings[k].clone() }
+    for k in 0..from.doubles.len() { doubles.into(from.doubles[k], mut to.doubles[k]) }
+    for k in 0..from.retunes.len() { retune.into(from.retunes[k], mut to.retunes[k]) }
+    for k in 0..from.pushes.len() { to.pushes[k] = from.pushes[k].clone() }
+    for k in 0..from.pedals.len() { amps.pedal_into(from.pedals[k], mut to.pedals[k]) }
+    for k in 0..from.wide.len() { space.width_into(from.wide[k], mut to.wide[k]) }
+    for k in 0..from.big.len() { space.bigger_into(from.big[k], mut to.big[k]) }
+    for k in 0..from.drums.len() { part_into(from.drums[k], mut to.drums[k]) }
+    if !from.ahead.is_empty() { ahead_into(from.ahead[0], mut to.ahead[0]) }
+}

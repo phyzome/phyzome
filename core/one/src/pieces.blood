@@ -1,0 +1,326 @@
+namespace one
+
+// A recorded part: a sound without a voice whose line holds pieces of recordings. A plan holds places
+// in recordings and never samples; those lie on a `takes.Shelf` beside it, in the order of
+// `Plan.recordings`. Each such part keeps a finger on its next piece, as others do on their next note.
+
+/// Counted in frames at 48 kHz: where it begins in the song, how long it is, from where in recording `of`.
+/// `beat` is where it begins as written.
+@derive(Copy)
+pub struct Cut { pub beat: f64, pub start: u64, pub count: u64, pub from: u64, pub of: u64, pub gain: f32, pub comes: u64, pub goes: u64,
+    /// From this frame of its own on it is let go in 3 ms, whatever its fades say. Only `ends_on` sets it.
+    pub let_go: u64 = std.u64.MAX }
+/// The 3 ms at 48 kHz.
+pub const LET_GO: u64 = 144
+/// So many may sound at once in one part.
+pub const PIECES_AT_ONCE: u64 = 16
+
+fn recordings_of(v: std.json.Value) -> Vec<takes.Recording> fails { Wrong } {
+    let all: Vec<takes.Recording> = []
+    let .Some(given) = v.get_view("recordings") else { return all }
+    let .Object { keys, values } = given else { fail Wrong { at: "recordings", why: "must be written as { }" } }
+    for i in 0..keys.len() {
+        let at = "recordings.${keys[i]}"
+        an_id(keys[i], at)?
+        for r in all { if r.id == keys[i] { fail Wrong { at: at.clone(), why: "is there twice" } } }
+        only(values[i], at, ["file", "sha256", "rate", "channels", "frames", "peak", "longer"])?
+        let file = text_of(values[i], at, "file")?
+        let bytes: [u8] = file
+        let bare = bytes.len > 0 && bytes.len <= 200 && bytes[0] != '.'
+        for b in bytes { if b == '/' || b == '\\' || b == ':' || b < 32 { bare = false } }
+        if !bare { fail Wrong { at: "$at.file", why: "must be the bare name of a file in the song's own folder, not a path" } }
+        let sum = text_of(values[i], at, "sha256")?
+        let hex: [u8] = sum
+        let fine = hex.len == 64
+        for b in hex { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { fine = false } }
+        if !fine { fail Wrong { at: "$at.sha256", why: "must be 64 of the small letters a to f and digits" } }
+        let peak = number_of(values[i], at, "peak")?
+        if !(peak >= -200.0 && peak <= 200.0) { fail Wrong { at: "$at.peak", why: "is $peak, outside -200 to 200 dB" } }
+        all.push(takes.Recording { id: keys[i].clone(), file: move file, sum: move sum, rate: whole_of(values[i], at, "rate", 1000, 768000)?, channels: whole_of(values[i], at, "channels", 1, 2)?, frames: whole_of(values[i], at, "frames", 0, 536870912)?, peak: peak, used: false, longer: if values[i].get_view("longer") is .Some(x) { between(x, at, "longer", 0.99, 1.01)? } else { 1.0 } })
+    }
+    all
+}
+priv fn has_id(all: Vec<takes.Recording>, id: str) -> bool { for r in all { if r.id == id { return true } }; false }
+
+/// How late each recording lies in its file, in frames at 48 kHz: what its session says, for one that is
+/// a take. The pieces count on the take's own clock, so one number moves all that was sung in a session.
+/// And how loud the hardest playing of that session was.
+fn lateness_of(v: std.json.Value, recordings: Vec<takes.Recording>, beats: f64) -> (Vec<u64>, Vec<Option<f64>>) fails { Wrong } {
+    let (names, late, levels): (Vec<str>, Vec<u64>, Vec<Option<f64>>) = ([], [], [])
+    if v.get_view("sessions") is .Some(given) {
+        let .Object { keys, values } = given else { fail Wrong { at: "sessions", why: "must be written as { }" } }
+        for i in 0..keys.len() {
+            let at = "sessions.${keys[i]}"
+            an_id(keys[i], at)?
+            for n in names { if n == keys[i] { fail Wrong { at: at.clone(), why: "is there twice" } } }
+            only(values[i], at, ["title", "late_ms", "late_from", "level", "level_from"])?
+            if values[i].get_view("title").is_some() { let _ = text_of(values[i], at, "title")? }
+            levels.push(if values[i].get_view("level") is .Some(x) { Option<f64>.Some(between(x, at, "level", -30.0, 0.0)?) } else { .None })
+            if values[i].get_view("level_from").is_some() {
+                let from = text_of(values[i], at, "level_from")?
+                if !has_id(recordings, from) { fail Wrong { at: "$at.level_from", why: "$from is not a recording of this song" } }
+            }
+            let ms = number_of(values[i], at, "late_ms")?
+            if !(ms >= 0.0 && ms <= 2000.0) { fail Wrong { at: "$at.late_ms", why: "is $ms, outside 0 to 2000 ms" } }
+            let from = text_of(values[i], at, "late_from")?
+            let known = false
+            for k in ["card", "leak", "test", "hand", "unknown"] { if from == k { known = true } }
+            if !known { fail Wrong { at: "$at.late_from", why: "is $from; it can be card, leak, test, hand or unknown" } }
+            if from == "unknown" && ms != 0.0 { fail Wrong { at: "$at.late_ms", why: "is $ms, but late_from says that it is unknown; then it is 0" } }
+            names.push(keys[i].clone())
+            late.push((ms * 48.0).round().to_u64())
+        }
+    }
+    let all: Vec<u64> = Vec.filled(recordings.len(), 0u64)
+    let loud: Vec<Option<f64>> = Vec.filled(recordings.len(), Option<f64>.None)
+    let .Some(given) = v.get_view("takes") else { return (move all, move loud) }
+    let .Object { keys, values } = given else { fail Wrong { at: "takes", why: "must be written as { }" } }
+    for i in 0..keys.len() {
+        let at = "takes.${keys[i]}"
+        for n in 0..i { if keys[n] == keys[i] { fail Wrong { at: at.clone(), why: "is there twice" } } }
+        if !has_id(recordings, keys[i]) { fail Wrong { at: at.clone(), why: "has the name of no recording of this song; a take is called as its recording" } }
+        only(values[i], at, ["session", "beat", "bpm", "loop", "note"])?
+        let of = text_of(values[i], at, "session")?
+        let which = names.len()
+        for n in 0..names.len() { if names[n] == of { which = n } }
+        if which == names.len() { fail Wrong { at: "$at.session", why: if names.is_empty() { "$of is not a session of this song; there are none" } else { "$of is not a session of this song; there are ${listed(names)}" } } }
+        // Before 0 in a count-in.
+        if values[i].get_view("beat") is .Some(x) { let _ = between(x, at, "beat", -4096.0, 4096.0)? } else { fail Wrong { at: "$at.beat", why: "is missing" } }
+        if values[i].get_view("bpm") is .Some(x) { let _ = between(x, at, "bpm", 20.0, 400.0)? } else { fail Wrong { at: "$at.bpm", why: "is missing" } }
+        if values[i].get_view("note").is_some() { let _ = text_of(values[i], at, "note")? }
+        if values[i].get_view("loop") is .Some(x) {
+            let .List { items: two } = x else { fail Wrong { at: "$at.loop", why: "must be [from, to], in beats" } }
+            if two.len() != 2 { fail Wrong { at: "$at.loop", why: "must be [from, to], in beats" } }
+            let from = between(two[0], at, "loop.0", 0.0, beats)?
+            if !(between(two[1], at, "loop.1", 0.0, beats)? > from) { fail Wrong { at: "$at.loop", why: "must end behind its beginning" } }
+        }
+        for r in 0..recordings.len() { if recordings[r].id == keys[i] { all[r] = late[which]; loud[r] = levels[which] } }
+    }
+    (move all, move loud)
+}
+/// The factor in front of a chain: what the sound was made for, less what the hardest playing of the
+/// session reached. 1 where one of the two is not known.
+pub fn front_of(made_for: Option<f64>, level: Option<f64>) -> f32 {
+    let (.Some(peak), .Some(is)) = (made_for, level) else { return 1.0 }
+    std.f64.pow(10.0, (peak - std.f64.max(is, -30.0)) / 20.0).to_f32()
+}
+/// The pieces as this sound wants them.
+fn pieces_for(pieces: Vec<Cut>, levels: Vec<Option<f64>>, made_for: Option<f64>) -> Vec<Cut> {
+    let all = pieces.clone()
+    for i in 0..all.len() { let front = front_of(made_for, levels[all[i].of]); if front != 1.0 { all[i].gain = all[i].gain * front } }
+    all
+}
+priv fn whole_of(v: std.json.Value, at: str, name: str, low: u64, high: u64) -> u64 fails { Wrong } {
+    let x = number_of(v, at, name)?
+    if !(x >= low.to_f64() && x <= high.to_f64()) || x != x.floor() { fail Wrong { at: "$at.$name", why: "is $x and must be a whole number from $low to $high" } }
+    x.to_u64()
+}
+priv fn between(v: std.json.Value, at: str, name: str, low: f64, high: f64) -> f64 fails { Wrong } {
+    let x = number(v, "$at.$name")?
+    if !(x >= low && x <= high) { fail Wrong { at: "$at.$name", why: "is $x, outside $low to $high" } }
+    x
+}
+
+/// Whether a line holds pieces and not notes.
+fn holds_pieces(v: std.json.Value) -> bool { if v is .List { items } { for i in 0..items.len() { if items[i] is .Object { keys: _, values: _ } { return true } } }; false }
+
+/// The pieces of a line, in the order in which they begin.
+fn pieces_of(v: std.json.Value, at: str, beats: f64, bpm: f64, mut recordings: Vec<takes.Recording>, late: Vec<u64>) -> Vec<Cut> fails { Wrong } {
+    let all: Vec<Cut> = []
+    let .List { items } = v else { return all }
+    if items.len() > 16384 { fail Wrong { at: at.clone(), why: "may hold 16384 pieces at most" } }
+    let names: std.Set<str> = std.Set.new()
+    for i in 0..items.len() {
+        if !(items[i] is .Object { keys: _, values: _ }) { fail Wrong { at: "$at.$i", why: "is a note among pieces of recordings; a line holds one or the other" } }
+        let name = text_of(items[i], "$at.$i", "as")?
+        an_id(name, "$at.$i.as")?
+        let here = "$at.$name"
+        if !names.insert(name.clone()) { fail Wrong { at: here.clone(), why: "is there twice" } }
+        only(items[i], here, ["as", "at", "of", "from", "to", "gain", "fades", "who"])?
+        let beat = number_of(items[i], here, "at")?
+        if !(beat >= 0.0 && beat < beats) { fail Wrong { at: "$here.at", why: "is $beat, outside the song of $beats beats" } }
+        let of = text_of(items[i], here, "of")?
+        let which = recordings.len()
+        for r in 0..recordings.len() { if recordings[r].id == of { which = r } }
+        if which == recordings.len() {
+            let there: Vec<str> = []
+            for r in recordings { there.push(r.id.clone()) }
+            fail Wrong { at: "$here.of", why: if there.is_empty() { "$of is not a recording of this song; there are none" } else { "$of is not a recording of this song; there are ${listed(there)}" } }
+        }
+        recordings[which].used = true
+        let long = recordings[which].seconds()
+        let from = number_of(items[i], here, "from")?
+        let to = number_of(items[i], here, "to")?
+        if !(from >= 0.0) { fail Wrong { at: "$here.from", why: "is $from, before the recording begins" } }
+        // Half a frame more is only rounding.
+        if !(to <= long + 0.5 / recordings[which].rate.to_f64()) { fail Wrong { at: "$here.to", why: "is $to, and $of ends at $long seconds" } }
+        let first = (from * 48000.0).round().to_u64()
+        let last = if to > from { std.num.min((to * 48000.0).round().to_u64(), recordings[which].frames_48k()) } else { 0 }
+        if last <= first { fail Wrong { at: "$here.to", why: "must lie behind from" } }
+        let gain = if items[i].get_view("gain") is .Some(g) { between(g, here, "gain", 0.0, 4.0)? } else { 1.0 }
+        let (comes, goes) = (144u64, 144u64)
+        if items[i].get_view("fades") is .Some(f) {
+            let .List { items: two } = f else { fail Wrong { at: "$here.fades", why: "must be [in, out], in ms" } }
+            if two.len() != 2 { fail Wrong { at: "$here.fades", why: "must be [in, out], in ms" } }
+            comes = (between(two[0], here, "fades.0", 0.0, 60000.0)? * 48.0).round().to_u64()
+            goes = (between(two[1], here, "fades.1", 0.0, 60000.0)? * 48.0).round().to_u64()
+        }
+        if items[i].get_view("who") is .Some(w) { if (w.as_str() ?? "") != "person" { fail Wrong { at: "$here.who", why: "can only be person, for one a person has chosen" } } }
+        // Where only the lateness leads past the end of the file, the piece fades there, and the rest is silence.
+        let end = recordings[which].frames_48k()
+        let begins = std.num.min(first + late[which], end)
+        let count = std.num.min(last - first, end - begins)
+        // Longer than the piece, together: both give way alike. So it is in a song in which another program made the piece shorter.
+        if comes + goes > count && (comes > 144 || goes > 144) && count >= 288 {
+            let share = comes * count / (comes + goes)
+            comes = std.num.min(count - 144, std.num.max(144u64, share))
+            goes = count - comes
+        }
+        if count > 0 { all.push(Cut { beat: beat, start: frame_of(beat, bpm), count: count, from: begins, of: which, gain: gain.to_f32(), comes: comes, goes: goes }) }
+    }
+    // Two that begin together keep their order.
+    all.sort_by_key() { p => p.start }
+    let ends: [u64; 16] = [0; 16]
+    for p in all {
+        let free = PIECES_AT_ONCE
+        for k in 0..PIECES_AT_ONCE { if ends[k] <= p.start { free = k } }
+        if free == PIECES_AT_ONCE { fail Wrong { at: at.clone(), why: "has more than $PIECES_AT_ONCE pieces at once at beat ${p.start.to_f64() * bpm / 2880000.0}" } }
+        ends[free] = p.start + p.count
+    }
+    all
+}
+
+// ---- playing
+
+/// One place in the song at which pieces are read. Everything about how loud a frame is follows from
+/// the frame alone, so neither the blocks nor the way there change a sample.
+@derive(Copy)
+priv struct Head { frame: u64,
+    /// A piece that began before this frame of the song comes in. 0: nothing does.
+    came: u64,
+    /// Nothing was heard any more as this place was reached: what begins here or later is heard as it is
+    /// written. Otherwise that too comes in, by as much as what goes out makes room.
+    whole: bool,
+    /// Whether it reads, and whether anything of it was played.
+    reads: bool, heard: bool, next: u64, many: u64, on: [u64; 16] }
+/// Where a part reads its pieces. After a jump, what it read before goes out in 4 ms: that is worked out
+/// once, into `tail`, as the new place is first played. `gone` says for each frame of the tail how much
+/// of the whole is still there; the new place has the rest. So however many jumps fall into 4 ms, all of
+/// them together are as loud as the sound itself, and there is no step.
+/// `left`: the place as it was left, not worked out yet. `starts`: the new one has not been heard yet.
+pub struct Reads { now: Head, left: Head, leaves: bool, starts: bool, tail: Tail, gone: Vec<f32> }
+
+/// None for a part without pieces.
+fn reader_new(part: PartPlan) -> Vec<Reads> {
+    if !part.recorded { return [] }
+    let none = Head { frame: 0, came: 0, whole: true, reads: false, heard: false, next: 0, many: 0, on: [0; 16] }
+    let first = none
+    first.reads = true
+    [Reads { now: first, left: none, leaves: false, starts: false, tail: tail_new(), gone: lanes.zeros(EASE) }]
+}
+
+/// The place that reads is left: what it says goes out. It reads nothing until `pieces_from`.
+fn pieces_leave(mut all: Vec<Reads>) {
+    if all.is_empty() || !all[0].now.reads { return }
+    // One that nobody has heard yet says nothing.
+    if all[0].now.heard { all[0].left = all[0].now; all[0].leaves = true }
+    all[0].now.many = 0
+    all[0].now.reads = false
+}
+/// Reads from this frame of the song on. `soft`: what sounds there comes in within 4 ms.
+fn pieces_from(mut all: Vec<Reads>, pieces: [Cut], frame: u64, soft: bool) {
+    if all.is_empty() { return }
+    let h = Head { frame: frame, came: if soft { frame } else { 0 }, whole: true, reads: true, heard: false, next: 0, many: 0, on: [0; 16] }
+    while h.next < pieces.len && pieces[h.next].start < frame {
+        if pieces[h.next].start + pieces[h.next].count > frame && h.many < PIECES_AT_ONCE { h.on[h.many] = h.next; h.many = h.many + 1 }
+        h.next = h.next + 1
+    }
+    all[0].now = h
+    all[0].starts = soft
+}
+/// Makes `to`, of the same part, the same as `from`. Takes no memory.
+fn pieces_into(from: Vec<Reads>, mut to: Vec<Reads>) {
+    if from.is_empty() { return }
+    to[0].now = from[0].now; to[0].left = from[0].left; to[0].leaves = from[0].leaves; to[0].starts = from[0].starts; to[0].tail.at = from[0].tail.at
+    let _ = std.slice.copy_from(mut to[0].tail.l[..], from[0].tail.l[..])
+    let _ = std.slice.copy_from(mut to[0].tail.r[..], from[0].tail.r[..])
+    let _ = std.slice.copy_from(mut to[0].gone[..], from[0].gone[..])
+}
+/// Ends all of them, at once.
+fn pieces_hush(mut all: Vec<Reads>) { if !all.is_empty() { all[0].now.many = 0; all[0].now.heard = false; all[0].leaves = false; all[0].starts = false; all[0].tail.at = EASE } }
+
+/// Whether anything is read before the frame `until`.
+fn pieces_sound(all: Vec<Reads>, pieces: [Cut], until: u64, moves: bool) -> bool {
+    if all.is_empty() { return false }
+    let h = all[0].now
+    all[0].leaves || all[0].tail.at < EASE || (moves && h.reads && (h.many > 0 || (h.next < pieces.len && pieces[h.next].start < until)))
+}
+fn pieces_wake(all: Vec<Reads>, pieces: [Cut], until: u64) -> u64 { if !all.is_empty() && all[0].now.next < pieces.len { std.num.min(until, pieces[all[0].now.next].start) } else { until } }
+
+/// Adds one row of all that is read.
+@inline(never)
+fn pieces_row(mut all: Vec<Reads>, pieces: [Cut], shelf: takes.Shelf, frame: u64, count: u64, moves: bool, mut l: [f32; 16], mut r: [f32; 16]) {
+    if all[0].leaves || all[0].starts { goes_over_now(mut all[0], pieces, shelf) }
+    if moves && all[0].now.reads {
+        let rest: [f32; 16] = [1.0; 16]
+        for n in 0..std.num.min(count, EASE - all[0].tail.at) { rest[n] = std.f32.max(0.0, 1.0 - all[0].gone[all[0].tail.at + n]) }
+        all[0].now.frame = frame
+        all[0].now.heard = true
+        head_row(mut all[0].now, pieces, shelf, count, rest, true, mut l, mut r)
+    }
+    tail_row(mut all[0].tail, mut l[0..count], mut r[0..count])
+}
+// The new place begins at nothing, and what was heard until now, as loud as it had become, goes out.
+priv fn goes_over_now(mut q: Reads, pieces: [Cut], shelf: takes.Shelf) {
+    // How much of the whole belonged to others in the last frame.
+    let before = if q.tail.at > 0 && q.tail.at < EASE { q.gone[q.tail.at - 1] } else { 0.0 }
+    // Where one was heard whole, the others were silent, and it is all there is.
+    let alone = q.leaves && q.left.whole
+    for n in 0..EASE { q.gone[n] = (if n + q.tail.at < EASE && !alone { q.gone[n + q.tail.at] } else { 0.0 }) + (if alone { 1.0 } else { 1.0 - before }) * (1.0 - (n + 1).to_f32() / EASE.to_f32()) }
+    tail_whole(mut q.tail)
+    let done = 0u64
+    while q.leaves && done < EASE {
+        let (l, r): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+        head_row(mut q.left, pieces, shelf, ROW, [1.0 - before; 16], false, mut l, mut r)
+        for n in 0..ROW {
+            let much = 1.0 - (done + n + 1).to_f32() / EASE.to_f32()
+            q.tail.l[done + n] = q.tail.l[done + n] + much * l[n]
+            q.tail.r[done + n] = q.tail.r[done + n] + much * r[n]
+        }
+        done = done + ROW
+    }
+    if q.starts { q.now.whole = true; for n in 0..EASE { if q.tail.l[n] != 0.0 || q.tail.r[n] != 0.0 { q.now.whole = false } } }
+    q.leaves = false
+    q.starts = false
+}
+
+// `rest`: how loud a piece is that began before the place did, or while others were still heard.
+// Not `reads`: it has been left, and none begins any more.
+priv fn head_row(mut h: Head, pieces: [Cut], shelf: takes.Shelf, count: u64, rest: [f32; 16], reads: bool, mut l: [f32; 16], mut r: [f32; 16]) {
+    let done = 0u64
+    while done < count {
+        let kept = 0u64
+        for k in 0..h.many { if pieces[h.on[k]].start + pieces[h.on[k]].count > h.frame { h.on[kept] = h.on[k]; kept = kept + 1 } }
+        h.many = kept
+        while reads && h.next < pieces.len && pieces[h.next].start <= h.frame { if h.many < PIECES_AT_ONCE { h.on[h.many] = h.next; h.many = h.many + 1 }; h.next = h.next + 1 }
+        // Up to where the next one begins or ends.
+        let n = count - done
+        if reads && h.next < pieces.len { n = std.num.min(n, pieces[h.next].start - h.frame) }
+        for k in 0..h.many { n = std.num.min(n, pieces[h.on[k]].start + pieces[h.on[k]].count - h.frame) }
+        for k in 0..h.many {
+            let p = pieces[h.on[k]]
+            let at = h.frame - p.start
+            let g: [f32; 16] = [p.gain; 16]
+            if at < p.comes { for i in 0..n { if at + i < p.comes { g[i] = g[i] * ((at + i).to_f32() + 0.5) / p.comes.to_f32() } } }
+            let left = p.count - at
+            if left < p.goes + n { for i in 0..n { if left - i <= p.goes { g[i] = g[i] * ((left - i).to_f32() - 0.5) / p.goes.to_f32() } } }
+            if p.let_go < at + n { for i in 0..n { if at + i >= p.let_go { g[i] = g[i] * std.f32.max(0.0, ((p.let_go + LET_GO).to_f32() - (at + i).to_f32() - 0.5) / LET_GO.to_f32()) } } }
+            if p.start < h.came || !h.whole { for i in 0..n { g[i] = g[i] * rest[done + i] } }
+            // One that begins within the 4 ms comes in by itself as well.
+            if !h.whole && p.start > h.came && p.start < h.came + EASE && at < EASE { for i in 0..n { g[i] = g[i] * std.f32.min(1.0, (at + i + 1).to_f32() / EASE.to_f32()) } }
+            shelf.add(p.of, p.from + at, g[0..n], mut l[done..done + n], mut r[done..done + n])
+        }
+        h.frame = h.frame + n
+        done = done + n
+    }
+}

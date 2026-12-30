@@ -1,0 +1,115 @@
+namespace app
+
+// Another program changed the song, and nobody has said yet whether that stays. A step of one's own does not answer it:
+// the song that Refuse would put back gets the same step. That goes where the two did not touch the same thing; where they
+// did, the other's change is kept and the window says so.
+
+/// `base` with all that lies between `here` and `next`; None if `base` and `here` differ in the very same thing.
+fn also_there(base: str, here: str, next: str) -> Option<str> {
+    let b = std.json.Value.parse(base) catch { _ => { return .None } }
+    let h = std.json.Value.parse(here) catch { _ => { return .None } }
+    let n = std.json.Value.parse(next) catch { _ => { return .None } }
+    let .Some(text) = apart(b, h, n) else { return .None }
+    let m = std.json.Value.parse(text) catch { _ => { return .None } }
+    if sounds_as_before(b, h, m) { .Some(one.song_text(m)) } else { .None }
+}
+
+// A part that Refuse would bring back, or give its old sound or notes, must have them as they were: this step may have changed them for another part.
+priv fn sounds_as_before(b: std.json.Value, h: std.json.Value, m: std.json.Value) -> bool {
+    for id in keys_at(m, "parts") {
+        for (what, group) in [("sound", "sounds"), ("line", "lines")] {
+            let name = name_at(m, ["parts", id.clone(), what.clone()])
+            if name == "" || name == name_at(h, ["parts", id.clone(), what.clone()]) { continue }
+            let (.Some(all_b), .Some(all_m)) = (b.get_view(group), m.get_view(group)) else { continue }
+            let same = match all_b.get_view(name) { .Some(x) => match all_m.get_view(name) { .Some(y) => plain(x) == plain(y), .None => false }, .None => true }
+            if !same { return false }
+        }
+    }
+    true
+}
+
+/// Two texts of one song: all that they say is the same, in the same order, whatever it looks like.
+fn one_song(a: str, b: str) -> bool {
+    if a == b { return true }
+    let x = std.json.Value.parse(a) catch { _ => return false }
+    let y = std.json.Value.parse(b) catch { _ => return false }
+    plain(x) == plain(y)
+}
+
+// The text to compare by: a number is its value, however it was written. From 2^53 on two whole numbers may be one value and still not the same.
+priv fn plain(v: std.json.Value) -> str {
+    if v is .Object { keys, .. } {
+        let out = "{"
+        for i in 0..keys.len() { if v.get_view(keys[i]) is .Some(x) { out.push("${std.json.encode(keys[i])}:${plain(x)},") } }
+        return "$out}"
+    }
+    if v is .List { items } {
+        let out = "["
+        for i in 0..items.len() { out.push("${plain(items[i])},") }
+        return "$out]"
+    }
+    match v.as_f64() { .Some(x) => if x.abs() < 9007199254740992.0 { "$x" } else { v.encode() }, .None => v.encode() }
+}
+
+priv fn apart(b: std.json.Value, h: std.json.Value, n: std.json.Value) -> Option<str> {
+    let (tb, th, tn) = (plain(b), plain(h), plain(n))
+    if th == tb { return .Some(n.encode()) }
+    if tn == th || tn == tb { return .Some(b.encode()) }
+    let .Object { keys: bk, .. } = b else { return .None }
+    let .Object { keys: hk, .. } = h else { return .None }
+    let .Object { keys: nk, .. } = n else { return .None }
+    // In the order of `base`; what is new stands behind the one it stands behind in `next`.
+    let order: Vec<str> = []
+    for i in 0..bk.len() { order.push(bk[i].clone()) }
+    let last = 0u64
+    for i in 0..nk.len() {
+        let at = order.len()
+        for k in 0..order.len() { if order[k] == nk[i] { at = k } }
+        if at < order.len() { last = at + 1u64; continue }
+        let there = false
+        for k in 0..hk.len() { if hk[k] == nk[i] { there = true } }
+        // The other's, unless this step changed it: then it is found below.
+        order.insert(last, nk[i].clone()) catch { _ => { return .None } }
+        if !there { last = last + 1u64 }
+    }
+    let out = "{"
+    for key in order {
+        let (vb, vh, vn) = (b.get_view(key), h.get_view(key), n.get_view(key))
+        let (sb, sh, sn) = (match vb { .Some(x) => plain(x), .None => "" }, match vh { .Some(x) => plain(x), .None => "" }, match vn { .Some(x) => plain(x), .None => "" })
+        let text = if sh == sb { match vn { .Some(x) => x.encode(), .None => "" } } else if sn == sh || sn == sb { match vb { .Some(x) => x.encode(), .None => "" } }
+            else if vb is .Some(x) && vh is .Some(y) && vn is .Some(z) { match apart(x, y, z) { .Some(t) => t, .None => { return .None } } }
+            else if vb is .None && vh is .Some(y) && vn is .Some(z) && y is .Object { .. } && z is .Object { .. } {
+                // A group that neither had before: each brought its own things into it.
+                let empty = std.json.Value.parse("{}") catch { _ => { return .None } }
+                match apart(empty, y, z) { .Some(t) => t, .None => { return .None } }
+            }
+            else { return .None }
+        if text == "" { continue }
+        if out != "{" { out.push(",") }
+        out.push("${std.json.encode(key)}:$text")
+    }
+    out.push("}")
+    .Some(out)
+}
+
+const STILL_ASKED: str = "Another program changed the song. Refuse leaves your own steps in"
+const BUILDS_ON_IT: str = "Your step builds on the other program's change, so that is kept"
+
+/// After steps of one's own: the bar stands again as long as the question does.
+fn still_asked(mut app: app_ui.StudioState, mut sess: SongSession) {
+    sess.together.sees(app)
+    if sess.has_external_changes && !app.has_external_changes { app.has_external_changes = true; app.change_summary = STILL_ASKED.clone()
+        if sess.asks_again {
+            let d = new_song_diff(sess.baseline_info, sess.current_info)
+            let (fresh, removed) = diff_to_fresh_marks(d)
+            app.change_summary = live.line_read(bar_words(sess.wish(), format_diff_summary(d)), sess.current_info.parts)
+            app.changed_parts = d.changed_parts
+            app.fresh_notes = move fresh
+            app.removed_notes = move removed
+        }
+    }
+    sess.asks_again = false
+    // What the bar says of a take comes first: nobody else says where it is.
+    if sess.took_it_in { sess.took_it_in = false; if !app.rec.take_step { app.notice_text = BUILDS_ON_IT.clone() } }
+    if app.pending_commits.is_empty() { app.rec.take_step = false }
+}

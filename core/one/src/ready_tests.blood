@@ -1,0 +1,393 @@
+namespace one
+
+// Taking over on the audio call. Whatever is changed, it takes no memory and lets none go, and gives the
+// same samples as with memory at hand.
+
+priv fn full() -> std.json.Value fails { Wrong } {
+    let list = pedals()
+    let v = after(all_moving()?, [GLUE, BOTH, IN_BASS, IN_KICK, GIVES, "{\"add\":\"sounds.glue.after\",\"item\":{\"as\":\"sway\",\"do\":\"chorus\",\"add\":0.3}}", "{\"set\":\"both.mix.bigger\",\"to\":0.4}"])?
+    for n in 0..4u64 { v = after(v, ["{\"add\":\"sounds.growl.after\",\"item\":${list[n].replace("\"p\"", "\"p$n\"")}}"])? }
+    after(v, ["{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"g\",\"do\":\"push\",\"amount\":0.4}}", "{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"cut\",\"do\":\"cut\",\"to\":6000}}"])?
+}
+priv fn chain() -> Vec<str> {
+    ["{\"set\":\"title\",\"to\":\"x\"}", "{\"set\":\"bass.cutoff\",\"to\":900}", "{\"set\":\"both.size\",\"to\":0.6}", "{\"set\":\"bpm\",\"to\":97}", "{\"set\":\"sounds.growl.voice.amp.release\",\"to\":60}", SLIDES.clone(),
+        "{\"set\":\"sounds.glue.after.hall.time\",\"to\":2}", "{\"drop\":\"parts.bass.into\"}", "{\"set\":\"parts.kick.mute\",\"to\":true}", IN_BASS.clone(), "{\"drop\":\"parts.kick.mute\"}", "{\"drop\":\"sounds.growl.after.p1\"}", "{\"set\":\"parts.bass.line\",\"to\":\"always\"}",
+        "{\"drop\":\"sounds.growl.glide\"}", "{\"set\":\"parts\",\"to\":{\"bass\":{\"sound\":\"growl\",\"line\":\"low\"},\"kick\":{\"sound\":\"drum\",\"line\":\"beat\"}}}", "{\"set\":\"parts.more\",\"to\":{\"sound\":\"growl\",\"line\":\"beat\"}}", "{\"drop\":\"parts.bass\"}", "{\"set\":\"bpm\",\"to\":120}"]
+}
+priv fn chained(ready: bool, gap: u64, block: u64) -> (Vec<f32>, u64, u64) needs { std.test.Asserts } fails { Wrong } {
+    let v = full()?
+    let p = plan(v)?
+    let a = if ready { player_ready(p, false) } else { player_new(p, false) }
+    go_round(mut a, p, true, 0, 60000)
+    let x = play(mut a, p, 30000, block)
+    let (took, most) = (0u64, 0u64)
+    for text in chain() {
+        let (next, _, q) = changed(v, change(text))?
+        let fresh = if ready { player_ready(q, false) } else { player_bare(q, false) }
+        assert !ready || may_take_over(a)
+        let (allocs, bytes, t) = (std.perf.heap_allocs() + std.perf.buffer_copies(), std.perf.heap_bytes(), std.perf.now_ns())
+        take_over(mut fresh, q, mut a, p)
+        most = std.num.max(most, std.perf.now_ns() - t)
+        took = took + std.perf.heap_allocs() + std.perf.buffer_copies() - allocs
+        if ready && std.perf.heap_bytes() != bytes { took = took + 1000000 }
+        a = move fresh
+        p = move q
+        v = move next
+        for y in play(mut a, p, gap, block) { x.push(y) }
+    }
+    (move x, took, most)
+}
+
+test "what is made ready takes over without memory, and gives the same samples" {
+    for (gap, block) in [(192u64, 64u64), (3000, 256)] {
+        let (x, _, _) = chained(false, gap, block)?
+        let (y, took, most) = chained(true, gap, block)?
+        std.test.assert_eq("$gap: memory", took, 0u64)
+        std.test.assert_eq("$gap: ${most_apart(x, y)} apart, the longest ${most / 1000} us", x == y, true)
+    }
+}
+
+test "the same song again and again, also within 4 ms, while notes sound and while only effects ring: not one sample differs" {
+    let p = plan(full()?)?
+    let calm = player_ready(p, false)
+    let want = play(mut calm, p, 150000, 64)
+    // Its last note is over by then, and it still rings.
+    assert(loudest_of(want[240000..300000]) > 0.001)
+    for gap in [192u64, 64, 5000] {
+        let a = player_ready(p, false)
+        let x: Vec<f32> = []
+        while x.len() < 300000 {
+            let fresh = player_ready(p, false)
+            assert may_take_over(a)
+            take_over(mut fresh, p, mut a, p)
+            a = move fresh
+            for y in play(mut a, p, std.num.min(gap, 150000 - x.len() / 2), 64) { x.push(y) }
+        }
+        std.test.assert_eq("$gap: ${most_apart(x, want)}", x == want, true)
+    }
+}
+
+// ---- long memories that are lent instead of copied
+
+priv struct Long { room: space.Room, air: space.Air, echo: space.Echo, big: space.Bigger, tape: amps.PedalState }
+priv fn long_new() -> Long { Long { room: space.room_new(), air: space.air_new(), echo: space.echo_new(), big: space.bigger_new(), tape: amps.pedal_new(.WornEcho) } }
+priv fn long_over(mut to: Long, from: Long) { space.room_over(mut to.room, from.room); space.air_over(mut to.air, from.air); space.echo_over(mut to.echo, from.echo); space.bigger_over(mut to.big, from.big); amps.pedal_over(mut to.tape, from.tape) }
+priv fn long_stood(mut to: Long, from: Long) { space.room_stood(mut to.room, from.room); space.air_stood(mut to.air, from.air); space.echo_stood(mut to.echo, from.echo); space.bigger_stood(mut to.big, from.big); amps.pedal_stood(mut to.tape, from.tape) }
+priv fn long_lends(mut q: Long, mut s: space.Store) { space.store_begins(mut s); space.room_lends(mut q.room, mut s); space.air_lends(mut q.air, mut s); space.echo_lends(mut q.echo, mut s); space.bigger_lends(mut q.big, mut s); amps.pedal_lends(mut q.tape) }
+priv fn long_fetches(mut q: Long, mut s: space.Store) { space.store_begins(mut s); space.room_fetches(mut q.room, mut s); space.air_fetches(mut q.air, mut s); space.echo_fetches(mut q.echo, mut s); space.bigger_fetches(mut q.big, mut s); amps.pedal_fetches(mut q.tape) }
+priv fn long_back(mut to: Long, mut from: Long) { space.room_back(mut to.room, mut from.room); space.air_back(mut to.air, mut from.air); space.echo_back(mut to.echo, mut from.echo); space.bigger_back(mut to.big, mut from.big); amps.pedal_back(mut to.tape, mut from.tape) }
+// Rows of 16. The sound is loud for a while and then silent for long; `turn` moves the knobs.
+priv fn long_plays(mut q: Long, at: u64, rows: u64, turn: u64, loud: bool) -> Vec<f32> {
+    let all: Vec<f32> = []
+    for n in 0..rows {
+        let (x, none, some, long): ([f32; 16], [f32; 16], [f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16], [0.5; 16], [[0.1f32, 0.3, 1.5, 0.12][turn % 4]; 16])
+        if loud { for i in 0..16u64 { x[i] = (((at + 16 * n + i) * 7919 + turn) % 1000).to_f32() / 1000.0 - 0.5 } }
+        let beats: [f32; 16] = [[0.06f32, 0.2, 0.05, 0.9][turn % 4]; 16]
+        let (cut, big): ([f32; 16], [f32; 16]) = ([3000.0; 16], [if turn % 3 == 1 { 0.0 } else { 0.7 }; 16])
+        let knobs: [[f32; 16]; 6] = [some, [[0.03f32, 0.3, 0.05, 0.1][turn % 4]; 16], [0.2; 16], cut, some, some]
+        for k in 0..5u64 {
+            let (l, r) = (none, none)
+            if k == 0 { space.room_play(mut q.room, x[..], x[..], some[..], long[..], some[..], mut l[..], mut r[..]) }
+            else if k == 1 { space.air_play(mut q.air, x[..], x[..], some[..], if turn % 2 == 0 { 2.0 } else { 2.1 }, mut l[..], mut r[..]) }
+            else if k == 2 { space.echo_play(mut q.echo, x[..], x[..], some[..], beats[..], some[..], cut[..], some[..], 2.0, mut l[..], mut r[..]) }
+            else if k == 3 { l = x; r = none; space.bigger_play(mut q.big, big[..], mut l[..], mut r[..]) }
+            else { l = x; r = x; amps.pedal_row(mut q.tape, knobs[..], at + 16 * n, 0, x, x, 16, mut l, mut r) }
+            for v in l { all.push(v) }
+            for v in r { all.push(v) }
+        }
+    }
+    all
+}
+
+test "a long memory that is lent for 4 ms and fetched is what a copy is, wherever it stands and whatever is played in between" {
+    let q = long_new()
+    let store = space.store_new(2 * space.ROOM_STORES + space.AIR_STORES + space.ECHO_STORES)
+    let at = 0u64
+    let silent = 0u64
+    for k in 0..260u64 {
+        // 40 rounds with sound, then 90 without: rooms, echoes and tapes fall silent on the way.
+        let loud = k % 130 < 40
+        let turn = k / 3
+        let (to, copy) = (long_new(), long_new())
+        long_over(mut copy, q)
+        long_stood(mut to, q)
+        long_lends(mut q, mut store)
+        let _ = long_plays(mut q, at, 12, turn + k % 5, k % 2 == 0)
+        long_fetches(mut q, mut store)
+        long_back(mut to, mut q)
+        let rows = 40 + k % 37 * (if loud { 1 } else { 11 })
+        let (x, y) = (long_plays(mut to, at, rows, turn, loud), long_plays(mut copy, at, rows, turn, loud))
+        if x != y { for i in 0..x.len() { if x[i] != y[i] { std.test.assert_eq("round $k, row ${i / 160}, kind ${i % 160 / 32}: ${x[i]} ${y[i]}", x[i], y[i]) } } }
+        if space.room_rests(to.room) || space.echo_rests(to.echo) { silent = silent + 1 }
+        q = move to
+        at = at + 16 * rows
+    }
+    assert silent > 5
+}
+
+// ---- every kind of effect there is
+
+// Three notes through one effect of this kind, on the sound itself or on a group it goes into. `more` stands
+// behind the effect.
+priv fn with_kind(b: Block, as_: str, more: str, grouped: bool, title: str) -> str {
+    let knobs = ""
+    for i in b.inputs {
+        // What has to be said, and what would do nothing if it were not.
+        if (i.default ?? 0.0) == 0.0 { knobs.push(",\"${i.name}\":${i.low + 0.6 * (i.high - i.low)}") }
+    }
+    let after = ",\"after\":[{\"as\":\"$as_\",\"do\":\"${b.name}\"$knobs}$more]"
+    let voice = "{\"title\":\"S\",\"knobs\":{},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\"},{\"as\":\"tone\",\"do\":\"saw\"}],\"out\":\"tone * amp * vel * 0.5\",\"ends\":\"amp\"${if grouped { "" } else { after }}}"
+    "{\"one\":1,\"title\":\"$title\",\"bpm\":120,\"beats\":16,\"sounds\":{\"s\":$voice${if grouped { ",\"g\":{\"title\":\"G\",\"knobs\":{}$after}" } else { "" }}},\"lines\":{\"l\":[[0,0.3,45,110],[0.8,0.1,52,80],[1.2,3,40,120]]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\"${if grouped { ",\"into\":\"g\"},\"g\":{\"sound\":\"g\"}" } else { "}" }}}}"
+}
+// The song `p` until `at`, then `q`; what is heard after it, and whether memory was taken.
+priv fn changes_to(p: Plan, q: Plan, at: u64) -> (Vec<f32>, u64) needs { std.test.Asserts } { changes_in(24000, p, q, at) }
+priv fn changes_in(frames: u64, p: Plan, q: Plan, at: u64) -> (Vec<f32>, u64) needs { std.test.Asserts } {
+    let (a, fresh) = (player_ready(p, false), player_ready(q, false))
+    let _ = play(mut a, p, at, 64)
+    let taken = std.perf.heap_allocs() + std.perf.buffer_copies()
+    take_over(mut fresh, q, mut a, p)
+    let took = std.perf.heap_allocs() + std.perf.buffer_copies() - taken
+    (play(mut fresh, q, frames, 64), took)
+}
+
+// What remembers nothing, or for less than the 4 ms of a change. Tremble goes by the frame.
+priv fn forgets(k: Kind) -> bool { k == .Color || k == .Fold || k == .Clip || k == .Cut || k == .Center || k == .BellEq || k == .Tone || k == .Lift || k == .Tremble || k == .Highs || k == .Lows }
+
+// Goes through the table itself, so a kind that is added later is in it at once: whoever forgets to take its
+// memory along gets a failure here, and so does one whose memory this test could not hear.
+test "every kind of effect in the table goes on through a change, on a sound and on a group" {
+    let bad = ""
+    let kinds = 0u64
+    for b in blocks() {
+        if !b.after || b.of_master { continue }
+        kinds = kinds + 1
+        let noticed = false
+        for grouped in [false, true] {
+            let p = plan(change(with_kind(b, "x", "", grouped, "t")))?
+            let same = plan(change(with_kind(b, "x", "", grouped, "other")))?
+            // Another part, by a note long after, and by an effect behind it that does nothing.
+            let far = plan(change(with_kind(b, "x", "", grouped, "t").replace("[1.2,3,40,120]", "[1.2,3,40,120],[14,1,40,120]")))?
+            let more = plan(change(with_kind(b, "x", ",{\"as\":\"nothing\",\"do\":\"lift\",\"db\":0}", grouped, "t")))?
+            // The same effect under another name begins anew: that has to be heard, or this test is deaf.
+            let anew = plan(change(with_kind(b, "y", "", grouped, "t")))?
+            // While the second note sounds, and between the notes.
+            for at in [20032u64, 26048] {
+                let calm = player_ready(p, false)
+                let _ = play(mut calm, p, at, 64)
+                let want = play(mut calm, p, 24000, 64)
+                let where_ = "${b.name}${if grouped { " on a group" } else { "" }} at $at"
+                let (x, one_) = changes_to(p, same, at)
+                if x != want { bad.push("$where_, a change of nothing: ${most_apart(x, want)}; ") }
+                let (y, two) = changes_to(p, far, at)
+                let (u, four) = changes_to(p, more, at)
+                // Crush counts frames only while its part sounds: in a gap a change makes it count a little more.
+                if b.kind != .Crush || at == 20032 {
+                    if most_apart(y, want) > 0.0001 { bad.push("$where_, another part: ${most_apart(y, want)}; ") }
+                    // The added effect comes in within 4 ms.
+                    if b.kind != .Crush && most_apart(u[384..], want[384..]) > 0.0001 { bad.push("$where_, one more effect: ${most_apart(u[384..], want[384..])}; ") }
+                }
+                let (z, three) = changes_to(p, anew, at)
+                if one_ + two + three + four > 0 { bad.push("$where_: memory; ") }
+                // After the 4 ms.
+                if most_apart(z[1024..], want[1024..]) > 0.001 { noticed = true }
+            }
+        }
+        if !noticed && !forgets(b.kind) { bad.push("${b.name}: would not be noticed; ") }
+    }
+    std.test.assert_eq("$kinds kinds: $bad", bad, "")
+    assert kinds >= 24
+}
+
+test "an echo that changes its time while the song changes takes back only its own" {
+    let t = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":16,\"sounds\":{\"s\":{\"title\":\"S\",\"knobs\":{\"t\":{\"name\":\"T\",\"low\":0.05,\"high\":4,\"start\":0.3}},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\"},{\"as\":\"tone\",\"do\":\"saw\"}],\"out\":\"tone * amp * vel * 0.5\",\"ends\":\"amp\",\"after\":[{\"as\":\"e\",\"do\":\"echo\",\"add\":0.6,\"again\":0.7,\"beats\":\"t\"}]}},\"lines\":{\"l\":[[0,3,45,110]]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\",\"drawn\":{\"t\":[[0,0.3,\"hold\"],[1,0.4,\"hold\"],[1.2,0.11,\"hold\"]]}}}}"
+    let p = plan(change(t))?
+    let q = plan(change(t.replace("[0,3,45,110]", "[0,3,45,110],[14,1,40,120]")))?
+    let a = player_ready(p, false)
+    let want = play(mut a, p, 60000, 64)
+    let bad = ""
+    for k in 0..160u64 {
+        let at = 23936 + 64 * k
+        // On the very frame of a step the new part starts from the new value, not from the one before it. That is
+        // so with full copies too.
+        if at == 24000 || at == 28800 { continue }
+        let (b, fresh) = (player_ready(p, false), player_ready(q, false))
+        let _ = play(mut b, p, at, 64)
+        take_over(mut fresh, q, mut b, p)
+        let x = play(mut fresh, q, 60000 - at, 64)
+        if most_apart(x, want[2 * at..]) >= 0.0001 { bad.push(" $at: ${most_apart(x, want[2 * at..])}") }
+    }
+    std.test.assert_eq(bad, bad, "")
+}
+
+test "doubles and retune taken over are what a copy is, wherever they stand" {
+    let (d, q) = (doubles.new(), retune.new())
+    let (at, turn, calm) = (0u64, 0.0f64, 0u64)
+    for k in 0..90u64 {
+        // A note with a vibrato, then another one, then a silence longer than they remember.
+        let (loud, key) = (k % 30 < 20, if k % 30 < 9 { 50.4f64 } else { 54.3 })
+        let x: Vec<f32> = []
+        for n in 0..4000u64 {
+            let hz = 440.0 * std.f64.exp2((key + 0.3 * std.f64.sin((at + n).to_f64() * 0.0007) - 69.0) / 12.0)
+            turn = turn + hz / 48000.0
+            x.push(if loud { (0.4 * (turn - turn.floor()) - 0.2).to_f32() } else { 0.0 })
+        }
+        at = at + 4000
+        if doubles.rests(d) && retune.rests(q) { calm = calm + 1 }
+        let (d2, q2, d3, q3) = (doubles.new(), retune.new(), d.clone(), q.clone())
+        let took = std.perf.heap_allocs() + std.perf.buffer_copies()
+        doubles.over(mut d2, d)
+        retune.over(mut q2, q)
+        std.test.assert_eq("memory", std.perf.heap_allocs() + std.perf.buffer_copies() - took, 0u64)
+        let (to, some, low): (Vec<f32>, Vec<f32>, Vec<f32>) = (Vec.filled(4000, if key < 52.0 { 50.0f32 } else { 55.0 }), Vec.filled(4000, 1.0f32), Vec.filled(4000, 200.0f32))
+        let (a, b, c, e) = (x.clone(), x.clone(), x.clone(), x.clone())
+        doubles.play(mut d2, some[..], low[..], mut a[..], mut b[..])
+        doubles.play(mut d3, some[..], low[..], mut c[..], mut e[..])
+        std.test.assert_eq("doubles, round $k", a == c && b == e, true)
+        let (f, g, h, i) = (x.clone(), x.clone(), x.clone(), x.clone())
+        retune.play(mut q2, to[..], some[..], mut f[..], mut g[..])
+        retune.play(mut q3, to[..], some[..], mut h[..], mut i[..])
+        std.test.assert_eq("retune, round $k", f == h && g == i, true)
+        d = move d2
+        q = move q2
+    }
+    assert calm > 3
+}
+
+// ---- switched off by a part
+
+priv const SWITCHED: [str; 6] = ["{\"as\":\"room\",\"do\":\"room\",\"add\":0.4,\"time\":1.5}", "{\"as\":\"echo\",\"do\":\"echo\",\"add\":0.5,\"beats\":0.25,\"again\":0.6}", "{\"as\":\"tape\",\"do\":\"worn_echo\",\"add\":0.5,\"seconds\":0.2,\"again\":0.6}",
+    "{\"as\":\"worn\",\"do\":\"worn_tape\",\"wobble\":0.6}", "{\"as\":\"twice\",\"do\":\"doubles\",\"add\":0.8}", "{\"as\":\"tuned\",\"do\":\"retune\",\"to\":45.4}"]
+priv fn chained_song(first: str, second: str, off: str, notes: str) -> str {
+    "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":32,\"sounds\":{\"s\":{\"title\":\"S\",\"rules\":2,\"knobs\":{},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\"},{\"as\":\"tone\",\"do\":\"saw\"}],\"out\":\"tone * amp * vel * 0.3\",\"ends\":\"amp\",\"after\":[$first$second]}},\"lines\":{\"l\":[[0,0.6,45,110],[0.8,0.1,52,80],[1.2,3,45,120]$notes]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\"$off}}}"
+}
+priv fn far_from(x: [f32], want: [f32]) -> f32 { most_apart(x[384..], want[384..]) }
+
+// Each kind that remembers for long, in front of each: the first one goes on, the second is switched.
+test "an effect that is switched off and on leaves the memory of the others alone and begins empty itself" {
+    let bad = ""
+    for i in 0..6u64 { for j in 0..6u64 {
+        // The last one comes out late: with it the part gets another clock, see the next test.
+        if i == j || j == 5 { continue }
+        let (first, second) = (SWITCHED[i], SWITCHED[j])
+        let id = second[7..second.len()].clone()
+        let name = id[0..(id.find("\"") ?? 0)].clone()
+        let off = ",\"off\":[\"$name\"]"
+        let on = plan(change(chained_song(first, ",$second", "", "")))?
+        let out = plan(change(chained_song(first, ",$second", off, "")))?
+        let out_far = plan(change(chained_song(first, ",$second", off, ",[30,1,40,90]")))?
+        let without = plan(change(chained_song(first, "", "", "")))?
+        // The same effect under another name: going from it to `on` begins anew.
+        let other = plan(change(chained_song(first, ",${second.replace("\"as\":\"$name\"", "\"as\":\"zz\"")}", "", "")))?
+        for at in [if (i + j) % 2 == 0 { 20032u64 } else { 26048 }] {
+            let calm = player_ready(without, false)
+            let _ = play(mut calm, without, at, 64)
+            let want = play(mut calm, without, 9600, 64)
+            let (x, m1) = changes_in(9600, on, out, at)
+            if far_from(x, want) > 0.0001 { bad.push("$first then $name, off at $at: ${far_from(x, want)}; ") }
+            let (y, m2) = changes_in(9600, out, out_far, at)
+            if far_from(y, want) > 0.0001 { bad.push("$first then $name, off in both at $at: ${far_from(y, want)}; ") }
+            let (z, m3) = changes_in(9600, out, on, at)
+            let (anew, _) = changes_in(9600, other, on, at)
+            if far_from(z, anew) > 0.0001 { bad.push("$first then $name, on at $at: ${far_from(z, anew)}; ") }
+            // Off, and taken back 4 ms later.
+            let (a, b, c) = (player_ready(on, false), player_ready(out, false), player_ready(on, false))
+            let _ = play(mut a, on, at - 192, 64)
+            take_over(mut b, out, mut a, on)
+            let _ = play(mut b, out, 192, 64)
+            take_over(mut c, on, mut b, out)
+            let u = play(mut c, on, 9600, 64)
+            if far_from(u, anew) > 0.0001 { bad.push("$first then $name, taken back at $at: ${far_from(u, anew)}; ") }
+            if m1 + m2 + m3 > 0 { bad.push("memory; ") }
+        }
+    } }
+    std.test.assert_eq("$bad", bad.len(), 0u64)
+}
+
+test "a late effect that is switched off and on: the others ring on as loud, without a click and without memory" {
+    let bad = ""
+    for i in 0..5u64 {
+        let on = plan(change(chained_song(SWITCHED[i], ",${SWITCHED[5]}", "", "")))?
+        let out = plan(change(chained_song(SWITCHED[i], ",${SWITCHED[5]}", ",\"off\":[\"tuned\"]", "")))?
+        for at in [20032u64, 26048] {
+            let calm = player_ready(out, false)
+            let _ = play(mut calm, out, at, 64)
+            let want = play(mut calm, out, 9600, 64)
+            for (p, q) in [(on.clone(), out.clone()), (out.clone(), on.clone())] {
+                let (x, took) = changes_in(9600, p, q, at)
+                let (a, b) = (power_of(x), power_of(want))
+                if took > 0 || a > 1.3 * b || b > 1.3 * a { bad.push("$i at $at: $a $b memory $took; ") }
+                let (c, d) = (largest_step(x), largest_step(want))
+                if c > 1.5 * d + 0.002 { bad.push("$i at $at: step $c, else $d; ") }
+            }
+        }
+    }
+    std.test.assert_eq("$bad", bad.len(), 0u64)
+}
+priv fn power_of(x: [f32]) -> f32 { let sum = 0.0f64; for y in x { sum = sum + (y * y).to_f64() }; std.f64.sqrt(sum / x.len.to_f64()).to_f32() }
+priv fn largest_step(x: [f32]) -> f32 { let most = 0.0f32; for n in 2..x.len { most = std.f32.max(most, (x[n] - x[n - 2]).abs()) }; most }
+
+test "changes closer than 4 ms are as loud as the sound itself, neither louder nor quieter" {
+    // A level of 0.5, recorded, on its own and through a group; every change is another tempo.
+    for group in [false, true] {
+        let v = change(taped(if group { ",\"into\":\"g\"},\"g\":{\"sound\":\"near\"" } else { "" }, "{\"as\":\"a\",\"at\":0,\"of\":\"long\",\"from\":0,\"to\":7,\"fades\":[0,0]}", ""))
+        let (p, q) = (plan(v)?, plan(after(v, ["{\"set\":\"bpm\",\"to\":121}"])?)?)
+        for gap in [16u64, 32, 64, 128, 256] {
+            let shelf = on_shelf([takes.missing(""), level(4800000, 0.5, 0.5)])
+            let a = player_ready(p, false)
+            let x = hear(mut a, p, shelf, 1000, 64)
+            for k in 0..100u64 {
+                let fresh = player_ready(if k % 2 == 0 { q } else { p }, false)
+                if may_take_over(a) {
+                    if k % 2 == 0 { take_over_with(mut fresh, q, shelf, mut a, p, shelf) } else { take_over_with(mut fresh, p, shelf, mut a, q, shelf) }
+                    a = move fresh
+                } else { break }
+                for y in hear(mut a, if k % 2 == 0 { q } else { p }, shelf, gap, 16) { x.push(y) }
+            }
+            off(move shelf)
+            let low = 1.0f32
+            for y in x[400..] { low = std.f32.min(low, y) }
+            std.test.assert_eq("group $group, $gap apart: loudest ${loudest_of(x[..])}, lowest $low, step ${step(x[400..])}", loudest_of(x[..]) <= 0.500002 && low > 0.4999, true)
+        }
+    }
+}
+
+// Two of one kind. The first adds nothing to the sound, but it remembers; so with or without it the second has to
+// sound the same once the 4 ms are over, and does not if it gets the memory of the first.
+test "of two effects of one kind the right one keeps its memory when the other is switched" {
+    let bad = ""
+    let kinds = [("{\"as\":\"a\",\"do\":\"room\",\"add\":0,\"time\":0.4}", "{\"as\":\"b\",\"do\":\"room\",\"add\":0.6,\"time\":2.5}"), ("{\"as\":\"a\",\"do\":\"echo\",\"add\":0,\"beats\":0.11,\"again\":0.2}", "{\"as\":\"b\",\"do\":\"echo\",\"add\":0.6,\"beats\":0.25,\"again\":0.7}"),
+        ("{\"as\":\"a\",\"do\":\"space\",\"add\":0}", "{\"as\":\"b\",\"do\":\"space\",\"add\":0.6}"), ("{\"as\":\"a\",\"do\":\"worn_echo\",\"add\":0,\"seconds\":0.11,\"again\":0.2}", "{\"as\":\"b\",\"do\":\"worn_echo\",\"add\":0.6,\"seconds\":0.2,\"again\":0.6}")]
+    for (a, b) in kinds { for (first, second) in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
+        let on = plan(change(chained_song(first, ",$second", "", "")))?
+        let out = plan(change(chained_song(first, ",$second", ",\"off\":[\"a\"]", "")))?
+        for at in [20032u64, 26048] {
+            let calm = player_ready(out, false)
+            let _ = play(mut calm, out, at, 64)
+            let want = play(mut calm, out, 9600, 64)
+            assert loudest_of(want[..]) > 0.01
+            let (x, _) = changes_in(9600, on, out, at)
+            let (y, _) = changes_in(9600, out, on, at)
+            if far_from(x, want) > 0.0001 || far_from(y, want) > 0.0001 { bad.push("$first $second at $at: off ${far_from(x, want)}, on ${far_from(y, want)}; ") }
+        }
+    } }
+    std.test.assert_eq("$bad", bad.len(), 0u64)
+}
+
+test "an echo whose time changes while another effect is switched takes back only its own" {
+    let song = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":16,\"sounds\":{\"s\":{\"title\":\"S\",\"knobs\":{\"t\":{\"name\":\"T\",\"low\":0.05,\"high\":4,\"start\":0.3}},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\"},{\"as\":\"tone\",\"do\":\"saw\"}],\"out\":\"tone * amp * vel * 0.5\",\"ends\":\"amp\",\"after\":[{\"as\":\"x\",\"do\":\"room\",\"add\":0,\"time\":0.4},{\"as\":\"e\",\"do\":\"echo\",\"add\":0.6,\"again\":0.7,\"beats\":\"t\"}]}},\"lines\":{\"l\":[[0,3,45,110]]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\",\"drawn\":{\"t\":[[0,0.3,\"hold\"],[1,0.4,\"hold\"],[1.2,0.11,\"hold\"]]}}}}"
+    let on = plan(change(song))?
+    let out = plan(change(song.replace("\"line\":\"l\"", "\"line\":\"l\",\"off\":[\"x\"]")))?
+    let a = player_ready(out, false)
+    let want = play(mut a, out, 40000, 64)
+    let bad = ""
+    for k in 0..48u64 {
+        let at = 23936 + 64 * k
+        // On the frame of a step itself: as in the test of the echo alone.
+        if at == 24000 { continue }
+        let (x, _) = changes_in(40000 - at, on, out, at)
+        let (y, _) = changes_in(40000 - at, out, on, at)
+        let far = std.f32.max(most_apart(x[..], want[2 * at..]), most_apart(y[..], want[2 * at..]))
+        if far >= 0.0001 { bad.push(" $at: $far") }
+    }
+    std.test.assert_eq("$bad", bad.len(), 0u64)
+}

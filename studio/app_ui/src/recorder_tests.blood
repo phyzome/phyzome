@@ -1,0 +1,592 @@
+namespace app_ui
+
+// The recorder of the window against a player that is made up here: it only says what a real one would.
+
+fn rc_new() -> StudioState needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError, std.Malformed } { new_window(.Light)? }
+fn rc_desk() -> StudioState needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError, std.Malformed } {
+    let s = rc_new()?
+    s.song.parts[selected_index(s)].records = true
+    s.rec_news(RecNews { input: "Input 2", level: 0.4 })
+    s
+}
+fn rc_do(mut s: StudioState, step: RecStep) { ui.App.on(mut s, StudioMsg.Record { step }, mut ui.Cmds.new<StudioMsg>()) }
+fn rc_send(mut s: StudioState, msg: StudioMsg) { ui.App.on(mut s, msg, mut ui.Cmds.new<StudioMsg>()) }
+
+test "without a player and without an input nothing begins" {
+    provide { std.sys.Host } {
+        let s = new_window(.Light)?
+        assert !s.rec.there && !s.can_record()
+        rc_do(mut s, RecStep.Press)
+        assert !s.rec.busy() && s.rec.asks.is_empty() && s.notice_text.starts_with("There is no input")
+    }
+}
+
+test "count in, record, stop, and again at the same place" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        s.head_beat = 6.0
+        rc_do(mut s, RecStep.Press)
+        assert s.rec.phase is .Counts && s.rec.clicks == 4u64 && record_line(s, selected_index(s)) == "counting in" && !s.playing
+        let asks = s.take_rec_asks()
+        assert asks.len() == 1 && s.rec.asks.is_empty()
+        assert asks[0] is .Begin { part, beat, clicks } && beat == 6.0 && clicks == 4 && part == s.rec.part
+        s.rec_news(RecNews { input: "Input 2", level: 0.4, phase: .Counts, clicks: 2 })
+        assert s.rec.phase is .Counts && s.rec.clicks == 2u64
+        s.rec_news(RecNews { input: "Input 2", level: 0.4, phase: .Runs, seconds: 13.4, beat: 9.0, wave: [0.5, 1.5] })
+        assert s.rec.phase is .Runs && take_time(s.rec.seconds) == "0:13" && s.rec.to == 9.0 && s.rec.wave.len() == 2 && s.rec.wave[1] == 1.0
+        rc_do(mut s, RecStep.Press)
+        assert s.rec.phase is .Ends && !s.rec.stuck && s.take_rec_asks()[0] is .End
+        // A second press asks for nothing more, and the player that still runs does not take that back.
+        rc_do(mut s, RecStep.Press)
+        s.rec_news(RecNews { input: "Input 2", level: 0.4, phase: .Runs, seconds: 13.5, beat: 9.1 })
+        assert s.rec.asks.is_empty() && s.rec.phase is .Ends && !s.rec.stuck
+        s.rec_news(RecNews { input: "Input 2", level: 0.4, now: 1 })
+        assert s.rec.phase is .Rests
+        s.rec_news(RecNews { input: "Input 2", level: 0.4, now: 700000000 })
+        s.head_beat = 30.0
+        rc_do(mut s, RecStep.Again)
+        assert s.rec.asks[0] is .Begin { part: _, beat, clicks: _ } && beat == 6.0 && s.rec.wave.is_empty()
+    }
+}
+
+test "a wish that nobody has fetched is not over" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        rc_do(mut s, RecStep.Press)
+        s.rec_news(RecNews { input: "Input 2", level: 0.1 })
+        assert s.rec.phase is .Counts
+        let _ = s.take_rec_asks()
+        s.rec_news(RecNews { input: "Input 2", level: 0.1, says: "The disk has no room for a take" })
+        assert s.rec.phase is .Rests && s.notice_text == "The disk has no room for a take"
+    }
+}
+
+test "hearing oneself begins low each time, and one pull stops at 0 dB" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        assert s.rec.way is .Off
+        rc_do(mut s, RecStep.Slide { phase: 0, at: 1.0 })
+        assert s.rec.asks.is_empty() && s.rec.db == HEAR_FIRST
+        rc_do(mut s, RecStep.Hear { way: .Through })
+        assert s.take_rec_asks()[0] is .Hear { on } && on
+        rc_do(mut s, RecStep.Slide { phase: 0, at: 0.5 })
+        rc_do(mut s, RecStep.Slide { phase: 1, at: 1.0 })
+        rc_do(mut s, RecStep.Slide { phase: 2, at: 1.0 })
+        assert s.rec.db == 0.0
+        rc_do(mut s, RecStep.Slide { phase: 0, at: hear_at(0.0) })
+        rc_do(mut s, RecStep.Slide { phase: 1, at: 1.0 })
+        assert s.rec.db == HEAR_MOST
+        rc_do(mut s, RecStep.Slide { phase: 3, at: 1.0 })
+        assert s.rec.db == 0.0
+        let _ = s.take_rec_asks()
+        // By the card this program sends nothing; back again it is low.
+        rc_do(mut s, RecStep.Hear { way: .Card })
+        assert s.take_rec_asks()[0] is .Hear { on } && !on
+        rc_do(mut s, RecStep.Hear { way: .Off })
+        assert s.rec.asks.is_empty()
+        rc_do(mut s, RecStep.Hear { way: .Through })
+        assert s.rec.db == HEAR_FIRST
+        assert hear_words(-14.0) == "\u{2212}14 dB" && hear_words(-40.0) == "silent" && hear_words(3.0) == "3 dB"
+    }
+}
+
+test "the device is gone: hearing is off, and it stays off when one is back" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        rc_do(mut s, RecStep.Hear { way: .Through })
+        s.rec_news(RecNews { input: "", level: 0.0, says: "The device is gone." })
+        assert s.rec.way is .Off && !s.can_record() && s.notice_text == "The device is gone."
+        s.rec_news(RecNews { input: "Input 1", level: 0.2 })
+        assert s.rec.way is .Off && s.can_record()
+    }
+}
+
+test "the test: silent once, not during a take" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        rc_do(mut s, RecStep.Test)
+        rc_do(mut s, RecStep.Test)
+        assert s.rec.hushed && s.rec.asks.len() == 1
+        s.rec_news(RecNews { input: "Input 2", level: 0.1 })
+        assert s.rec.hushed
+        let _ = s.take_rec_asks()
+        s.rec_news(RecNews { input: "Input 2", level: 0.1, hushed: true })
+        assert s.rec.hushed
+        s.rec_news(RecNews { input: "Input 2", level: 0.1 })
+        assert !s.rec.hushed
+        rc_do(mut s, RecStep.Press)
+        let _ = s.take_rec_asks()
+        rc_do(mut s, RecStep.Test)
+        assert !s.rec.hushed && s.rec.asks.is_empty()
+    }
+}
+
+test "during a take the song stands still for the hand, and Space keeps the take" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        s.can_undo = true
+        rc_do(mut s, RecStep.Press)
+        let _ = s.take_rec_asks()
+        s.rec_news(RecNews { input: "Input 2", level: 0.1, phase: .Runs, beat: 1.0 })
+        let at = s.head_beat
+        rc_send(mut s, StudioMsg.Undo)
+        assert !s.undo_requested && s.notice_text == "Not while you record. Stop keeps the take"
+        rc_send(mut s, StudioMsg.StepForward)
+        rc_send(mut s, StudioMsg.PartDelete)
+        assert s.head_beat == at && s.pending_commits.is_empty()
+        let dark = s.theme is .Dark
+        rc_send(mut s, StudioMsg.ToggleTheme)
+        assert (s.theme is .Dark) != dark
+        rc_send(mut s, StudioMsg.TogglePlay)
+        assert s.rec.phase is .Ends && s.take_rec_asks()[0] is .End && !s.playing
+    }
+}
+
+test "the red light stays until it was seen" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        s.rec_news(RecNews { input: "Input 2", level: 1.0, too_loud: true })
+        s.rec_news(RecNews { input: "Input 2", level: 0.1 })
+        assert s.rec.too_loud
+        rc_do(mut s, RecStep.Seen)
+        assert !s.rec.too_loud
+        s.rec_news(RecNews { input: "Input 2", level: 0.1, minutes_left: .Some(12) })
+        assert s.rec.minutes_left == .Some(12)
+    }
+}
+
+test "an input is chosen in its own window; a loudspeaker is refused, and another input is never heard by surprise" {
+    provide { std.sys.Host } {
+        let s = rc_new()?
+        s.song.parts[selected_index(s)].records = true
+        s.rec_news(RecNews { input: "", level: 0.0, devices: [RecDevice { name: "Box", inputs: 2 }, RecDevice { name: "Speaker", inputs: 1, why: "has a loudspeaker" }] })
+        // Record without one shows where to choose it.
+        rc_do(mut s, RecStep.Press)
+        assert s.input_open && !s.rec.busy() && s.rec.asks.is_empty() && s.notice_text == "Choose an input first"
+        rc_do(mut s, RecStep.Choose { device: 1, input: 0 })
+        assert s.rec.chosen.is_none() && s.rec.asks.is_empty() && s.notice_text == "Speaker has a loudspeaker"
+        rc_do(mut s, RecStep.Choose { device: 0, input: 2 })
+        rc_do(mut s, RecStep.Choose { device: 7, input: 0 })
+        assert s.rec.asks.is_empty()
+        rc_do(mut s, RecStep.Choose { device: 0, input: 1 })
+        assert s.take_rec_asks()[0] is .Choose { device, input, .. } && device == 0 && input == 1
+        s.rec_news(RecNews { input: "Input 2", level: 0.1, devices: [RecDevice { name: "Box", inputs: 2 }, RecDevice { name: "Speaker", inputs: 1, why: "has a loudspeaker" }] })
+        rc_do(mut s, RecStep.Hear { way: .Through })
+        let _ = s.take_rec_asks()
+        rc_do(mut s, RecStep.Choose { device: 0, input: 0 })
+        assert s.rec.way is .Off && s.take_rec_asks()[0] is .Hear { on } && !on
+        rc_send(mut s, StudioMsg.HandleEscape)
+        assert !s.input_open
+    }
+}
+
+test "nobody hears themselves through a loudspeaker, and it is said before; without an input it is said what to do" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        s.rec_news(RecNews { input: "Input 1", level: 0.1, speaker: true })
+        let _ = s.take_rec_asks()
+        // Through the card it howls as well, and there is nothing to test.
+        for way in [Way.Card, .Through] {
+            s.notice_text = ""; s.input_open = false
+            rc_do(mut s, RecStep.Hear { way })
+            assert s.rec.way is .Off && s.rec.asks.is_empty() && s.notice_text == "Put on headphones first" && s.input_open
+        }
+        rc_do(mut s, RecStep.Test)
+        assert !s.rec.hushed && s.rec.asks.is_empty()
+        s.rec_news(RecNews { input: "Input 1", level: 0.1 })
+        rc_do(mut s, RecStep.Hear { way: .Through })
+        assert s.rec.way is .Through && s.take_rec_asks().len() == 1u64
+        // The headphones are pulled out while somebody sings.
+        s.rec_news(RecNews { input: "Input 1", level: 0.1, speaker: true })
+        assert s.rec.way is .Off && s.take_rec_asks()[0] is .Hear { on } && !on
+        s.rec_news(RecNews { input: "", level: 0.0, refused: true })
+        assert (no_input_says(s.rec) ?? "").contains("Privacy & Security")
+        s.rec_news(RecNews { input: "", level: 0.0 })
+        assert (no_input_says(s.rec) ?? "").starts_with("Nothing is plugged in")
+        // And while none is open the window does not say Through PHYZOME where nothing is heard.
+        rc_do(mut s, RecStep.Hear { way: .Through })
+        assert s.rec.way is .Off && s.rec.asks.is_empty() && s.notice_text == "Choose an input first"
+    }
+}
+
+test "during a take nothing is put into the row or taken out; its input can be looked at" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        s.song.parts[selected_index(s)].knobs = [live.KnobInfo { id: "mix.gain", name: "Gain", unit: "", low: 0.0, high: 4.0, log: false, start: 1.0, now: 1.0, main: 0, group: "Level", ends: ("", ""), hand: true }]
+        rc_do(mut s, RecStep.Press)
+        rc_send(mut s, StudioMsg.Chain { step: ChainStep.Plus { place: 0 } })
+        assert s.pop is .Nothing && s.notice_text.starts_with("Not while you record")
+        rc_send(mut s, StudioMsg.Chain { step: ChainStep.Input })
+        assert s.input_open
+    }
+}
+
+test "the input folds before the cards lose their names, and the row never leaves the window" {
+    let r = row_room(1424.0, true, 0, 4, CARDS_H)
+    assert r.input == INPUT_WIDE && r.left(4) + r.card <= 1424.0
+    let r = row_room(884.0, true, 0, 3, CARDS_H)
+    assert r.input < 200.0 && r.card >= 78.0 && r.left(3) + r.card <= 884.0
+    for n in 0..9u64 { for w in [884.0f32, 984.0, 1084.0, 1264.0, 1424.0, 1904.0] { let r = row_room(w, true, 0, n, CARDS_H); assert r.left(n) + r.card <= w } }
+}
+
+test "what is said about a take is seen over the change of another program" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        s.has_external_changes = true
+        s.change_summary = "kick louder"
+        s.rec_news(RecNews { input: "Input 2", level: 0.0, says: "The take is not in the song" })
+        assert s.change_summary == "The take is not in the song" && s.notice_text == s.change_summary
+    }
+}
+
+test "without a player a recorded part shows no input" {
+    provide { std.sys.Host } {
+        let s = rc_new()?
+        s.song.parts[selected_index(s)].records = true
+        s.song.parts[selected_index(s)].knobs = [live.KnobInfo { id: "mix.gain", name: "Gain", unit: "", low: 0.0, high: 4.0, log: false, start: 1.0, now: 1.0, main: 0, group: "Level", ends: ("", ""), hand: true }]
+        assert s.shows_chain()
+        chain_step(mut s, ChainStep.Input)
+        assert !s.input_open
+    }
+}
+
+test "a take from before is offered over the song, one after the other, and nothing goes" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        assert !s.asks()
+        s.takes_kept([KeptTake { id: "a", part: "voice", beat: 4.0, seconds: 8.4, note: "" }, KeptTake { id: "b", part: "", beat: 0.0, seconds: 62.0, note: "Its end is missing" }])
+        assert s.asks() && kept_words(s.rec.kept) == "2 takes are kept, one of them: voice, bar 2, 0:08"
+        rc_do(mut s, .PutBack)
+        assert s.rec.put_back is .Some(x) && x == "a" && s.rec.busy() && s.rec.kept.len() == 1u64
+        assert kept_words(s.rec.kept) == "A take is kept: 1:02. Its end is missing"
+        // One at a time.
+        rc_do(mut s, .PutBack)
+        assert s.rec.kept.len() == 1u64 && s.notice_text.contains("still being kept")
+        rc_do(mut s, .NotNow)
+        assert !s.asks() && s.pending_commits.is_empty()
+    }
+}
+
+test "Record while a name is typed: the name comes first, then the take, on the part by its new name" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        let i = selected_index(s)
+        rc_send(mut s, StudioMsg.PartName)
+        rc_send(mut s, StudioMsg.PartTyped { text: "lead_voice" })
+        rc_do(mut s, .Press)
+        assert s.naming.is_none() && !s.pending_commits.is_empty()
+        for a in s.take_rec_asks() { assert !(a is .Begin { .. }) }
+        // Written: the part has its name now.
+        s.pending_commits.clear()
+        assert s.rec.waits_part == s.song.parts[i].id
+        s.song.parts[i].id = "lead_voice"
+        s.rec.waits_part = "lead_voice"
+        let begins = ""
+        for a in s.take_rec_asks() { if a is .Begin { part, .. } { begins = part.clone() } }
+        assert begins == "lead_voice" && s.rec.busy()
+    }
+}
+
+test "a song that plays while a take is put back can be stopped, and does not begin again before it is there" {
+    provide { std.sys.Host } {
+        for msg in [StudioMsg.TogglePlay, StudioMsg.Stop] {
+            let s = rc_desk()?
+            s.takes_kept([KeptTake { id: "a", part: "voice", beat: 4.0, seconds: 8.4, note: "" }])
+            s.playing = true
+            rc_do(mut s, .PutBack)
+            rc_send(mut s, msg)
+            assert !s.playing && s.rec.phase is .Ends
+            rc_send(mut s, StudioMsg.TogglePlay)
+            assert !s.playing
+        }
+    }
+}
+
+test "why a take is not safe stands whole over the song, with Retry; a file nobody knows is only named" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        s.rec_news(RecNews { devices: [], input: "Input 1", level: 0.0, phase: .Ends, stuck: true, why: "The disk is gone." })
+        assert s.asks() && s.rec.why == "The disk is gone."
+        s.has_external_changes = true
+        rc_send(mut s, StudioMsg.RefuseChanges)
+        rc_send(mut s, StudioMsg.KeepChanges)
+        assert !s.refuse_changes_requested && !s.keep_changes_requested
+        s.has_external_changes = false
+        s.rec_news(RecNews { devices: [], input: "Input 1", level: 0.0 })
+        assert !s.asks()
+        s.takes_kept([KeptTake { id: "b", part: "voice", beat: 0.0, seconds: 2.0, note: "" }, KeptTake { id: "", part: "x.part.wav", beat: 0.0, seconds: 12.0, note: "" }])
+        assert kept_words(s.rec.kept).starts_with("A take is kept: voice")
+        rc_do(mut s, .NotNow)
+        assert kept_words(s.rec.kept).starts_with("0:12 of sound in x.part.wav")
+        rc_do(mut s, .PutBack)
+        assert s.rec.kept.len() == 1u64 && s.rec.put_back.is_none()
+        rc_do(mut s, .NotNow)
+        assert s.rec.kept.is_empty()
+    }
+}
+
+priv fn rc_click(mut w: ui.Scene<StudioMsg>, mut s: StudioState, mut sh: ui.Window, x: f32, y: f32) {
+    s.settling = false
+    w.invalidate()
+    let _ = w.step(s, mut sh, ui.OutlineText { advance: 7.5 })
+    w.input(mut s, ui.Input.Down { x, y })
+    w.input(mut s, ui.Input.Up { x, y })
+}
+
+test "the click that closes the input window does its own work too; one inside the window stays there" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        s.song.parts[selected_index(s)].knobs = [ct_knob("mix.gain", "Level")]
+        s.rec.devices = [RecDevice { name: "Interface", inputs: 4 }]
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        let row = s.selected_part
+        // Inside: nothing behind it is touched.
+        s.input_open = true
+        rc_click(mut w, mut s, mut sh, 260.0, 560.0)
+        assert s.input_open && s.selected_part == row
+        // In the ruler: the line moves.
+        let was = s.head_beat
+        rc_click(mut w, mut s, mut sh, 900.0, 121.0)
+        assert !s.input_open
+        // Let go of, too: else Record would wait for the hand for ever.
+        assert s.head_beat > was + 4.0 && !s.ruler_held()
+        // On nothing at all: it closes.
+        s.input_open = true
+        rc_click(mut w, mut s, mut sh, 620.0, 73.0)
+        assert !s.input_open
+        // Record begins with the first click.
+        let s = rc_desk()?
+        s.input_open = true
+        rc_do(mut s, RecStep.Press)
+        assert s.rec.busy() && !s.input_open
+    }
+}
+
+test "after the end of a take, by hand or not, no new one begins for 600 ms" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        let at = 5000000000u64
+        for by_hand in [true, false] {
+            s.rec_news(RecNews { input: "Input 2", level: 0.1, now: at })
+            rc_do(mut s, RecStep.Press)
+            assert s.rec.busy()
+            let _ = s.take_rec_asks()
+            s.rec_news(RecNews { input: "Input 2", level: 0.1, phase: .Runs, now: at + 100000000 })
+            if by_hand { rc_do(mut s, RecStep.Press) }
+            s.rec_news(RecNews { input: "Input 2", level: 0.1, now: at + 120000000 })
+            assert !s.rec.busy()
+            let _ = s.take_rec_asks()
+            for ms in [150u64, 400, 690] {
+                s.rec_news(RecNews { input: "Input 2", level: 0.1, now: at + ms * 1000000 })
+                rc_do(mut s, RecStep.Press)
+                rc_do(mut s, RecStep.Again)
+                assert !s.rec.busy() && s.rec.asks.is_empty()
+            }
+            at = at + 800000000
+        }
+        // A long one is kept for two seconds: the pause begins when it is there.
+        s.rec_news(RecNews { input: "Input 2", level: 0.1, now: at })
+        rc_do(mut s, RecStep.Press)
+        let _ = s.take_rec_asks()
+        s.rec_news(RecNews { input: "Input 2", level: 0.1, phase: .Runs, now: at })
+        rc_do(mut s, RecStep.Press)
+        let _ = s.take_rec_asks()
+        s.rec_news(RecNews { input: "Input 2", level: 0.1, phase: .Ends, now: at + 1900000000 })
+        s.rec_news(RecNews { input: "Input 2", level: 0.1, now: at + 2000000000 })
+        rc_do(mut s, RecStep.Press)
+        assert !s.rec.busy()
+        at = at + 2700000000
+        s.rec_news(RecNews { input: "Input 2", level: 0.1, now: at })
+        rc_do(mut s, RecStep.Press)
+        assert s.rec.busy()
+    }
+}
+
+test "a new take empties the bar" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        s.notice_text = "Stopped before it began: nothing is recorded"
+        rc_do(mut s, RecStep.Press)
+        assert s.rec.busy() && s.notice_text == ""
+    }
+}
+
+test "what can wait is not said over a change of another program, or over what a take covers" {
+    provide { std.sys.Host } {
+    let s = rc_new()?
+    s.rec_news(RecNews { input: "Input 2", level: 0.1, says: "Input 2 is open", soft: true })
+    assert s.notice_text == "Input 2 is open"
+    s.notice_text = "Put back. It covers voice. Cmd Z undoes that."
+    s.rec_news(RecNews { input: "Input 2", level: 0.1, says: "Your takes play", soft: true })
+    assert s.notice_text.starts_with("Put back.")
+    s.notice_text = ""
+    s.change_summary = "Changed by another program"
+    s.has_external_changes = true
+    s.rec_news(RecNews { input: "Input 2", level: 0.1, says: "Input 2 is open", soft: true })
+    assert s.notice_text == "" && s.change_summary == "Changed by another program"
+    }
+}
+
+priv fn three_devices() -> RecNews {
+    RecNews { input: "Input 1", level: 0.1, devices: [RecDevice { name: "Box", inputs: 2 }, RecDevice { name: "Big", inputs: 20 }, RecDevice { name: "Air", inputs: 1, air: true }],
+            outs: [RecDevice { name: "Box", inputs: 2, outputs: 2 }, RecDevice { name: "Big", inputs: 20, outputs: 20 }, RecDevice { name: "Speaker", inputs: 0, outputs: 2, why: "is a loudspeaker" }, RecDevice { name: "Buds", inputs: 0, air: true }] }
+}
+
+test "headphones are chosen by themselves, on any device and any pair, and one no longer hears oneself after it" {
+    provide { std.sys.Host } {
+        let s = rc_new()?
+        s.song.parts[selected_index(s)].records = true
+        s.rec_news(three_devices())
+        // 2, 16 and 1 inputs; 1, 8, 1 and 1 pairs, of which the loudspeaker says why it is none.
+        let (mics, ears, greys) = (0u64, 0u64, "")
+        for r in menu_rows(s, "", "") {
+            if r.id == 0u64 { continue }
+            if r.title.starts_with("Microphone/") { mics = mics + 1u64; assert r.on } else if r.title.starts_with("Headphones/") { ears = ears + 1u64; if !r.on { greys.push(r.title) } }
+        }
+        assert mics == 19 && ears == 11 && greys == "Headphones/Speaker: is a loudspeaker"
+        s.rec.chosen = .Some((0u64, 0u64))
+        assert choice_says(s.rec).len() == 1 && choice_says(s.rec)[0].contains("Now choose your headphones")
+        s.rec.input = ""
+        rc_do(mut s, RecStep.Press)
+        assert s.notice_text == "Choose your headphones too" && s.input_open && !s.rec.busy()
+        s.rec_news(three_devices())
+        rc_do(mut s, RecStep.Ears { device: 2, pair: 0 }); rc_do(mut s, RecStep.Ears { device: 0, pair: 1 }); rc_do(mut s, RecStep.Ears { device: 9, pair: 0 })
+        assert s.rec.asks.is_empty() && s.rec.phones.is_none() && s.notice_text == "Speaker is a loudspeaker"
+        rc_do(mut s, RecStep.Ears { device: 0, pair: 0 })
+        rc_do(mut s, RecStep.Hear { way: .Through })
+        let _ = s.take_rec_asks()
+        rc_do(mut s, RecStep.Ears { device: 0, pair: 0 })
+        assert s.rec.asks.is_empty() && s.rec.way is .Through && choice_says(s.rec).is_empty()
+        rc_do(mut s, RecStep.Ears { device: 1, pair: 7 })
+        let asks = s.take_rec_asks()
+        assert s.rec.way is .Off && asks.len() == 2 && asks[0] is .Hear { on } && !on && asks[1] is .Ears { device, pair, .. } && device == 1 && pair == 7
+        // What cannot be good is said before anybody sings.
+        s.rec.phones = .Some((3u64, 0u64)); s.rec.two = true; s.rec.chosen = .Some((2u64, 0u64))
+        let says = choice_says(s.rec)
+        assert says.len() == 2 && says[0].contains("phone call") && says[1].contains("late")
+        s.rec.speaker = true; s.rec.phones = .None; s.rec.outs = []; s.rec.chosen = .Some((0u64, 0u64)); s.rec.two = false
+        assert choice_says(s.rec)[0].contains("hears the song from the loudspeaker")
+        // Offered once, and only by a press.
+        let n = three_devices()
+        n.last = "Box, input 2"
+        s.rec_news(move n)
+        assert s.rec.last_time == "Box, input 2" && s.rec.asks.is_empty()
+        rc_do(mut s, RecStep.Last)
+        assert s.take_rec_asks()[0] is .Last
+    }
+}
+
+test "are these headphones: asked in the window of the input, Record waits for it, and the answer can be changed there" {
+    provide { std.sys.Host } {
+        let s = rc_new()?
+        s.song.parts[selected_index(s)].records = true
+        let n = three_devices()
+        n.input = ""; n.unsaid = true; n.outs[0].kind = .Unsaid
+        s.rec_news(move n)
+        s.rec.chosen = .Some((0u64, 0u64))
+        assert asked_kind(s.rec) is .None
+        let low = input_window_height(s)
+        s.rec.phones = .Some((0u64, 0u64))
+        // In place of the line that asks for headphones.
+        assert asked_kind(s.rec) is .Some((_, q)) && q.name == "Box" && input_window_height(s) == low
+        rc_do(mut s, RecStep.Press)
+        assert s.input_open && !s.rec.busy() && s.notice_text == "Say first whether these are headphones"
+        let _ = s.take_rec_asks()
+        // An answer about another device than the one that stands there now is none.
+        rc_do(mut s, RecStep.Kind { loud: true, device: 1u64 })
+        assert s.take_rec_asks().is_empty()
+        rc_do(mut s, RecStep.Kind { loud: true, device: 0u64 })
+        let asks = s.take_rec_asks()
+        assert asks[asks.len() - 1u64] is .Kind { loud, .. } && loud
+        // Also while one sings: nobody hears themselves from a loudspeaker for another moment. The take goes on.
+        for phase in [RecPhase.Counts, RecPhase.Runs] {
+            s.rec.phase = phase
+            s.rec.way = .Through
+            rc_do(mut s, RecStep.Kind { loud: true, device: 0u64 })
+            let two = s.take_rec_asks()
+            assert two.len() == 2u64 && two[0] is .Hear { on } && !on && two[1] is .Kind { .. } && s.rec.way is .Off && s.rec.busy()
+            assert s.notice_text == "Hear myself is off. The rest counts after the take"
+            // And it cannot be put on again before the player has taken that in.
+            s.rec.input = "Box, input 1"
+            rc_do(mut s, RecStep.Hear { way: .Through })
+            assert s.rec.way is .Off && s.take_rec_asks().is_empty() && s.notice_text == "Put on headphones first"
+            rc_do(mut s, RecStep.Ears { device: 0u64, pair: 0u64 })
+            assert s.take_rec_asks().is_empty() && s.notice_text == "Not while you record. Choose the headphones after the take"
+        }
+        s.rec.phase = .Rests
+        let m = three_devices()
+        m.outs[0].kind = .SaidSpeaker; m.speaker = true
+        s.rec_news(move m)
+        assert asked_kind(s.rec) is .Some(_) && !s.rec.unsaid && choice_says(s.rec)[0].contains("hears the song from the loudspeaker")
+        s.rec.outs[0].kind = .Speaker
+        assert asked_kind(s.rec) is .None
+    }
+}
+
+test "Record while the chosen input is still being opened says so and leaves the window as it is" {
+    provide { std.sys.Host } {
+        let s = rc_new()?
+        s.song.parts[selected_index(s)].records = true
+        s.rec_news(RecNews { input: "", level: 0.0, devices: [RecDevice { name: "Box", inputs: 2 }] })
+        s.rec.chosen = .Some((0u64, 0u64))
+        begin_take(mut s, .None)
+        assert s.notice_text == "The input is not open yet. Press Record when it is" && !s.input_open && !s.rec.busy() && s.rec.asks.is_empty()
+        s.rec.chosen = .None
+        begin_take(mut s, .None)
+        assert s.notice_text == "Choose an input first" && s.input_open
+    }
+}
+
+test "Not Now puts one take aside, and the next one is offered" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        s.takes_kept([KeptTake { id: "a", part: "voice", beat: 4.0, seconds: 8.4, note: "" }, KeptTake { id: "b", part: "voice", beat: 0.0, seconds: 62.0, note: "" }])
+        rc_do(mut s, .NotNow)
+        assert s.rec.kept.len() == 1u64 && s.rec.kept[0].id == "b" && s.asks()
+        rc_do(mut s, .NotNow)
+        assert !s.asks()
+    }
+}
+
+test "Don't Ask Again asks for one take after the other by its name, and never for a sound nobody knows" {
+    provide { std.sys.Host } {
+        let s = rc_desk()?
+        s.takes_kept([KeptTake { id: "a", part: "voice", beat: 4.0, seconds: 8.4, note: "" }, KeptTake { id: "b", part: "voice", beat: 0.0, seconds: 62.0, note: "" }, KeptTake { id: "", part: "x.part.wav", beat: 0.0, seconds: 12.0, note: "" }])
+        for _ in 0..3u64 { rc_do(mut s, .LetLie) }
+        let asks = s.take_rec_asks()
+        assert asks.len() == 2u64 && asks[0] is .LetLie { id: a } && a == "a" && asks[1] is .LetLie { id: b } && b == "b"
+        assert s.rec.kept.len() == 1u64 && s.asks() && s.rec.put_back.is_none() && !s.rec.busy()
+    }
+}
+
+test "in a song without parts: Stop ends the take, Put It Back asks for it, Loudspeaker counts, and Record answers in words" {
+    provide { std.sys.Host } {
+        let s = rc_new()?
+        s.song.parts = []
+        let cm = ui.Cmds.new<StudioMsg>()
+        s.rec.phase = .Runs
+        ui.App.on(mut s, StudioMsg.Record { step: RecStep.Press }, mut cm)
+        let asks = s.take_rec_asks()
+        assert asks.len() == 1u64 && asks[0] is .End && s.rec.phase is .Ends
+        s.rec.phase = .Rests
+        s.rec.ended = .None
+        s.rec.kept = [KeptTake { id: "voice", part: "voice", beat: 0.0, seconds: 2.0, note: "" }]
+        ui.App.on(mut s, StudioMsg.Record { step: RecStep.PutBack }, mut cm)
+        assert s.rec.put_back is .Some(id) && id == "voice"
+        s.rec.put_back = .None
+        s.rec.phase = .Rests
+        s.rec_news(three_devices())
+        s.rec.way = .Through
+        ui.App.on(mut s, StudioMsg.Record { step: RecStep.Kind { loud: true, device: 0u64 } }, mut cm)
+        assert s.rec.way is .Off
+        let _ = s.take_rec_asks()
+        s.notice_text = ""
+        ui.App.on(mut s, StudioMsg.Record { step: RecStep.Press }, mut cm)
+        // A track is made for it first; if none comes, words say so.
+        assert s.take_rec_asks().is_empty() && s.rec.phase is .Rests && s.pending_commits.len() == 1u64
+        s.pending_commits.clear()
+        assert s.take_rec_asks().is_empty() && s.pending_commits.is_empty() && s.rec.phase is .Rests && s.notice_text != ""
+    }
+}

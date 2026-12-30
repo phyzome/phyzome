@@ -1,0 +1,239 @@
+namespace one
+
+// Groups, giving way, mute, solo, and parts that are always there.
+priv const BOTH: str = "{\"set\":\"parts.both\",\"to\":{\"sound\":\"glue\"}}"
+priv const GLUE: str = "{\"set\":\"sounds.glue\",\"to\":{\"title\":\"Glue\",\"knobs\":{\"dirt\":{\"name\":\"Dirt\",\"low\":0,\"high\":1,\"start\":0.4},\"size\":{\"name\":\"Size\",\"low\":0,\"high\":1,\"start\":0.3}},\"after\":[{\"as\":\"tape\",\"do\":\"worn_tape\",\"wobble\":0,\"drive\":\"dirt\",\"rate\":0.8},{\"as\":\"hall\",\"do\":\"room\",\"add\":\"size\",\"time\":1.2}]}}"
+priv const PLAIN: str = "{\"set\":\"sounds.glue\",\"to\":{\"title\":\"Glue\",\"knobs\":{}}}"
+priv const IN_BASS: str = "{\"set\":\"parts.bass.into\",\"to\":\"both\"}"
+priv const IN_KICK: str = "{\"set\":\"parts.kick.into\",\"to\":\"both\"}"
+priv const GIVES: str = "{\"set\":\"parts.bass.duck\",\"to\":{\"by\":\"kick\",\"down\":12,\"attack\":1,\"release\":90}}"
+priv fn grouped(more: [str]) -> std.json.Value fails { Wrong } {
+    let v = after(song(), [GLUE, BOTH, IN_BASS, IN_KICK])?
+    for m in more { v = after(v, [m.clone()])? }
+    v
+}
+priv fn all_of(v: std.json.Value) -> Vec<f32> fails { Wrong } { let p = plan(v)?; let a = player_new(p, false); play(mut a, p, p.frames, 256) }
+priv fn most_apart(a: [f32], b: [f32]) -> f32 { let m = 0.0f32; for i in 0..std.num.min(a.len, b.len) { m = std.f32.max(m, (a[i] - b[i]).abs()) }; m }
+
+test "a group without effects is the sum of its parts" {
+    let alone = all_of(song())?
+    let both = all_of(after(song(), [PLAIN, BOTH, IN_BASS, IN_KICK])?)?
+    std.test.assert_eq("${most_apart(alone, both)}", most_apart(alone, both) < 0.000001, true)
+    // Its gain is that of both, and one part alone may go in.
+    let half = all_of(after(song(), [PLAIN, BOTH, IN_BASS, IN_KICK, "{\"set\":\"both.mix.gain\",\"to\":0.5}"])?)?
+    for i in 0..half.len() { assert((half[i] - 0.5 * alone[i]).abs() < 0.000001) }
+    let one = all_of(after(song(), [PLAIN, BOTH, IN_BASS])?)?
+    assert(most_apart(alone, one) < 0.000001)
+}
+
+test "an effect on a group hears the sum, and the size of the blocks changes no sample" {
+    let p = plan(grouped([GIVES, "{\"set\":\"both.drawn.dirt\",\"to\":[[0,0.1],[3,1]]}"])?)?
+    let a = player_new(p, false)
+    let x = play(mut a, p, 150000, 256)
+    for block in [1u64, 7, 97, 1000] { let b = player_new(p, false); std.test.assert_eq("$block", x == play(mut b, p, 150000, block), true) }
+    // The room of the group rings on after the last note, and then all is silent.
+    assert(loudest_of(x[200000..220000]) > 0.0)
+    assert(rings(mut a, p) < 480000)
+    // One tape over both is not two tapes.
+    let two = all_of(after(song(), ["{\"set\":\"sounds.growl.after\",\"to\":[]}"])?)?
+    let one = all_of(after(song(), ["{\"set\":\"sounds.growl.after\",\"to\":[]}", GLUE, BOTH, IN_BASS, IN_KICK, "{\"set\":\"both.size\",\"to\":0}"])?)?
+    assert(most_apart(one, two) > 0.01)
+}
+
+// The bass alone, by which a kick nobody hears would push it down.
+priv fn level_of(p: Plan, frames: u64) -> Vec<f32> {
+    let a = player_new(p, false)
+    let out: Vec<f32> = []
+    for _ in 0..frames / 16 { let _ = play(mut a, p, 16, 16); out.push(a.parts[0].down.gain) }
+    out
+}
+
+test "a part gives way by so many dB, and comes back in its time" {
+    // One hit of 170 ms at beat 1, frame 24000.
+    let v = after(song(), ["{\"set\":\"lines.beat\",\"to\":[[1,0.5,33,120]]}", GIVES])?
+    let g = level_of(plan(v)?, 60000)
+    let low = 1.0f32
+    for x in g { low = std.f32.min(low, x) }
+    std.test.assert_eq("$low", (low - 0.2511886).abs() < 0.0005, true)
+    assert(g[1499] == 1.0)
+    // 5 ms after the hit it is down.
+    assert(g[1515] < 0.27)
+    // From some row on it comes back: 90 ms later all but 1/e of the way is gone.
+    let last = 0u64
+    for n in 1500..g.len() { if g[n] < 0.2515 { last = n } }
+    std.test.assert_eq("${g[last + 270]}", ((1.0 - g[last + 270]) / (1.0 - g[last]) - 0.3679).abs() < 0.02, true)
+    // Muted the kick pushes nobody; by a solo of the bass it still does.
+    let still = level_of(plan(after(v, ["{\"set\":\"parts.kick.mute\",\"to\":true}"])?)?, 60000)
+    for x in still { assert x == 1.0 }
+    let p = plan(v)?
+    let (a, b) = (player_new(p, false), player_new(p, false))
+    solo(mut a, p, 0, true)
+    mute(mut b, 1, true)
+    let x = play(mut a, p, 48000, 256)
+    let _ = play(mut b, p, 48000, 256)
+    assert(a.parts[0].down.gain < 0.95 && b.parts[0].down.gain == 1.0)
+    // Of the kick itself nothing is heard.
+    let bass = all_of(after(v, ["{\"drop\":\"parts.bass.duck\"}", "{\"drop\":\"parts.kick\"}"])?)?
+    assert(most_apart(x[1000..40000], bass[1000..40000]) < 0.000001)
+}
+
+test "a muted part and a solo come and go without a click, a group takes its parts along" {
+    let p = plan(grouped([])?)?
+    let whole_ = player_new(p, false)
+    let own = step(play(mut whole_, p, 96000, 256))
+    for how in 0..4u64 {
+        let a = player_new(p, false)
+        let x: Vec<f32> = []
+        for n in 0..60u64 {
+            let on = n % 2 == 0
+            if how == 0 { mute(mut a, 0, on) } else if how == 1 { mute(mut a, 2, on) } else if how == 2 { solo(mut a, p, 1, on) } else { solo(mut a, p, 2, on) }
+            for y in play(mut a, p, if n % 3 == 0 { 100 } else { 1700 }, 256) { x.push(y) }
+        }
+        std.test.assert_eq("$how ${step(x)} $own", step(x) < 1.5 * own + 0.02, true)
+    }
+    let a = player_new(p, false)
+    solo(mut a, p, 1, true)
+    assert(!a.parts[0].heard && a.parts[1].heard && a.parts[2].heard)
+    solo(mut a, p, 1, false)
+    solo(mut a, p, 2, true)
+    assert(a.parts[0].heard && a.parts[1].heard && a.parts[2].heard)
+    mute(mut a, 2, true)
+    let _ = play(mut a, p, 1024, 256)
+    assert(loudest_of(play(mut a, p, 24000, 256)) == 0.0)
+}
+
+test "changes of groups, of giving way and of mute make no click" {
+    let more = [
+        ("{\"drop\":\"parts.bass.into\"}", IN_BASS), ("{\"set\":\"sounds.glue.after.tape.rate\",\"to\":0.3}", "{\"set\":\"sounds.glue.after.tape.rate\",\"to\":0.8}"),
+        ("{\"drop\":\"sounds.glue.after.tape\"}", "{\"add\":\"sounds.glue.after\",\"item\":{\"as\":\"tape\",\"do\":\"worn_tape\",\"wobble\":0,\"drive\":\"dirt\",\"rate\":0.8},\"at\":0}"),
+        ("{\"drop\":\"parts.bass.duck\"}", GIVES), ("{\"set\":\"parts.bass.duck.down\",\"to\":40}", "{\"set\":\"parts.bass.duck.down\",\"to\":1}"),
+        ("{\"set\":\"parts.both.mute\",\"to\":true}", "{\"drop\":\"parts.both.mute\"}"), ("{\"set\":\"parts.bass.mute\",\"to\":true}", "{\"set\":\"parts.bass.mute\",\"to\":false}"),
+        ("{\"set\":\"both.mix.gain\",\"to\":0.4}", "{\"set\":\"both.mix.gain\",\"to\":1}"), ("{\"set\":\"sounds.growl.voice.amp.release\",\"to\":60}", "{\"set\":\"sounds.growl.voice.amp.release\",\"to\":35}"),
+        ("{\"set\":\"bpm\",\"to\":119}", "{\"set\":\"bpm\",\"to\":120}"), ("{\"set\":\"parts.bass.into\",\"to\":\"other\"}", IN_BASS),
+    ]
+    let first = grouped([GIVES, "{\"set\":\"parts.other\",\"to\":{\"sound\":\"glue\"}}"])?
+    let p0 = plan(first)?
+    let whole_ = player_new(p0, false)
+    let own = step(play(mut whole_, p0, 96000, 256))
+    for (there, back) in more { for gap in [2000u64, 64] {
+        let v = first.clone()
+        let p = plan(v)?
+        let a = player_new(p, false)
+        let x = play(mut a, p, 9000, 256)
+        for n in 0..12u64 {
+            let (next, _, q) = changed(v, change(if n % 2 == 0 { there } else { back }))?
+            let fresh = player_bare(q, false)
+            take_over(mut fresh, q, mut a, p)
+            a = move fresh
+            p = move q
+            v = move next
+            for y in play(mut a, p, gap, 64) { x.push(y) }
+        }
+        for y in play(mut a, p, 9600, 256) { x.push(y) }
+        std.test.assert_eq("$there $gap: ${step(x)} $own", step(x) < 1.3 * own + 0.02, true)
+        // Two groups with this sound and the Master, three changes in 4 ms.
+        assert(a.past.len() <= 9)
+        assert(rings(mut a, p) < 480000)
+    } }
+}
+
+test "a group that goes takes nothing along, and its parts go on" {
+    let v = grouped([])?
+    let p = plan(v)?
+    let a = player_new(p, false)
+    let x = play(mut a, p, 30000, 256)
+    let own = step(x)
+    // The whole list of parts at once, without the group.
+    let (_, _, q) = changed(v, change("{\"set\":\"parts\",\"to\":{\"bass\":{\"sound\":\"growl\",\"line\":\"low\"},\"kick\":{\"sound\":\"drum\",\"line\":\"beat\"}}}"))?
+    let fresh = player_bare(q, false)
+    take_over(mut fresh, q, mut a, p)
+    let y = x[59000..60000].to_vec()
+    for z in play(mut fresh, q, 20000, 256) { y.push(z) }
+    std.test.assert_eq("${step(y)} $own", step(y) < 1.3 * own + 0.02, true)
+    let never = player_new(q, false)
+    let _ = play(mut never, q, 30000, 256)
+    let want = play(mut never, q, 20000, 256)
+    assert(most_apart(y[2000..40000], want[1000..39000]) < 0.00001)
+}
+
+test "a change elsewhere leaves a group as it is, sample for sample" {
+    let v = grouped([GIVES])?
+    let p = plan(v)?
+    let (a, b) = (player_new(p, false), player_new(p, false))
+    let _ = play(mut a, p, 30000, 256)
+    let _ = play(mut b, p, 30000, 256)
+    let (_, _, q) = changed(v, change("{\"set\":\"title\",\"to\":\"another\"}"))?
+    let fresh = player_bare(q, false)
+    take_over(mut fresh, q, mut b, p)
+    assert(play(mut a, p, 60000, 256) == play(mut fresh, q, 60000, 256))
+}
+
+test "keys and jumps go through a group" {
+    let p = plan(grouped(["{\"set\":\"lines.low\",\"to\":[]}", GIVES])?)?
+    let a = player_new(p, false)
+    stand(mut a)
+    assert !press(mut a, p, 2, 60.0, 100.0)
+    assert press(mut a, p, 0, 40.0, 100.0)
+    let x = play(mut a, p, 24000, 256)
+    assert(loudest_of(x[20000..48000]) > 0.02)
+    // A kick by hand pushes it down too.
+    assert press(mut a, p, 1, 33.0, 127.0)
+    let _ = play(mut a, p, 480, 64)
+    assert(a.parts[0].down.gain < 0.3)
+    let_go(mut a)
+    assert(rings(mut a, p) < 480000)
+    go(mut a, p)
+    let own = step(play(mut a, p, 24000, 256))
+    let y: Vec<f32> = []
+    for n in 0..10u64 { seek(mut a, p, n * 7000 % 90000); for z in play(mut a, p, 1500, 256) { y.push(z) } }
+    std.test.assert_eq("${step(y)} $own", step(y) < 1.5 * own + 0.05, true)
+}
+
+test "a part that is always there sounds from the first beat to the last" {
+    let v = after(song(), ["{\"set\":\"sounds.air\",\"to\":{\"title\":\"Air\",\"knobs\":{\"far\":{\"name\":\"Far\",\"low\":0,\"high\":1,\"start\":0.5}},\"voice\":[{\"as\":\"hiss\",\"do\":\"noise\"}],\"out\":\"hiss * far * 0.1\"}}", "{\"set\":\"parts\",\"to\":{\"wind\":{\"sound\":\"air\",\"line\":\"always\"}}}"])?
+    let p = plan(v)?
+    let a = player_new(p, false)
+    let x = play(mut a, p, p.frames, 256)
+    for n in 0..100u64 { assert(loudest_of(x[n * 1900..n * 1900 + 400]) > 0.01) }
+    // It goes away in 4 ms after the last beat.
+    let y = play(mut a, p, 480, 16)
+    assert(loudest_of(y[0..100]) > 0.01 && loudest_of(y[400..960]) == 0.0)
+    // A jump finds it there; a longer song keeps it.
+    let b = player_new(p, false)
+    seek(mut b, p, 50000)
+    assert(loudest_of(play(mut b, p, 1000, 256)[1000..2000]) > 0.01)
+    let (_, _, q) = changed(v, change("{\"set\":\"beats\",\"to\":8}"))?
+    let fresh = player_bare(q, false)
+    take_over(mut fresh, q, mut b, p)
+    seek(mut b, p, 95000)
+    let _ = play(mut fresh, q, 60000, 256)
+    assert(loudest_of(play(mut fresh, q, 1000, 256)) > 0.01)
+    let _ = play(mut fresh, q, 90000, 256)
+    assert(loudest_of(play(mut fresh, q, 1000, 256)) == 0.0)
+}
+
+priv fn no(more: [str], text: str) -> str { try { let _ = changed(grouped(more)?, change(text))?; "taken" } catch { Wrong { at, why } => "$at: $why" } }
+test "a group that cannot be is refused, with its place" {
+    for (text, says) in [
+        ("{\"set\":\"parts.both.into\",\"to\":\"both\"}", "parts.both.into: is a group itself"), ("{\"set\":\"parts.bass.into\",\"to\":\"kick\"}", "parts.bass.into: kick is no group"),
+        ("{\"set\":\"parts.bass.into\",\"to\":\"boht\"}", "parts.bass.into: boht is not a part of this song; there are bass, kick, both"), ("{\"set\":\"parts.both.line\",\"to\":\"low\"}", "parts.both.line: glue has no voice"),
+        ("{\"drop\":\"parts.both\"}", "parts.bass.into: both is not a part"), ("{\"set\":\"parts.bass.duck\",\"to\":{\"by\":\"bass\",\"down\":3}}", "parts.bass.duck.by: is the part itself"),
+        ("{\"set\":\"parts.bass.duck\",\"to\":{\"by\":\"both\",\"down\":3}}", "parts.bass.duck.by: both is a group"), ("{\"set\":\"parts.bass.duck\",\"to\":{\"by\":\"kick\"}}", "parts.bass.duck.down"),
+        ("{\"set\":\"parts.bass.duck\",\"to\":{\"by\":\"kick\",\"down\":60}}", "parts.bass.duck.down: is 60.0, outside 0.0 to 48.0"), ("{\"set\":\"parts.bass.mute\",\"to\":1}", "parts.bass.mute: must be true or false"),
+        ("{\"set\":\"sounds.glue.out\",\"to\":\"1\"}", "sounds.glue.out: needs a voice"), ("{\"drop\":\"sounds.growl.ends\"}", "sounds.growl.ends: is missing"), ("{\"set\":\"lines.always\",\"to\":[]}", "lines.always: is the word"),
+    ] { let said = no([], text); std.test.assert_eq("$text -> $said", said.starts_with(says), true) }
+    assert(no([GIVES], "{\"drop\":\"parts.kick\"}").starts_with("parts.bass.duck.by: kick is not a part"))
+}
+
+test "the window's list says where a part goes and whom it gives way to" {
+    let p = plan(grouped([GIVES, "{\"set\":\"parts.kick.mute\",\"to\":true}"])?)?
+    let all = song_list(p)
+    assert(change(all).get_view("parts").is_some())
+    std.test.assert_eq(all, all.contains("\"group\":true") && all.contains("\"into\":\"both\"") && all.contains("\"mute\":true") && all.contains("\"duck\":{\"by\":\"kick\",\"down\":12"), true)
+    let a = player_new(plan(grouped([GIVES])?)?, false)
+    let q = plan(grouped([GIVES])?)?
+    let _ = play(mut a, q, 24600, 256)
+    let out: [f32; 8] = [9.0; 8]
+    std.test.assert_eq("numbers", ways(a, mut out[..]), 2 * q.parts.len())
+    for i in 0..q.parts.len() { std.test.assert_eq("${q.parts[i].id} ${out[2 * i]}", out[2 * i] == 1.0 || q.parts[i].duck.is_some() && out[2 * i] > 0.2, true) }
+}

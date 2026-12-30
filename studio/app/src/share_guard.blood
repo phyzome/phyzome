@@ -1,0 +1,99 @@
+namespace app
+
+// The guard of a saved sound. At the ends of its knobs a sound may be louder than a file may be. It is not made softer for that: as it was
+// saved it arrives as it is, to the byte. Behind everything stands a `lift` that is 0 dB there and takes back what a knob adds beyond the
+// place from which it is too loud. `lift` alone is exact: `press` and `clip` change what is below their limit or let the first moment
+// through, and `ceiling` is for the Master. It is one card of its own in a sound; in an effect it is one more block of that.
+
+const GUARD: str = "guard"
+/// What its card is called.
+const GUARD_TITLE: str = "Keeps it from getting too loud"
+// A little below what is refused.
+priv const GUARD_TOP: f64 = 5.5
+// A lift may hold so many knobs, so that its sum stays one that can be read.
+priv const GUARD_TERMS: u64 = 6
+
+// How loud it gets with these knobs.
+priv fn top_at(song: std.json.Value, name: str, hard: (str, f64), set: str) -> f64 fails { live.LiveError } { tried(other_trial(song, name, hard.0, hard.1, set)?, std.perf.now_ns())?.top }
+priv fn set_with(stands: std.json.Value, turned: Vec<(str, f64)>) -> str {
+    let out: Vec<str> = []
+    if stands is .Object { keys, values } { for i in 0..keys.len() {
+        let there = false
+        for (k, _) in turned { if k == keys[i] { there = true } }
+        if !there { out.push("\"${keys[i]}\":${values[i].encode()}") }
+    } }
+    for (k, x) in turned { out.push("\"$k\":$x") }
+    "{${std.text.join(out, ",")}}"
+}
+
+// `db` taken back while the knob goes from the part `a` of its way to the part `b`: 0 before, all of it from there on.
+priv fn taken_back(knob: str, stands: f64, end: f64, a: f64, b: f64, db: f64) -> str {
+    let wide = (end - stands).abs()
+    let from = short(stands + (end - stands) * a, -1000000.0, 1000000.0)
+    let way = short(wide * (b - a), 0.0, 1000000.0)
+    // The sum has no sign of its own in front of a number.
+    let x = if end > stands { if from.starts_with("-") { "$knob + ${from[1..from.len()]}" } else { "$knob - $from" } } else { "$from - $knob" }
+    " - ${short((db * 100.0).ceil() / 100.0, 0.0, 1000.0)} * min(1, max(0, ($x) / $way))"
+}
+
+/// What a guard has to take back, a text for each knob and end; none where nothing is too loud.
+priv fn guard_terms(song: std.json.Value, name: str, sound: std.json.Value, stands: std.json.Value) -> Vec<str> fails { live.LiveError } {
+    let out: Vec<str> = []
+    let .Some(knobs) = sound.get_view("knobs") else { return out }
+    // A kit is tried on its drums.
+    let hard = hard_ones(sound)
+    let ends: Vec<(str, f64, f64, bool)> = []
+    for id in keys_at(sound, "knobs") {
+        let .Some(k) = knobs.get_view(id) else { continue }
+        let (low, high) = (number_at(k, "low") ?? 0.0, number_at(k, "high") ?? 1.0)
+        let at = number_at(stands, id) ?? number_at(k, "start") ?? low
+        for up in [false, true] { let end = if up { high } else { low }; if (end - at).abs() > 0.02 * (high - low).abs() { ends.push((id.clone(), at, end, up)) } }
+    }
+    // Each knob alone: at its end first, and on the way there only where the end is too loud or the middle may be.
+    for (id, at, end, _) in ends {
+        let (had, before) = (0.0f64, 0.02f64)
+        let last = top_at(song, name, hard, set_with(stands, [(id.clone(), end)]))?
+        let half = top_at(song, name, hard, set_with(stands, [(id.clone(), at + 0.5 * (end - at))]))?
+        if last <= GUARD_TOP && half <= GUARD_TOP { continue }
+        for f in [0.25f64, 0.5, 0.75, 1.0] {
+            let top = if f == 1.0 { last } else if f == 0.5 { half } else { top_at(song, name, hard, set_with(stands, [(id.clone(), at + f * (end - at))]))? }
+            let need = top - GUARD_TOP
+            if need > had + 0.05 { out.push(taken_back(id, at, end, before, f, need - had)); had = need }
+            before = f
+        }
+    }
+    if !out.is_empty() { return out }
+    // No knob alone, but the main ones together.
+    let main: Vec<str> = []
+    for m in items_of(sound, "main") { main.push((m.as_str() ?? "").clone()) }
+    for up in [false, true] {
+        let turned: Vec<(str, f64)> = []
+        for id in main { if knobs.get_view(id) is .Some(k) { turned.push((id.clone(), number_at(k, if up { "high" } else { "low" }) ?? 0.0)) } }
+        let need = top_at(song, name, hard, set_with(stands, turned))? - GUARD_TOP
+        if need <= 0.05 { continue }
+        let many = 0.0f64
+        for (id, _, _, u) in ends { if u == up && main.contains(id) { many = many + 1.0 } }
+        for (id, at, end, u) in ends { if u == up && main.contains(id) { out.push(taken_back(id, at, end, 0.5, 1.0, need / many)) } }
+    }
+    out
+}
+
+/// The same sound with a guard, or with more in the one it has. `text`: the file as it would be without.
+fn with_a_guard(it: one.SharedSound, text: str) -> one.SharedSound fails { live.LiveError } {
+    let (_, tried_one, song, name) = read_sound_file(text)?
+    let nothing: std.json.Value = .Null
+    let terms = if it.kind != "sound" { guard_terms(song, name, tried_one, nothing)? } else {
+        let .Some(inner) = tried_one.get_view("sound") else { fail no("the sound is missing") }
+        if tried_one.get_view("set") is .Some(set) { guard_terms(song, name, inner, set)? } else { guard_terms(song, name, inner, nothing)? }
+    }
+    if terms.is_empty() { fail no("the sound is far too loud when its knobs are turned") }
+    with_these_terms(it, terms)?
+}
+
+/// The same sound with these texts in its guard.
+fn with_these_terms(it: one.SharedSound, terms: Vec<str>) -> one.SharedSound fails { live.LiveError } {
+    let sums: Vec<str> = []
+    let now = "0"
+    for i in 0..terms.len() { now.push(terms[i]); if (i + 1) % GUARD_TERMS == 0 || i + 1 == terms.len() { sums.push(now.clone()); now = "0" } }
+    one.with_guard(it, GUARD, GUARD_TITLE, sums) catch { one.Wrong { at, why } => fail no("$at $why") }
+}

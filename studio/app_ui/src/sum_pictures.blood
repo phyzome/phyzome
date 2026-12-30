@@ -1,0 +1,95 @@
+namespace app_ui
+
+// The Filter and the Envelope of a described sound on their small cards, worked out from the description itself: all its
+// filters together, and how loud a held note is from moment to moment. Worked out again only when a knob has moved.
+
+/// So long into a held note its filters are drawn: the click at its beginning is over.
+const SUM_MS: f32 = 100.0
+
+/// What was worked out last, and for which stand of the knobs.
+pub struct SumShape { of: Vec<f32>, filter: Option<[f32; 41]>, envelope: Option<[f32; 41]> }
+
+fn no_shape() -> SumShape { SumShape { of: [], filter: .None, envelope: .None } }
+
+// Everything the two are worked out from: the part, its first note, and each knob.
+fn shape_of_knobs(s: StudioState, p: live.PartInfo) -> Vec<f32> {
+    let (key, vel) = if p.notes.is_empty() { (60.0f32, 100.0f32) } else { (p.notes[0].key.to_f32(), p.notes[0].vel.to_f32()) }
+    let out: Vec<f32> = [p.index.to_f32(), key, vel / 127.0, (s.song.bpm / 60.0).to_f32()]
+    for i in 0..p.knobs.len() { out.push(stands(s, p, live.Place { knob: .Some(i), at: 0.0 })) }
+    out
+}
+
+fn same_stand(a: Vec<f32>, b: Vec<f32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn shape_now(s: StudioState, p: live.PartInfo) -> SumShape {
+    let of = shape_of_knobs(s, p)
+    if same_stand(of, s.card_back.shape.of) { return SumShape { of: move of, filter: s.card_back.shape.filter, envelope: s.card_back.shape.envelope } }
+    shape_made(s, p, of)
+}
+
+fn shape_made(s: StudioState, p: live.PartInfo, of: Vec<f32>) -> SumShape {
+    let out = no_shape()
+    if p.sums is .Some(sums) {
+        let now: Vec<f32> = []
+        for i in 4u64..of.len() { now.push(of[i]) }
+        let note = live.SumNote { key: of[1], vel: of[2], ms: SUM_MS, tempo: of[3] }
+        out.filter = filter_shape(sums, now, note)
+        if p.look is .Some(look) { if look.has_envelope { out.envelope = envelope_shape(sums, now, note, stands(s, p, look.sustain), stands(s, p, look.release)) } }
+    }
+    for x in of { out.of.push(x) }
+    out
+}
+
+/// All filters together as heights of the picture; none where nothing goes through a filter. Never loud is drawn as closed:
+/// what is highest stands at least where a tone passes whole.
+fn filter_shape(sums: live.SoundSums, now: Vec<f32>, note: live.SumNote) -> Option<[f32; 41]> {
+    let m = sums.at(now, note, 1.0)
+    if !m.filtered() { return .None }
+    let ys: [f32; 41] = [0.0; 41]
+    let top: f32 = -200.0
+    for i in 0..41u64 { ys[i] = m.filter_db(visuals.freq_at_norm(i.to_f32() / 40.0)); top = std.f32.max(top, ys[i]) }
+    for i in 0..41u64 { ys[i] = ((ys[i] - std.f32.min(0.0, top) + 36.0) / 54.0).clamp(0.0, 1.0) }
+    .Some(ys)
+}
+
+/// Where a time lies on a held note, up to its last corner, and back. The same scale as the corners of an envelope.
+fn shape_along(ms: f32, corner: f32) -> f32 { 0.03 + (corner - 0.03) * far(ms) }
+fn shape_ms(u: f32, corner: f32) -> f32 { if u < 0.03 { u / 0.03 } else { std.f32.pow(10.0, 3.7 * (u - 0.03) / (corner - 0.03)) } }
+
+/// The way of a held note that falls by itself. None: it stays, and its four numbers say everything.
+fn envelope_shape(sums: live.SoundSums, now: Vec<f32>, note: live.SumNote, sustain: f32, release: f32) -> Option<[f32; 41]> {
+    if sustain < 0.01 { return .None }
+    let (_, _, corner) = envelope_corners(1.0, 1.0, 1.0, release)
+    let ys: [f32; 41] = [0.0; 41]
+    let at = note
+    let top: f32 = 0.0
+    for i in 0..41u64 {
+        let u = i.to_f32() / 40.0
+        if u > corner { break }
+        at.ms = shape_ms(u, corner)
+        ys[i] = sums.at(now, at, 1.0).strength()
+        top = std.f32.max(top, ys[i])
+    }
+    at.ms = shape_ms(corner, corner)
+    let last = sums.at(now, at, 1.0).strength()
+    if top <= 0.0 || last > 0.7 * sustain * top { return .None }
+    for i in 0..41u64 {
+        let u = i.to_f32() / 40.0
+        ys[i] = 0.96 * if u > corner { last * (1.0 - u) / (1.0 - corner) } else { ys[i] } / top
+    }
+    .Some(ys)
+}
+
+fn height_along(ys: [f32; 41], u: f32) -> f32 { let k = (u * 40.0).clamp(0.0, 39.999); let j = k.floor().to_u64(); ys[j] + (ys[j + 1u64] - ys[j]) * (k - j.to_f32()) }
+
+/// Such a note on its way: it goes along while it is held, and let go it stays and fades.
+fn shape_note(n: LiveNote, release: f32) -> Option<(f32, f32)> {
+    let (_, _, corner) = envelope_corners(1.0, 1.0, 1.0, release)
+    if n.age <= n.gate { return .Some((shape_along(n.age / RATE_MS, corner), 1.0)) }
+    let k = (n.age - n.gate) / std.f32.max(1.0, release * RATE_MS)
+    if k >= 1.0 { .None } else { .Some((shape_along(n.gate / RATE_MS, corner), 1.0 - k)) }
+}

@@ -1,0 +1,68 @@
+namespace app_ui
+
+// Undo and Redo go to the place and light it up for a moment, so that nobody has to believe a line of words.
+
+/// `part` empty: nothing is lit. `whole`: it is about the track and not about a place in it. Else from beat to beat.
+pub struct Lit { pub part: str = "", pub from: f64 = 0.0, pub to: f64 = 0.0, pub whole: bool = false, since: u64 = 0u64, pub bright: f32 = 0.0 }
+const LIT_NS: u64 = 900000000
+
+/// The place comes into view, only if it is out of sight, and is lit.
+pub fn StudioState.lights(mut s: StudioState, part: str, whole: bool, from: f64, to: f64) {
+    for i in 0..s.song.parts.len() { if s.song.parts[i].id == part { s.bring_row = if i == selected_index(s) { 4u8 } else { s.bring_row } } }
+    if !whole && (to <= s.view.from_beat || from >= s.view.from_beat + s.view.span_beats) {
+        s.view.follow = false
+        let most = std.f64.max(0.0, StudioState.total_beats(s) - s.view.span_beats)
+        s.view.from_beat = ((from / BAR_BEATS + 1.0e-6).floor() * BAR_BEATS - BAR_BEATS).clamp(0.0, most)
+    }
+    s.lit = Lit { part: part.clone(), from, to, whole, bright: 1.0 }
+}
+
+/// Once a round: it fades. With motion switched off on the Mac it stands, and is gone.
+pub fn StudioState.lit_in_time(mut s: StudioState, now_ns: u64) {
+    if s.lit.part == "" { return }
+    if s.lit.since == 0u64 { s.lit.since = now_ns }
+    let past = if now_ns > s.lit.since { now_ns - s.lit.since } else { 0u64 }
+    if past >= LIT_NS { s.lit = Lit {}; return }
+    if !s.calm { s.lit.bright = 1.0 - (past.to_f64() / LIT_NS.to_f64()).to_f32() }
+}
+
+/// The name of the track that is seen as the picked one; empty: there is none.
+pub fn picked_id(s: StudioState) -> str { let i = selected_index(s); if i < s.song.parts.len() { s.song.parts[i].id.clone() } else { "" } }
+
+/// The next track that another program changed, behind the picked one, with the notes that came or went on it.
+fn show_change(mut s: StudioState) {
+    let n = std.num.min(32u64, s.song.parts.len())
+    for k in 1..n + 1u64 {
+        let i = (selected_index(s) + k) % n
+        if !s.changed_parts[i] { continue }
+        let (from, to) = (1.0e30f64, 0.0f64)
+        for m in s.fresh_notes { if m.part_idx == i { from = std.f64.min(from, m.beat.to_f64()); to = std.f64.max(to, (m.beat + m.len).to_f64()) } }
+        if to == 0.0 { for m in s.removed_notes { if m.part_idx == i { from = std.f64.min(from, m.beat.to_f64()); to = std.f64.max(to, (m.beat + m.len).to_f64()) } } }
+        let id = s.song.parts[i].id.clone()
+        s.show_part(id)
+        s.lights(id, to == 0.0, from, to)
+        return
+    }
+}
+
+/// Over the bars of its row.
+fn draw_lit(s: StudioState, i: u64, mut c: ui.canvas.Ctx) {
+    if s.lit.part == "" || s.song.parts[i].id != s.lit.part { return }
+    let (w, h) = (c.bounds.w, c.bounds.h)
+    let x0 = if s.lit.whole { 0.0 } else { s.view.beat_to_x(s.lit.from, w).clamp(0.0, w) }
+    let x1 = if s.lit.whole { w } else { s.view.beat_to_x(s.lit.to, w).clamp(0.0, w) }
+    if x1 > x0 { fill_rect_seamless(mut c, x0, 0.0, std.f32.max(x1, std.f32.min(w, x0 + 3.0)), h, ui.Color.from_rgb(GLASS_CREAM, 0.6 * s.lit.bright)) }
+}
+
+/// Nothing is in the hand after Undo: then it is the track that is seen as picked. What is still there stays picked.
+pub fn StudioState.fills_the_hand(mut s: StudioState) {
+    if s.notes.open || s.picked_piece().is_some() || s.picked_block().is_some() { return }
+    if s.last_pick is .Part || s.last_pick is .Nothing || s.last_pick is .Bars { s.picks_new_track() }
+}
+
+/// The track has another name: what is picked on it is still picked.
+pub fn StudioState.name_follows(mut s: StudioState, was: str, now: str) {
+    if s.row_pick == was { s.row_pick = now.clone() }
+    if s.piece_pick is .Some(p) && p.part == was { let id = p.id.clone(); s.piece_pick = .Some(PiecePick { part: now.clone(), id: move id }) }
+    if s.block_pick is .Some(b) && b.id == was { let (from, to) = (b.from, b.to); s.block_pick = .Some(BlockPick { id: now.clone(), from, to }) }
+}

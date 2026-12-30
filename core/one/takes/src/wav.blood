@@ -1,0 +1,82 @@
+namespace takes
+
+// Reads a WAV: 16, 24 or 32 bits, or 32 bit numbers with a point; one or two channels; any rate.
+
+pub struct Bad { pub why: str }
+pub struct Sound { pub rate: u64, pub channels: u64, pub frames: u64, pub l: Vec<f32>, pub r: Vec<f32> }
+/// Ten minutes at 192 kHz are far below this; it only keeps a wrong number from asking for all memory.
+pub const FILE_MOST: u64 = 1073741824
+
+priv fn u16_at(b: [u8], i: u64) -> u64 { b[i].to_u64() | (b[i + 1].to_u64() << 8) }
+priv fn u32_at(b: [u8], i: u64) -> u64 { u16_at(b, i) | (u16_at(b, i + 2) << 16) }
+priv fn is_name(b: [u8], i: u64, name: str) -> bool { let n: [u8] = name; for k in 0..4u64 { if b[i + k] != n[k] { return false } }; true }
+priv fn no(why: str) -> Bad { Bad { why: why.clone() } }
+priv fn signed(x: u64, bits: u64) -> f32 { (if x >= (1u64 << (bits - 1)) { x.to_i64() - (1u64 << bits).to_i64() } else { x.to_i64() }).to_f32() }
+
+pub fn wav(b: [u8]) -> Sound fails { Bad } {
+    if b.len < 12 || !is_name(b, 0, "RIFF") || !is_name(b, 8, "WAVE") { fail no("is no WAV file") }
+    let (kind, channels, rate, bits) = (0u64, 0u64, 0u64, 0u64)
+    let at = 12u64
+    while at + 8 <= b.len {
+        let size = u32_at(b, at + 4)
+        let from = at + 8
+        if is_name(b, at, "data") {
+            if channels == 0 { fail no("says what it holds only after its sound, or not at all") }
+            if from + size > b.len { fail no("ends before its sound does") }
+            let each = bits / 8 * channels
+            if size % each != 0 { fail no("ends in the middle of a frame") }
+            return samples(b[from..from + size], kind == 3, bits, channels, rate)?
+        }
+        if from + size > b.len { break }
+        if is_name(b, at, "fmt ") {
+            if size < 16 { fail no("has a head that is too short") }
+            kind = u16_at(b, from)
+            channels = u16_at(b, from + 2)
+            rate = u32_at(b, from + 4)
+            bits = u16_at(b, from + 14)
+            // The longer head names the kind further behind.
+            if kind == 65534 && size >= 26 { kind = u16_at(b, from + 24) }
+            if channels != 1 && channels != 2 { fail no("has $channels channels; one or two can be played") }
+            if rate < 1000 || rate > 768000 { fail no("has a rate of $rate; 1000 to 768000 can be played") }
+            if !((kind == 1 && (bits == 16 || bits == 24 || bits == 32)) || (kind == 3 && bits == 32)) { fail no("is of a kind (${kind}, $bits bits) that cannot be read; 16, 24 and 32 bits can, and 32 bits with a point") }
+        }
+        at = from + size + size % 2
+    }
+    fail no("holds no sound")
+}
+
+priv fn samples(b: [u8], point: bool, bits: u64, channels: u64, rate: u64) -> Sound fails { Bad } {
+    let wide = bits / 8
+    let frames = b.len / (wide * channels)
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(frames), [])
+    if channels == 2 { r = Vec.with_capacity(frames) }
+    let whole = (1u64 << (bits - 1)).to_f32()
+    for f in 0..frames { for c in 0..channels {
+        let i = (f * channels + c) * wide
+        let x = if point { std.f32.from_bits(u32_at(b, i).to_u32()) } else if bits == 16 { signed(u16_at(b, i), 16) / whole } else if bits == 24 { signed(u16_at(b, i) | (b[i + 2].to_u64() << 16), 24) / whole } else { signed(u32_at(b, i), 32) / whole }
+        // Such a number would stay in every echo for good.
+        if !(x - x == 0.0) { fail no("holds a number at frame $f that is no sound") }
+        if c == 0 { l.push(x) } else { r.push(x) }
+    } }
+    Sound { rate, channels, frames, l: move l, r: move r }
+}
+
+/// The highest sample, in dB below full; -200 for silence.
+pub fn Sound.peak(s: Sound) -> f64 {
+    let top = 0.0f32
+    for x in s.l { top = std.f32.max(top, x.abs()) }
+    for x in s.r { top = std.f32.max(top, x.abs()) }
+    if top <= 0.0000000001 { -200.0 } else { 20.0 * std.f64.log10(top.to_f64()) }
+}
+/// What a song has to say of it.
+pub fn Sound.facts(s: Sound) -> Facts { Facts { rate: s.rate, channels: s.channels, frames: s.frames, peak: (s.peak() * 10.0).round() / 10.0 } }
+/// Ready to be played: at 48 kHz.
+pub fn Sound.tape(move s: Sound, sum: str) -> Tape { s.tape_as_long(sum, 1.0) }
+/// The same of one that is so many times as long as the song it was sung to.
+pub fn Sound.tape_as_long(move s: Sound, sum: str, longer: f64) -> Tape {
+    let of = s.facts()
+    let Sound { rate, l, r, .. } = move s
+    if longer != 1.0 { return Tape { sum: sum.clone(), of, l: as_long(l[..], rate, longer), r: as_long(r[..], rate, longer) } }
+    if rate == 48000 { return Tape { sum: sum.clone(), of, l: move l, r: move r } }
+    Tape { sum: sum.clone(), of, l: to_48k(l[..], rate), r: to_48k(r[..], rate) }
+}

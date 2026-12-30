@@ -1,0 +1,426 @@
+namespace one
+
+// One small change. A change names its place:
+//   {"set": "growl.cutoff", "to": 900}            a knob of a part
+//   {"set": "bass@84.word", "to": "abc"}          a note, by line and beat; @84:41 where two begin together
+//   {"add": "bass", "note": [86, 1, 41, 100]}     a note more
+//   {"drop": "bass@86"}                           a note less
+//   {"set": "words@two.at", "to": 32.25}          a piece of a recording, by line and name
+//   {"add": "words", "item": {"as": "two", ...}}  a piece more
+//   {"add": "sounds.growl.main", "item": "wear"}  into any other list; "at" says where
+//   {"set": "sounds.growl.knobs.fm.start", "to": 1}   any other place, in full
+// Every change gives back the change that undoes it, to the last byte.
+
+priv fn word_there(v: std.json.Value, path: Vec<str>, i: u64) -> str {
+    if i >= path.len() { return (v.as_str() ?? "").clone() }
+    if v is .List { items } { for n in 0..items.len() { if "$n" == path[i] { return word_there(items[n], path, i + 1) } }; return "" }
+    match v.get_view(path[i]) { .Some(x) => word_there(x, path, i + 1), .None => "" }
+}
+// A text of its own, not a look into another.
+priv fn owned(s: str) -> str { let t = ""; t.push(s); t }
+
+// The text from `from` on, cut at its dots.
+priv fn pieces(s: str, from: u64) -> Vec<str> {
+    let list: Vec<str> = []
+    let at = from
+    for i in from..s.len {
+        if std.text.byte(s, i) == '.' { list.push(owned(s[at..i])); at = i + 1 }
+    }
+    list.push(owned(s[at..s.len]))
+    list
+}
+
+// A block is called by its name; its place in the list is what a change keeps.
+priv fn by_name(v: std.json.Value, mut path: Vec<str>, i: u64) {
+    if i >= path.len() { return }
+    if v is .Object { keys, values } {
+        for k in 0..keys.len() { if keys[k] == path[i] { by_name(values[k], mut path, i + 1); return } }
+        return
+    }
+    let .List { items } = v else { return }
+    for n in 0..items.len() {
+        if items[n].get_view("as") is .Some(name) { if (name.as_str() ?? "") == path[i] {
+            path[i] = "$n"
+            by_name(items[n], mut path, i + 1)
+            return
+        } }
+    }
+}
+
+// A drawn line of the mix is called `mix.gain`: one name with a dot in it.
+priv fn path_of(song: std.json.Value, place: str) -> Vec<str> fails { Wrong } {
+    let list = path_in(song, place)?
+    if list.len() < 5 || list[0] != "parts" || list[2] != "drawn" || list[3] != "mix" { return list }
+    let known = false
+    for name in ["gain", "pan", "width", "bigger"] { if list[4] == name { known = true } }
+    if !known { return list }
+    let whole: Vec<str> = []
+    for i in 0..list.len() { if i == 4 { continue }; whole.push(if i == 3 { "mix.${list[4]}" } else { list[i].clone() }) }
+    whole
+}
+priv fn path_in(song: std.json.Value, place: str) -> Vec<str> fails { Wrong } {
+    let list: Vec<str> = []
+    // Ways back are written in full, with a = before them.
+    if place.starts_with("=") {
+        return pieces(place, 1)
+    }
+    let first: view str = place
+    let rest: view str = ""
+    let b: [u8] = place
+    // A beat may hold a dot, so a note's field is what follows the last one.
+    let has_note = place.contains("@")
+    for i in 0..b.len { if b[i] == '.' && (has_note && rest.len == 0 || !has_note && first.len == place.len) {
+        let tail: view str = place[i + 1..b.len]
+        if !has_note { first = place[0..i]; rest = tail }
+        else if tail.len > 0 && std.text.byte(tail, 0) >= 'a' { first = place[0..i]; rest = tail }
+    } }
+    if has_note {
+        let cut = std.text.find(first, "@") catch { NotFound { .. } => 0u64 }
+        let line = owned(first[0..cut])
+        let when: view str = first[cut + 1..first.len]
+        // A piece of a recording is called by its name, wherever it has moved.
+        if when.len > 0 && std.text.byte(when, 0) >= 'a' { return piece_in(song, place, line, when, rest)? }
+        let colon = std.text.find(when, ":") catch { NotFound { .. } => when.len }
+        let beat = std.num.parse_f64(when[0..colon]) catch { std.Malformed { .. } => fail Wrong { at: place.clone(), why: "has no readable beat after @" } }
+        if !std.f64.is_finite(beat) { fail Wrong { at: place.clone(), why: "has no readable beat after @" } }
+        let key: Option<f64> = .None
+        if colon < when.len { key = .Some(std.num.parse_f64(when[colon + 1..when.len]) catch { std.Malformed { .. } => fail Wrong { at: place.clone(), why: "has no readable key after :" } }) }
+        let .Some(lines) = song.get_view("lines") else { fail Wrong { at: place.clone(), why: "the song has no lines" } }
+        let .Some(notes) = lines.get_view(line) else { fail Wrong { at: place.clone(), why: "$line is not a line of this song" } }
+        let .List { items } = notes else { fail Wrong { at: place.clone(), why: "$line holds no notes" } }
+        let found: Option<u64> = .None
+        let near: f64 = -1.0
+        for i in 0..items.len() {
+            let .List { items: row } = items[i] else { continue }
+            if row.len() < 4 { continue }
+            let at = row[0].as_f64() ?? -1.0
+            if near < 0.0 || (at - beat).abs() < (near - beat).abs() { near = at }
+            if (at - beat).abs() > 0.0005 { continue }
+            if key is .Some(k) { if (row[2].as_f64() ?? -1.0) != k { continue } }
+            if found.is_some() && key.is_some() { continue }
+            if found.is_some() { fail Wrong { at: place.clone(), why: "two notes begin there; add the key, such as @$beat:${row[2].encode()}" } }
+            found = .Some(i)
+        }
+        let .Some(index) = found else { fail Wrong { at: place.clone(), why: "no such note; the nearest beat with one is $near" } }
+        list.push("lines")
+        list.push(move line)
+        list.push("$index")
+        if rest.len > 0 {
+            let field = if rest == "beat" { "0" } else if rest == "length" { "1" } else if rest == "key" { "2" } else if rest == "strength" { "3" } else if rest == "word" { "4" }
+                else { fail Wrong { at: place.clone(), why: "a note has beat, length, key, strength and word" } }
+            list.push(owned(field))
+        }
+        return list
+    }
+    if (first == "recordings" || first == "sessions" || first == "takes") && rest.len > 0 { return pieces(place, 0) }
+    if song.get_view("parts") is .Some(parts) {
+        if parts.get_view(first) is .Some(part) {
+            list.push("parts")
+            list.push(owned(first))
+            // What the part says itself, unless its sound has a knob of that name.
+            let own = rest == "off" || rest.starts_with("off.") || rest == "mute" || rest == "locked" || rest == "even"
+            if own && !has_knob(song, part, rest) { for piece in pieces(rest, 0) { list.push(piece.clone()) }; return list }
+            if rest == "sound" || rest == "line" { list.push(owned(rest)); return list }
+            if rest == "drawn" || rest.starts_with("drawn.") { for piece in pieces(rest, 0) { list.push(piece.clone()) }; return list }
+            if rest.starts_with("mix.") { for piece in pieces(rest, 0) { list.push(piece.clone()) }; return list }
+            if rest.len > 0 {
+                list.push("set")
+                list.push(owned(rest))
+            }
+            return list
+        }
+    }
+    list = pieces(place, 0)
+    by_name(song, mut list, 0)
+    let known = false
+    for k in ["title", "bpm", "beats", "sections", "sounds", "recordings", "sessions", "takes", "lines", "parts"] { if list[0] == k { known = true } }
+    if !known {
+        let names: Vec<str> = []
+        if song.get_view("parts") is .Some(parts) { if parts is .Object { keys, values: _ } { for k in 0..keys.len() { names.push(keys[k].clone()) } } }
+        fail Wrong { at: place.clone(), why: "names no part of this song; there are ${listed(names)}" }
+    }
+    list
+}
+
+priv fn piece_in(song: std.json.Value, place: str, line: str, name: view str, field: view str) -> Vec<str> fails { Wrong } {
+    let there: Vec<str> = []
+    if song.get_view("lines") is .Some(lines) { if lines.get_view(line) is .Some(all) { if all is .List { items } {
+        for i in 0..items.len() {
+            let .Some(as_) = items[i].get_view("as") else { continue }
+            let own = as_.as_str() ?? ""
+            if own != name { there.push(move own); continue }
+            let list: Vec<str> = ["lines", line.clone(), "$i"]
+            if field.len > 0 { for piece in pieces(field, 0) { list.push(piece.clone()) } }
+            return list
+        }
+    } } }
+    fail Wrong { at: place.clone(), why: if there.is_empty() { "$line holds no pieces of recordings" } else { "no such piece; there are ${listed(there)}" } }
+}
+
+// What a change found on its way: what stood there, its place among its
+// neighbours, and how much of the path had to be made new.
+priv struct Found { old: Option<std.json.Value>, spot: u64, new_from: u64, in_list: bool }
+
+// Changes `v` where it is: `value` at `path`, or without what is there. `at` says where among its neighbours
+// something new goes; without it, last. When this fails, `v` is in pieces: it has to be a copy nobody needs then.
+priv fn put(mut v: std.json.Value, path: [str], place: str, value: Option<std.json.Value>, insert: bool, at: Option<u64>, mut f: Found) fails { Wrong } {
+    match move std.mem.replace(mut v, .Null) {
+        .Object { keys, values } => {
+            let found = false
+            for i in 0..keys.len() {
+                if keys[i] != path[0] { continue }
+                found = true
+                if path.len > 1 { put(mut values[i], path[1..path.len], place, value, insert, at, mut f)?; continue }
+                f.old = .Some(std.mem.replace(mut values[i], if value is .Some(x) { x.clone() } else { .Null }))
+                f.spot = i
+            }
+            if found && path.len == 1 && value.is_none() {
+                let n = keys.len()
+                for k in 0..n { let i = n - 1 - k; if keys[i] == path[0] { let _ = out_of(mut keys, i); let _ = out_of(mut values, i) } }
+            }
+            if !found {
+                f.new_from = path.len
+                if path.len > 1 && (path[0] == "set" || path[0] == "drawn" || path[0] == "mix" || path[0] == "recordings" || path[0] == "sessions" || path[0] == "takes" || (path[0] == "sections" && (place.starts_with("sections.") || place.starts_with("=sections.")))) {
+                    // A part without settings of its own yet, a song without sections, a recording, a session or a take.
+                    let empty: std.json.Value = .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+                    put(mut empty, path[1..path.len], place, value, insert, at, mut f)?
+                    keys.push(path[0].clone())
+                    values.push(move empty)
+                    f.new_from = path.len
+                } else {
+                    let .Some(x) = value else { fail Wrong { at: place.clone(), why: "there is nothing to take away" } }
+                    if path.len > 1 { fail Wrong { at: place.clone(), why: "${path[0]} is not there" } }
+                    let spot = std.num.min(at ?? keys.len(), keys.len())
+                    into(mut keys, spot, path[0].clone())
+                    into(mut values, spot, x.clone())
+                }
+            }
+            v = .Object { keys: move keys, values: move values }
+        },
+        .List { items } => {
+            let index = std.num.parse_u64(path[0]) ?? 1000000
+            // Only a note's word may be missing.
+            if index > items.len() || (index == items.len() && !insert && !(index == 4 && path.len == 1 && value.is_some())) { fail Wrong { at: place.clone(), why: "${path[0]} is not there" } }
+            if index < items.len() && path.len > 1 { put(mut items[index], path[1..path.len], place, value, insert, at, mut f)? }
+            else {
+                f.spot = index
+                if index < items.len() { f.in_list = true }
+                if value is .Some(x) {
+                    if insert || index == items.len() { into(mut items, index, x.clone()) } else { f.old = .Some(std.mem.replace(mut items[index], x.clone())) }
+                } else if index < items.len() { f.old = .Some(out_of(mut items, index)) }
+            }
+            v = .List { items: move items }
+        },
+        _ => fail Wrong { at: place.clone(), why: "${path[0]} is not there" },
+    }
+}
+// Puts one in at a place, and takes one out of it; the others keep their order.
+priv fn into<T>(mut b: buf<T>, at: u64, move x: T) {
+    b.push(move x)
+    let i = b.len() - 1
+    while i > at { std.buf.swap(mut b, i, i - 1); i = i - 1 }
+}
+priv fn out_of<T>(mut b: buf<T>, at: u64) -> T {
+    for i in at..b.len() - 1 { std.buf.swap(mut b, i, i + 1) }
+    std.buf.pop(mut b)
+}
+
+priv fn joined(path: [str]) -> str { let s = ""; for i in 0..path.len { if i > 0 { s.push(".") }; s.push(path[i]) }; s }
+
+// How many are in the list at `path`, if it is one.
+priv fn list_len(v: std.json.Value, path: [str], i: u64) -> Option<u64> {
+    if i == path.len { return if v is .List { items } { Option<u64>.Some(items.len()) } else { Option<u64>.None } }
+    if v is .Object { keys, values } {
+        for k in 0..keys.len() { if keys[k] == path[i] { return list_len(values[k], path, i + 1) } }
+        return .None
+    }
+    let .List { items } = v else { return .None }
+    let n = std.num.parse_u64(path[i]) ?? 1000000
+    if n < items.len() { list_len(items[n], path, i + 1) } else { .None }
+}
+
+// Where a note belongs in its line: after all that begin no later.
+priv fn place_for(song: std.json.Value, line: str, note: std.json.Value) -> u64 {
+    let beat = 0.0
+    if note is .List { items: row } { if row.len() > 0 { beat = row[0].as_f64() ?? 0.0 } }
+    if song.get_view("lines") is .Some(lines) { if lines.get_view(line) is .Some(notes) { return behind(notes, beat) } }
+    0
+}
+// Taken apart as a parameter a list is only looked at; from an Option it would be copied, all notes each time.
+priv fn behind(notes: std.json.Value, beat: f64) -> u64 {
+    let .List { items } = notes else { return 0 }
+    // From the back: notes are mostly put in in their order.
+    let n = items.len()
+    for k in 0..n { if starts_by(items[n - 1 - k], beat) { return n - k } }
+    0
+}
+priv fn starts_by(note: std.json.Value, beat: f64) -> bool { if note is .List { items } { items.len() > 0 && (items[0].as_f64() ?? 0.0) <= beat } else { false } }
+
+/// The song after one change, and the change that takes it back. The changed
+/// song is read in full before it is given out: a wrong one is refused.
+pub fn changed(song: std.json.Value, change: std.json.Value) -> (std.json.Value, std.json.Value, Plan) fails { Wrong } {
+    let next = song.clone()
+    let back = one_step(mut next, change)?
+    let plan = plan_of(next)?
+    let undo = std.json.Value.parse(back) catch { _ => fail Wrong { at: "", why: "the way back could not be written" } }
+    (move next, move undo, move plan)
+}
+
+/// The song after several changes that belong together. Only the last one has
+/// to leave a song that can be played: a note may make room for the next. All are made in one copy.
+pub fn changed_all(song: std.json.Value, changes: [str]) -> (std.json.Value, Plan) fails { Wrong } {
+    let now = song.clone()
+    for c in changes {
+        let one = std.json.Value.parse(c) catch { _ => fail Wrong { at: c.clone(), why: "is no change that can be read" } }
+        let _ = one_step(mut now, one)?
+    }
+    let plan = plan_of(now)?
+    (move now, move plan)
+}
+
+/// The same, with the changes that lead back, to be made in their order: to the last byte.
+pub fn changed_back(song: std.json.Value, changes: [str]) -> (std.json.Value, Vec<str>, Plan) fails { Wrong } {
+    let (now, backs) = there_and_back(song, changes)?
+    let plan = plan_of(now)?
+    (move now, move backs, move plan)
+}
+// Nobody has looked yet whether the song is still one.
+fn there_and_back(song: std.json.Value, changes: [str]) -> (std.json.Value, Vec<str>) fails { Wrong } {
+    let now = song.clone()
+    let backs: Vec<str> = []
+    for c in changes {
+        let one = std.json.Value.parse(c) catch { _ => fail Wrong { at: c.clone(), why: "is no change that can be read" } }
+        backs.push(one_step(mut now, one)?)
+    }
+    let turned: Vec<str> = []
+    for i in 0..backs.len() { turned.push(backs[backs.len() - 1 - i].clone()) }
+    (move now, move turned)
+}
+
+priv fn has_knob(song: std.json.Value, part: std.json.Value, name: str) -> bool {
+    let (.Some(sounds), .Some(wanted)) = (song.get_view("sounds"), part.get_view("sound")) else { return false }
+    let .Some(sound) = sounds.get_view(wanted.as_str() ?? "") else { return false }
+    match sound.get_view("knobs") { .Some(knobs) => knobs.get_view(name).is_some(), .None => false }
+}
+
+priv fn text_under(song: std.json.Value, list: str, name: str) -> str {
+    match song.get_view(list) { .Some(all) => match all.get_view(name) { .Some(x) => x.encode(), .None => "" }, .None => "" }
+}
+// The recordings a line has pieces of.
+priv fn played_by(song: std.json.Value, line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if song.get_view("lines") is .Some(lines) { if lines.get_view(line) is .Some(all) { if all is .List { items } { for i in 0..items.len() { let r = c_text(items[i], "of"); if r != "" && !out.contains(r) { out.push(move r) } } } } }
+    out
+}
+
+// A locked part stays as it is, its sound and its notes too, until it is unlocked. Only `mute` and `locked` may change.
+// What a change could touch of the locked parts, before it is made. A change inside one line leaves alone every
+// part that plays another.
+priv struct Held { id: str, own: Vec<str>, more: Vec<(str, str, str)> }
+priv const HELD: [str; 10] = ["sum", "sound", "line", "set", "mix", "drawn", "into", "duck", "off", "even"]
+priv const LOCKED: str = "is locked; unlock it first"
+priv fn held_by_locks(song: std.json.Value, path: [str]) -> Vec<Held> {
+    if song.get_view("parts") is .Some(parts) { held_of(song, parts, path) } else { [] }
+}
+priv fn held_of(song: std.json.Value, parts: std.json.Value, path: [str]) -> Vec<Held> {
+    let all: Vec<Held> = []
+    let .Object { keys: ids, values: bodies } = parts else { return all }
+    for i in 0..ids.len() {
+        let locked = match bodies[i].get_view("locked") { .Some(x) => x.as_bool() ?? false, .None => false }
+        if !locked { continue }
+        let line = c_text(bodies[i], "line")
+        if path.len > 2 && path[0] == "lines" && path[1] != line { continue }
+        let own: Vec<str> = []
+        for key in HELD { own.push(match bodies[i].get_view(key) { .Some(x) => x.encode(), .None => "" }) }
+        let more: Vec<(str, str, str)> = []
+        let sound = c_text(bodies[i], "sound")
+        more.push(("sounds", sound.clone(), text_under(song, "sounds", sound)))
+        more.push(("lines", line.clone(), text_under(song, "lines", line)))
+        // Its pieces too: what they are pieces of, and how late that was sung.
+        for r in played_by(song, line) {
+            for list in ["recordings", "takes"] { more.push((owned(list), r.clone(), text_under(song, list, r))) }
+            let session = match song.get_view("takes") { .Some(them) => match them.get_view(r) { .Some(t) => c_text(t, "session"), .None => "" }, .None => "" }
+            if session != "" { more.push(("sessions", session.clone(), text_under(song, "sessions", session))) }
+        }
+        all.push(Held { id: ids[i].clone(), own: move own, more: move more })
+    }
+    all
+}
+priv fn locks_hold(held: Vec<Held>, next: std.json.Value) fails { Wrong } {
+    for h in held {
+        let at = "parts.${h.id}"
+        let .Some(now) = next.get_view("parts") else { fail Wrong { at: move at, why: LOCKED } }
+        let .Some(body) = now.get_view(h.id) else { fail Wrong { at: move at, why: LOCKED } }
+        for k in 0..HELD.len {
+            let after = match body.get_view(HELD[k]) { .Some(x) => x.encode(), .None => "" }
+            if h.own[k] != after { fail Wrong { at: move at, why: LOCKED } }
+        }
+        for (list, name, was) in h.more {
+            if was != text_under(next, list, name) { fail Wrong { at: "$list.$name", why: "belongs to ${h.id}, which is locked; unlock it first" } }
+        }
+    }
+}
+
+// One change, made in `now` itself, and the text of its way back. Nobody has looked yet whether the song is still
+// one. When it is refused, `now` is in pieces: whoever calls gives it a copy.
+priv fn one_step(mut now: std.json.Value, change: std.json.Value) -> str fails { Wrong } {
+    let f = Found { old: .None, spot: 0, new_from: 1, in_list: false }
+    let spot_given: Option<u64> = if change.get_view("at") is .Some(at) { at.as_u64() } else { .None }
+    let held: Vec<Held> = []
+    let back = ""
+    if change.get_view("set").is_some() {
+        only(change, "", ["set", "to", "at"])?
+        let place = text_of(change, "", "set")?
+        let .Some(to) = change.get_view("to") else { fail Wrong { at: move place, why: "the change lacks its new value, to" } }
+        let path = path_of(now, place)?
+        held = held_by_locks(now, path[..])
+        put(mut now, path[..], place, .Some(to.to_owned()), false, spot_given, mut f)?
+        back = if f.old is .Some(was) { "{\"set\":${c_quoted("=${joined(path)}")},\"to\":${was.encode()}}" } else { "{\"drop\":${c_quoted("=${joined(path[0..path.len() + 1 - f.new_from])}")}}" }
+    } else if change.get_view("add").is_some() {
+        only(change, "", ["add", "note", "item", "at"])?
+        let place = text_of(change, "", "add")?
+        let is_line = false
+        if now.get_view("lines") is .Some(lines) { is_line = lines.get_view(place).is_some() }
+        let path: Vec<str> = if is_line { ["lines", place.clone()] } else { path_of(now, place)? }
+        // Into a line: a note, or a piece of a recording.
+        let what: view str = if path.len() == 2 && path[0] == "lines" && change.get_view("item").is_none() { "note" } else { "item" }
+        let .Some(item) = change.get_view(what) else { fail Wrong { at: place.clone(), why: "the change lacks its $what" } }
+        let spot = 1000000u64
+        let count = list_len(now, path, 0)
+        // The first effect of a sound that had none: its list comes with it.
+        if count.is_none() && path.len() == 3 && path[0] == "sounds" && path[2] == "after" {
+            if now.get_view("sounds") is .Some(sounds) { if sounds.get_view(path[1]) is .Some(sound) { if sound.get_view("after").is_none() {
+                let first = std.json.Value.parse("{\"set\":${c_quoted(place)},\"to\":[${item.encode()}]}") catch { _ => fail Wrong { at: place.clone(), why: "could not be written" } }
+                return one_step(mut now, first)?
+            } } }
+        }
+        if count is .Some(n) { spot = n } else { fail Wrong { at: place.clone(), why: "is no list; add puts a note into a line or an item into a list" } }
+        if what == "note" { spot = place_for(now, path[1], item) }
+        // Behind the ceiling of the Master nothing can stand: the end is in front of it.
+        if what == "item" && spot > 0 && path[path.len() - 1] == "after" { if c_text(item, "do") != "ceiling" {
+            let last = path.clone()
+            last.push("${spot - 1}")
+            last.push("do")
+            if word_there(now, last, 0) == "ceiling" { spot = spot - 1 }
+        } }
+        spot = std.num.min(spot_given ?? spot, count ?? 0)
+        path.push("$spot")
+        held = held_by_locks(now, path[..])
+        put(mut now, path[..], place, .Some(item.to_owned()), true, .None, mut f)?
+        back = "{\"drop\":${c_quoted("=${joined(path)}")}}"
+    } else if change.get_view("drop").is_some() {
+        only(change, "", ["drop"])?
+        let place = text_of(change, "", "drop")?
+        let path = path_of(now, place)?
+        held = held_by_locks(now, path[..])
+        put(mut now, path[..], place, .None, false, spot_given, mut f)?
+        let .Some(was) = f.old else { fail Wrong { at: move place, why: "there is nothing to take away" } }
+        if f.in_list {
+            let what = if path.len() == 3 && path[0] == "lines" && was.get_view("as").is_none() { "note" } else { "item" }
+            back = "{\"add\":${c_quoted("=${joined(path[0..path.len() - 1])}")},\"$what\":${was.encode()},\"at\":${f.spot}}"
+        }
+        else { back = "{\"set\":${c_quoted("=${joined(path)}")},\"to\":${was.encode()},\"at\":${f.spot}}" }
+    } else { fail Wrong { at: "", why: "a change begins with set, add or drop" } }
+    locks_hold(held, now)?
+    back
+}

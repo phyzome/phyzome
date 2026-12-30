@@ -1,0 +1,104 @@
+namespace one
+
+priv fn ms_said(l: Vec<f32>, r: Vec<f32>) -> std.json.Value { h_json("{\"x\":0${sound_said(l, r, 120.0)}}") }
+priv fn ms_in(v: std.json.Value, name: str) -> std.json.Value { match v.get_view(name) { .Some(x) => x.to_owned(), .None => std.json.Value.Null } }
+priv fn ms_rows(v: std.json.Value, name: str) -> Vec<std.json.Value> { let x = ms_in(v, name); if x is .List { items: all } { let out: Vec<std.json.Value> = []; for k in 0..all.len() { out.push(all[k].clone()) }; return out }; [] }
+priv fn ms_at(v: std.json.Value, name: str) -> f64 { match v.get_view(name) { .Some(x) => x.as_f64() ?? -999.0, .None => -998.0 } }
+// Four strokes, half a second (a beat) apart, each a tone that rises in `rise` ms and falls 20 dB in 115 ms.
+priv fn ms_strokes(hz: f64, rise: f64) -> Vec<f32> {
+    let x: Vec<f32> = []
+    for n in 0..96000u64 {
+        let u = (n % 24000).to_f64()
+        x.push((0.5 * std.f64.min(u / 48.0 / rise, 1.0) * std.f64.exp(-u / 2400.0) * std.f64.sin(2.0 * std.f64.PI * hz * u / 48000.0)).to_f32())
+    }
+    x
+}
+test "a measured sound: where it starts, how it rises and falls, its note, its band and its width" {
+    let text = ""
+    for (hz, key, band) in [(220.0f64, 57.0f64, "120-250"), (41.2034, 28.0, "20-60"), (1760.0, 93.0, "1000-2000"), (3000.0, 102.23, "2000-4000")] {
+        let x = ms_strokes(hz, 20.0)
+        let v = ms_said(x, x)
+        let starts = match v.get_view("starts_at") { .Some(s) => s.encode(), .None => "none" }
+        if starts != "[0.0,1.0,2.0,3.0]" && starts != "[0.01,1.01,2.01,3.01]" { text = "$text $hz starts $starts;" }
+        let hit = ms_in(v, "loudest_start")
+        if (ms_at(hit, "rises_in_ms") - 14.0).abs() > 8.0 || (ms_at(hit, "falls_20_db_in_ms") - 110.0).abs() > 15.0 { text = "$text $hz hit ${hit.encode()};" }
+        if ms_at(ms_in(v, "bands"), band) < -0.6 { text = "$text $hz bands ${(ms_in(v, "bands")).encode()};" }
+        let wide = ms_in(v, "width")
+        if ms_at(wide, "alike") != 1.0 || ms_at(wide, "sides_db") != -60.0 { text = "$text width ${wide.encode()};" }
+        let rows = ms_rows(v, "over_time")
+        if rows.len() != 16 { text = "$text rows ${rows.len()};"; continue }
+        // The rows that are loud: four strokes have at least four.
+        let (loud, seen) = (-99.0f64, 0u64)
+        for q in rows { loud = std.f64.max(loud, ms_at(q, "db")) }
+        for q in rows {
+            if ms_at(q, "db") < loud - 4.0 { continue }
+            seen = seen + 1
+            // A low note that falls while one looks at it reads a little high, or not at all.
+            if hz < 60.0 && ms_in(q, "key").encode() == "null" { continue }
+            if (ms_at(q, "key") - key).abs() > (if hz < 60.0 { 0.2 } else { 0.06 }) { text = "$text $hz key ${q.encode()};" }
+            if (ms_at(q, "bright_hz") / hz - 1.0).abs() > 0.15 { text = "$text $hz bright ${q.encode()};" }
+        }
+        if seen < 4 || seen > 9 { text = "$text $hz $seen loud rows;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a measured sound that is silent, too short, noise, or only on the sides" {
+    let text = ""
+    let none: Vec<f32> = Vec.filled(9000, 0.0f32)
+ if ms_in(ms_said(none, none), "heard").encode() != "null" { text = "$text silence;" }
+    if !sound_said([], [], 120.0).starts_with(",\"heard\":null") { text = "$text nothing;" }
+    let short: Vec<f32> = Vec.filled(700, 0.5f32)
+    let _ = ms_said(short, short)
+    let (a, b, c): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
+    let s = 1u64
+    for n in 0..48000u64 {
+        s = (s * 16807) % 2147483647
+        let x = 0.3 * (s.to_f64() / 1073741824.0 - 1.0)
+        a.push(x.to_f32())
+        let y = 0.3 * std.f64.sin(2.0 * std.f64.PI * 330.0 * n.to_f64() / 48000.0)
+        b.push(y.to_f32())
+        c.push((-y).to_f32())
+    }
+    let v = ms_said(a, a)
+    let rows = ms_rows(v, "over_time")
+    for q in rows { if ms_in(q, "key").encode() != "null" { text = "$text noise has a key;"; break } }
+    // White noise: every octave 3 dB more than the one below.
+    let bands = ms_in(v, "bands")
+    if (ms_at(bands, "8000-16000") - ms_at(bands, "2000-4000") - 6.0).abs() > 0.8 || (ms_at(bands, "8000-16000") + 4.77).abs() > 0.5 { text = "$text noise ${bands.encode()};" }
+    let w = ms_said(b, c)
+    let wide = ms_in(w, "width")
+    let first = ms_at(ms_rows(w, "over_time")[5], "key")
+    if ms_at(wide, "alike") != -1.0 || ms_at(wide, "sides_db") < 60.0 || (first - 64.02).abs() > 0.05 { text = "$text sides ${wide.encode()} $first;" }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a chord, and a note too high to tell, has no key; one with a weak lowest tone has" {
+    let text = ""
+    // Of tones with `many` overtones each; the lowest `weak` as loud as it should be.
+    for (keys, many, weak, wants) in [([60.0f64, 64.0, 67.0], 1u64, 1.0f64, -1.0f64), ([60.0, 64.0, 67.0], 11, 1.0, -1.0), ([60.0, 67.0, 60.0], 1, 1.0, -1.0), ([36.0, 43.0, 36.0], 11, 1.0, -1.0), ([60.0, 65.0, 67.0], 11, 1.0, -1.0),
+        ([110.0, 110.0, 110.0], 1, 1.0, -1.0), ([127.0, 127.0, 127.0], 1, 1.0, -1.0), ([48.0, 48.0, 48.0], 11, 1.0, 48.0), ([48.0, 48.0, 48.0], 11, 0.1, 48.0), ([36.0, 60.0, 67.0], 11, 1.0, 36.0), ([104.0, 104.0, 104.0], 2, 1.0, 104.0)] {
+        let x: Vec<f32> = []
+        for n in 0..48000u64 {
+            let v = 0.0f64
+            for key in keys { let hz = 440.0 * std.f64.exp2((key - 69.0) / 12.0); for h in 1..many + 1 { v = v + 0.1 / h.to_f64() * (if h == 1 { weak } else { 1.0 }) * std.f64.sin(2.0 * std.f64.PI * hz * (h * n).to_f64() / 48000.0) } }
+            x.push(v.to_f32())
+        }
+        let (there, wrong) = (0u64, 0u64)
+        for q in ms_rows(ms_said(x, x), "over_time") { if ms_in(q, "key").encode() != "null" { there = there + 1; if (ms_at(q, "key") - wants).abs() > 0.06 { wrong = wrong + 1 } } }
+        if wrong > 0 || (wants > 0.0 && there < 14) { text = "$text ${keys[0]} ${keys[1]} $many $weak: $there $wrong;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "one part measured alone, and the tops of all parts" {
+    let song = c2_late("{\"as\":\"up\",\"do\":\"lift\",\"db\":6}", "[[0,1]]", "")
+    let p = plan_of(song)?
+    let shelf = h_tone_of(220.0)
+    let (w, a) = (try { measure_said(p, shelf, song, .None)? } catch { _ => "{}" }, try { measure_said(p, shelf, song, .Some(0))? } catch { _ => "{}" })
+    off(move shelf)
+    let (whole, alone) = (h_json(w), h_json(a))
+    let text = ""
+    if ms_in(alone, "part").encode() != "\"lead\"" || whole.get_view("part").is_some() || alone.get_view("parts").is_some() { text = "$text names;" }
+    if (ms_at(alone, "lufs") - ms_at(whole, "lufs")).abs() > 0.011 { text = "$text ${ms_at(alone, "lufs")} ${ms_at(whole, "lufs")};" }
+    let parts = ms_rows(whole, "parts")
+    if parts.len() != 1 || (ms_at(parts[0], "peak_db") + 7.98).abs() > 0.11 { text = "$text ${whole.encode()[0..80]} ${parts.len()};" }
+    std.test.assert_eq(text, text == "", true)
+}

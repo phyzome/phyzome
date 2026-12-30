@@ -1,0 +1,100 @@
+namespace one
+
+// What rings behind the last beat. Two seconds of song at 120 a minute: 4 beats, 96000 frames.
+
+priv const R_PING: str = "{\"title\":\"Ping\",\"knobs\":{},\"voice\":[{\"as\":\"s\",\"do\":\"sine\"},{\"as\":\"g\",\"do\":\"gate\",\"attack\":1,\"release\":5}],\"out\":\"s * g\",\"ends\":\"g\",\"after\":[AFTER]}"
+priv fn r_song(after: str, notes: str) -> std.json.Value { h_json("{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":4,\"sounds\":{\"ping\":${R_PING.replace("AFTER", after)}},\"lines\":{\"n\":[$notes]},\"parts\":{\"p\":{\"sound\":\"ping\",\"line\":\"n\"}}}") }
+priv fn r_all(p: Plan, shelf: takes.Shelf, block: u64) -> (Vec<f32>, Vec<f32>) {
+    let a = player_with(p, shelf, false)
+    let _ = hear(mut a, p, shelf, p.frames, 4096)
+    let both = hear(mut a, p, shelf, RING_MOST, block)
+    let (l, r): (Vec<f32>, Vec<f32>) = ([], [])
+    for i in 0..RING_MOST { l.push(both[2 * i]); r.push(both[2 * i + 1]) }
+    (move l, move r)
+}
+priv fn r_ring(p: Plan, shelf: takes.Shelf) -> (Ring, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (l, r) = r_all(p, shelf, 4096)
+    let was = l.clone()
+    let end = ring_ends(mut l, mut r)
+    (end, move l, move r, move was)
+}
+priv fn r_song_rings(after: str, notes: str) -> (Ring, Vec<f32>, Vec<f32>, Vec<f32>) fails { Wrong } {
+    let p = plan_of(r_song(after, notes))?
+    let none = takes.Shelf.new()
+    let got = r_ring(p, none)
+    none.end_empty()
+    move got
+}
+priv const R_LAST: str = "[3.5,0.25,69,100]"
+
+test "a room rings out, and nothing of it above -80 dB is lost" {
+    let (end, l, r, was) = r_song_rings("{\"as\":\"e\",\"do\":\"room\",\"add\":0.5,\"time\":2}", R_LAST)?
+    std.test.assert_eq("${end.frames} ${end.faded}", end.frames > 24000 && end.frames < RING_MOST && !end.faded, true)
+    assert l == was
+    assert l[end.frames - 1].abs() >= 0.0001 || r[end.frames - 1].abs() >= 0.0001
+    for i in end.frames..RING_MOST { assert l[i].abs() < 0.0001 && r[i].abs() < 0.0001 }
+}
+test "an echo with much feedback goes on to the last second of twelve, and fades there" {
+    let (end, l, r, was) = r_song_rings("{\"as\":\"e\",\"do\":\"echo\",\"add\":1,\"beats\":0.5,\"again\":0.95,\"cutoff\":16000}", R_LAST)?
+    std.test.assert_eq("${end.frames} ${end.faded}", end.frames == RING_MOST && end.faded, true)
+    let last = RING_MOST - 48000
+    assert l[0..last] == was[0..last]
+    assert l[RING_MOST - 1] == 0.0 && r[RING_MOST - 1] == 0.0
+    let (before, after) = (0.0f32, 0.0f32)
+    for i in last..RING_MOST { before = std.f32.max(before, was[i].abs()); assert l[i].abs() <= was[i].abs() }
+    for i in RING_MOST - 4800..RING_MOST { after = std.f32.max(after, l[i].abs()) }
+    std.test.assert_eq("$before $after", before > 0.001 && after < 0.03 * before, true)
+}
+test "an echo that comes back after more than half a second of silence is not lost" {
+    // Two beats and a half are 1.25 s: between the note and its repeat nothing is heard.
+    let (end, l, _, _) = r_song_rings("{\"as\":\"e\",\"do\":\"echo\",\"add\":0.5,\"beats\":2.5,\"again\":0}", R_LAST)?
+    let quiet = 0u64
+    while quiet < RING_MOST && l[quiet].abs() < 0.0001 { quiet = quiet + 1 }
+    std.test.assert_eq("${end.frames} $quiet ${end.faded}", quiet > 24000 && end.frames > quiet && end.frames < 96000 && !end.faded, true)
+}
+test "a song that ends in silence gets not one frame more" {
+    for notes in ["[0,0.25,69,100]", ""] {
+        let (end, _, _, _) = r_song_rings("", notes)?
+        assert end.frames == 0 && !end.faded
+    }
+}
+test "a sound that never ends fades out" {
+    // A note that is held for far longer than the song.
+    let (end, l, _, _) = r_song_rings("", "[3,400,69,100]")?
+    assert end.frames == RING_MOST && end.faded && l[RING_MOST - 1] == 0.0
+}
+test "a recording that is longer than the song goes on to its own end, or fades" {
+    // From beat 3 on: half a second lies in the song. The first ends 1.5 s behind it, with 3 ms of its own fade.
+    let both: Vec<(f64, u64, bool)> = [(2.0, 72000, false), (60.0, RING_MOST, true)]
+    for (to, frames, faded) in both {
+        let p = plan(change(taped("", "{\"as\":\"a\",\"at\":15,\"of\":\"long\",\"from\":0,\"to\":$to}", "")))?
+        let shelf = on_shelf([takes.missing(""), level(4800000, 0.25, 0.25)])
+        let (end, _, _, _) = r_ring(p, shelf)
+        std.test.assert_eq("$to: ${end.frames} ${end.faded}", end.frames <= frames && end.frames + 4 > frames && end.faded == faded, true)
+        off(move shelf)
+    }
+}
+test "numbers alone: the edge of -80 dB, either side, the last half second, broken sound" {
+    let (l, r) = (Vec.filled(RING_MOST, 0.0f32), Vec.filled(RING_MOST, 0.0f32))
+    l[1000] = 0.000099
+    assert ring_ends(mut l, mut r).frames == 0
+    r[700] = -0.0002
+    assert ring_ends(mut l, mut r).frames == 701
+    // Just before the last half second it has ended; within it, it still goes on.
+    l[RING_MOST - 24001] = 0.5
+    let end = ring_ends(mut l, mut r)
+    assert end.frames == RING_MOST - 24000 && !end.faded && l[RING_MOST - 24001] == 0.5
+    l[RING_MOST - 24000] = 0.5
+    let on = ring_ends(mut l, mut r)
+    assert on.frames == RING_MOST && on.faded && l[RING_MOST - 24000] < 0.5
+    let none: Vec<f32> = []
+    let nor: Vec<f32> = []
+    assert ring_ends(mut none, mut nor).frames == 0
+}
+test "blocks of any size give the same ring" {
+    let p = plan_of(r_song("{\"as\":\"e\",\"do\":\"room\",\"add\":0.5,\"time\":1}", R_LAST))?
+    let none = takes.Shelf.new()
+    let (a, b) = (r_all(p, none, 256), r_all(p, none, 1111))
+    none.end_empty()
+    assert a.0 == b.0 && a.1 == b.1
+}

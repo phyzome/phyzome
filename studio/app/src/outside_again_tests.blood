@@ -1,0 +1,78 @@
+namespace app
+
+// Another program changes its mind, and what a saved song keeps beside its text. A song.
+
+test "another program takes its own change back: the question is over, and the next step is saved" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("again-back", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let i = ss_find_part(sess.current_info, "pad")
+        atomic_write_text(path, with_changes(json, ["{\"set\":\"bpm\",\"to\":131}"])?)?
+        let .Some(one_) = sess.poll_external(1u64, true) else { assert false; return }
+        assert !one_.cleared && sess.has_external_changes && sess.current_info.bpm == 131.0
+        atomic_write_text(path, json)?
+        let .Some(two) = sess.poll_external(2u64, true) else { assert false; return }
+        assert two.cleared && !sess.has_external_changes && sess.question.is_none() && sess.current_info.bpm == 140.0
+        std.test.assert_eq("the next step", put(mut sess, step(i, "pad", "gain", 0.5, "")), "")
+        assert !sess.has_external_changes && read_song_file(path)? != json
+    }
+}
+
+test "two changes from outside, one after the other: the window has the last one, the bar names all of it, and Refuse takes back both" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("again-twice", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let i = ss_find_part(sess.current_info, "growl")
+        let k = sess.current_info.parts[i].knob_slot("drive") ?? 0u64
+        let was = sess.current_info.parts[i].knobs[k].now
+        atomic_write_text(path, with_changes(json, ["{\"set\":\"=parts.growl.set.drive\",\"to\":0.25}"])?)?
+        assert sess.poll_external(1u64, true).is_some()
+        assert (sess.current_info.parts[i].knobs[k].now - 0.25).abs() < 0.001 && was > 0.3
+        // The knob goes home, and the tempo is another.
+        atomic_write_text(path, with_changes(json, ["{\"set\":\"bpm\",\"to\":131}"])?)?
+        let .Some(two) = sess.poll_external(2u64, true) else { assert false; return }
+        assert !two.cleared && two.info.bpm == 131.0 && (two.info.parts[i].knobs[k].now - was).abs() < 0.001
+        std.test.assert_eq("the bar", two.ui_diff.summaries.len(), 1u64)
+        assert two.ui_diff.summaries[0].starts_with("Tempo 140 to 131")
+        assert sess.refuse_external().is_some() && read_song_file(path)? == json && sess.current_info.bpm == 140.0
+    }
+}
+
+test "a saved song keeps its rights, and a link to it stays a link with the versions beside the song itself" {
+    provide { std.sys.Host } {
+        let path = saved_as("again-link", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let dir = path[0..path.len() - 10].clone()
+        // Not the rights a new file gets.
+        st_mode(path, 416u32)?
+        std.sys.Fs.symlink("song.json", "$dir/link.json")?
+        let sess = SongSession.open("$dir/link.json", .None)?
+        std.test.assert_eq("a step", put(mut sess, step(ss_find_part(sess.current_info, "sub"), "sub", "gain", 0.21, "")), "")
+        assert std.sys.Fs.stat("$dir/link.json")?.kind is .Symlink
+        std.test.assert_eq("rights", std.sys.Fs.stat(path)?.mode & 511u16, 416u16)
+        assert read_song_file(path)? == sess.history.current_json()
+        assert std.sys.Fs.exists("$dir/song versions")? && !std.sys.Fs.exists("$dir/link versions")?
+    }
+}
+
+test "the list of versions says in words what each step was: notes, tempo, a lock" {
+    provide { std.sys.Host } {
+        let path = saved_as("again-words", read_song_file("studio/tests/studio/new-song.json")?)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        let i = ss_find_part(sess.current_info, "sub")
+        let (a, b) = (live.NoteInfo { beat: 0.5, len: 0.75, key: 45, vel: 105u8 }, live.NoteInfo { beat: 1.5, len: 0.5, key: 47, vel: 105u8 })
+        assert put(mut sess, step(i, "sub", app_ui.NOTES_EDIT_KEY, 0.0, "${note_word("put", a, a)};${note_word("put", b, b)}")) == ""
+        assert put(mut sess, step(i, "sub", app_ui.NOTES_EDIT_KEY, 0.0, note_word("del", a, a))) == ""
+        assert put(mut sess, step(std.u64.MAX, "", app_ui.TEMPO_KEY, 150.0, "")) == ""
+        assert put(mut sess, step(i, "sub", "__lock__", 1.0, "")) == "" && put(mut sess, step(i, "sub", "__lock__", 0.0, "")) == ""
+        let .Some(log) = sess.log else { assert false; return }
+        let said = ""
+        for e in log.list() { said = "$said${e.what}|" }
+        std.test.assert_eq("what they say", said, "the song as it was found|sub: 2 notes added|sub: 1 note deleted|Tempo 140 to 150|sub: locked|sub: unlocked|")
+    }
+}

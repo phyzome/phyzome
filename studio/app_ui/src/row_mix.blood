@@ -1,0 +1,73 @@
+namespace app_ui
+
+// The volume and the side of a part under the hand, and how loud it is for the eye.
+
+/// So many points up or down turn it from the middle to one side.
+pub const PAN_PULL: f32 = 60.0
+
+/// How loud each part is for the eye: 0 silent, 1 as loud as it gets.
+pub fn StudioState.sync_loud(mut s: StudioState, levels: [f32], seconds: f32) {
+    // Up at once, down slowly; with the Mac's Reduce Motion slowly both ways.
+    let (up, down): (f32, f32) = if s.calm { (1.2, 1.2) } else { (0.025, 0.32) }
+    for i in 0..std.num.min(32u64, levels.len()) {
+        let to = if i < s.song.parts.len() && s.is_heard(i) { loud_of(levels[i]) } else { 0.0 }
+        let by = 1.0 - std.f32.exp(-seconds / if to > s.loud[i] { up } else { down })
+        let now = s.loud[i] + (to - s.loud[i]) * by
+        s.loud[i] = if to == 0.0 && now < 0.004 { 0.0 } else { now }
+    }
+    step_back(mut s, seconds)
+}
+
+/// Nothing plays: every part is silent.
+pub fn StudioState.rest_loud(mut s: StudioState) {
+    for i in 0..32u64 { s.loud[i] = 0.0 }
+    if s.card_back.part != "" { s.card_back = no_back() }
+    if s.last_note.part != "" && s.live_notes.n == 0u64 { s.last_note = no_last_note() }
+}
+
+// By the ear, not by the number: from 42 dB under full to 6 dB under it.
+fn loud_of(level: f32) -> f32 {
+    if !(level > 0.0079) { return 0.0 }
+    ((20.0 * std.f32.log10(level) + 42.0) / 36.0).clamp(0.0, 1.0)
+}
+
+fn between(a: u32, b: u32, t: f32) -> ui.Color {
+    let out = 0u32
+    for k in 0..3u32 {
+        let by = 8u32 * (2u32 - k)
+        let (x, y) = (((a >> by) & 255u32).to_f32(), ((b >> by) & 255u32).to_f32())
+        out = (out << 8u32) | (x + (y - x) * t).round().to_u32()
+    }
+    ui.Color.from_rgb(out, 1.0)
+}
+
+/// Where a pan stands, in words.
+pub fn pan_words(pan: f32) -> str {
+    let n = (pan.abs() * 100.0).round().to_u64()
+    if n == 0u64 { "middle" } else if pan < 0.0 { "left $n" } else { "right $n" }
+}
+
+/// What stands at the end of the row: the level, and while the hand turns the pan where that stands.
+fn row_reading(s: StudioState, i: u64) -> str {
+    if i >= 32u64 { return format_decibels(1.0) }
+    if s.mix_drag_on && s.mix_drag_is_pan && s.mix_drag_part == i { pan_words(s.part_pan[i]) } else { format_decibels(s.part_gain[i].to_f64()) }
+}
+
+/// Whether a press at `x` is on the handle of a level: it takes hold there, and nothing is changed before it is pulled.
+fn on_handle(x: f32, w: f32, gain: f32) -> bool { w > 10.0 && (x - handle_x(w, gain)).abs() <= HANDLE_PT }
+/// Where the handle of a level this wide stands.
+pub fn handle_x(w: f32, gain: f32) -> f32 { 4.0 + gain_to_turn(gain.to_f64()).to_f32() * (w - 8.0) }
+const HANDLE_PT: f32 = 8.0
+/// A held handle whose hand trembles by less is not pulled.
+const HANDLE_STILL: f32 = 2.0
+
+/// Escape, or the Mac takes the hand away: the volume or the side is what it was, and no step is made of it.
+fn cancel_mix_drag(mut s: StudioState) {
+    if !s.mix_drag_on { return }
+    let i = s.mix_drag_part
+    s.mix_drag_on = false
+    if s.mix_drag_moved && i < s.song.parts.len() {
+        if s.mix_drag_is_pan { set_part_pan(mut s, i, s.mix_drag_was) } else { set_part_gain(mut s, i, s.mix_drag_was) }
+    }
+    s.mix_drag_moved = false
+}

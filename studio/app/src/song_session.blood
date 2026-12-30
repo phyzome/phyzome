@@ -1,0 +1,298 @@
+namespace app
+
+// The song that is open: its file, each change saved at once, and the steps back and forward.
+
+pub enum CommitResult {
+    Saved { label: str },
+    Unchanged,
+    Stale { why: str },
+}
+
+pub struct UndoRedoOutcome {
+    pub json: str,
+    pub info: live.SongInfo,
+    pub diff: live.SongDiff,
+    pub label: str,
+}
+
+pub struct ExternalReload {
+    pub json: str,
+    pub info: live.SongInfo,
+    pub ui_diff: live.SongDiff,
+    pub cleared: bool,
+}
+
+struct BlockWas {
+    before: str,
+    after: str,
+    part: str,
+    step: BlockStep
+}
+
+/// The song a block is pulled home to. None: it is a step like any other.
+fn SongSession.way_home(sess: SongSession, now: str, edit: app_ui.PendingFileEdit) -> Option<str> fails { live.LiveError } {
+    if edit.param_key != app_ui.BLOCK_EDIT_KEY || goes_over(edit.word_val) { return .None }
+    let .Some(w) = sess.block_was else { return .None }
+    if w.after == now && w.part == edit.part_id && goes_home(w.step, block_step(edit.word_val)?) { .Some(w.before.clone()) } else { .None }
+}
+
+fn SongSession.remember_block(mut sess: SongSession, before: str, after: str, edit: app_ui.PendingFileEdit) {
+    if edit.param_key != app_ui.BLOCK_EDIT_KEY { return }
+    let step = block_step(edit.word_val) catch { live.LiveError { .. } => return }
+    sess.block_was = .Some(BlockWas { before: before.clone(), after: after.clone(), part: edit.part_id.clone(), step })
+}
+
+pub struct Question { base: str, base_info: live.SongInfo, changed: str }
+
+pub struct SongSession {
+    pub path: str,
+    /// The song as it is now.
+    pub history: live.EditHistory,
+    pub baseline_json: str,
+    pub baseline_info: live.SongInfo,
+    pub current_info: live.SongInfo,
+    pub last_written_rev: str,
+    pub has_external_changes: bool,
+    /// The other program's change, asked about as long as it is the newest one: the song before it, and the song with it.
+    question: Option<Question> = .None,
+    /// Redo brought it back: the bar asks again, in its own words.
+    asks_again: bool = false,
+    /// What waits for what, with another program on the same song.
+    together: Together = Together {},
+    /// A step of the hand built on that change, so it can no longer be refused by itself. Said once.
+    pub took_it_in: bool,
+    /// Undo or Redo is at work.
+    steps_over: bool,
+    pub last_poll_ns: u64,
+    /// Why the last Undo, Redo or Refuse could not be written; empty when another program changed the song.
+    pub not_written: str,
+    /// Why the last step of the hand is not in the song's file, until one is saved again or it was said on leaving.
+    unsaved: str = "",
+    /// So many sound files came in since it was opened.
+    files_in: u64 = 0,
+    /// The part that the last step with a whole part was about, by the name it has now.
+    pub part_now: str,
+    /// Its versions, and what they say. None only while a step has them in its hand, see `take_log`.
+    log: Option<versions.Versions>,
+    says: LogSays,
+    step_over: u64,
+    /// The earlier version that was opened last, and for how many versions the menu has rows. See version_open.blood.
+    open_version: Option<OpenVersion> = .None,
+    rows_of: u64 = 0u64,
+    /// The number of the newest version when the song was opened.
+    older: u64,
+    /// What is in the file while the song brought over from it could not be written; or empty.
+    brought_from: str,
+    /// Why a change from outside is not taken over, once for each; or empty.
+    pub outside_why: str,
+    priv refused_rev: str,
+    // A file from outside that is no song: which one, and since when.
+    priv broken_rev: str,
+    priv broken_since: u64,
+    /// It has stood there longer than a slow writer needs.
+    pub file_broken: bool,
+    /// What stands there is a whole song, of the form from before.
+    file_early: bool = false,
+    /// Steps with the same number are one Undo: set for each movement of the hand.
+    hand: u64,
+    /// Something that is wrong, for the person to know at once, until the window has said it. See `say_trouble`.
+    trouble: str = "",
+    /// Something more to say about the step just written, or empty.
+    pub adds: str,
+    /// What there was no room for at opening; said with the first step.
+    later: str,
+    /// The last block that was moved: the song before and after, the part, and how.
+    block_was: Option<BlockWas>,
+    /// What is on its way to the disk, while somebody writes beside the window. See ahead_of_disk.blood.
+    desk: KeepDesk = KeepDesk {},
+}
+
+/// The second word named the old command-line program. Nothing reads it; it goes when run_window.blood is free again.
+pub fn SongSession.open(given: str, _: Option<str>)
+    -> SongSession needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, live.LiveError }
+{
+    let path = real_song(given)
+    let leads = leads_out(given, path)
+    let Brought { json, said: brought, from } = read_brought(path, "")?
+    let info = read_song(json)?
+    let base_info = clone_song_info(info)
+    let rev = live.json_revision_hash(json)
+    let history = live.EditHistory.new(json.clone())
+    let log = log_for(path)
+    let sess = SongSession {
+        log: .Some(move log),
+        says: no_log_says(),
+        step_over: 0u64,
+        older: 0u64,
+        brought_from: move from,
+        outside_why: "",
+        refused_rev: "",
+        broken_rev: "",
+        broken_since: 0u64,
+        file_broken: false,
+        hand: 0u64,
+        adds: if brought != "" { move brought } else { silent_says(json, "") },
+        later: "",
+        not_written: "",
+        part_now: "",
+        path: path.clone(),
+        history: move history,
+        baseline_json: json,
+        baseline_info: move base_info,
+        current_info: move info,
+        last_written_rev: rev,
+        has_external_changes: false,
+        took_it_in: false,
+        steps_over: false,
+        last_poll_ns: 0u64,
+        block_was: .None,
+    }
+    sess.look_ahead()
+    sess.older = sess.says.newest
+    // Said at once, before a step is made that cannot be kept.
+    let why = cannot_save(path)
+    if why != "" {
+        sess.trouble = why
+        sess.later = move leads
+    }
+    else if leads != "" {
+        // There is room for one line: what else there is to say comes with the first step.
+        let wrong = sess.take_trouble()
+        sess.later = if wrong != "" { move wrong } else { sess.adds.clone() }
+        sess.adds = move leads
+    }
+    sess
+}
+
+/// What is wrong, once: the caller says it.
+fn SongSession.take_trouble(mut sess: SongSession) -> str {
+    let out = sess.trouble.clone()
+    sess.trouble = ""
+    out
+}
+
+/// Says in the bar what is wrong with keeping this song. One that was not saved is the worse news, and stays.
+fn say_trouble(mut app: app_ui.StudioState, mut sess: SongSession) {
+    let why = sess.take_trouble()
+    // That a song was not opened is said once, at the start: what is wrong with this one comes with the next step.
+    if why != "" && is_from_early(app.notice_text) { sess.later = if sess.later == "" { move why } else { "$why\n${sess.later}" }; return }
+    if why != "" && !app.notice_text.starts_with("save failed") && !app.notice_text.starts_with(CANNOT_SAVE) { app.notice_text = why }
+}
+
+// What was done to the notes, counted: "3 notes moved".
+priv fn note_words(steps: str) -> str {
+    let how: [str; 5] = ["added", "deleted", "moved", "resized", "made louder or softer"]
+    let count: [u64; 5] = [0u64; 5]
+    for one in steps.split(";") {
+        let k = if one.starts_with("put|") || one.starts_with("add|") { 0u64 } else if one.starts_with("del|") { 1u64 }
+            else if one.starts_with("move|") { 2u64 } else if one.starts_with("pull|") { 3u64 } else { 4u64 }
+        count[k] = count[k] + 1u64
+    }
+    let out = ""
+    for k in 0..5u64 {
+        if count[k] == 0u64 { continue }
+        let more = "${count[k]} ${if count[k] == 1u64 { "note" } else { "notes" }} ${how[k]}"
+        out = if out == "" { move more } else { "${out}, ${more}" }
+    }
+    move out
+}
+
+// 140, not 140.0.
+priv fn plain_number(x: f64) -> str {
+    let s = "${x}"
+    if s.ends_with(".0") { s[0..s.len() - 2u64].clone() } else { move s }
+}
+
+priv fn edit_words(edit: app_ui.PendingFileEdit, label: str, bpm: f64) -> str {
+    let key = edit.param_key.clone()
+    let word = edit.word_val.clone()
+    if key == app_ui.MASTER_KEY { return "Master volume ${app_ui.gain_words(edit.num_val)}" }
+    if key == app_ui.SONG_EDIT_KEY { return label.clone() }
+    if key == app_ui.TEMPO_KEY { return "Tempo ${plain_number(bpm)} to ${plain_number(edit.num_val)}" }
+    if edit.called != "" {
+        return if edit.part_id == "" || edit.called.starts_with("${edit.part_id}: ") { edit.called.clone() } else { "${edit.part_id}: ${edit.called}" }
+    }
+    if key == "__note_edit__" { return "${edit.part_id}: ${note_words(word)}" }
+    if key == "__lock__" {
+        let on = if edit.is_word { word == "true" } else { edit.num_val != 0.0 }
+        return "${edit.part_id}: ${if on { "locked" } else { "unlocked" }}"
+    }
+    if key.starts_with("__lane_") {
+        let fields: Vec<str> = word.split("|")
+        let how = if key == "__lane_point__" { "one point" } else if key == "__lane_values__" { "movement put back" } else { "moved over the song" }
+        return "${edit.part_id}: ${fields[0u64]}, ${how}"
+    }
+    if key.starts_with("__") { return if edit.part_id == "" { label.clone() } else { "${edit.part_id}: ${label}" } }
+    if key == "main" { return "${edit.part_id}: knobs on Main" }
+    if edit.is_word { "${edit.part_id}: ${key} ${word}" } else { "${edit.part_id}: ${key} ${edit.num_val}" }
+}
+
+pub fn SongSession.commit_edit(mut sess: SongSession, edit: app_ui.PendingFileEdit)
+    -> CommitResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, live.LiveError }
+{
+    sess.adds = ""
+    // Beside the window it is compared by the one who writes, right before the song goes into its place.
+    let disk_json = if sess.desk.beside { sess.known_text() } else { read_song_file(sess.path)? }
+    let disk_rev = live.json_revision_hash(disk_json)
+    if disk_rev != sess.history.current_revision() && (sess.brought_from == "" || disk_json != sess.brought_from) {
+        return .Stale { why: "file changed externally — keeping external version" }
+    }
+
+    let label = if edit.called != "" {
+        edit.called.clone()
+    } else if edit.param_key == "__off_mask__" {
+        "${edit.part_id} effects"
+    } else if edit.param_key == app_ui.TEMPO_KEY {
+        "Tempo"
+    } else if edit.param_key == app_ui.MASTER_KEY {
+        "Master volume ${app_ui.gain_words(edit.num_val)}"
+    } else if edit.param_key == "__note_edit__" {
+        let several = edit.word_val.contains(";")
+        if edit.word_val.starts_with("put|") || edit.word_val.starts_with("add|") {
+            if several { "Add notes" } else { "Add note" }
+        } else if edit.word_val.starts_with("del|") {
+            if several { "Delete notes" } else { "Delete note" }
+        } else if edit.word_val.starts_with("move|") {
+            if several { "Move notes" } else { "Move note" }
+        } else if edit.word_val.starts_with("pull|") {
+            if several { "Resize notes" } else { "Resize note" }
+        } else if edit.word_val.starts_with("mod|") {
+            "Note strength"
+        } else {
+            "Edit note"
+        }
+    } else if edit.param_key == "main" {
+        "${edit.part_id} Main"
+    } else if edit.param_key == "__lane_point__" {
+        "${edit.part_id} lane point"
+    } else if edit.param_key == "__lane_transform__" {
+        "${edit.part_id} lane transform"
+    } else if edit.param_key == "__lane_values__" {
+        "${edit.part_id} movement put back"
+    } else {
+        "${edit.part_id} ${edit.param_key}"
+    }
+
+    // The words a version is kept under.
+    let what = edit_words(edit, label, sess.current_info.bpm)
+
+    sess.commit_new(disk_json, edit, label, what)?
+}
+
+priv fn apply_history_step(mut sess: SongSession, is_undo: bool) -> Option<UndoRedoOutcome> needs { std.sys.Fs, std.sys.Clock } {
+    sess.not_written = ""
+    sess.adds = ""
+    sess.step_new(is_undo)
+}
+
+pub fn SongSession.undo(mut sess: SongSession) -> Option<UndoRedoOutcome> needs { std.sys.Fs, std.sys.Clock } {
+    let got = apply_history_step(mut sess, true)
+    sess.weighs(got.is_some(), sess.not_written)
+    got
+}
+
+pub fn SongSession.redo(mut sess: SongSession) -> Option<UndoRedoOutcome> needs { std.sys.Fs, std.sys.Clock } {
+    let got = apply_history_step(mut sess, false)
+    sess.weighs(got.is_some(), sess.not_written)
+    got
+}

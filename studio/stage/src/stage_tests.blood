@@ -1,0 +1,320 @@
+namespace stage
+
+// Steps in a fixed order, on one thread. `fill` may be called from any.
+fn book(ids: [u64]) -> takes.Library { let b = takes.Library.new(); for id in ids { b.keep(tape(id, 96000)) }; move b }
+// A song without a fault in it; `change` says whether somebody took it.
+fn change(door: Door, b: takes.Library, id: u64, gain: f64) -> bool { if planned(id, 96000, gain, false) is .Some(p) { send(door, ready(b, move p)) } else { false } }
+fn block(side: u64, door: Door, n: u64) -> Vec<f32> { let l: Vec<f32> = Vec.filled(n, 0.0f32); let r = l.clone(); assert fill(side, door, mut l[..], mut r[..]); assert l == r; l }
+fn both(side: u64, door: Door, n: u64) -> Vec<f32> { let l: Vec<f32> = Vec.filled(n, 0.0f32); let r = l.clone(); assert fill(side, door, mut l[..], mut r[..]); for x in r { l.push(x) }; l }
+fn gone(door: Door) -> (u64, u64, u64) { (door.watch.tapes.load(.Relaxed), door.songs.load(.Relaxed), door.watch.tapes_inside.load(.Relaxed) + door.songs_inside.load(.Relaxed) + door.lost.load(.Relaxed)) }
+fn forget(mut b: takes.Library, door: Door) { b.only(std.Set.new(), door.watch) }
+fn done(side: u64, door: Door) -> Count needs { std.sys.Clock } { close(side, door) ?? Count { songs: 0, waited: 0, kept: 0, lost: 99 } }
+
+test "a song goes over into the next in 4 ms, and the old one goes back at once with a recording nobody else holds" {
+    provide { std.sys.Clock.Live } {
+        let (door, side, b) = (Door.new(), side_new(false), book([1, 2]))
+        let (one_, two) = (tape(1, 96000), tape(2, 96000))
+        assert change(door, b, 1, 1.0)
+        let x = block(side, door, 1008)
+        for i in 0..1008u64 { assert x[i] == one_.l[i] }
+        assert change(door, b, 2, 0.5)
+        forget(mut b, door)
+        // The first recording is only in the song that plays now. The first block uses it up.
+        let y = block(side, door, 100)
+        assert gone(door) == (0, 0, 0)
+        assert fetch(door)
+        assert gone(door) == (1, 1, 0)
+        for v in block(side, door, 500) { y.push(v) }
+        for i in 0..600u64 {
+            // The mix of the new part hears both on the way, and the part comes in too: squared.
+            let there = std.f32.min(1.0, (i + 1).to_f32() / 192.0)
+            there = there * there
+            assert (y[i] - (one_.l[1008 + i] * (1.0 - there) + 0.5 * two.l[1008 + i] * there)).abs() < 0.000001
+        }
+        assert !fetch(door)
+        assert done(side, door).songs == 2
+        assert gone(door) == (2, 2, 0)
+        b.unmake(door.watch)
+    }
+}
+
+// Two short pieces and then only what an echo, a room, a space and Bigger make of them; `name` changes nothing of that.
+fn rings(b: takes.Library, name: str, other: bool) -> Option<one.Song> {
+    let more = if other { ",\"b\":{\"sound\":\"dry\",\"line\":\"late\"}" } else { "" }
+    let t = "{\"one\":1,\"title\":\"$name\",\"bpm\":120,\"beats\":64,\"sounds\":{\"dry\":{\"title\":\"Dry\",\"knobs\":{}},\"near\":{\"title\":\"Near\",\"knobs\":{},\"after\":[{\"as\":\"e\",\"do\":\"echo\",\"add\":0.5,\"beats\":0.75,\"again\":0.8},{\"as\":\"h\",\"do\":\"room\",\"add\":0.4,\"time\":3},{\"as\":\"s\",\"do\":\"space\",\"add\":0.3}]}},\"recordings\":{\"r\":{\"file\":\"r.wav\",\"sha256\":\"${sum(1)}\",\"rate\":48000,\"channels\":1,\"frames\":96000,\"peak\":-8}},\"lines\":{\"words\":[{\"as\":\"a\",\"at\":0,\"of\":\"r\",\"from\":0,\"to\":0.1},{\"as\":\"b\",\"at\":0.5,\"of\":\"r\",\"from\":1,\"to\":1.2}],\"late\":[{\"as\":\"c\",\"at\":60,\"of\":\"r\",\"from\":0,\"to\":0.1}]},\"parts\":{\"lead\":{\"sound\":\"near\",\"line\":\"words\",\"mix\":{\"bigger\":0.5}}$more}}"
+    match planned_text(t) { .Some(p) => .Some(ready(b, move p)), .None => .None }
+}
+
+test "what rings goes on through every change, sample for sample, also when changes follow each other closely" {
+    provide { std.sys.Clock.Live } {
+        let b = book([1])
+        let (door, side) = (Door.new(), side_new(false))
+        if rings(b, "t", false) is .Some(s) { assert send(door, move s) } else { assert false }
+        let calm: Vec<f32> = []
+        for _ in 0..600u64 { for v in both(side, door, 128) { calm.push(v) } }
+        let _ = done(side, door)
+        // The pieces are over after 0.45 s; here nothing but the effects is heard.
+        let loud = 0.0f32
+        for v in calm[2 * 60000..2 * 76800] { loud = std.f32.max(loud, v.abs()) }
+        assert loud > 0.005
+        for every in [1u64, 7, 100] {
+            let (door, side) = (Door.new(), side_new(false))
+            for k in 0..600u64 {
+                if k % every == 0 { if rings(b, "t$k", k / every % 2 == 1) is .Some(s) { assert send(door, move s) } else { assert false } }
+                let x = both(side, door, 128)
+                assert x == calm[256 * k..256 * k + 256].to_vec()
+                let _ = fetch(door)
+            }
+            assert done(side, door).songs == (600 + every - 1) / every
+            assert gone(door).2 == 0
+        }
+        b.unmake(door.watch)
+    }
+}
+
+test "a song like the one before goes over without any difference, many in a row too, and the loop goes along" {
+    provide { std.sys.Clock.Live } {
+        let (door, side, b) = (Door.new(), side_new(false), book([1]))
+        let one_ = tape(1, 96000)
+        go_round(door, true, 2000, 5001)
+        let at = 0u64
+        for k in 0..60u64 {
+            assert change(door, b, 1, 1.0)
+            for v in block(side, door, 160 + k) {
+                // At the turn both ends are heard for 4 ms.
+                let near = at >= 5001 && (at - 5001) % 3001 < 192
+                let want = if at < 5001 { at } else { 2000 + (at - 5001) % 3001 }
+                if !near { assert (v - one_.l[want]).abs() < 0.000001 }
+                at = at + 1
+            }
+            let _ = fetch(door)
+        }
+        assert at > 10000
+        seek(door, 40000)
+        let _ = block(side, door, 500)
+        // Nothing keeps it from going there, though it lies outside the loop: the next turn takes it back.
+        b.unmake(door.watch)
+        let _ = done(side, door)
+        assert gone(door) == (1, 60, 0)
+    }
+}
+
+test "jumps in every block, however short: never louder than the sound itself, and no step" {
+    provide { std.sys.Clock.Live } {
+        let b = takes.Library.new()
+        // One level of 0.5, so that all there is to hear is how the places go over into each other.
+        let half: Vec<f32> = Vec.filled(96000, 0.5f32)
+        b.keep(takes.Tape { sum: sum(1), of: takes.Facts.none(), l: move half, r: [] })
+        for n in [16u64, 32, 48, 64, 128] {
+            let (door, side) = (Door.new(), side_new(false))
+            assert change(door, b, 1, 1.0)
+            let _ = block(side, door, 4096)
+            for k in 0..500u64 {
+                seek(door, 1000 + (k * 7919) % 80000)
+                for v in block(side, door, n) { std.test.assert_eq("$n $k $v", (v - 0.5).abs() < 0.000002, true) }
+            }
+            let _ = done(side, door)
+        }
+        b.unmake(takes.Watch.new())
+    }
+}
+
+// A level that rises with the frame: what one hears says where in the file it is from.
+fn rising() -> takes.Tape { let l: Vec<f32> = []; for i in 0..960000u64 { l.push(i.to_f32() / 1048576.0) }; takes.Tape { sum: sum(9), of: takes.Facts.none(), l: move l, r: [] } }
+fn at_tempo(b: takes.Library, bpm: u64) -> one.Song {
+    let t = "{\"one\":1,\"title\":\"t\",\"bpm\":$bpm,\"beats\":64,\"sounds\":{\"near\":{\"title\":\"Near\",\"knobs\":{}}},\"recordings\":{\"r\":{\"file\":\"r.wav\",\"sha256\":\"${sum(9)}\",\"rate\":48000,\"channels\":1,\"frames\":960000,\"peak\":0}},\"lines\":{\"words\":[{\"as\":\"a\",\"at\":0,\"of\":\"r\",\"from\":0,\"to\":20,\"fades\":[0,0]}]},\"parts\":{\"lead\":{\"sound\":\"near\",\"line\":\"words\"}}}"
+    match planned_text(t) { .Some(p) => ready(b, move p), .None => at_tempo(b, 120) }
+}
+// Up to 15 frames that were worked out already are played first.
+fn at_frame(what: str, x: u64, y: u64) needs { std.test.Asserts } { std.test.assert_eq("$what: $x and not $y", x <= y && x + 15 >= y, true) }
+fn heard_at(side: u64, door: Door, n: u64) -> u64 { let x = block(side, door, n); (x[n - 1] * 1048576.0).round().to_u64() + 1 - n }
+
+test "a jump and a loop belong to the song they were meant for, whatever waits" {
+    provide { std.sys.Clock.Live } {
+        let b = takes.Library.new()
+        b.keep(rising())
+        // Three tempos within 4 ms, then a jump: it is one in the last song.
+        for blocks in [0u64, 1] {
+            let (door, side) = (Door.new(), side_new(false))
+            for bpm in [120u64, 119, 60] { assert send(door, at_tempo(b, bpm)); for _ in 0..blocks { let _ = block(side, door, 64) } }
+            seek(door, 300000)
+            at_frame("after three", heard_at(side, door, 512), 300000u64)
+            // First the jump, then a song at half the tempo: the same beat lies twice as far.
+            let _ = fetch(door)
+            assert send(door, at_tempo(b, 120))
+            let _ = heard_at(side, door, 512)
+            let _ = fetch(door)
+            seek(door, 100000)
+            assert send(door, at_tempo(b, 60))
+            at_frame("before one", heard_at(side, door, 512), 200000u64)
+            // A song that waits is told, and another one takes its place and what it was told.
+            let _ = fetch(door)
+            seek(door, 10000)
+            assert send(door, at_tempo(b, 120))
+            seek(door, 150000)
+            assert send(door, at_tempo(b, 60))
+            at_frame("handed on", heard_at(side, door, 512), 300000u64)
+            // A loop in the same way: 0.5 s at 120 are 1 s at 60.
+            let _ = fetch(door)
+            assert send(door, at_tempo(b, 120))
+            go_round(door, true, 100000, 124000)
+            seek(door, 100000)
+            assert send(door, at_tempo(b, 60))
+            at_frame("loop", heard_at(side, door, 512), 200000u64)
+            at_frame("goes round", heard_at(side, door, 48000), 200512u64 - 48000)
+            // Asked of the song that plays, before the next is sent.
+            let _ = fetch(door)
+            go_round(door, true, 300000, 330000)
+            seek(door, 310000)
+            assert send(door, at_tempo(b, 120))
+            at_frame("loop before", heard_at(side, door, 512), 155000u64)
+            at_frame("goes round there", heard_at(side, door, 15000), 155512u64 - 15000)
+            let _ = done(side, door)
+        }
+        b.unmake(takes.Watch.new())
+    }
+}
+
+test "old songs nobody fetches: the next one waits, none is dropped, and all come back one by one" {
+    provide { std.sys.Clock.Live } {
+        let (door, side, b) = (Door.new(), side_new(false), book([1, 2, 3, 4]))
+        for id in 1..4u64 { assert change(door, b, id, 1.0); let _ = block(side, door, 600) }
+        // The first lies on the way back, the second waits in the player, the third plays. The fourth waits.
+        assert change(door, b, 4, 1.0)
+        let x = block(side, door, 600)
+        let (three, four) = (tape(3, 96000), tape(4, 96000))
+        for i in 0..600u64 { assert x[i] == three.l[1800 + i] }
+        forget(mut b, door)
+        assert gone(door) == (0, 0, 0)
+        assert fetch(door)
+        assert gone(door) == (1, 1, 0)
+        let _ = block(side, door, 600)
+        for k in 2..4u64 { assert fetch(door); assert gone(door) == (k, k, 0); let _ = block(side, door, 600) }
+        let y = block(side, door, 600)
+        for i in 0..600u64 { assert y[i] == four.l[4200 + i] }
+        b.unmake(door.watch)
+        let c = done(side, door)
+        assert c.songs == 4 && c.waited > 0 && c.kept > 0
+        assert gone(door) == (4, 4, 0)
+    }
+}
+
+test "undo has a handle of its own, and closing right after changes lets everything go" {
+    provide { std.sys.Clock.Live } {
+        let (door, side, b) = (Door.new(), side_new(false), book([1, 2]))
+        assert change(door, b, 1, 1.0)
+        let _ = block(side, door, 600)
+        assert change(door, b, 2, 1.0)
+        let _ = block(side, door, 600)
+        let _ = block(side, door, 16)
+        while fetch(door) {}
+        // No song has the first any more; the library still has it, and it is the same one.
+        assert gone(door) == (0, 1, 0)
+        assert change(door, b, 1, 1.0)
+        let x = block(side, door, 600)
+        let one_ = tape(1, 96000)
+        for i in 192..600u64 { assert x[i] == one_.l[1216 + i] }
+        assert change(door, b, 2, 1.0)
+        let _ = block(side, door, 100)
+        assert change(door, b, 1, 1.0)
+        let _ = block(side, door, 100)
+        assert change(door, b, 2, 1.0)
+        b.unmake(door.watch)
+        assert gone(door).0 == 0
+        assert done(side, door).songs == 4
+        std.test.assert_eq("all", "${gone(door).0} ${gone(door).1} ${gone(door).2}", "2 6 0")
+    }
+}
+
+test "a song sent when nobody plays any more is refused aloud, and no box is left behind" {
+    provide { std.sys.Clock.Live } {
+        let (door, side, b) = (Door.new(), side_new(false), book([1]))
+        for _ in 0..5u64 { assert change(door, b, 1, 1.0); let _ = block(side, door, 100) }
+        let _ = done(side, door)
+        assert !change(door, b, 1, 1.0)
+        assert done(side, door).lost == 99
+        let (l, r): ([f32; 8], [f32; 8]) = ([1.0; 8], [1.0; 8])
+        assert !fill(side, door, mut l[..], mut r[..]) && l[0] == 0.0 && r[7] == 0.0
+        b.unmake(door.watch)
+        assert gone(door) == (1, 6, 0)
+        // As many players as there are boxes would not fit if one stayed each time.
+        for _ in 0..3000u64 { let d = Door.new(); let s = side_new(false); assert s != 0; assert done(s, d).songs == 0 }
+    }
+}
+
+test "two threads, changes, jumps and loops: always sound, no memory taken, all let go by the hand; a fault is noticed" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d = hand(960000, 200, true, false)
+        assert d.good() && d.heard.sounds && d.count.songs > 100
+        let f = hand(960000, 200, true, true)
+        assert f.inside > 0 && !f.good()
+        for k in 0..30u64 {
+            let e = hand(48000, k % 6, k % 2 == 0, false)
+            std.test.assert_eq("run $k: memory ${e.heard.allocs} ${e.heard.copies}, silent ${e.heard.silent} of ${e.heard.blocks} blocks, inside ${e.inside}, lost ${e.lost} ${e.count.lost}, refused ${e.refused}, recordings ${e.made} ${e.tapes}, songs ${e.songs} ${e.unmade}", e.good(), true)
+        }
+    }
+}
+
+// ---- what the playing side lets go, counted by the system
+
+extern service Counts { fn begins() = "count_begins"; fn ends() -> u64 = "count_ends"; }
+
+// Blood keeps some freed pieces of each size up to 4 KiB for itself. Once those places are full, every further
+// one is given back to the system and is counted. Tried with 14 sizes: all from 192 bytes on; of smaller ones only some.
+fn places_full() { for k in 1..513u64 { let all: Vec<Vec<f32>> = Vec.with_capacity(100); for _ in 0..(if k < 65 { 80u64 } else { 24 }) { all.push(Vec.filled(2 * k, 0.0f32)) } } }
+
+// Every effect there is, in a row; a sound may hold 24 blocks, so the row leaves out what lies before `from` or from `to` on.
+fn effects(from: u64, to: u64) -> str {
+    let after = ""
+    let n = 0u64
+    for e in one.blocks() {
+        if !e.after || e.of_master { continue }
+        n = n + 1
+        if n <= from || n > to { continue }
+        if !after.is_empty() { after.push(",") }
+        after.push("{\"as\":\"${e.name}\",\"do\":\"${e.name}\"")
+        for i in e.inputs { if i.default.is_none() { after.push(",\"${i.name}\":${i.low + 0.6 * (i.high - i.low)}") } }
+        after.push("}")
+    }
+    after
+}
+fn effects_there_are() -> u64 { let n = 0u64; for e in one.blocks() { if e.after && !e.of_master { n = n + 1 } }; n }
+
+// A part and a group that have every effect between them, each nearly all, and one that comes and goes.
+fn everything(b: takes.Library, title: str, bpm: u64, more: bool, by: str) -> Option<one.Song> {
+    let many = effects_there_are()
+    assert many <= 48
+    let (after, late) = (effects(0, 24), effects(if many > 24 { many - 24 } else { 0 }, many))
+    let third = if more { ",\"c\":{\"sound\":\"near\",\"line\":\"words\",\"into\":\"g\",\"mix\":{\"bigger\":0.4}}" } else { "" }
+    // A ceiling that comes and goes.
+    let master = if more == (by == "saw") { ",\"master\":{\"sum\":true,\"sound\":\"end\",\"mix\":{\"gain\":2}}" } else { "" }
+    let voice = "\"voice\":[{\"as\":\"amp\",\"do\":\"gate\"},{\"as\":\"tone\",\"do\":\"$by\"}],\"out\":\"tone * amp * 0.1\",\"ends\":\"amp\""
+    let t = "{\"one\":1,\"title\":\"$title\",\"bpm\":$bpm,\"beats\":64,\"sounds\":{\"near\":{\"title\":\"Near\",\"knobs\":{},\"after\":[$after]},\"tone\":{\"title\":\"Tone\",\"knobs\":{},$voice,\"after\":[$after]},\"g\":{\"title\":\"G\",\"knobs\":{},\"after\":[$late]},\"end\":{\"title\":\"End\",\"knobs\":{},\"after\":[{\"as\":\"top\",\"do\":\"ceiling\"}]}},\"recordings\":{\"r\":{\"file\":\"r.wav\",\"sha256\":\"${sum(1)}\",\"rate\":48000,\"channels\":1,\"frames\":96000,\"peak\":-8}},\"lines\":{\"words\":[{\"as\":\"a\",\"at\":0,\"of\":\"r\",\"from\":0,\"to\":2}],\"notes\":[[0,1,45,110],[1.5,8,52,90]]},\"parts\":{\"a\":{\"sound\":\"near\",\"line\":\"words\"},\"b\":{\"sound\":\"tone\",\"line\":\"notes\",\"into\":\"g\"},\"g\":{\"sound\":\"g\"}$third$master}}"
+    match planned_text(t) { .Some(p) => .Some(ready(b, move p)), .None => .None }
+}
+
+test "with every effect there is, whatever changes: the playing side takes no memory and lets none go" {
+    provide { std.sys.Clock.Live, Counts } {
+        let b = book([1])
+        for fault in [false, true] {
+            let (door, side) = (Door.new(), side_new(fault))
+            let noticed = 0u64
+            for k in 0..24u64 {
+                if everything(b, "t${k / 2}", 120 + k / 4 % 2 * 7, k / 3 % 2 == 0, if k / 5 % 2 == 0 { "saw" } else { "pulse" }) is .Some(s) { assert send(door, move s) } else { std.test.assert_eq("the song was refused", false, true) }
+                if k % 6 == 5 { seek(door, 5000 * k) }
+                let (l, r): ([f32; 256], [f32; 256]) = ([0.0; 256], [0.0; 256])
+                for n in 0..6u64 {
+                    places_full()
+                    Counts.begins()
+                    let _ = fill(side, door, mut l[..], mut r[..])
+                    let times = Counts.ends()
+                    if fault { noticed = noticed + times } else { std.test.assert_eq("change $k, block $n: memory taken or let go", times, 0u64) }
+                }
+                while fetch(door) {}
+            }
+            assert fault == (noticed > 0)
+            let _ = done(side, door)
+        }
+        b.unmake(takes.Watch.new())
+    }
+}

@@ -1,0 +1,140 @@
+namespace one
+
+// Movements with a name. A note may say a word; the word is a path through
+// stops, and every knob that follows has its own value for each stop.
+@derive(Copy)
+pub struct Stamp { stop: u64, part: f64, minus: f64 }
+pub struct Follow { knob: u64, values: Vec<f32> }
+pub struct Word { text: str, stamps: Vec<Stamp> }
+pub struct Move {
+    id: str,
+    /// The knob that says how far the movement goes, 1 being as written.
+    depth: u64,
+    stops: Vec<str>, follows: Vec<Follow>, words: Vec<Word>, each: Vec<Stamp>, less: f64,
+}
+priv const LETTER: u64 = 1000
+
+/// `rest@0 *@0.42 rest@1-0.012`: a stop, how far into the word, and how many
+/// beats before that. `*` is the letter being said.
+priv fn stamps_of(s: str, at: str, stops: [str], letters: bool) -> Vec<Stamp> fails { Wrong } {
+    let list: Vec<Stamp> = []
+    let before = -1.0
+    for piece in std.text.split_views(s, " ") {
+        if piece.len == 0 { continue }
+        let cut = piece.len
+        let dash = piece.len
+        let b: [u8] = piece
+        for i in 0..b.len { if b[i] == '@' && cut == b.len { cut = i } else if b[i] == '-' && cut < b.len { dash = i } }
+        if cut == b.len { fail Wrong { at: at.clone(), why: "$piece lacks its time, such as $piece@0.5" } }
+        let name: view str = piece[0..cut]
+        let stop = stops.len
+        for i in 0..stops.len { if stops[i] == name { stop = i } }
+        if letters && name == "*" { stop = LETTER }
+        else if stop == stops.len { fail Wrong { at: at.clone(), why: "$name is not a stop; there are ${listed(stops)}" } }
+        let part = std.num.parse_f64(piece[cut + 1..dash]) catch { std.Malformed { .. } => fail Wrong { at: at.clone(), why: "$piece has no readable time" } }
+        let minus = if dash == b.len { 0.0 } else { std.num.parse_f64(piece[dash + 1..b.len]) catch { std.Malformed { .. } => fail Wrong { at: at.clone(), why: "$piece has no readable time" } } }
+        if !(part >= before && part <= 1.0 && minus >= 0.0 && minus <= 4096.0) { fail Wrong { at: at.clone(), why: "times must rise from 0 to 1, and beats before them be 0 to 4096" } }
+        before = part
+        list.push(Stamp { stop: stop, part: part, minus: minus })
+    }
+    if list.is_empty() || list.len() > 32 { fail Wrong { at: at.clone(), why: "must hold 1 to 32 stops" } }
+    list
+}
+
+/// Read the movements of a sound. Each brings a knob of its own, for how far
+/// it goes.
+pub fn moves_of(v: std.json.Value, at: str, mut knobs: Vec<Knob>) -> Vec<Move> fails { Wrong } {
+    let .Object { keys, values } = v else { fail Wrong { at: at.clone(), why: "must be written as { }" } }
+    let moves: Vec<Move> = []
+    for i in 0..keys.len() {
+        let here = "$at.${keys[i]}"
+        an_id(keys[i], here)?
+        free_name(keys[i], here, ["line", "sound", "drawn", "set"])?
+        for k in knobs { if k.id == keys[i] { fail Wrong { at: here.clone(), why: "is a knob already" } } }
+        only(values[i], here, ["knobs", "say", "each", "less"])?
+        let less = if values[i].get_view("less").is_some() { number_of(values[i], here, "less")? } else { 0.0 }
+        if less < 0.0 || less > 1.0 { fail Wrong { at: "$here.less", why: "must be 0 to 1 beat" } }
+        let stops: Vec<str> = []
+        let follows: Vec<Follow> = []
+        let .Some(who) = values[i].get_view("knobs") else { fail Wrong { at: "$here.knobs", why: "is missing" } }
+        let .Object { keys: names, values: tables } = who else { fail Wrong { at: "$here.knobs", why: "must be written as { }" } }
+        for f in 0..names.len() {
+            let spot = "$here.knobs.${names[f]}"
+            let knob = knobs.len()
+            for k in 0..knobs.len() { if knobs[k].id == names[f] { knob = k } }
+            if knob == knobs.len() { fail Wrong { at: spot.clone(), why: "is not a knob of this sound" } }
+            if !knobs[knob].words { fail Wrong { at: spot.clone(), why: "does not let words move it" } }
+            for m in moves { for other in m.follows { if other.knob == knob { fail Wrong { at: spot.clone(), why: "follows ${m.id} already" } } } }
+            let .Object { keys: marks, values: numbers } = tables[f] else { fail Wrong { at: spot.clone(), why: "must be written as { }" } }
+            if f == 0 { for m in 0..marks.len() { stops.push(marks[m].clone()) } }
+            if marks.len() != stops.len() { fail Wrong { at: spot.clone(), why: "needs the stops ${listed(stops)}" } }
+            let list: Vec<f32> = []
+            for s in stops {
+                let .Some(x) = tables[f].get_view(s) else { fail Wrong { at: "$spot.$s", why: "is missing" } }
+                let value = number(x, "$spot.$s")?.to_f32()
+                if value < knobs[knob].low || value > knobs[knob].high { fail Wrong { at: "$spot.$s", why: "is $value, outside ${knobs[knob].low} to ${knobs[knob].high}" } }
+                list.push(value)
+            }
+            follows.push(Follow { knob: knob, values: move list })
+        }
+        if follows.is_empty() || stops.is_empty() { fail Wrong { at: "$here.knobs", why: "is empty" } }
+        let words: Vec<Word> = []
+        if values[i].get_view("say") is .Some(say) {
+            let .Object { keys: texts, values: paths } = say else { fail Wrong { at: "$here.say", why: "must be written as { }" } }
+            for w in 0..texts.len() {
+                let .Some(path) = paths[w].as_str() else { fail Wrong { at: "$here.say.${texts[w]}", why: "must be a text" } }
+                words.push(Word { text: texts[w].clone(), stamps: stamps_of(path, "$here.say.${texts[w]}", stops, false)? })
+            }
+        }
+        let each: Vec<Stamp> = []
+        if values[i].get_view("each").is_some() { each = stamps_of(text_of(values[i], here, "each")?, "$here.each", stops, true)? }
+        knobs.push(Knob { id: keys[i].clone(), name: "How far: ${keys[i]}", unit: "x", low: 0.0, high: 2.0, start: 1.0, log: false, hand: true, words: false, ends: ("still", "wide") })
+        moves.push(Move { id: keys[i].clone(), depth: knobs.len() - 1, stops: move stops, follows: move follows, words: move words, each: move each, less: less })
+    }
+    moves
+}
+
+/// Which movement knows `say`, if one does.
+pub fn move_for(moves: [Move], say: str) -> Option<u64> {
+    for m in 0..moves.len { for w in moves[m].words { if w.text == say { return .Some(m) } } }
+    let b: [u8] = say
+    for x in b { if x >= 128 { return .None } }
+    for m in 0..moves.len {
+        if moves[m].each.is_empty() || say.len == 0 { continue }
+        let fine = true
+        for i in 0..say.len {
+            let one: view str = say[i..i + 1]
+            let known = one == "."
+            for s in moves[m].stops { if s == one { known = true } }
+            if !known { fine = false }
+        }
+        if fine { return .Some(m) }
+    }
+    .None
+}
+
+/// The word's stops with their beats, for a note at `beat` of length `len`.
+pub fn say_word(m: Move, say: str, beat: f64, len: f64) -> Vec<(f64, u64)> {
+    let out: Vec<(f64, u64)> = []
+    for w in m.words {
+        if w.text == say {
+            for s in w.stamps { out.push((beat + s.part * (len - m.less) - s.minus, s.stop)) }
+            return out
+        }
+    }
+    let count = say.len.to_f64()
+    for j in 0..say.len {
+        let one: view str = say[j..j + 1]
+        let a = beat + j.to_f64() * len / count
+        let z = beat + (j + 1).to_f64() * len / count
+        for s in m.each {
+            let stop = s.stop
+            if stop == LETTER {
+                if one == "." { continue }
+                for k in 0..m.stops.len() { if m.stops[k] == one { stop = k } }
+            }
+            out.push((a + s.part * (z - a) - s.minus, stop))
+        }
+    }
+    out
+}

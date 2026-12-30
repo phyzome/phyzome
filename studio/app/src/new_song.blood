@@ -1,0 +1,274 @@
+namespace app
+
+// Opens a song for the window. The form itself is read by `one`, and only there: this takes
+// its plan and says it in the words of `live.SongInfo`. It stands here because `live` has fewer rights than `one`.
+
+/// Whether this text is a song as they are now, and not one of an early PHYZOME.
+pub fn is_new_song(json: str) -> bool {
+    if !json.contains("\"one\"") { return false }
+    let v = try { std.json.Value.parse(json)? } catch { _ => return false }
+    v.get_view("one").is_some()
+}
+
+/// Why `what` is not opened: a song from before the form of now. The same sentence wherever such a song comes in.
+fn from_early(what: str) -> str { "$what is from an early PHYZOME, in a form Studio no longer reads. The file is unchanged." }
+fn is_from_early(why: str) -> bool { why.ends_with(from_early("")) }
+
+/// A song as the window needs it. One of an early PHYZOME is refused here, before anything beside it is looked at.
+pub fn read_song(json: str) -> live.SongInfo fails { live.LiveError } {
+    let v = try { std.json.Value.parse(json)? } catch { _ => fail live.LiveError { why: "it is not a song" } }
+    if v.get_view("one").is_none() { fail live.LiveError { why: if v.get_view("version").is_some() && v.get_view("layers").is_some() { from_early("this song") } else { "it is not a song" } } }
+    try { new_song_info(v, false)? } catch { one.Wrong { at, why } => fail live.LiveError { why: if at == "" { why.clone() } else { "$at $why" } } }
+}
+
+/// The song as the player counts its parts: it plays the silent one of an empty song, which the window leaves out.
+fn song_to_play(json: str, info: live.SongInfo) -> live.SongInfo {
+    if !info.parts.is_empty() { return clone_song_info(info) }
+    let v = std.json.Value.parse(json) catch { _ => return clone_song_info(info) }
+    new_song_info(v, true) catch { _ => clone_song_info(info) }
+}
+
+priv fn new_song_info(v: std.json.Value, all: bool) -> live.SongInfo fails { one.Wrong } {
+    let plan = one.plan_of(v)?
+    let many = plan.parts.len() - 1
+    if many > live.MAX_PARTS { fail one.Wrong { at: "parts", why: "are $many; the window has room for ${live.MAX_PARTS}" } }
+    let title = match v.get_view("title") { .Some(t) => match t.as_str() { .Some(s) => s.clone(), .None => "" }, .None => "" }
+    let beats = one.number_of(v, "", "beats")?
+    let parts: Vec<live.PartInfo> = Vec.with_capacity(plan.parts.len())
+    // The silent part that an empty song has to have is no part for the window.
+    // Nor is the Master: it has a row of its own, and its volume stands below.
+    if all || empty_part(v) is .None { for i in 0..plan.parts.len() { if i == plan.sum { continue }; parts.push(new_part_info(v, plan, i)) } }
+    let sections: Vec<live.SectionInfo> = []
+    for q in one.sections_of(v, beats)? {
+        sections.push(live.SectionInfo { id: q.id.clone(), start_beat: ((q.first - 1) * one.BAR).to_f64(), end_beat: std.f64.min((q.last * one.BAR).to_f64(), beats) })
+    }
+    let master: Option<live.PartInfo> = .None
+    if plan.parts[plan.sum].id == one.MASTER { master = .Some(new_part_info(v, plan, plan.sum)) }
+    live.SongInfo { title: move title, bpm: plan.bpm, beats, score_frames: plan.frames, sections: move sections, parts: move parts,
+        master_gain: if plan.parts[plan.sum].id == one.MASTER { .Some(start_of(plan.parts[plan.sum], "mix.gain")) } else { .None }, master_written: plan.sum_written, master_loud: loud_gain_of(v), fades: fades_out(v, beats), master: move master }
+}
+
+priv fn start_of(q: one.PartPlan, id: str) -> f32 {
+    for k in 0..q.knobs.len() { if q.knobs[k].id == id { return stands_at(q, k).to_f32() } }
+    0.0
+}
+
+// The value of a knob as the engine works it out from its place.
+priv fn stands_at(q: one.PartPlan, k: u64) -> f64 {
+    let x: [f32; 1] = [q.places[k]]
+    one.knob_values(q.knobs[k], mut x[..])
+    x[0].to_f64()
+}
+
+priv fn new_part_info(v: std.json.Value, plan: one.Plan, index: u64) -> live.PartInfo {
+    let q = plan.parts[index]
+    let sound = plan.sounds[q.sound]
+    let tabs: Vec<str> = []
+    if v.get_view("sounds") is .Some(all) && all.get_view(plan.names[q.sound]) is .Some(text) { tabs = knob_tabs(text, sound.knobs) }
+    let knobs: Vec<live.KnobInfo> = Vec.with_capacity(q.knobs.len())
+    for i in 0..q.knobs.len() {
+        let k = q.knobs[i]
+        let place = 0u64
+        for m in 0..sound.mains.len() { if sound.mains[m] == i { place = m + 1u64 } }
+        knobs.push(live.KnobInfo {
+            id: k.id.clone(), name: k.name.clone(), unit: k.unit.clone(), low: k.low.to_f64(), high: k.high.to_f64(), log: k.log,
+            start: k.start.to_f64(), now: stands_at(q, i), main: place, group: if i < tabs.len() { tabs[i].clone() } else { "Level" },
+            ends: (k.ends.0.clone(), k.ends.1.clone()), hand: k.hand,
+        })
+    }
+    if v.get_view("sounds") is .Some(all) && all.get_view(plan.names[q.sound]) is .Some(text) { for k in move fixed_knobs(text) { if knobs.len() < live.PARAM_COUNT { knobs.push(k) } } }
+    let notes: Vec<live.NoteInfo> = Vec.with_capacity(q.hits.len())
+    let (low, high): (i32, i32) = (127, 0)
+    for h in q.hits {
+        let key = h.key.round().to_i32()
+        low = std.num.min(low, key)
+        high = std.num.max(high, key)
+        let len = (h.stop - h.start).to_f64() * plan.bpm / 60.0 / 48000.0
+        notes.push(live.NoteInfo { beat: h.beat.to_f32(), len: len.to_f32(), key, vel: (h.vel * 127.0).round().clamp(0.0, 127.0).to_u8() })
+    }
+    if notes.is_empty() { low = 0; high = 0 }
+    let lanes: Vec<live.LaneInfo> = Vec.with_capacity(q.lanes.len())
+    for l in q.lanes {
+        let k = q.knobs[l.knob]
+        // The gain that is drawn is times the one that is set; every other line lies beside its knob.
+        let times = k.id == "mix.gain"
+        let drawn = word_at(v, ["parts", q.id.clone(), "drawn", k.id.clone()]) != ""
+        let points: Vec<live.LanePointInfo> = Vec.with_capacity(l.points.len())
+        let ways: Vec<f64> = Vec.with_capacity(l.points.len())
+        for x in l.points {
+            points.push(live.LanePointInfo { beat: x.beat, value: x.value.to_f64(), curve: match x.curve { .Even => 0u8, .Hold => 1u8, .Smooth => 2u8 } })
+            ways.push(if times { x.value.to_f64() } else { (x.place - l.base).to_f64() })
+        }
+        lanes.push(live.LaneInfo { param: k.id.clone(), points: move points, min_val: 0.0, max_val: 0.0, is_moving: false,
+            line: .Some(live.KnobLine { knob: l.knob, depth: l.depth, log: k.log, times, ways: move ways, drawn }) })
+    }
+    let over: Option<str> = match q.into { .Some(g) => .Some(plan.parts[g].id.clone()), .None => .None }
+    let ducks_on: Option<str> = match q.duck { .Some(d) => .Some(plan.parts[d.by].id.clone()), .None => .None }
+    let now: Vec<f64> = Vec.with_capacity(knobs.len())
+    for k in knobs { now.push(k.now) }
+    let (effects, off) = effects_of(v, q.id, plan.names[q.sound], knobs)
+    let says: Vec<live.NoteSay> = []
+    if v.get_view("lines") is .Some(lines) { if lines.get_view(name_at(v, ["parts", q.id.clone(), "line"])) is .Some(list) { if list is .List { items } {
+        for n in 0..items.len() { if items[n] is .List { items: row } { if row.len() > 4 {
+            says.push(live.NoteSay { beat: (row[0].as_f64() ?? -1.0).to_f32(), key: (row[2].as_f64() ?? -1.0).round().to_i32(), say: (row[4].as_str() ?? "").clone() })
+        } } }
+    } } }
+    let pieces: Vec<live.PieceInfo> = if q.recorded { pieces_told(v, name_at(v, ["parts", q.id.clone(), "line"]), plan) } else { [] }
+    let (look, sums) = (Option<live.SoundLook>.None, Option<live.SoundSums>.None)
+    let (drums, strikes): (Vec<live.DrumInfo>, bool) = ([], false)
+    if v.get_view("sounds") is .Some(all) && all.get_view(plan.names[q.sound]) is .Some(text) { look = .Some(look_of(text, knobs)); sums = live.sums_of(text, knobs); drums = drums_in(text); strikes = is_struck(text) }
+    let p = live.PartInfo {
+            line: name_at(v, ["parts", q.id.clone(), "line"]), called: called_here(v, plan.names[q.sound]), typed: typed_of(v, plan.names[q.sound], q.id), look, sums: move sums, drums: move drums, strikes, records: q.recorded, pieces: move pieces,
+            says: move says,
+            index: index, id: q.id.clone(), colour: colour_in(v, q.id), voice: if q.always { "always" } else { "" }, is_group: q.group, group: over, gain: start_of(q, "mix.gain"),
+            pan: start_of(q, "mix.pan"), mute_in_song: q.mute, locked: word_at(v, ["parts", q.id.clone(), "locked"]) == "true", effects: move effects,
+            knobs: move knobs, key_min: low, key_max: high, notes: move notes, duck_layer: ducks_on, off_mask: off, lanes: move lanes,
+    }
+    p.put_lines(now[..])
+    p
+}
+
+// The tabs of a sound, by what its blocks do. The description has no list of groups, but it says in which block a
+// knob is used, and that is what a hand looks for: a knob that goes into a filter stands under Filter.
+// `one` has read and checked the description already; here only the names in its sums are looked up.
+priv const TABS: [str; 11] = ["Tone", "FM", "Noise", "Filter", "Drive", "Envelope", "Movement", "EQ", "Comp", "Space", "Level"]
+priv const TAB_TONE: u64 = 0
+priv const TAB_FILTER: u64 = 3
+priv const TAB_DRIVE: u64 = 4
+priv const TAB_MOVEMENT: u64 = 6
+priv const TAB_LEVEL: u64 = 10
+/// To steer a block says more about a knob than to be part of how loud something is in a sum.
+priv const STEERS: u64 = 4
+/// So many knobs have room on one tab: six knobs and six small values.
+priv const TAB_HOLDS: u64 = 12
+
+fn tab_of_effect(kind: str) -> str { TABS[tab_of(kind, "") ?? TAB_LEVEL].clone() }
+
+// Which tab an input of a block belongs to. None: a number that is only passed on counts where it goes.
+priv fn tab_of(kind: str, input: str) -> Option<u64> {
+    let sound = input == "in"
+    match kind {
+        "value" => .None,
+        // A sine that is shaken by another.
+        "sine" => .Some(if input == "shift" { 1u64 } else { TAB_TONE }),
+        "saw" | "pulse" => .Some(TAB_TONE),
+        "noise" => .Some(2u64),
+        // What goes in as sound is how much of each wave there is.
+        "low" | "band" | "high" => .Some(if sound { TAB_TONE } else { TAB_FILTER }),
+        "mild" => .Some(if sound { TAB_LEVEL } else { TAB_FILTER }),
+        "drive" | "warm" => .Some(if sound { TAB_TONE } else { TAB_DRIVE }),
+        "worn_tape" | "push" | "color" | "crush" | "fold" | "clip" => .Some(TAB_DRIVE),
+        "gate" | "fall" => .Some(5u64),
+        "swing" | "tremble" => .Some(TAB_MOVEMENT),
+        "cut" | "bell_eq" | "tone" | "touch" | "center" => .Some(7u64),
+        "press" | "tamer" | "hush" | "opening" => .Some(8u64),
+        "room" | "echo" | "worn_echo" | "space" | "chorus" | "doubles" => .Some(9u64),
+        _ => .Some(TAB_LEVEL),
+    }
+}
+
+/// The tab of each of the sound's own knobs: where it is used most, and of two alike the first.
+priv fn knob_tabs(text: std.json.Value, knobs: Vec<one.Knob>) -> Vec<str> {
+    let names: Vec<str> = []
+    for k in knobs { names.push(k.id.clone()) }
+    // Behind the knobs stand the blocks, so that what a block passes on is counted like a knob.
+    let used: Vec<[u64; 11]> = Vec.filled(names.len(), [0u64; 11])
+    for field in ["voice", "after"] {
+        if text.get_view(field) is .Some(list) && list is .List { items } {
+            let first = names.len()
+            for n in 0..items.len() { names.push(word_in(items[n], "as")); used.push([0u64; 11]) }
+            if field == "voice" && text.get_view("out") is .Some(out) { count_uses(out, .Some(TAB_LEVEL), [0u64; 11], names, mut used, 1u64) }
+            // Blocks use only what stands before them.
+            for back in 0..items.len() {
+                let i = items.len() - 1u64 - back
+                if items[i] is .Object { keys, values } {
+                    let (kind, passed) = (word_in(items[i], "do"), used[first + i])
+                    for n in 0..keys.len() {
+                        if keys[n] == "as" || keys[n] == "do" || keys[n] == "hears" { continue }
+                        count_uses(values[n], tab_of(kind, keys[n]), passed, names, mut used, if keys[n] == "in" { 1u64 } else { STEERS })
+                    }
+                }
+            }
+        }
+    }
+    if text.get_view("glide") is .Some(slide) { count_uses(slide, .Some(TAB_TONE), [0u64; 11], names, mut used, 1u64) }
+    let out: Vec<str> = Vec.with_capacity(knobs.len())
+    let held: [u64; 11] = [0u64; 11]
+    let ids: Vec<str> = []
+    for k in knobs { ids.push(k.id.clone()) }
+    let pages = pages_of_knobs(text, ids)
+    for i in 0..knobs.len() {
+        // What only steers an effect stands on the page of that effect.
+        if pages[i] != "" { out.push(pages[i].clone()); continue }
+        // A knob of a kit reaches several drums, each in its own way: it stands on the page that shows them all.
+        if text.get_view("kit").is_some() { out.push(live.TAB_DRUMS.clone()); continue }
+        let best = 0u64
+        for t in 1..11u64 { if used[i][t] > used[i][best] { best = t } }
+        // The knob of a movement says how far it goes.
+        if text.get_view("words") is .Some(moves) && moves.get_view(knobs[i].id) is .Some(_) { best = TAB_MOVEMENT }
+        held[best] = held[best] + 1u64
+        // The mix has four more under Level.
+        let tab = (held[best] - 1u64 + if best == TAB_LEVEL { 4u64 } else { 0u64 }) / TAB_HOLDS + 1u64
+        out.push(if tab == 1u64 { TABS[best].clone() } else { "${TABS[best]} $tab" })
+    }
+    out
+}
+
+priv fn word_in(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(x) => match x.as_str() { .Some(s) => s.clone(), .None => "" }, .None => "" }
+}
+
+// Counts every name in one sum: for this tab, or for what the block it stands in is used for.
+priv fn count_uses(sum: std.json.Value, tab: Option<u64>, passed: [u64; 11], names: Vec<str>, mut used: Vec<[u64; 11]>, weight: u64) {
+    let .Some(words) = sum.as_str() else { return }
+    let b = std.bytes.of_str(words)
+    let i = 0u64
+    while i < b.len() {
+        let from = i
+        while i < b.len() && ((b[i] >= 97u8 && b[i] <= 122u8) || (b[i] >= 48u8 && b[i] <= 57u8) || b[i] == 95u8) { i = i + 1u64 }
+        if i == from { i = i + 1u64; continue }
+        for n in 0..names.len() {
+            if names[n] != words[from..i] { continue }
+            for t in 0..11u64 { used[n][t] = used[n][t] + if tab is .Some(own) { if own == t { weight } else { 0u64 } } else { passed[t] } }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- what the program may do with it
+
+// Where the sound has each knob of a part, in the order of the bus.
+priv fn own_values(p: player.Player, part: u64, q: live.PartInfo) -> Vec<Option<f32>> {
+    let out: Vec<Option<f32>> = Vec.with_capacity(q.knobs.len())
+    for k in q.knobs { out.push(p.value(part, k.id)) }
+    out
+}
+
+/// The name of the picked part, or a line where there is none.
+fn picked_name(app: app_ui.StudioState) -> str { if app.selected_part < app.song.parts.len() { app.song.parts[app.selected_part].id.clone() } else { "-" } }
+
+// The picture of a song that the player on this machine cannot play yet: the head stands where it was asked for.
+priv fn silent_picture(mut app: app_ui.StudioState, mut w: ui.Scene<app_ui.StudioMsg>, mut sh: ui.Window, seek_beat: Option<f64>, why: str, out_path: str) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { image.Error, std.sys.IoError } {
+    let beat = seek_beat ?? busiest_beat(app)
+    app.seek_to(beat)
+    app.head_beat = beat
+    app.head_frame = live.song_frame_at_beat(app.song, beat)
+    app.notice_text = "Not played yet: $why"
+    for _ in 0..2u64 {
+        w.invalidate()
+        let k = w.step_host(app, mut sh)
+        let _ = sh.present_offscreen(mut w, k, w.wants_frame())
+    }
+    out_line("parts=${app.song.parts.len()} selected=${picked_name(app)} without sound: $why")?
+    read_back_png(mut sh, out_path)?
+}
+
+/// The gain that Calm, Normal or Loud put at the end of the Master.
+priv fn loud_gain_of(v: std.json.Value) -> Option<f32> {
+    let name = name_at(v, ["parts", one.MASTER.clone(), "sound"])
+    if name == "" { return .None }
+    let .Some(all) = v.get_view("sounds") else { return .None }
+    let .Some(sound) = all.get_view(name) else { return .None }
+    for c in row_of(sound) { if c.id == LOUD_GAIN { if c.text.get_view("db") is .Some(x) { if x.as_f64() is .Some(n) { return .Some(n.to_f32()) } } } }
+    .None
+}

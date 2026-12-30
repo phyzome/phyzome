@@ -1,0 +1,589 @@
+namespace app_ui
+
+// PHYZOME Studio's song window: what each message does, and the frame of the window. What it knows lies in studio_state,
+// the messages in studio_msg, choosing and moving along in studio_steps, the drawing in studio_picture. The rest lies by
+// area: studio_header, studio_strip, studio_rows, studio_notes, studio_keys (drawn), studio_song (the song comes in anew),
+// studio_sound (to and from the engine), part_sound and part_edits (the sound of a part, and what the hand changes on it).
+
+priv const NARROW_W: f32 = 1100.0
+
+priv const MIX_FINE: f32 = 0.15
+impl ui.App<StudioMsg> for StudioState {
+    fn draw(s: StudioState, mut v: ui.View<StudioMsg>) {
+        draw_studio(s, mut v)
+    }
+
+    fn on(mut s: StudioState, msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) {
+        s.note_turns()
+        // Whatever else the hand does ends the typing of a name, and keeps it.
+        if s.naming.is_some() && !(msg is .PartTyped { .. }) && !(msg is .PartNamed { .. }) && !only_passes(msg) { end_name(mut s, true) }
+        if s.input_open && leaves_input(msg) { s.input_open = false }
+        if waits_for_take(mut s, msg) { return }
+        if !keeps_row_pick(msg) { s.row_pick = "" }
+        if !keeps_mix_hand(msg) && !(s.mix_hand.was.is_empty() && s.mix_hand.again.is_empty()) { s.mix_hand = HandTurns {} }
+        // A knob in the panel is not the track either.
+        if (msg is .InstKnobDrag { .. } || msg is .InstKnobReset { .. }) && s.last_pick is .Part { s.last_pick = .Volume }
+        if msg is .ClipCut || msg is .ClipCopy { clip_begins(mut s, msg is .ClipCut) }
+        if during_a_take(mut s, msg) { return }
+        if refused_here(mut s, msg) || not_the_master(mut s, msg) { return }
+        match msg {
+            .Record { step } => { record_step(mut s, step) },
+            .Chain { step } => { chain_step(mut s, step) },
+            .Panel { step } => { panel_step(mut s, step) },
+            .TogglePlay => { if s.playing { s.playing = false } else { start_playing(mut s) } },
+            .Stop => {
+                drop_ruler(mut s)
+                // Back to where Play began; when nothing plays, to the first bar. With a loop on, to its start.
+                let to = if s.loop_enabled { s.loop_start_beat } else if s.playing { s.played_from } else { 0.0 }
+                s.playing = false
+                s.stop_requested = true
+                StudioState.seek_to(mut s, to)
+                s.place_chosen = false
+                s.gone_back = true
+            },
+            .ToggleLoop => { toggle_loop(mut s) },
+            .ToggleMetronome => { s.metronome = !s.metronome },
+            .ToggleFollow => { s.view.follow = !s.view.follow },
+            .ZoomIn => { zoom_by(mut s, ZOOM_STEP) },
+            .ZoomOut => { zoom_by(mut s, 1.0 / ZOOM_STEP) },
+            .ToggleAll => { s.view.toggle_all(s.head_beat) },
+            .ToggleTheme => {
+                s.looks(if s.theme is .Dark { 1u8 } else { 2u8 })
+            },
+            .Look { look } => { s.looks(look) },
+            .StepBack => { step_bar(mut s, -1.0) },
+            .StepForward => { step_bar(mut s, 1.0) },
+            // Letting go after a hold is not one bar more.
+            .StepPress { on } => { if s.step_hold.ran { s.step_hold.ran = false } else { step_bar(mut s, if on { 1.0 } else { -1.0 }) } },
+            .ClipCut => cut_or_copy(mut s, true),
+            .ClipCopy => cut_or_copy(mut s, false),
+            .ClipPaste => paste_clip(mut s),
+            .ClipRepeat => repeat_it(mut s),
+            .SelectPrev => {
+                s.last_pick = .Part
+                s.piece_pick = .None
+                if !s.instrument_open { close_pair(mut s) }
+                step_focused_part(mut s, false)
+                picks_row(mut s)
+                // Over open notes the arrows are not far from the hand on the notes: there only a click on the name picks the track.
+                if s.notes.open { s.row_pick = "" }
+            },
+            .SelectNext => {
+                s.last_pick = .Part
+                s.piece_pick = .None
+                if !s.instrument_open { close_pair(mut s) }
+                step_focused_part(mut s, true)
+                picks_row(mut s)
+                // Over open notes the arrows are not far from the hand on the notes: there only a click on the name picks the track.
+                if s.notes.open { s.row_pick = "" }
+            },
+            .ToggleMuteSelected => { toggle_mute(mut s, s.selected_part) },
+            .ToggleSoloSelected => { toggle_solo(mut s, s.selected_part) },
+            .Undo => {
+                // Not while a note is in the hand: the pull comes first.
+                if (s.may_undo() || !s.pending_commits.is_empty()) && !s.notes_held() && !s.block_held() && !s.piece_held() && !s.chain.on {
+                    if !turn_back(mut s, true) { turns_beside(mut s, true); len_back(mut s); s.undo_requested = true }
+                }
+            },
+            .Redo => {
+                if s.may_redo() && !s.notes_held() && !s.block_held() && !s.piece_held() && !s.chain.on && !turn_back(mut s, false) { turns_beside(mut s, false); s.turns.lens.push(s.turns.len); s.redo_requested = true }
+            },
+            .Saving { step } => take_saving(mut s, step),
+            .ShowChange => show_change(mut s),
+            .HoldBefore { on } => hold_before(mut s, on),
+            .KeepChanges => {
+                if s.has_external_changes && !s.rec.stuck { s.keep_changes_requested = true }
+            },
+            .RefuseChanges => {
+                // Not while something else is asked in the place of this question.
+                if (s.has_external_changes || s.file_broken) && !s.rec.stuck { s.refuse_changes_requested = true }
+            },
+            .SelectPart { index } => {
+                s.last_pick = .Part
+                s.piece_pick = .None
+                choose_part(mut s, index)
+                picks_row(mut s)
+            },
+            .ToggleMute { index } => { toggle_mute(mut s, index) },
+            .ToggleSolo { index } => { toggle_solo(mut s, index) },
+            .SetGain { index, gain } => {
+                if !refuse_locked(mut s, index) {
+                    set_part_gain(mut s, index, gain)
+                }
+            },
+            .SetGainCommit { index, gain } => {
+                if !refuse_locked(mut s, index) {
+                    set_part_gain(mut s, index, gain)
+                    if index < 32u64 && index < s.song.parts.len() {
+                        push_num_commit(mut s, index, "gain", s.part_gain[index].to_f64())
+                    }
+                }
+            },
+            .SetPan { index, pan } => {
+                if !refuse_locked(mut s, index) {
+                    set_part_pan(mut s, index, pan)
+                }
+            },
+            .SetPanCommit { index, pan } => {
+                if !refuse_locked(mut s, index) {
+                    set_part_pan(mut s, index, pan)
+                    if index < 32u64 && index < s.song.parts.len() {
+                        push_num_commit(mut s, index, "pan", s.part_pan[index].to_f64())
+                    }
+                }
+            },
+            .MixDrag { index, is_pan, phase, x, width, fine } => {
+                if phase == 0u8 { picks_by_volume(mut s, index, mut cmds) }
+                if phase == 0u8 {
+                    if refuse_locked(mut s, index) {
+                        s.mix_drag_on = false
+                        s.mix_drag_moved = false
+                    } else {
+                        s.mix_drag_on = true
+                        s.mix_drag_is_pan = is_pan
+                        s.mix_drag_part = index
+                        s.mix_drag_last_x = x
+                        s.mix_drag_raw = if is_pan {
+                            if index < 32u64 { s.part_pan[index] } else { 0.0 }
+                        } else {
+                            if index < 32u64 { s.part_gain[index] } else { TRACK_DEFAULT_GAIN }
+                        }
+                        s.mix_drag_was = s.mix_drag_raw
+                        s.mix_drag_moved = false
+                        // Only the handle moves the volume. The knob of the pan turns while it is pulled.
+                        s.mix_drag_grip = !is_pan
+                        if !is_pan && !on_handle(x, width, s.mix_drag_raw) { s.mix_drag_on = false }
+                    }
+                } else if phase == 1u8 {
+                    if s.mix_drag_on && s.mix_drag_part == index && s.mix_drag_is_pan == is_pan {
+                        let dx = x - s.mix_drag_last_x
+                        // A click on the knob whose hand trembles is no pull.
+                        if dx.abs() > if is_pan && !s.mix_drag_moved { 2.0 } else if s.mix_drag_grip && !s.mix_drag_moved { HANDLE_STILL } else { 0.01 } {
+                            // What it took to tell a pull from a tremble is no way of the handle: it begins from where it is.
+                            if s.mix_drag_grip && !s.mix_drag_moved { dx = dx - if dx > 0.0 { HANDLE_STILL } else { -HANDLE_STILL } }
+                            s.mix_drag_last_x = x
+                            s.mix_drag_moved = true
+                            let span = if width > 10.0 { width } else { if is_pan { PAN_PULL } else { FADER_W } }
+                            // The handle keeps its distance to the hand: its way is so much shorter than the line.
+                            if s.mix_drag_grip { span = span - 8.0 }
+                            let scale: f32 = if fine { MIX_FINE } else { 1.0 }
+                            let delta = (dx / span) * scale
+                            if is_pan {
+                                s.mix_drag_raw = (s.mix_drag_raw + delta).clamp(-1.0, 1.0)
+                                set_part_pan(mut s, index, s.mix_drag_raw)
+                            } else {
+                                let next_turn = (gain_to_turn(s.mix_drag_raw.to_f64()) + delta.to_f64()).clamp(0.0, 1.0)
+                                s.mix_drag_raw = turn_to_gain(next_turn).to_f32()
+                                set_part_gain(mut s, index, s.mix_drag_raw)
+                            }
+                        }
+                    }
+                } else if phase == 3u8 {
+                    cancel_mix_drag(mut s)
+                } else {
+                    if phase == 2u8 && s.mix_drag_on && s.mix_drag_part == index && s.mix_drag_is_pan == is_pan && s.mix_drag_moved {
+                        if index < 32u64 && index < s.song.parts.len() {
+                            if s.mix_drag_was != s.mix_drag_raw { mix_made(mut s) }
+                            if is_pan {
+                                push_num_commit(mut s, index, "pan", s.part_pan[index].to_f64())
+                            } else {
+                                push_num_commit(mut s, index, "gain", s.part_gain[index].to_f64())
+                            }
+                        }
+                    }
+                    s.mix_drag_on = false
+                    s.mix_drag_moved = false
+                }
+            },
+            .MixReset { index, is_pan } => {
+                picks_by_volume(mut s, index, mut cmds)
+                s.mix_drag_on = false
+                s.mix_drag_moved = false
+                if index < 32u64 && index < s.song.parts.len() && !s.song.parts[index].locked && (if is_pan { s.part_pan[index] != 0.0 } else { s.part_gain[index] != 1.0 }) { mix_made(mut s) }
+                if !refuse_locked(mut s, index) { mix_goes_home(mut s, index, is_pan) }
+            },
+            .ToggleKeysSheet => {
+                drop_ruler(mut s)
+                s.show_keys_sheet = !s.show_keys_sheet
+            },
+            .HandleEscape => {
+                // A pull in the strip over the song, or at a bar, is taken back.
+                if strip_gives_up(mut s) { return }
+                // Esc ends a hold; the hand has still to let go.
+                if s.step_hold.ran && !s.step_hold.on.is_none() {
+                    s.step_hold.next = std.u64.MAX
+                    return
+                }
+                if s.mix_drag_on {
+                    cancel_mix_drag(mut s)
+                } else if s.chain.on {
+                    s.chain = ChainPull {}
+                } else if s.piece.on {
+                    s.piece = PieceHold {}
+                    s.lane.on = false
+                } else if s.input_open {
+                    s.input_open = false
+                } else if s.block.on {
+                    // Back to where it was, and nothing is written.
+                    s.block = no_block()
+                    s.lane.on = false
+                } else if s.ruler_held() {
+                    drop_ruler(mut s)
+                } else if s.master.held {
+                    s.master.held = false
+                } else if s.tempo.held {
+                    pull_tempo(mut s, 3u8, 0.0, false)
+                } else if s.notes_held() {
+                    s.give_back_notes()
+                } else if s.below_held {
+                    s.below_held = false
+                    s.below_h = s.below_was
+                } else if s.peak_drag_on {
+                    cancel_peak_drag(mut s)
+                } else if s.inst_drag_on {
+                    cancel_inst_drag(mut s)
+                } else if s.small_drag_on {
+                    cancel_small_val_drag(mut s)
+                } else if s.notes.list != 0u8 {
+                    s.notes.list = 0u8
+                } else if s.beside_picking {
+                    s.beside_picking = false
+                } else if s.show_keys_sheet {
+                    s.show_keys_sheet = false
+                } else if s.notes.open && s.picked_notes() > 0u64 {
+                    pick_none(mut s)
+                } else if s.win.held {
+                    s.win.held = false
+                } else if s.notes.open && (s.notes_last || !s.instrument_open) {
+                    // Of the notes and a sound the one that was opened last goes first.
+                    s.close_notes()
+                } else if s.instrument_open && s.other_part().is_some() {
+                    close_pair(mut s)
+                    s.picked_knob = 0u64
+                } else if s.instrument_open && s.second_stage != "" {
+                    s.second_stage = ""
+                    s.picked_knob = 0u64
+                } else if s.instrument_open {
+                    s.instrument_open = false
+                    s.beside_picking = false
+                } else {
+                    // With nothing open it lets go of the picked track. The window closes by its own button.
+                    s.row_pick = ""
+                }
+            },
+            .ToggleNotes => {
+                let on = !s.notes.open
+                s.bring_row = 4u8
+                // What is under the window moves away from the hand: a pull is over, as with Return.
+                cancel_all_inst_drags(mut s)
+                if on { s.leave_notes() } else { s.close_notes() }
+                s.notes.open = on
+                s.notes_last = on
+                // A pull of the line is over.
+                s.below_held = false
+                if s.notes.open {
+                    ensure_notes_keys(mut s, 210.0)
+                    sees_first_notes(mut s)
+                }
+            },
+            .NotesSetStep { step_idx } => {
+                s.notes.step = note_step_value(step_idx)
+            },
+            .NotesSetSpan { bars } => {
+                let total = StudioState.total_beats(s)
+                if bars <= 0.0 {
+                    s.view.from_beat = 0.0
+                    s.view.span_beats = total
+                    s.view.follow = true
+                } else {
+                    let was = s.view.span_beats
+                    let span = (bars * BAR_BEATS).clamp(MIN_SPAN_BEATS, total)
+                    s.view.span_beats = span
+                    let max_from = if total - span > 0.0 { total - span } else { 0.0 }
+                    // The line in view stays in view: it begins at its bar.
+                    let sees = s.head_beat >= s.view.from_beat && s.head_beat < s.view.from_beat + was
+                    let from = if sees { ((s.head_beat + 1.0e-3) / BAR_BEATS).floor() * BAR_BEATS } else { s.view.from_beat }
+                    s.view.from_beat = from.clamp(0.0, max_from)
+                    s.view.follow = false
+                }
+            },
+            .NotesWriteLen { beats } => { s.notes.write_len = beats },
+            .NotesStepSpan { dir } => {
+                let step_beats = if s.view.span_beats >= BAR_BEATS { s.view.span_beats * 0.5 } else { BAR_BEATS }
+                s.view.pan_beats(dir.to_f64() * step_beats)
+            },
+            .NotesSetOctaves { octs } => {
+                let center = s.notes.low_key + s.notes.key_span * 0.5
+                let (lo, sp) = notes_octave_range(octs, center)
+                s.notes.low_key = lo
+                s.notes.key_span = sp
+                s.notes.keys_of_part = selected_index(s).to_i64()
+            },
+            .NotesFitKeys => {
+                let part = selected_index(s)
+                if part < s.song.parts.len() {
+                    let pnotes = s.song.parts[part].notes
+                    let (lo, sp) = notes_fit_range(pnotes[0..pnotes.len()], 210.0)
+                    s.notes.low_key = lo
+                    s.notes.key_span = sp
+                    s.notes.keys_of_part = part.to_i64()
+                }
+            },
+            .NotesShiftOctave { dir } => {
+                let max_lo = if 128.0 - s.notes.key_span > 0.0 { 128.0 - s.notes.key_span } else { 0.0 }
+                s.notes.low_key = (s.notes.low_key + dir.to_f64() * 12.0).clamp(0.0, max_lo)
+                s.notes.keys_of_part = selected_index(s).to_i64()
+            },
+            .NotesPointer { phase, x, y, w, h, clicks, mods } => {
+                if phase == 0u8 { s.block_pick = .None }
+                handle_notes_pointer(mut s, phase, x, y, w, h, clicks, mods)
+            },
+            .NotesDot { phase, x, y, w, h, clicks: _, mods } => {
+                if phase == 0u8 { s.block_pick = .None }
+                handle_dots_pointer(mut s, phase, x, y, w, h, mods)
+            },
+            .NotesPiano { y, h, shift } => {
+                s.block_pick = .None
+                s.last_pick = .Notes
+                click_piano(mut s, y, h, shift)
+            },
+            .NotesPianoOver { y, h } => { s.notes_hand.over = NotesOver { area: .Piano, x: 1.0, y, w: 100.0, h } },
+            .NotesWheel { dx, dy, ratio, w, key_h, zoom } => { notes_wheel(mut s, dx, dy, ratio, w, key_h, zoom) },
+            .NotesLeave { area } => { leave_notes_area(mut s, area) },
+            .NotesTake { tool } => { take_tool(mut s, tool) },
+            .NotesToolList { which } => {
+                s.notes.list_y = 0.0
+                s.notes.list = if which == s.notes.list { 0u8 } else { which }
+            },
+            .NotesToolLetter => { tool_letter(mut s) },
+            .NotesQuantize => { if s.notes.open { quantize_notes(mut s) } else { s.notice_text = NOTES_FIRST } },
+            .NotesNudge { steps, keys } => { nudge_notes(mut s, steps, keys) },
+            .NotesPickAll => {
+                s.block_pick = .None
+                if !s.notes.open { s.notice_text = NOTES_FIRST; return }
+                s.last_pick = .Notes
+                pick_all_notes(mut s)
+            },
+            .NotesBegin => notes_on_a_new_track(mut s),
+            .PartNew { sound } => { new_part(mut s, sound) },
+            .PartSound { ready, sound } => { other_sound(mut s, ready, sound) },
+            .CutTake => { cut_at_line(mut s) },
+            .Song { step } => { song_step(mut s, step) },
+            .PartCopy => { copy_part(mut s) },
+            .PartDelete => { delete_part(mut s) },
+            .PartName => { begin_name(mut s) },
+            .PartTyped { text } => { if s.naming is .Some(n) { s.naming = .Some(Naming { id: n.id.clone(), text: text.clone() }) } },
+            .PartNamed { keep } => { end_name(mut s, keep) },
+            .NotesDeleteSelected => {
+                // One thing at a time: after it no track is meant before one is picked anew, also by a key that is held down.
+                if s.delete_card() || s.delete_piece() || s.delete_block() { s.row_pick = ""; return }
+                if s.notes.open && s.picked_notes() > 0u64 { delete_picked_notes(mut s); s.row_pick = "" } else { delete_track(mut s) }
+            },
+            .ToggleLock { part_idx } => { toggle_lock(mut s, part_idx) },
+            .Ruler { phase, x, y, w } => { ruler_hand(mut s, phase, x, y, w) },
+            .Overview { phase, x, y, w, twice } => { strip_hand(mut s, phase, x, y, w, twice) },
+            .Wheel { dx, dy, ratio, beats_per_px, zoom } => {
+                if zoom {
+                    let f = std.f64.pow(1.012, -dy.to_f64())
+                    s.view.zoom_around(f.clamp(0.5, 2.0), ratio.to_f64())
+                } else {
+                    s.view.pan_beats(dx.to_f64() * beats_per_px.to_f64())
+                }
+            },
+            .LaneHand { index, phase, x, y, ratio, twice, name, mods, wide, up } => {
+                // A corner or the level of a take, before the press picks something else.
+                let shapes = if phase == 0u8 && !name && mods == 0u32 { s.shape_at(index, s.view.from_beat + ratio.to_f64() * s.view.span_beats, up, wide) } else { Option<(u64, PieceGrip)>.None }
+                if phase == 0u8 && !name {
+                    // Bars that are picked stay so under a press that is to pull them; notes too.
+                    let (bars, notes, was) = (s.block_pick.clone(), s.notes_hand.picked.clone(), s.selected_part)
+                    ui.App.on(mut s, StudioMsg.SelectPart { index }, mut cmds)
+                    s.block_pick = move bars
+                    if s.selected_part == was { s.notes_hand.picked = move notes }
+                    // Beside the blocks the line is meant, not the track.
+                    s.row_pick = ""
+                    // The rows stay under the hand for a second press.
+                    if s.bring_row != 0u8 || s.bring_late != 0u64 {
+                        s.bring_row = 0u8
+                        s.bring_late = 1u64
+                    }
+                }
+                // With Shift, Option or Cmd it is no plain click: those are kept for picking several and for pulls.
+                // Option may be held from the start: that pull leaves a copy behind.
+                if phase == 0u8 { s.last_pick = .Part }
+                if phase == 0u8 && !name && (mods == 0u32 || mods == KEY_OPTION) {
+                    if shapes is .Some((k, g)) { s.takes_shape(index, k, g, s.view.from_beat + ratio.to_f64() * s.view.span_beats, y, twice); s.lane = LanePress { on: false, part: index, x, y, ratio, twice, name, id: "" }; return }
+                    s.press_block(index, ratio)
+                    // The block is meant then, and no note besides it: one Delete takes what is outlined.
+                    if s.block_pick.is_some() { s.last_pick = .Bars; pick_none(mut s) }
+                    s.press_piece(index, ratio, wide)
+                }
+                if phase == 0u8 {
+                    s.lane = LanePress {
+                        on: index < s.song.parts.len() && mods == 0u32,
+                        part: index,
+                        x,
+                        y,
+                        ratio,
+                        twice,
+                        name,
+                        id: if index < s.song.parts.len() { s.song.parts[index].id.clone() } else { "" }
+                    }
+                    return
+                }
+                let (dx, dy) = (x - s.lane.x, y - s.lane.y)
+                if phase == 1u8 && !s.lane.name {
+                    s.hand_y = y
+                    s.pull_block(ratio, (dx * dx + dy * dy).sqrt() > CLICK_PT)
+                    s.pull_piece(ratio, (dx * dx + dy * dy).sqrt() > CLICK_PT)
+                }
+                if phase == 3u8 {
+                    s.block = no_block()
+                    s.piece = PieceHold {}
+                }
+                if phase == 2u8 {
+                    let pulled = s.block_held() || s.piece_held()
+                    s.drop_block()
+                    s.drop_piece()
+                    if pulled {
+                        s.lane.on = false
+                        return
+                    }
+                }
+                if !s.lane_click(phase, x, y) { return }
+                if s.lane.name {
+                    // One click picks the part, and an open window goes over to it with the side it shows; two open its sound, from Main.
+                    if s.lane.twice && s.other_part().is_none() {
+                        if s.instrument_open && s.lane.part == s.selected_part {
+                            cancel_all_inst_drags(mut s)
+                            s.second_stage = ""
+                            let _ = s.set_active_stage("Main")
+                        } else { ui.App.on(mut s, StudioMsg.OpenInstrument { index: s.lane.part }, mut cmds) }
+                        return
+                    }
+                    let last = s.last_pick
+                    ui.App.on(mut s, StudioMsg.SelectPart { index: s.lane.part }, mut cmds)
+                    s.last_pick = last
+                    if s.bring_row != 0u8 || s.bring_late != 0u64 {
+                        s.bring_row = 0u8
+                        s.bring_late = 1u64
+                    }
+                }
+                else if s.lane.part == s.selected_part { s.click_in_song(s.lane.part, s.lane.ratio, s.lane.twice); s.rows_stay() }
+            },
+            .PullWindow { phase, x, y, left, top } => s.pull_window(phase, x, y, left, top),
+            .SwitchStage => s.switch_stage(),
+            .PullTempo { phase, y, fine } => pull_tempo(mut s, phase, y, fine),
+            .TypeTempo => begin_tempo(mut s),
+            .Spot { note } => spot_step(mut s, note),
+            .Master { phase, x, width, fine } => master_hand(mut s, phase, x, width, fine),
+            .Loudness { step } => loud_step(mut s, step),
+            .PullBelow { phase, y, foot, high } => {
+                s.bring_row = 2u8
+                if phase == 0u8 {
+                    s.below_grab = high - (foot - y)
+                    s.below_was = s.below_h
+                    s.below_held = true
+                } else if phase == 4u8 {
+                    s.below_h = 0.0
+                    s.below_held = false
+                } else if s.below_held {
+                    s.below_h = if phase == 3u8 { s.below_was } else { std.f32.max(1.0, foot - y + s.below_grab) }
+                    s.below_held = phase == 1u8
+                }
+            },
+            .OpenInstrument { index } => {
+                // It is open already: a click on its own name takes nothing away.
+                if index >= s.song.parts.len() { return }
+                s.last_pick = .Part
+                if s.instrument_open && index == s.selected_part { return }
+                if s.instrument_open && s.other_part() == Option<u64>.Some(index) {
+                    s.swap_focus()
+                    return
+                }
+                s.open_sound(index, "Main")
+                s.settling = true
+                s.settled_at = 0u64
+            },
+            .OpenSelectedInstrument => {
+                let part = selected_index(s)
+                s.open_sound(part, "Main")
+            },
+            .CloseInstrument => {
+                // It goes with the picture it has; the next opening begins at Main.
+                cancel_all_inst_drags(mut s)
+                s.instrument_open = false
+                s.win.held = false
+                s.beside_picking = false
+            },
+            .OpenMenu { what } => { s.opens_menu(what) },
+            .InstPickKnob { slot } => {
+                if pair_claim(mut s, slot, false, true) is .Some(k) { s.picked_knob = k }
+            },
+            .InstStepKnob { dir, fine } => {
+                handle_inst_step_knob(mut s, dir, fine)
+            },
+            .InstKnobDrag { slot, phase, x, y, fine } => {
+                if pair_claim(mut s, slot, false, phase == 0u8) is .Some(k) { handle_inst_knob_drag(mut s, k, phase, x, y, fine) }
+            },
+            .InstToggleMain { .. } => {},
+            .InstKnobReset { slot } => {
+                if pair_claim(mut s, slot, false, true) is .Some(k) { handle_inst_knob_reset(mut s, k) }
+            },
+            .InstPeakPointer { phase, x, y, w, h } => {
+                handle_inst_peak_pointer(mut s, phase, x, y, w, h)
+            },
+            .OpenCard { stage } => {
+                if s.last_pick is .Card { s.last_pick = .Nothing }
+
+                let more = s.keys_down & KEY_OPTION != 0u32
+                open_card(mut s, stage, more)
+                // A double click opens a card as one click does.
+                s.settling = true
+                s.settled_at = 0u64
+            },
+            .InstSelectStage { stage } => {
+                if s.beside_picking {
+                    handle_open_beside_stage(mut s, stage)
+                } else {
+                    if canon_stage_name(stage) != canon_stage_name(s.active_stage) { s.win.swaps = s.win.swaps + 1u64 }
+                    let _ = StudioState.set_active_stage(mut s, stage)
+                }
+            },
+            .InstToggleBeside => {
+                s.bring_row = 4u8
+                s.beside_picking = !s.beside_picking
+            },
+            .InstOpenBesidePart { index } => {
+                s.bring_row = 4u8
+                let _ = s.open_beside_part(index)
+            },
+            .InstFocusSound { side } => {
+                s.last_pick = .Part
+                focus_side(mut s, side)
+            },
+            .InstSwapSound => {
+                s.last_pick = .Part
+                s.swap_focus()
+                if s.notes.open { ensure_notes_keys(mut s, 210.0) }
+            },
+            .InstCloseSound { side } => { close_sound(mut s, side) },
+            .InstCloseStage { side } => {
+                handle_close_stage(mut s, side)
+            },
+            .InstOpenBesideStage { stage } => {
+                handle_open_beside_stage(mut s, stage)
+            },
+            .InstSmallValDrag { idx, phase, x, fine } => {
+                if pair_claim(mut s, idx, true, phase == 0u8) is .Some(k) { handle_small_val_drag(mut s, k, phase, x, fine) }
+            },
+            .InstSmallValReset { idx } => {
+                if pair_claim(mut s, idx, true, true) is .Some(k) { handle_small_val_reset(mut s, k) }
+            },
+            .Quit => {
+                s.quit = true
+                cmds.quit()
+            },
+        }
+        hold_axis(mut s)
+    }
+}

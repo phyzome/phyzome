@@ -1,0 +1,146 @@
+namespace app
+
+// One note of a part, played in silence beside the window for the pages that have no picture of their own (note_seen.blood
+// in app_ui): as it is, and without what the page adds. Made by the helper that makes the engines (effect_sight.blood).
+
+/// So long it may take. What is not played by then is left out, and the picture ends there.
+const NOTE_MOST_NS: u64 = 250000000
+
+/// `turned`: the knobs a hand holds, by name; `rest`: those of the page where they add nothing.
+struct NoteJob { seen: app_ui.NoteSeen, text: str, first: str, last: str, tab: str, turned: Vec<(str, f32)>, rest: Vec<(str, f32)>, before: Option<app_ui.NoteForm>, drums: Vec<i32> }
+
+/// The song with nothing but this part and one note in it. A part without a voice, a recording or a group, gets a plain
+/// tone to work on. `off`: the card whose page is open is heard even when it is off.
+fn note_song(song: std.json.Value, part: str, card: str, key: i32, long: u64 = app_ui.NOTE_HELD) -> str {
+    let (.Some(parts), .Some(sounds)) = (song.get_view("parts"), song.get_view("sounds")) else { return "" }
+    let .Some(p) = parts.get_view(part) else { return "" }
+    let .Object { keys, values } = p else { return "" }
+    let name = word_in(p, "sound")
+    let .Some(sound) = sounds.get_view(name) else { return "" }
+    let body = "\"sound\":\"$name\",\"line\":\"sight_note\""
+    for i in 0..keys.len() { if keys[i] == "set" || (card == "" && (keys[i] == "mix" || keys[i] == "even")) { body.push(",\"${keys[i]}\":${values[i].encode()}") } else if keys[i] == "off" && values[i] is .List { items } {
+        let off = ""
+        for k in 0..items.len() { if items[k].as_str() is .Some(id) { if id != card { off.push("${if off == "" { "" } else { "," }}\"$id\"") } } }
+        if off != "" { body.push(",\"off\":[$off]") }
+    } }
+    let text = sound.encode()
+    let silent = match sound.get_view("voice") { .Some(v) => if v is .List { items } { items.len() == 0u64 } else { true }, .None => sound.get_view("kit").is_none() }
+    if silent || p.get_view("line").is_none() {
+        let plain = std.json.Value.parse(sight_with(sound, "voice", "[{\"as\":\"sight_amp\",\"do\":\"gate\",\"attack\":5,\"release\":120},{\"as\":\"sight_tone\",\"do\":\"saw\"}]")) catch { _ => return "" }
+        let more = std.json.Value.parse(sight_with(plain, "out", "\"sight_tone * sight_amp * 0.3\"")) catch { _ => return "" }
+        text = sight_with(more, "ends", "\"sight_amp\"")
+    }
+    let held = long.to_f64() / 48000.0 * match song.get_view("bpm") { .Some(b) => b.as_f64() ?? 120.0, .None => 120.0 } / 60.0
+    "{\"one\":1,\"title\":\"sight\",\"bpm\":${word_at(song, ["bpm"])},\"beats\":${(held * 4.0).ceil().to_i64()},\"sounds\":{\"$name\":$text},\"lines\":{\"sight_note\":[[0,$held,$key,100]]},\"parts\":{\"$part\":{$body}}}"
+}
+
+/// The next note that is wanted: a page opened, or one of its knobs was turned.
+fn note_asks(app: app_ui.StudioState, song: std.json.Value) -> Option<NoteJob> {
+    for page in app.note_pages() {
+        let id = app.song.parts[page.part].id.clone()
+        let mark = app.note_mark(page.part)
+        let (made, before): (bool, Option<app_ui.NoteForm>) = (false, match page.effect { .Some(i) => app_ui.note_leans(app.song.parts[page.part].effects[i]), .None => .None })
+        for n in app.notes_seen { if n.part == id && n.own == page.own { made = n.mark == mark; if n.bars > 0u64 { before = .Some(n.form) } } }
+        if made { continue }
+        let seen = app_ui.no_note(id, page.own)
+        seen.mark = mark
+        let card = if page.effect is .Some(_) { page.own.clone() } else { "" }
+        let alone = note_song(song, id, card, app.note_key(page.part), app_ui.NOTE_HELD)
+        let v = std.json.Value.parse(alone) catch { _ => std.json.Value.Null }
+        let (text, first, last) = if alone == "" { ("", "", "") } else { sight_song(v, id, card, false) }
+        let turned: Vec<(str, f32)> = []
+        let knobs = app.song.parts[page.part].knobs
+        for i in 0..knobs.len() { if app.held_knob(page.part, i) is .Some(x) { turned.push((knobs[i].id.clone(), x)) } }
+        let rest: Vec<(str, f32)> = []
+        if card == "" { for (i, x) in app.note_rest(page.part, page.tab) { rest.push((knobs[i].id.clone(), x)) } }
+        return .Some(NoteJob { seen: move seen, text: move text, first: move first, last: move last, tab: if card == "" { page.tab.clone() } else { "" }, drums: if card == "" && app_ui.shows_drums(app.song.parts[page.part], page.tab) { drum_keys(app.song.parts[page.part]) } else { [] }, turned: move turned, rest: move rest, before })
+    }
+    .None
+}
+
+fn note_make(move j: NoteJob, shelf: takes.Shelf) -> app_ui.NoteSeen {
+    let NoteJob { seen, text, first, last, tab, turned, rest, before, drums } = move j
+    let out = move seen
+    if text == "" { return out }
+    let from = std.perf.now_ns()
+    if !drums.is_empty() { drums_played(text, drums, turned, shelf, from, mut out); return out }
+    let none: Vec<(str, f32)> = []
+    let (sides, other): ([f32; 2], [f32; 2]) = ([0.0, 0.0], [0.0, 0.0])
+    let (loud, bare, wave, bare_wave) = note_played(text, out.part, first, last, turned, none, shelf, from, mut sides)
+    out.left = sides[0]
+    out.right = sides[1]
+    out.bars = loud.len()
+    out.loud = move loud
+    if tab == "" { out.pair = true; out.bare_loud = move bare; out.bare_wave = move bare_wave }
+    let whole = move wave
+    if tab != "" && !rest.is_empty() {
+        let (l, _, w, _) = note_played(text, out.part, first, last, turned, rest, shelf, from, mut other)
+        out.pair = l.len() == out.bars
+        if out.pair { out.bare_loud = move l; out.bare_wave = move w }
+    }
+    // The waves of the moment that is loudest, both of the same one.
+    let top = 0u64
+    for i in 0..out.bars { if out.loud[i] > out.loud[top] { top = i } }
+    let end = std.num.min(out.bars, std.num.max(top + 2u64, 6u64)) * app_ui.NOTE_BAR
+    // A click is over at once: it stands in the middle, or the edges of the stretch would swallow it.
+    if top + 4u64 < out.bars && out.loud[top + 4u64] < 0.03 * out.loud[top] { end = top * app_ui.NOTE_BAR + (app_ui.NOTE_BAR + app_ui.SIGHT_WAVE) / 2u64 }
+    out.wave = note_piece(whole, end)
+    let bare_whole = std.mem.replace(mut out.bare_wave, [])
+    if out.pair { out.bare_wave = note_piece(bare_whole, end) }
+    // A click or a drum is seen ten times nearer.
+    let near = (app_ui.NOTE_BARS * app_ui.NOTE_SHORT_BAR + app_ui.NOTE_BAR - 1u64) / app_ui.NOTE_BAR
+    let (all, late) = (0.0f32, 0.0f32)
+    for i in 0..out.bars { let x = std.f32.max(out.loud[i], if out.pair { out.bare_loud[i] } else { 0.0 }); all = std.f32.max(all, x); if i >= near { late = std.f32.max(late, x) } }
+    if out.bars > near && late < 0.01 * all {
+        out.short = true
+        out.loud = short_bars(whole, out.loud)
+        if out.pair { out.bare_loud = short_bars(bare_whole, out.bare_loud) }
+    }
+    out.done(tab, before)
+    out
+}
+// The bars once more from the wave, each a tenth as long, and as loud as those were.
+priv fn short_bars(wave: Vec<f32>, long: Vec<f32>) -> Vec<f32> {
+    let (out, was, top): (Vec<f32>, f32, f32) = ([], 0.0f32, 0.0f32)
+    for x in long { was = std.f32.max(was, x) }
+    for i in 0..app_ui.NOTE_BARS {
+        let x: f32 = 0.0
+        for k in i * app_ui.NOTE_SHORT_BAR..std.num.min(wave.len(), (i + 1u64) * app_ui.NOTE_SHORT_BAR) { x = std.f32.max(x, wave[k].abs()) }
+        top = std.f32.max(top, x)
+        out.push(x)
+    }
+    if top > 0.0 { for i in 0..out.len() { out[i] = out[i] * was / top } }
+    out
+}
+priv fn note_piece(x: Vec<f32>, end: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(app_ui.SIGHT_WAVE, 0.0f32)
+    for k in 0..app_ui.SIGHT_WAVE { if end + k >= app_ui.SIGHT_WAVE && end + k - app_ui.SIGHT_WAVE < x.len() { out[k] = x[end + k - app_ui.SIGHT_WAVE] } }
+    out
+}
+
+// How loud each bar is behind the card and before it, and the two waves whole.
+// `sides`: the loudest on the left and on the right.
+priv fn note_played(text: str, part: str, first: str, last: str, turned: Vec<(str, f32)>, rest: Vec<(str, f32)>, shelf: takes.Shelf, from: u64, mut sides: [f32; 2]) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (loud, bare, wave, bare_wave): (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [], [])
+    let .Some(b) = sight_band(text, part, shelf) else { return (move loud, move bare, move wave, move bare_wave) }
+    let band = move b
+    for (id, x) in turned { band.stands_at(id, x) }
+    for (id, x) in rest { band.stands_at(id, x) }
+    if one.eye_of(band.plan, part, SIGHT_IN, SIGHT_IN) is .Some(eye) { band.watch(0, eye) }
+    if first != "" { if one.eye_of(band.plan, part, first, last) is .Some(eye) { band.watch(1, eye) } }
+    let (l, r, sheet): (Vec<f32>, Vec<f32>, Vec<f32>) = (Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32), Vec.filled(one.WAVE, 0.0f32))
+    for _ in 0..app_ui.NOTE_BARS {
+        if std.perf.now_ns() - from > NOTE_MOST_NS { break }
+        let top: f32 = 0.0
+        for _ in 0..3u64 { band.go(shelf, mut l[..], mut r[..]); if first == "" { for k in 0..256u64 { wave.push(0.5 * (l[k] + r[k])); sides[0] = std.f32.max(sides[0], l[k].abs()); sides[1] = std.f32.max(sides[1], r[k].abs()); top = std.f32.max(top, std.f32.max(l[k].abs(), r[k].abs())) } } }
+        if first == "" { loud.push(top); continue }
+        bare.push(band.sheet(0, mut sheet).most_in)
+        for k in sheet.len() - app_ui.NOTE_BAR..sheet.len() { bare_wave.push(sheet[k]) }
+        loud.push(band.sheet(1, mut sheet).most_out)
+        for k in sheet.len() - app_ui.NOTE_BAR..sheet.len() { wave.push(sheet[k]) }
+    }
+    (move loud, move bare, move wave, move bare_wave)
+}
+fn SightBand.stands_at(mut b: SightBand, id: str, x: f32) {
+    for k in 0..b.plan.parts[b.part].knobs.len() { if b.plan.parts[b.part].knobs[k].id == id { one.turn(mut b.player, b.plan, b.part, k, x) catch { _ => {} } } }
+}

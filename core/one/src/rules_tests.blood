@@ -1,0 +1,41 @@
+namespace one
+
+priv fn song_with(sound: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse("{\"one\":1,\"bpm\":120,\"beats\":8,\"sounds\":{\"s\":$sound},\"lines\":{\"l\":[[0,1,40,100]]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\"}}}")?
+}
+priv fn growling(rules: str) -> str {
+    "{\"title\":\"G\",$rules\"knobs\":{\"push\":{\"name\":\"Push\",\"low\":0,\"high\":1,\"start\":0.5}},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\",\"attack\":4,\"release\":45},{\"as\":\"saw\",\"do\":\"saw\",\"pitch\":\"key\"},{\"as\":\"d\",\"do\":\"drive\",\"in\":\"saw * 0.5\",\"amount\":\"push\"},{\"as\":\"f\",\"do\":\"band\",\"in\":\"d + d_push2\",\"cutoff\":900,\"resonance\":\"push * 0.5\"},{\"as\":\"g\",\"do\":\"low\",\"in\":\"d * f\",\"cutoff\":900,\"resonance\":0.72},{\"as\":\"d_push\",\"do\":\"value\",\"in\":\"0.1\"},{\"as\":\"e\",\"do\":\"drive\",\"in\":\"d + g\",\"amount\":0.3}],\"out\":\"(e + d) * amp\",\"ends\":\"amp\"}".replace("d + d_push2", "d")
+}
+
+test "a sound says which rules it was written for: the same is played, a newer one refused, none is said" {
+    assert(bringing(song_with(growling("\"rules\":2,"))?)?.changes.is_empty())
+    assert(bringing(song_with(growling("\"rules\":2,"))?)?.untold.is_empty())
+    let none = bringing(song_with(growling(""))?)?
+    assert(none.changes.is_empty() && none.untold.len() == 1u64 && none.untold[0] == "s")
+    // Without a block that ever changed there is nothing to say.
+    let plain = "{\"knobs\":{},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\",\"attack\":4,\"release\":45},{\"as\":\"o\",\"do\":\"sine\",\"pitch\":\"key\"}],\"out\":\"o * amp\",\"ends\":\"amp\"}"
+    assert(bringing(song_with(plain)?)?.untold.is_empty())
+    for bad in ["3", "0", "1.5", "-1", "\"2\""] {
+        let why = try { let _ = plan_of(song_with(growling("\"rules\":$bad,"))?)?; "" } catch { Wrong { at, why } => "$at $why", std.json.Bad { .. } => "text" }
+        assert(why.starts_with("sounds.s.rules "))
+        let same = try { let _ = bringing(song_with(growling("\"rules\":$bad,"))?)?; "" } catch { Wrong { at, why } => "$at $why", std.json.Bad { .. } => "text" }
+        assert(same == why)
+    }
+    // An older one is never played as if it were of now.
+    let why = try { let _ = plan_of(song_with(growling("\"rules\":1,"))?)?; "" } catch { Wrong { at: _, why } => why, std.json.Bad { .. } => "text" }
+    assert(why.contains("Bring it over"))
+}
+
+test "an older sound is brought over once, and the number changes nothing else" {
+    let old = song_with(growling("\"rules\":1,"))?
+    let b = bringing(old)?
+    assert(b.changes.len() == 1u64 && b.brought[0] == "s")
+    let (now, _) = changed_all(old, b.changes[..])?
+    let text = now.encode()
+    // No word left that names a drive, also not in a drive that comes later; and its own words go round names that are taken.
+    assert(!text.contains("\"drive\"") && text.contains("d_push2") && text.contains("\"rules\":2") && !text.contains("(e + d)"))
+    let again = bringing(now)?
+    assert(again.changes.is_empty() && again.untold.is_empty())
+    let (a, z) = (plan_of(song_with(growling(""))?)?, plan_of(song_with(growling("\"rules\":2,"))?)?)
+    assert(a.sounds[0].mark == z.sounds[0].mark)
+}

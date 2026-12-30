@@ -1,0 +1,74 @@
+namespace app
+
+// The input and the headphones of the settings. They are what is kept in the first line of `OpenInput.keeps`: chosen in Settings, or
+// opened last. Nothing here opens anything. Their names are kept too, so that one that is away can be named.
+
+const NAMED_IN: str = "name of the input"
+const NAMED_OUT: str = "name of the headphones"
+
+// Device, input, device, pair. An empty device: none is chosen.
+priv fn OpenInput.set_words(c: OpenInput) -> (str, u64, str, u64) {
+    let w: Vec<str> = c.last_line.split("\t")
+    if w.len() != 4 { return ("", 0u64, "", 0u64) }
+    (w[0].clone(), std.num.parse_u64(w[1]) ?? 0u64, w[2].clone(), std.num.parse_u64(w[3]) ?? 0u64)
+}
+fn OpenInput.set_ears(c: OpenInput) -> Option<Ears> {
+    let (_, _, uid, pair) = c.set_words()
+    if uid == "" { .None } else { .Some(Ears { uid, name: if c.name_out == "" { "The headphones" } else { c.name_out.clone() }, pair }) }
+}
+fn OpenInput.takes_names(mut c: OpenInput, lines: Vec<str>) {
+    for l in lines { if l.starts_with("$NAMED_IN\t") { c.name_in = l[NAMED_IN.len() + 1u64..l.len()].clone() } else if l.starts_with("$NAMED_OUT\t") { c.name_out = l[NAMED_OUT.len() + 1u64..l.len()].clone() } }
+    c.name_them()
+}
+fn OpenInput.names_kept(c: OpenInput) -> str { "${if c.name_in == "" { "" } else { "\n$NAMED_IN\t${c.name_in}" }}${if c.name_out == "" { "" } else { "\n$NAMED_OUT\t${c.name_out}" }}" }
+/// As the devices are called now; one that is away keeps the name it had.
+fn OpenInput.name_them(mut c: OpenInput) {
+    let (mic, _, ears, _) = c.set_words()
+    for q in c.list { if q.uid == mic { c.name_in = q.name.clone() } }
+    for q in c.outs { if q.uid == ears { c.name_out = q.name.clone() } }
+}
+
+/// Chosen in Settings while no input is open: written down for the next Record, and for the next start.
+fn OpenInput.sets(mut c: OpenInput, out: bool, device: u64, nth: u64) needs { Mic } {
+    let (mic, i, ears, pair) = c.set_words()
+    if out {
+        if device >= c.outs.len() || c.good_ears(c.outs[device].uid, nth) is .None { return }
+        ears = c.outs[device].uid.clone(); pair = nth
+    } else {
+        if device >= c.list.len() || c.list[device].why != "" || nth >= c.list[device].inputs { return }
+        mic = c.list[device].uid.clone(); i = nth
+        c.last = .Some((mic.clone(), i))
+        c.failed = false
+    }
+    c.last_line = "$mic\t$i\t$ears\t$pair"
+    c.name_them()
+    if c.set_ears() is .Some(e) { c.ears = .Some(e.same()); c.by_hand = e.uid != mic }
+    c.keep()
+}
+
+/// Headphones chosen in the window of the input. While nothing is open nobody else writes that down, and Record would open those of before.
+fn OpenInput.phones_kept(mut c: OpenInput, device: u64, pair: u64) needs { Mic } {
+    c.phones(device, pair)
+    if c.now().is_none() { c.sets(true, device, pair) }
+}
+
+/// Headphones that were away are there again, and another one is open in their place: back to them, as if they were chosen now. Asked only
+/// while no take is on, and not while somebody hears themselves.
+fn OpenInput.comes_back(mut c: OpenInput) {
+    if c.stands_in && !c.hearing && c.open.is_some() && c.want.is_none() && c.set_ears() is .Some(e) && c.good_ears(e.uid, e.pair).is_some() { c.as_last() }
+}
+
+/// How they stand in the lists of now.
+fn OpenInput.set_now(c: OpenInput) -> app_ui.SetDevices {
+    let (mic, i, ears, pair) = c.set_words()
+    let (a, b) = (card_place(c.list, mic), card_place(c.outs, ears))
+    let there = a < c.list.len() && c.list[a].why == "" && i < c.list[a].inputs
+    let heard = c.good_ears(ears, pair).is_some()
+    app_ui.SetDevices {
+        failed: c.failed,
+        input: if there { .Some((a, i)) } else { .None },
+        ears: if heard { .Some((b, pair)) } else { .None },
+        lost_input: if there || mic == "" { "" } else if c.name_in == "" { "The input" } else { c.name_in.clone() },
+        lost_ears: if heard || ears == "" { "" } else if c.name_out == "" { "The headphones" } else { c.name_out.clone() },
+    }
+}

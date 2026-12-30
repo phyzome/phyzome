@@ -1,0 +1,173 @@
+namespace one
+
+// Calm, normal and loud without a window: the same four effects at the end of the Master, by the same names and numbers each time, so a
+// second finish takes the place of the first.
+
+pub const FINISH_WORDS: [(str, f64); 3] = [("calm", -14.0), ("normal", -11.0), ("loud", -8.6)]
+priv const FIN_TOP: f64 = -1.3
+pub const FINISH_MOST: f64 = 24.0
+priv const FIN_MOST: f64 = 24.0
+priv const FIN_CUT: str = "fx_deep"
+priv const FIN_GLUE: str = "fx_glue"
+priv const FIN_GAIN: str = "fx_loud"
+priv const FIN_LIMIT: str = "fx_ceiling"
+// A Master has one ceiling and no more. One of its own that somebody switched off waits in this sound, which nobody plays, until the four go again.
+priv const FIN_KEPT: str = "fx_kept"
+priv fn fin_ours(id: str) -> bool { id == FIN_CUT || id == FIN_GLUE || id == FIN_GAIN || id == FIN_LIMIT }
+priv fn fin_short(x: f64, low: f64, high: f64) -> str { let y = (std.f64.min(std.f64.max(x, low), high) * 100.0).round() / 100.0; "${if y == 0.0 { 0.0 } else { y }}" }
+
+pub struct Finished {
+    /// What to change in the song: made together they are one step.
+    pub changes: Vec<str>,
+    /// How loud it was without the four, and how loud it is with them.
+    pub was: f64, pub lufs: f64,
+    /// The gain that was put in, in dB; it goes no further than FINISH_MOST either way.
+    pub lift: f64,
+    /// The song has a ceiling of its own, and that does the work of ours.
+    pub own_ceiling: bool,
+    /// Where the ceiling stands, ours or that one.
+    pub top: f64,
+    /// The loudness of each section without the four, in the length asked for.
+    pub sections: str,
+}
+
+/// The Master as it is without the four. A limiter somebody put there stays, and does the work of ours.
+priv struct FinRow { there: bool, name: str, sound: std.json.Value, row: Vec<std.json.Value>, own: Option<std.json.Value>, off: Vec<str>, off_changed: bool,
+    // Their switched-off ceiling: to be put aside, or to be brought back.
+    aside: bool, back: bool }
+// `keeps`: only the four go, and what somebody switched off stays as it is.
+priv fn fin_row(song: std.json.Value, keeps: bool) -> FinRow fails { Wrong } {
+    let q = FinRow { there: false, name: "", sound: .Null, row: [], own: .None, off: [], off_changed: false, aside: false, back: false }
+    if song.get_view("parts") is .Some(parts) { if parts.get_view(MASTER) is .Some(m) {
+        q.there = true
+        if m.get_view("sum").is_none() { fail Wrong { at: "parts.$MASTER", why: "is a part of its own, so this song can have no Master; give that part another name" } }
+        if m.get_view("locked") is .Some(x) { if x.as_bool() ?? false { fail Wrong { at: "parts.$MASTER", why: LOCKED } } }
+        q.name = c_text(m, "sound")
+        q.off = c_names(m, "off")
+    } }
+    if q.name != "" { q.sound = c_sound(song, q.name)? }
+    let (gone, items) : (Vec<str>, Vec<std.json.Value>) = ([], c_items(q.sound))
+    for x in items {
+        let id = c_text(x, "as")
+        if fin_ours(id) { gone.push(id); continue }
+        if c_text(x, "do") == "ceiling" { if q.off.contains(id) && !keeps { gone.push(id); q.aside = true } else { q.own = .Some(x.clone()) }; continue }
+        let next = x.clone()
+        if gone.contains(c_text(x, "hears")) { next = c_parsed(c_with(x, "hears", "\"dry\""))? }
+        q.row.push(move next)
+    }
+    let off: Vec<str> = []
+    for x in q.off { if fin_ours(x) || gone.contains(x) { q.off_changed = true } else { off.push(x.clone()) } }
+    q.off = move off
+    if keeps && q.there && q.own.is_none() && c_keys(song, "sounds").contains(FIN_KEPT) {
+        for x in c_items(c_sound(song, FIN_KEPT)?) { if c_text(x, "do") == "ceiling" {
+            q.own = .Some(x.clone())
+            q.off.push(c_text(x, "as"))
+            q.off_changed = true
+            q.back = true
+        } }
+    }
+    q
+}
+priv fn c_parsed(t: str) -> std.json.Value fails { Wrong } { std.json.Value.parse(t) catch { _ => fail Wrong { at: "parts.$MASTER", why: "could not be written" } } }
+// `set`: from where the compressor holds back, and the gain; none for the song without the four.
+priv fn fin_changes(song: std.json.Value, q: FinRow, set: Option<(f64, f64)>, without_own: bool) -> Vec<str> fails { Wrong } {
+    let out: Vec<str> = []
+    if q.off_changed {
+        let left: Vec<str> = []
+        for x in q.off { left.push(c_quoted(x)) }
+        out.push(if left.is_empty() && !q.aside { "{\"drop\":\"=parts.$MASTER.off\"}" } else { "{\"set\":\"=parts.$MASTER.off\",\"to\":${c_list(left)}}" })
+    }
+    if q.aside && set.is_some() { out.push("{\"set\":\"=sounds.$FIN_KEPT\",\"to\":${q.sound.encode()}}") }
+    if q.back { out.push("{\"drop\":\"=sounds.$FIN_KEPT\"}") }
+    let row: Vec<str> = []
+    for x in q.row { row.push(x.encode()) }
+    if set is .Some((over, lift)) {
+        row.push("{\"as\":\"$FIN_CUT\",\"do\":\"cut\",\"from\":26}")
+        row.push("{\"as\":\"$FIN_GLUE\",\"do\":\"squeeze\",\"over\":${fin_short(over, -60.0, 0.0)},\"ratio\":2,\"attack\":25,\"release\":140,\"knee\":8}")
+        row.push("{\"as\":\"$FIN_GAIN\",\"do\":\"lift\",\"db\":${fin_short(lift, -FIN_MOST, FIN_MOST)}}")
+        if q.own.is_none() { row.push("{\"as\":\"$FIN_LIMIT\",\"do\":\"ceiling\",\"top\":$FIN_TOP,\"release\":100}") }
+    }
+    if q.own is .Some(x) { if !without_own { row.push(x.encode()) } }
+    if row.len() > 32 { fail Wrong { at: "sounds.${q.name}.after", why: "has no room for four more effects; it may hold 32" } }
+    // A sound that a group has too is not changed under it.
+    let name = q.name.clone()
+    let shared = false
+    if song.get_view("parts") is .Some(parts) { for id in c_keys(song, "parts") { if id != MASTER && name != "" { if parts.get_view(id) is .Some(p) { if c_text(p, "sound") == name { shared = true } } } } }
+    if name == "" || shared {
+        name = MASTER.clone()
+        let n = 2u64
+        while c_keys(song, "sounds").contains(name) { name = "${MASTER}_$n"; n = n + 1 }
+    }
+    let sound = if q.sound is .Null { "{\"title\":\"Master\",\"rules\":$RULES,\"knobs\":{},\"after\":${c_list(row)}}" } else { c_with(q.sound, "after", c_list(row)) }
+    out.push("{\"set\":\"=sounds.$name\",\"to\":$sound}")
+    if !q.there { out.push("{\"set\":\"=parts.$MASTER\",\"to\":{\"sum\":true,\"sound\":\"$name\"}}") } else if name != q.name { out.push("{\"set\":\"=parts.$MASTER.sound\",\"to\":\"$name\"}") }
+    out
+}
+
+/// The changes that take only the four out again, and leave everything else; none if they are not there.
+pub fn unfinished(song: std.json.Value) -> Vec<str> fails { Wrong } {
+    let q = fin_row(song, true)?
+    let there = q.back
+    for x in c_items(q.sound) { if fin_ours(c_text(x, "as")) { there = true } }
+    if there { fin_changes(song, q, .None, false)? } else { [] }
+}
+
+/// Finds the four so that `frames` of the song, with its last `fade` going down, are `goal` LUFS loud. The song is played once and kept; the rest is
+/// tried on that. No `frames`: all of it.
+pub fn finished(song: std.json.Value, shelf: takes.Shelf, goal: f64, frames: Option<u64>, fade: u64) -> Finished fails { Wrong } {
+    let q = fin_row(song, false)?
+    let (bare, p) = changed_all(song, fin_changes(song, q, .None, true)?[..])?
+    let _ = bare
+    let kept = listened(p, shelf, [], 0, p.frames, true)
+    let long = frames ?? kept.l.len()
+    let (l, r) = (kept.l.clone(), kept.r.clone())
+    as_long_as(mut l, mut r, long, fade)
+    let sections = sections_said(l, r, song, 1, sections_reach(p))?
+    let .Some(first) = loudness_all(meter_of(l, r)) else { fail Wrong { at: "song", why: "has nothing to hear yet" } }
+    // In the song the compressor comes before the Master's volume, and what was kept has that in it.
+    let fader = 0.0f64
+    if song.get_view("parts") is .Some(parts) { if parts.get_view(MASTER) is .Some(m) { if m.get_view("mix") is .Some(mix) { if mix.get_view("gain").is_some() {
+        fader = 20.0 * std.f64.log10(std.f64.max(number_of(mix, "parts.$MASTER.mix", "gain")?, 0.0001))
+    } } } }
+    let over = std.f64.min(std.f64.max(first - 6.0, -60.0), 0.0)
+    let sum = ""
+    for _ in 0..64u64 { sum.push("a") }
+    let base = c_parsed("{\"one\":1,\"title\":\"kept\",\"bpm\":120,\"beats\":${kept.l.len() / 24000 + 1},\"sounds\":{\"plain\":{\"title\":\"Plain\",\"knobs\":{}}},\"recordings\":{\"kept\":{\"file\":\"kept.wav\",\"sha256\":\"$sum\",\"rate\":48000,\"channels\":2,\"frames\":${kept.l.len()},\"peak\":0}},\"lines\":{\"whole\":[{\"as\":\"all\",\"at\":0,\"of\":\"kept\",\"from\":0,\"to\":${kept.l.len().to_f64() / 48000.0},\"fades\":[0,0]}]},\"parts\":{\"song\":{\"sound\":\"plain\",\"line\":\"whole\"}}}")?
+    let tape = FinRow { there: false, name: "", sound: .Null, row: [], own: match q.own { .Some(x) => fin_plain(x), .None => .None }, off: [], off_changed: false, aside: false, back: false }
+    let tapes = takes.Shelf.new()
+    tapes.put(std.sync.Shared.new(takes.Tape { sum: "kept", of: takes.Facts.none(), l: kept.l.clone(), r: kept.r.clone() }))
+    let found: Result<(f64, f64), Wrong> = try { .Ok(fin_lift(base, tape, tapes, goal, first, over, long, fade)?) } catch { err => .Err(err) }
+    tapes.unmake(takes.Watch.new())
+    match found {
+        .Err(err) => fail err,
+        .Ok((lift, lufs)) => Finished { changes: fin_changes(song, q, .Some((over - fader, lift)), false)?, was: first, lufs, lift, own_ceiling: q.own.is_some(), top: if q.own is .Some(x) { if x.get_view("top") is .Some(t) { t.as_f64() ?? FIN_TOP } else { FIN_TOP } } else { FIN_TOP }, sections },
+    }
+}
+// Their limiter with its two numbers; one that a knob moves is taken as it is by itself.
+priv fn fin_plain(x: std.json.Value) -> Option<std.json.Value> {
+    let top = match x.get_view("top") { .Some(t) => t.as_f64() ?? FIN_TOP, .None => FIN_TOP }
+    let release = match x.get_view("release") { .Some(t) => t.as_f64() ?? 100.0, .None => 100.0 }
+    .Some(std.json.Value.parse("{\"as\":\"own\",\"do\":\"ceiling\",\"top\":$top,\"release\":$release}") catch { _ => return .None })
+}
+priv fn fin_lift(base: std.json.Value, tape: FinRow, tapes: takes.Shelf, goal: f64, first: f64, over: f64, frames: u64, fade: u64) -> (f64, f64) fails { Wrong } {
+    let lift = std.f64.min(std.f64.max(goal - first, -FIN_MOST), FIN_MOST)
+    let (low, high): (Option<(f64, f64)>, Option<(f64, f64)>) = (.None, .None)
+    let (best, best_lufs) = (lift, first)
+    for round in 0..8u64 {
+        let (_, p) = changed_all(base, fin_changes(base, tape, .Some((over, lift)), false)?[..])?
+        let heard = listened(p, tapes, [], 0, p.frames, false)
+        let (l, r) = (move heard.l, move heard.r)
+        as_long_as(mut l, mut r, frames, fade)
+        let .Some(now) = loudness_all(meter_of(l, r)) else { fail Wrong { at: "song", why: "has nothing to hear yet" } }
+        if round == 0 || (now - goal).abs() < (best_lufs - goal).abs() { best = lift; best_lufs = now }
+        if (now - goal).abs() < 0.05 { break }
+        if now < goal { low = .Some((lift, now)) } else { high = .Some((lift, now)) }
+        let next = lift + (goal - now) * (if now < goal { 1.4 } else { 1.0 })
+        // Between two that are known it lies where the line between them meets the goal.
+        if low is .Some((a, x)) { if high is .Some((b, y)) { next = if y - x > 0.001 { a + (b - a) * (goal - x) / (y - x) } else { (a + b) * 0.5 } } }
+        next = std.f64.min(std.f64.max(next, -FIN_MOST), FIN_MOST)
+        if (next - lift).abs() < 0.005 { break }
+        lift = next
+    }
+    (best, best_lufs)
+}

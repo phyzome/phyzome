@@ -1,0 +1,254 @@
+namespace one
+
+// What can be said about a sound without hearing it, for whoever made it: how loud, how high its top, which part
+// of the spectrum, when it starts, which notes, how wide, and how all that goes over time. A song or one part of it is
+// played silently to its end, beside the one that is heard: it takes memory and seconds.
+
+/// Plays `p` to its end, only the part `only` if there is one, and says as JSON what was found.
+pub fn measure_said(p: Plan, shelf: takes.Shelf, song: std.json.Value, only: Option<u64>) -> str fails { Wrong } {
+    let m = measures(p, shelf)
+    m.keeps = true
+    if only is .Some(i) { heard_alone(mut m.player, p, i) }
+    let tops: Vec<f32> = Vec.filled(p.parts.len(), 0.0f32)
+    while !measures_on(mut m, p, shelf, 256) { tops_of(mut m.player, mut tops) }
+    tops_of(mut m.player, mut tops)
+    let all = measures_say(m, p, song)?
+    // The first half is what `loudness` says, without its last bracket.
+    let t = if only is .Some(i) { "{\"part\":${std.json.encode(p.parts[i].id)},${all[1..all.len() - 1]}" } else { "${all[0..all.len() - 1]}" }
+    t.push(sound_said(m.all_l, m.all_r, p.bpm))
+    if only.is_none() {
+        t.push(",\"parts\":[")
+        let first = true
+        for i in 0..p.parts.len() {
+            if i == p.sum { continue }
+            t.push("${if first { "" } else { "," }}{\"id\":${std.json.encode(p.parts[i].id)},\"peak_db\":${if tops[i] > 0.000001 { "${tenths(20.0 * std.f64.log10(tops[i].to_f64()))}" } else { "null" }}}")
+            first = false
+        }
+        t.push("]")
+    }
+    t.push("}")
+    t
+}
+// From the first frame on, without the 4 ms a hand takes.
+priv fn heard_alone(mut player: Player, p: Plan, i: u64) {
+    solo(mut player, p, i, true)
+    for k in 0..player.parts.len() {
+        player.parts[k].alone = if player.parts[k].heard { 1.0 } else { 0.0 }
+        if !player.others.is_empty() && p.parts[k].early > 0 { player.others[k].heard = player.parts[k].heard; player.others[k].alone = player.parts[k].alone }
+    }
+}
+priv fn tops_of(mut player: Player, mut tops: Vec<f32>) { for i in 0..tops.len() { tops[i] = std.f32.max(tops[i], player.parts[i].loud); player.parts[i].loud = 0.0 } }
+
+priv const HOP: u64 = 240
+priv const WIDE: u64 = 4096
+priv const BAND_ENDS: [f64; 11] = [20.0, 60.0, 120.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0, 24000.0]
+priv const SPANS: u64 = 16
+priv const MOST_STARTS: u64 = 64
+priv fn tenths(x: f64) -> f64 { let y = (x * 10.0).round() / 10.0; if y == 0.0 { 0.0 } else { y } }
+priv fn db_of(power: f64) -> f64 { if power > 0.000000000001 { 10.0 * std.f64.log10(power) } else { -120.0 } }
+priv fn beat_of(second: f64, bpm: f64) -> f64 { (second * bpm / 60.0 * 1000.0).round() / 1000.0 }
+
+// Everything behind the loudness; begins with a comma.
+fn sound_said(l: Vec<f32>, r: Vec<f32>, bpm: f64) -> str {
+    let level: Vec<f64> = []
+    let (n, most, top) = (0u64, 0.0f64, 0u64)
+    while n + HOP <= l.len() {
+        let sum = 0.0f64
+        for k in n..n + HOP { sum = sum + even_sq(l[k]) + even_sq(r[k]) }
+        level.push(db_of(sum / (2 * HOP).to_f64()))
+        if sum > most { most = sum; top = level.len() - 1 }
+        n = n + HOP
+    }
+    let loudest = if level.is_empty() { -120.0 } else { level[top] }
+    if loudest <= -100.0 { return ",\"heard\":null" }
+    // Heard: within 50 dB of the loudest 5 ms.
+    let (first, last) = (level.len(), 0u64)
+    for i in 0..level.len() { if level[i] > loudest - 50.0 { if first == level.len() { first = i }; last = i } }
+    let t = ",\"heard\":[${beat_of(first.to_f64() * 0.005, bpm)},${beat_of((last + 1).to_f64() * 0.005, bpm)}]"
+    let starts = starts_of(level, loudest)
+    t.push(",\"starts\":${starts.len()},\"starts_at\":[")
+    for i in 0..std.num.min(starts.len(), MOST_STARTS) { t.push("${if i > 0 { "," } else { "" }}${beat_of(starts[i].to_f64() * 0.005, bpm)}") }
+    t.push("]")
+    hit_said(l, r, level, starts, top, bpm, mut t)
+    // Left against right.
+    let (ll, rr, lr) = (0.0f64, 0.0f64, 0.0f64)
+    for k in 0..l.len() { let (x, y) = (even(l[k]), even(r[k])); ll = ll + x * x; rr = rr + y * y; lr = lr + x * y }
+    let (mid, side) = ((ll + rr + 2.0 * lr) / 4.0, (ll + rr - 2.0 * lr) / 4.0)
+    t.push(",\"width\":{\"alike\":${if ll > 0.0 && rr > 0.0 { "${hundredths(lr / (ll * rr).sqrt())}" } else { "null" }},\"sides_db\":${tenths(std.f64.max(db_of(side / std.f64.max(mid, 0.000000000001)), -60.0))}}")
+    spans_said(l, r, first, last, bpm, mid < side, mut t)
+    t
+}
+priv fn even(x: f32) -> f64 { if x.abs() < 1000000.0 { x.to_f64() } else { 0.0 } }
+priv fn even_sq(x: f32) -> f64 { let y = even(x); y * y }
+
+// A start is where 5 ms are over 4 dB louder than each of the 60 ms before, and less than 30 dB under the loudest.
+priv fn starts_of(level: Vec<f64>, loudest: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let next = 0u64
+    for i in 0..level.len() {
+        if i < next { continue }
+        let before = loudest - 34.0
+        for k in 1..13u64 { if k <= i { before = std.f64.max(before, level[i - k]) } }
+        let now = if i + 1 < level.len() { std.f64.max(level[i], level[i + 1]) } else { level[i] }
+        // The first of the two is where it begins only if something is there already.
+        if now > before + 4.0 {
+            let at = if level[i] > before + 1.0 || i + 1 >= level.len() { i } else { i + 1 }
+            out.push(at)
+            next = at + 8
+        }
+    }
+    out
+}
+// How the start before the loudest place rises and falls.
+priv fn hit_said(l: Vec<f32>, r: Vec<f32>, level: Vec<f64>, starts: Vec<u64>, top: u64, bpm: f64, mut t: str) {
+    if starts.is_empty() { return }
+    let (from, end) = (starts[0], level.len())
+    for s in starts { if s <= top { from = s } }
+    for s in starts { if s > from && end == level.len() { end = s } }
+    let high = from
+    for i in from..end { if level[i] > level[high] { high = i } }
+    // From a tenth of its top to nine tenths, in pieces of half a millisecond.
+    let begin = if from > 0 { (from - 1) * HOP } else { 0 }
+    let close = std.num.min((high + 1) * HOP, l.len())
+    let most = 0.0f64
+    for k in begin..close { most = std.f64.max(most, std.f64.max(even(l[k]).abs(), even(r[k]).abs())) }
+    let (low_at, high_at) = (close, close)
+    for k in begin..close {
+        let x = std.f64.max(even(l[k]).abs(), even(r[k]).abs())
+        if low_at == close && x >= 0.1 * most { low_at = k }
+        if high_at == close && x >= 0.9 * most { high_at = k }
+    }
+    let down: Option<u64> = .None
+    // For 25 ms on: with a low note the 5 ms get soft in the middle of every half wave.
+    for i in high..end {
+        if down.is_some() { continue }
+        let stays = true
+        for k in i..std.num.min(i + 5, end) { if level[k] >= level[high] - 20.0 { stays = false } }
+        if stays { down = .Some(i - high) }
+    }
+    t.push(",\"loudest_start\":{\"at\":${beat_of(from.to_f64() * 0.005, bpm)},\"rises_in_ms\":${tenths((high_at - low_at).to_f64() / 48.0)},\"falls_20_db_in_ms\":${match down { .Some(d) => "${d * 5}", .None => "null" }}}")
+}
+
+// ---- the spectrum and the notes
+
+// In place, `n` a power of two; `c` and `s` are a whole turn in `n` steps.
+priv fn spectrum_of(mut a: Vec<f64>, mut b: Vec<f64>, c: Vec<f64>, s: Vec<f64>) {
+    let n = a.len()
+    let j = 0u64
+    for i in 1..n {
+        let bit = n / 2
+        while j & bit != 0 { j = j ^ bit; bit = bit / 2 }
+        j = j ^ bit
+        if i < j { let (x, y) = (a[i], b[i]); a[i] = a[j]; b[i] = b[j]; a[j] = x; b[j] = y }
+    }
+    let size = 2u64
+    while size <= n {
+        let (half, step) = (size / 2, n / size)
+        let i = 0u64
+        while i < n {
+            for k in 0..half {
+                let (u, v) = (c[k * step], -s[k * step])
+                let (x, y) = (a[i + k + half] * u - b[i + k + half] * v, a[i + k + half] * v + b[i + k + half] * u)
+                a[i + k + half] = a[i + k] - x
+                b[i + k + half] = b[i + k] - y
+                a[i + k] = a[i + k] + x
+                b[i + k] = b[i + k] + y
+            }
+            i = i + size
+        }
+        size = size * 2
+    }
+}
+// The whole in bands, and sixteen steps over the time it is heard.
+priv fn spans_said(l: Vec<f32>, r: Vec<f32>, first: u64, last: u64, bpm: f64, sides: bool, mut t: str) {
+    let (c, s, shape): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
+    for i in 0..WIDE { let u = 2.0 * std.f64.PI * i.to_f64() / WIDE.to_f64(); c.push(std.f64.cos(u)); s.push(std.f64.sin(u)); shape.push(0.5 - 0.5 * std.f64.cos(u)) }
+    let (from, to) = (first * HOP, (last + 1) * HOP)
+    let whole: [f64; 10] = [0.0; 10]
+    let rows = ""
+    let (a, b): (Vec<f64>, Vec<f64>) = (Vec.filled(WIDE, 0.0f64), Vec.filled(WIDE, 0.0f64))
+    for i in 0..SPANS {
+        let (x, y) = (from + (to - from) * i / SPANS, from + (to - from) * (i + 1) / SPANS)
+        let (sum, weight, middle) = (0.0f64, 0.0f64, 0.0f64)
+        for k in x..y { sum = sum + even_sq(l[k]) + even_sq(r[k]) }
+        // Windows side by side, half over each other, their middles inside the step.
+        let mark = x + (if y - x > WIDE / 2 { WIDE / 4 } else { (y - x) / 2 })
+        while mark < y {
+            // Left and right in one go: as the two halves of a complex number.
+            for k in 0..WIDE {
+                let at = mark + k
+                let there = at >= WIDE / 2 && at - WIDE / 2 < l.len()
+                a[k] = if there { even(l[at - WIDE / 2]) * shape[k] } else { 0.0 }
+                b[k] = if there { even(r[at - WIDE / 2]) * shape[k] } else { 0.0 }
+            }
+            spectrum_of(mut a, mut b, c, s)
+            let band = 0u64
+            for k in 2..WIDE / 2 {
+                let hz = k.to_f64() * 48000.0 / WIDE.to_f64()
+                while band < 9 && hz >= BAND_ENDS[band + 1] { band = band + 1 }
+                let power = a[k] * a[k] + b[k] * b[k] + a[WIDE - k] * a[WIDE - k] + b[WIDE - k] * b[WIDE - k]
+                whole[band] = whole[band] + power
+                weight = weight + power
+                middle = middle + power * std.f64.log2(hz)
+            }
+            mark = mark + WIDE / 2
+        }
+        let loud = db_of(sum / (2 * std.num.max(y - x, 1)).to_f64())
+        if i > 0 { rows.push(",") }
+        rows.push("{\"at\":${beat_of(x.to_f64() / 48000.0, bpm)},\"db\":${tenths(loud)},\"bright_hz\":${if weight > 0.000000000001 { "${std.f64.exp2(middle / weight).round().to_u64()}" } else { "null" }},\"key\":")
+        rows.push(match key_said(l, r, x, y, sides) { .Some(key) => "${hundredths(key)}", .None => "null" })
+        rows.push("}")
+    }
+    let sum = 0.0f64
+    for x in whole { sum = sum + x }
+    t.push(",\"bands\":{")
+    for i in 0..10u64 { t.push("${if i > 0 { "," } else { "" }}\"${BAND_ENDS[i].to_u64()}-${BAND_ENDS[i + 1].to_u64()}\":${tenths(std.f64.max(db_of(whole[i] / std.f64.max(sum, 0.000000000001)), -99.0))}") }
+    t.push("},\"over_time\":[$rows]")
+}
+// The one note of a stretch, as a key: the middle one of up to nine looks, if most of them are clear.
+priv fn key_said(l: Vec<f32>, r: Vec<f32>, from: u64, to: u64, sides: bool) -> Option<f64> {
+    let keys: Vec<f64> = []
+    for i in 0..9u64 {
+        let at = from + (to - from) * (2 * i + 1) / 18
+        if key_near(l, r, if at > 2024 { at - 2024 } else { 0 }, sides) is .Some(key) { keys.push(key) }
+    }
+    if keys.len() < 5 { return .None }
+    keys.sort()
+    .Some(keys[keys.len() / 2])
+}
+// How soon the sound looks like itself again: after de Cheveigne and Kawahara's YIN, 2002. From 24 to 4000 Hz.
+priv fn key_near(l: Vec<f32>, r: Vec<f32>, at: u64, sides: bool) -> Option<f64> {
+    if at + 4048 > l.len() { return .None }
+    let x: Vec<f64> = Vec.with_capacity(4048)
+    let sum = 0.0f64
+    for k in at..at + 4048 { let v = if sides { even(l[k]) - even(r[k]) } else { even(l[k]) + even(r[k]) }; x.push(v); sum = sum + v * v }
+    if sum < 0.0001 { return .None }
+    let far: Vec<f64> = [1.0f64]
+    let run = 0.0f64
+    for by in 1..2001u64 {
+        let d = 0.0f64
+        for k in 0..2048u64 { let e = x[k] - x[k + by]; d = d + e * e }
+        run = run + d
+        far.push(if run > 0.0 { d * by.to_f64() / run } else { 1.0 })
+    }
+    let by = 12u64
+    while by < 2000 && far[by] >= 0.15 { by = by + 1 }
+    if by >= 1999 { return .None }
+    while by < 1999 && far[by + 1] < far[by] { by = by + 1 }
+    let (p, q, s) = (far[by - 1], far[by], far[by + 1])
+    let bend = p - 2.0 * q + s
+    let whole = by.to_f64() + (if bend > 0.0 { 0.5 * (p - s) / bend } else { 0.0 })
+    // A chord looks like itself again after a time that is that of none of its notes, and so does a note above the
+    // range: the note has to be in the sound itself, at least a thousandth of it.
+    let (c, d, all) = (0.0f64, 0.0f64, 0.0f64)
+    for k in 0..4048u64 {
+        let v = x[k] * (0.5 - 0.5 * std.f64.cos(2.0 * std.f64.PI * k.to_f64() / 4048.0))
+        let u = 2.0 * std.f64.PI * k.to_f64() / whole
+        c = c + v * std.f64.cos(u)
+        d = d + v * std.f64.sin(u)
+        all = all + v * v
+    }
+    // A tone alone gives 1 here.
+    if (c * c + d * d) * 4.0 / (all * 4048.0) * 0.75 < 0.001 { return .None }
+    .Some(69.0 + 12.0 * std.f64.log2(48000.0 / whole / 440.0))
+}

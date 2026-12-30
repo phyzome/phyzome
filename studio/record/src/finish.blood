@@ -1,0 +1,462 @@
+namespace record
+
+// A take ends: written to the end, read back, and given its name.
+
+/// A take whose file is whole, read back and has its name. Not yet in the song; until it is, its paper stays.
+pub linear struct Done {
+    pub rec: takes.Recording,
+    pub want: Want,
+    own: Option<Seen>,
+    old: Option<Old>,
+    dir: str,
+    stay: str,
+    pub note: str
+}
+/// Not at its end, and `why`. It is all still in memory: `again` when there is room on the disk or it is well again, or
+/// `lies`. Without a run nothing had come.
+pub linear struct Unfinished {
+    pub why: str,
+    run: Option<Run>
+}
+pub fn Unfinished.again(move u: Unfinished) -> Result<Done, Unfinished> needs { std.sys.Fs, Drive } {
+    let Unfinished { why, run } = move u
+    match move run { .Some(r) => r.finish(), .None => .Err(Unfinished { why: move why, run: .None }) }
+}
+/// Lets it lie, after the person was told. What there is of it on the disk stays, and is offered the next time. The why.
+pub fn Unfinished.lies(move u: Unfinished) -> str needs { std.sys.Fs } {
+    let Unfinished { why, run } = move u
+    match move run {
+        .Some(r) => {
+            r.owns_up()
+            let Run { fd, paper, .. } = move r
+            std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.close_quiet(move paper)
+        }, .None => {}
+    }
+    why
+}
+
+/// Brings the file to its end: all of the sound, the length, read back from the disk. If the disk does not give back what
+/// was written, it is written again, and then into another file.
+pub fn Run.finish(move r: Run) -> Result<Done, Unfinished> needs { std.sys.Fs, Drive } {
+    let run = move r
+    let full = false
+    if !run.comes_back() {
+        // Another program may have brought it in meanwhile.
+        let file = run.in_song()
+        if file != "" { return .Ok(run.is_known(file)) }
+        full = run.begins_anew()
+    }
+    if run.frames == 0 {
+        let Run { own, dir, part, fd, paper, why, .. } = move run
+        // Only a head was ever written to it.
+        gone_own("$dir/$part", fd)
+        gone_own("$dir/$own.take.json", paper)
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.close_quiet(move paper)
+        return .Err(Unfinished {
+            why: "Nothing was recorded: ${if why == STOPPED { "it was stopped before the song began" } else if why == 0 || why == GONE { "nothing came from the card" } else { why_of(why) }}.",
+            run: .None
+        })
+    }
+    let sum = run.sum()
+    let good = run.whole()
+    // Whether there was no room for this file; `full`: or for another one.
+    let no_place = run.full
+    if !good {
+        // Another place on the disk may do.
+        for k in 1..100u64 {
+            let name = "${run.id}.again_$k.part.wav"
+            let other: Option<std.os.Fd> = try {
+                let f = new_file(run.dir, name, head_of(run.rate, run.channels, 0)[..], false)?
+                move f
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    full = full || is_full(kind)
+                    .None
+                }
+            }
+            let .Some(fd) = move other else { continue }
+            let was = std.mem.replace(mut run.fd, move fd)
+            let (before, there, at, written, told) = (run.part.clone(), run.there, run.at, run.written, run.told)
+            run.part = name.clone()
+            run.there = 0
+            run.at = HEAD
+            run.written = 0
+            run.told = 0
+            good = run.whole() && (try {
+                notes_down(run.paper, "{\"grows\":${quoted(name)}}")?
+                true
+            } catch { std.sys.IoError { .. } => false })
+            if good {
+                // The first one holds nothing that this one has not, and it was read back.
+                gone_own("${run.dir}/$before", was)
+                std.sys.Fs.close_quiet(move was)
+            } else {
+                gone_own("${run.dir}/$name", run.fd)
+                std.sys.Fs.close_quiet(std.mem.replace(mut run.fd, move was))
+                run.part = move before
+                run.there = there
+                run.at = at
+                run.written = written
+                run.told = told
+                full = full || run.full
+            }
+            break
+        }
+    }
+    if !good {
+        // Whoever finds it later is to know what was sung.
+        run.owns_up()
+        full = full || no_place
+        run.full = full
+        if !folder.is_there(run.dir) {
+            return .Err(Unfinished {
+                why: "The folder ${last_of(run.dir)} is not there any more: the disk is gone, or the song or its folder has a new name. What is on the disk is offered when it is back. The whole take is still in memory as long as the program runs: put the disk back or give the folder its old name, and try again.",
+                run: .Some(move run)
+            })
+        }
+        // Only a file that is still open can be known to lie elsewhere now.
+        if !is_alive(run.paper) || !is_alive(run.fd) {
+            return .Err(Unfinished {
+                why: "The disk is gone or was gone for a while, and the take could not be written to it again${if full { ": it is full" } else { "" }}. What lies there now stays as it is. All of the take is still in memory, but what is not on the disk is lost if the program closes: put the disk back${if full { ", make room" } else { "" }}, and try again.",
+                run: .Some(move run)
+            })
+        }
+        if !is_own("${run.dir}/${run.part}", run.fd) {
+            return .Err(Unfinished {
+                why: "The file ${run.part} is no longer in ${last_of(run.dir)}: the song or its folder was renamed or moved while you sang. Nobody knows of any damage, but it could not be read back. The whole take is still in memory: give the folder its old name, and try again.",
+                run: .Some(move run)
+            })
+        }
+        let missing = run.frames - run.written
+        let why = if missing > 0 { "${if no_place { "The disk is full" } else { "The disk does not write" }}: ${secs(missing, run.rate)} of ${secs(run.frames, run.rate)}, from ${secs(run.written, run.rate)} on, are not in the file ${run.part}." } else if no_place { no_room(run.part) } else { "The disk does not give back what was written to it. The file ${run.part} is damaged." }
+        if full && !no_place { says(mut why, "The disk is full: there is no room for another file.") }
+        return .Err(Unfinished { why: "$why The whole take is still in memory: make room or mend the disk, and try again.", run: .Some(move run) })
+    }
+    run.gets_its_name(sum)
+}
+// A disk that was out and is back: what was open on it is dead. The paper is opened again if it is the one of this run; if not,
+// the answer is false, and the take gets a new paper and a new file, for all of it is in memory. The file is opened again if
+// nothing lies there but what was sung, and all of the sound is written once more, for the last of it may be lost. Else it
+// stays as it is, and the sound goes into another one.
+priv fn Run.comes_back(mut r: Run) -> bool needs { std.sys.Fs, Drive } {
+    if r.bytes.is_empty() || !folder.is_there(r.dir) { return true }
+    if !is_alive(r.paper) {
+        let how = r.finds_paper()
+        // Whoever looks what was left holds it for a moment, and one look may fail.
+        for _ in 0..2u64 {
+            if how is .Busy {
+                Drive.waits(200)
+                how = r.finds_paper()
+            }
+        }
+        if !(how is .Ours) { return false }
+    }
+    if is_alive(r.fd) { return true }
+    // It may have its name already, or not yet have it again: the paper knows both.
+    let bad: Vec<str> = []
+    let p = paper_of(r.dir, r.own, mut bad)
+    for name in [p.part.clone(), r.part.clone(), p.file.clone()] {
+        let path = "${r.dir}/$name"
+        if name == "" || !(try { r.is_all(path)? } catch { std.sys.IoError { .. } => false }) { continue }
+        let file: Option<std.os.Fd> = try {
+            let f = std.sys.Fs.open(path, .ReadWrite)?
+            .Some(move f)
+        } catch { std.sys.IoError { .. } => .None }
+        let .Some(fd) = move file else { continue }
+        std.sys.Fs.close_quiet(std.mem.replace(mut r.fd, move fd))
+        r.part = name.clone()
+        r.from_the_start()
+        break
+    }
+    true
+}
+priv fn Run.from_the_start(mut r: Run) {
+    r.there = 0
+    r.at = HEAD
+    r.written = 0
+    r.told = 0
+}
+// The paper of this run, right to the byte. Only its last line may be torn, if it is one that is written here: that goes.
+priv enum OldPaper { Ours, Strange, Busy }
+priv fn Run.finds_paper(mut r: Run) -> OldPaper needs { std.sys.Fs } {
+    let (path, bad): (str, Vec<str>) = ("${r.dir}/${r.own}.take.json", [])
+    let (text, begun) = (read_of(r.dir, "${r.own}.take.json", mut bad), std.bytes.of_str(paper_text(r.want, r.rate, r.channels)))
+    if !bad.is_empty() { return .Busy }
+    let whole = text.len()
+    while whole > 0 && text[whole - 1] != 10 { whole = whole - 1 }
+    if whole < begun.len() || text[0..begun.len()] != begun[..] || !paper_in(r.own, text[0..whole]).ours || !is_torn(text[whole..text.len()]) {
+        return .Strange
+    }
+    let opened: Option<std.os.Fd> = try {
+        let f = std.sys.Fs.open(path, .ReadWrite)?
+        .Some(move f)
+    } catch { std.sys.IoError { .. } => .None }
+    let .Some(paper) = move opened else { return .Busy }
+    let good = try {
+        std.sys.Fs.lock(paper, .ExclusiveNonBlocking)?
+        let same = std.sys.Fs.size(paper)? == text.len()
+        if same && whole < text.len() { std.sys.Fs.truncate(paper, whole)? }
+        same
+    } catch { std.sys.IoError { .. } => false }
+    if !good {
+        std.sys.Fs.close_quiet(move paper)
+        return .Busy
+    }
+    std.sys.Fs.close_quiet(std.mem.replace(mut r.paper, move paper))
+    // The line that was torn may have been that one.
+    r.noted = 1.0
+    .Ours
+}
+// The beginning of a line that is added to a paper, or zeros where it was to be.
+priv fn is_torn(b: [u8]) -> bool {
+    let zeros = true
+    for i in 0..b.len { if b[i] != 0 { zeros = false } }
+    if zeros { return true }
+    for x in ["{\"grows\":\"", "{\"file\":\"", "{\"sum\":\"", "{\"longer\":"] {
+        let (row, n) = (std.bytes.of_str(x), std.num.min(b.len, x.len()))
+        if b[0..n] == row[0..n] { return true }
+    }
+    false
+}
+// The file under which the song has the very same sound, if it lies there.
+priv fn Run.in_song(r: Run) -> str needs { std.sys.Fs } {
+    if r.own != r.id { return "" }
+    let (bad, sum): (Vec<str>, str) = ([], r.sum())
+    let file = if song_of(r.song, mut bad) is .Some(v) { file_with(v, sum) } else { "" }
+    if file != "" && same_file(r.dir, file, sum) { file } else { "" }
+}
+// It is in the song already. Its step says that, and there is no paper that would have to go.
+priv fn Run.is_known(move r: Run, file: str) -> Done needs { std.sys.Fs } {
+    let (sum, name) = (r.sum(), file[0..file.len() - 4].clone())
+    let Run { id, dir, want, rate, channels, fd, paper, frames, peak, note, .. } = move r
+    std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.close_quiet(move paper)
+    if want.level_from == id { want.level_from = name.clone() }
+    Done {
+        rec: takes.Recording { id: move name, file: file.clone(), sum: move sum, rate, channels, frames, peak: loudest(peak), used: true },
+        want: move want,
+        own: .None,
+        old: .None,
+        dir: move dir,
+        note: move note,
+        stay: ""
+    }
+}
+priv fn loudest(peak: u64) -> f64 { if peak == 0 { -200.0 } else { (200.0 * std.f64.log10(peak.to_f64() / 8388608.0)).round() / 10.0 } }
+// A paper and a file under a name that nobody has. What lies there under the old one stays. The answer: there was no room.
+priv fn Run.begins_anew(mut r: Run) -> bool needs { std.sys.Fs } {
+    // A copy of a file that lies there is made anew by whoever makes it.
+    if r.own != r.id { return false }
+    let (name, bad, taken): (str, Vec<str>, Vec<str>) = (folder.name_from(r.want.name), [], r.taken.clone())
+    if song_of(r.song, mut bad) is .Some(v) {
+        if v.get_view("recordings") is .Some(all) { if all is .Object { keys, .. } { for i in 0..keys.len() { taken.push(keys[i].clone()) } } }
+    }
+    let names = names_in(r.dir) catch { std.sys.IoError { .. } => return false }
+    for k in 1..10000u64 {
+        let id = if k == 1 { name.clone() } else { "${name}_$k" }
+        if !is_free(r.dir, names, taken, id) { continue }
+        let (want, full) = (r.want.clone(), false)
+        if want.level_from == r.id { want.level_from = id.clone() }
+        let made: Option<std.os.Fd> = try {
+            let f = new_file(r.dir, "$id.take.json", std.bytes.of_str(paper_text(want, r.rate, r.channels)), true)?
+            move f
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                full = is_full(kind)
+                .None
+            }
+        }
+        let .Some(paper) = move made else { return full }
+        let file: Option<std.os.Fd> = try {
+            let f = new_file(r.dir, "$id.part.wav", head_of(r.rate, r.channels, 0)[..], false)?
+            move f
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                full = is_full(kind)
+                .None
+            }
+        }
+        let .Some(fd) = move file else {
+            gone_own("${r.dir}/$id.take.json", paper)
+            std.sys.Fs.close_quiet(move paper)
+            return full
+        }
+        std.sys.Fs.close_quiet(std.mem.replace(mut r.paper, move paper))
+        std.sys.Fs.close_quiet(std.mem.replace(mut r.fd, move fd))
+        r.part = "$id.part.wav"
+        r.own = id.clone()
+        r.id = id.clone()
+        r.want = move want
+        r.noted = 1.0
+        r.from_the_start()
+        return false
+    }
+    false
+}
+priv fn is_alive(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat_fd(fd)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+// Whether there is no sound in this file but that of this run, compared to the last byte. It may have none yet, or zeros where
+// some was to be.
+priv fn Run.is_all(r: Run, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (s, size) = (std.sys.Fs.lstat(path)?, HEAD + 3 * r.channels * r.frames)
+    if !(s.kind == .File) || s.len < HEAD || s.len > size + size % 2 { return false }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.sys.Fs.read_exact_at(fd, 0, HEAD)?
+    if !(if our_head(head[..]) is .Some(h) { h.0 == r.rate && h.1 == r.channels } else { false }) { return false }
+    let at = HEAD
+    for b in r.bytes {
+        if at >= s.len { break }
+        let there = std.sys.Fs.read_exact_at(fd, at, std.num.min(b.len(), s.len - at))?
+        for i in 0..there.len() { if there[i] != 0 && there[i] != b[i] { return false } }
+        at = at + b.len()
+    }
+    true
+}
+// What was sung, beside a file that is not that.
+priv fn Run.owns_up(mut r: Run) needs { std.sys.Fs } {
+    let _ = try {
+        r.notes_longer()?
+        notes_down(r.paper, "{\"sum\":\"${r.sum()}\",\"sung\":${r.frames}}")?
+    } catch { std.sys.IoError { .. } => {} }
+}
+priv fn Run.sum(r: Run) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(head_of(r.rate, r.channels, r.frames)[..])
+    for b in r.bytes { h.update(b[..]) }
+    if r.frames * r.channels % 2 == 1 { h.update([0u8]) }
+    folder.hex_of(h.finish()[..])
+}
+// Whether the file is now right to the last byte.
+priv fn Run.whole(mut r: Run) -> bool needs { std.sys.Fs, Drive } {
+    let size = HEAD + 3 * r.channels * r.frames
+    r.full = false
+    try {
+        r.writes()?
+        // Behind it lies at most what was written of a piece that did not get through, or came from before.
+        std.sys.Fs.truncate(r.fd, size)?
+        if size % 2 == 1 { writes_at(r.fd, size, [0u8])? }
+        r.tells()?
+        r.reads_back()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            r.full = is_full(kind)
+            false
+        }
+    }
+}
+
+priv fn Run.gets_its_name(move r: Run, sum: str) -> Result<Done, Unfinished> needs { std.sys.Fs } {
+    let run = move r
+    if run.why > STOPPED {
+        // As the person counts it, and as `left_out` does: from the beginning of the singing, without the delay of the card.
+        let clicks = ((clicks_of(run.want) + (if run.want.part == "" { 0.0 } else { std.f64.max(0.0, run.want.late_ms) }) / 1000.0) * run.rate.to_f64()).round().to_u64()
+        says(mut run.note, "It ended by itself ${if run.frames > clicks { "after ${secs(run.frames - clicks, run.rate)}" } else { "in the clicks" }}: ${why_of(run.why)}.")
+    }
+    let file = ""
+    // One without a paper may be called anything; its name has to be one a song can have.
+    let name = if run.want.part == "" { folder.name_from(run.want.name) } else { run.id.clone() }
+    run.full = false
+    let good = try {
+        for k in 1..10000u64 {
+            // Somebody may have put a file of that name there by hand.
+            file = if k == 1 { "$name.wav" } else { "${name}_$k.wav" }
+            // It has it from the try before.
+            if run.part == file { break }
+            if folder.is_there("${run.dir}/$file") {
+                if !same_file(run.dir, file, sum) || !told_before(run.paper, file) { continue }
+                break
+            }
+            // First the paper knows which one it is, and only then it has that name.
+            run.notes_longer()?
+            notes_down(run.paper, file_row(file, sum, run.frames, run.note).trim())?
+            if folder.named("${run.dir}/${run.part}", "${run.dir}/$file")? { break }
+        }
+        // On a disk without second names it has only the new one now.
+        if !folder.is_there("${run.dir}/${run.part}") { run.part = file.clone() }
+        on_disk(run.dir)?
+        if run.part != file { gone_own("${run.dir}/${run.part}", run.fd) }
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            run.full = is_full(kind)
+            false
+        }
+    }
+    if !good {
+        return .Err(Unfinished {
+            why: if run.full { no_room(run.part) } else { "The take could not get its name. It lies in the song's folder as ${run.part}. Try again." },
+            run: .Some(move run)
+        })
+    }
+    // Whatever it is called now, the level is from this take itself.
+    if run.want.level_from == run.id { run.want.level_from = file[0..file.len() - 4].clone() }
+    run.want.louder = gain_of(run.bytes, 0, run.rate, run.channels, run.want)
+    let Run { own, dir, want, rate, channels, fd, paper, frames, peak, note, longer, .. } = move run
+    std.sys.Fs.close_quiet(move fd)
+    .Ok(Done {
+        rec: takes.Recording {
+            id: file[0..file.len() - 4].clone(),
+            file: move file,
+            sum: sum.clone(),
+            rate,
+            channels,
+            frames,
+            peak: loudest(peak),
+            used: true,
+            longer
+        },
+        want: move want,
+        own: .Some(Seen { dir: dir.clone(), name: "$own.take.json", fd: move paper, sum: "", ours: true }),
+        old: .None,
+        dir: move dir,
+        note: move note,
+        stay: ""
+    })
+}
+
+// Whether the paper says that the take has this name.
+priv fn told_before(paper: std.os.Fd, file: str) -> bool needs { std.sys.Fs } {
+    try { std.text.contains(str.from_utf8(std.sys.Fs.read_exact_at(paper, 0, std.sys.Fs.stat_fd(paper)?.len)?.view_of().to_vec())?, "{\"file\":${quoted(file)},") } catch { _ => false }
+}
+// Reads the file from the disk itself and compares; what is wrong is written again, twice at most.
+priv fn Run.reads_back(r: Run) -> bool needs { std.sys.Fs, Drive } fails { std.sys.IoError } {
+    let (path, head, end) = ("${r.dir}/${r.part}", head_of(r.rate, r.channels, r.frames), HEAD + 3 * r.channels * r.frames)
+    for turn in 0..3u64 {
+        Drive.forget(r.fd, end + end % 2)
+        let (wrong, at) = (0u64, HEAD)
+        if !same_there(path, 0, head[..])? {
+            wrong = 1
+            if turn < 2 { writes_at(r.fd, 0, head[..])? }
+        }
+        for b in r.bytes {
+            if !same_there(path, at, b[..])? {
+                wrong = wrong + 1
+                if turn < 2 { writes_at(r.fd, at, b[..])? }
+            }
+            at = at + b.len()
+        }
+        if end % 2 == 1 {
+            if !same_there(path, end, [0u8])? {
+                wrong = wrong + 1
+                if turn < 2 { writes_at(r.fd, end, [0u8])? }
+            }
+        }
+        if wrong == 0 { return true }
+        std.sys.Fs.sync(r.fd, .Stable)?
+    }
+    false
+}
+priv fn same_there(path: str, at: u64, bytes: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = try { std.sys.set_file_nocache(fd.borrow(), true)? } catch { std.sys.IoError { .. } => {} }
+    // One that cannot be read there is wrong too, and may be right once it is written again.
+    try { std.sys.Fs.read_exact_at(fd, at, bytes.len)?.view_of() == bytes } catch { std.sys.IoError { .. } => false }
+}

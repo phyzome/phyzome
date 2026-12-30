@@ -1,0 +1,158 @@
+namespace app_ui
+
+// The notes in the blocks of a track, what lies over a row, and the words on its blocks.
+
+priv fn note_seen(s: StudioState, n: live.NoteInfo) -> bool {
+    let total = StudioState.total_beats(s)
+    n.beat.to_f64() < total && n.beat.to_f64() < s.view.from_beat + s.view.span_beats && (n.beat + n.len).to_f64() > s.view.from_beat
+}
+/// How many canvases the notes that are seen need, and every how manieth one is drawn where even those have no room for all.
+fn notes_plan(s: StudioState, i: u64) -> (u64, u64) {
+    let seen = 0u64
+    for n in s.song.parts[i].notes { if note_seen(s, n) { seen = seen + 1u64 } }
+    let stride = std.num.max(1u64, (seen + NOTES_EACH * NOTES_MOST - 1u64) / (NOTES_EACH * NOTES_MOST))
+    let drawn = (seen + stride - 1u64) / stride
+    ((drawn + NOTES_EACH - 1u64) / NOTES_EACH, stride)
+}
+
+/// A note is one stroke, as thick as it is strong; one that strikes is a small wedge.
+fn draw_notes_of(s: StudioState, i: u64, which: u64, stride: u64, mut c: ui.canvas.Ctx) {
+    let (w, h) = (c.bounds.w, c.bounds.h)
+    let p = s.song.parts[i]
+    let kind = s.kind_at(i)
+    let hit = strikes(kind)
+    let day = s.row_rgb(i, note_rgb(s.ink_of(i), s.theme))
+    let ink = ui.Color.from_rgb(day, 1.0)
+    let lit = ui.Color.from_rgb(if s.theme is .Dark { 0xffffffu32 } else { day }, 1.0)
+    let blue = ui.Color.from_rgb(studio_rgb(STUDIO_AGENT, s.theme), 1.0)
+    let (low, high) = if hit { (BLOCK_PAD + NAME_LINE + 7.0, h - BLOCK_PAD - 7.0) } else { (BLOCK_PAD + NAME_LINE + 4.0, h - BLOCK_PAD - 5.0) }
+    let one = p.key_max == p.key_min
+    let total = StudioState.total_beats(s)
+    let n = 0u64
+    for q in p.notes {
+        if !note_seen(s, q) { continue }
+        let mine = n % stride == 0u64 && n / stride / NOTES_EACH == which
+        n = n + 1u64
+        if !mine { continue }
+        let x0 = s.view.beat_to_x(q.beat.to_f64(), w)
+        let x1 = s.view.beat_to_x(std.f64.min(total, (q.beat + q.len).to_f64()), w)
+        let y = if one { (low + high) * 0.5 } else { high - (q.key - p.key_min).to_f32() / (p.key_max - p.key_min).to_f32() * (high - low) }
+        let strong = q.vel.to_f32() / 127.0
+        let sounds = s.playing && q.beat.to_f64() <= s.head_beat && (q.beat + q.len).to_f64() > s.head_beat
+        let own = if s.fresh_notes.len() > 0u64 && is_fresh(s, i, q) { blue } else if sounds { lit } else { ink }
+        if hit {
+            let tall = (if one { 20.0f32 } else { 11.0 }) * (0.35 + 0.65 * strong)
+            let wide = std.f32.max(2.6, std.f32.min(16.0, x1 - x0) * 1.2)
+            c.tri_solid(ui.canvas.Pt.new(x0, y - tall * 0.5), ui.canvas.Pt.new(x0 + wide, y), ui.canvas.Pt.new(x0, y + tall * 0.5), own, 0u32)
+            continue
+        }
+        let thick = 2.4 + 3.4 * strong
+        let long = std.f32.max(2.0, x1 - x0 - 1.0)
+        let r = std.f32.min(thick, long) * 0.5
+        c.line(ui.canvas.Pt.new(x0 + r, y), ui.canvas.Pt.new(std.f32.max(x0 + r + 0.01, x0 + long - r), y), ui.canvas.StrokeStyle { width: thick, ink: own, caps: ui.CAP_ROUND })
+    }
+}
+priv fn is_fresh(s: StudioState, i: u64, n: live.NoteInfo) -> bool {
+    for f in s.fresh_notes { if f.part_idx == i && f.key == n.key && (f.beat - n.beat).abs() < 0.01 { return true } }
+    false
+}
+
+/// Two pale lines for each note that another program took away.
+priv fn draw_gone_notes(s: StudioState, i: u64, mut c: ui.canvas.Ctx) {
+    let (w, h) = (c.bounds.w, c.bounds.h)
+    let p = s.song.parts[i]
+    let st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(studio_rgb(STUDIO_AGENT, s.theme), 0.7) }
+    let left = 60u64
+    for r in s.removed_notes {
+        if left == 0u64 { return }
+        if r.part_idx != i { continue }
+        let (x0, x1) = (s.view.beat_to_x(r.beat.to_f64(), w), s.view.beat_to_x((r.beat + r.len).to_f64(), w))
+        if x1 < 0.0 || x0 > w { continue }
+        left = left - 1u64
+        let (low, high) = (BLOCK_PAD + NAME_LINE + 4.0, h - BLOCK_PAD - 5.0)
+        let up: f32 = if p.key_max == p.key_min { 0.5 } else { ((r.key - p.key_min).to_f32() / (p.key_max - p.key_min).to_f32()).clamp(0.0, 1.0) }
+        let y = high - up * (high - low)
+        for d in [-2.0f32, 2.0] { c.line(ui.canvas.Pt.new(x0, y + d), ui.canvas.Pt.new(std.f32.max(x1, x0 + 3.0), y + d), st) }
+    }
+}
+
+/// The loop, what the hand has, and the line of the song.
+fn draw_row_over(s: StudioState, i: u64, mut c: ui.canvas.Ctx) {
+    let (w, h) = (c.bounds.w, c.bounds.h)
+    if s.loop_enabled && s.has_loop() {
+        // Outside the loop the song steps back a little, inside it stays as it is.
+        let (x0, x1) = (s.view.beat_to_x(s.loop_start_beat, w).clamp(0.0, w), s.view.beat_to_x(s.loop_end_beat, w).clamp(0.0, w))
+        let veil = ui.Color.from_rgb(if s.theme is .Light { 0xfcfaf3u32 } else { 0x121215u32 }, 0.35)
+        if x0 > 0.0 { fill_rect_seamless(mut c, 0.0, 0.0, x0, h, veil) }
+        if x1 < w { fill_rect_seamless(mut c, x1, 0.0, w, h, veil) }
+    }
+    if s.removed_notes.len() > 0u64 { draw_gone_notes(s, i, mut c) }
+    draw_block_hand(s, i, mut c)
+    let p = s.song.parts[i]
+    if p.records {
+        let line = b3_ink(s.theme)
+        let on = s.piece_held() && (if s.piece.onto == "" { s.piece.part == p.id } else { s.piece.onto == p.id })
+        if on { frame_bars(s, mut c, s.piece.at, s.piece.at + s.piece.beats, 2.0, if s.piece.blocked { ui.Color.from_rgb(ACCENT, 1.0) } else { line }) }
+        else if i == s.selected_part && !s.piece_held() && s.picked_piece() is .Some(n) { frame_bars(s, mut c, p.pieces[n].at, p.pieces[n].at + p.pieces[n].beats, 1.5, line) }
+        draw_shapes(s, i, mut c)
+    }
+    let x = s.view.beat_to_x(s.head_beat, w)
+    if x >= 0.0 && x <= w { c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.from_rgb(now_red(s.theme), 1.0) }) }
+}
+
+/// "take 2" for a recording that is called so; empty for any other.
+pub fn take_word(of: str) -> str {
+    let at = try { std.text.rfind(of, "take")? } catch { std.NotFound { .. } => return "" }
+    let end: str = of[at + 4u64..of.len()].clone()
+    let rest = end.replace("_", "")
+    if rest == "" { return "take 1" }
+    let n = std.num.parse_u64(rest) ?? 0u64
+    if n > 0u64 { "take $n" } else { "" }
+}
+
+/// The words on the blocks: every take says which it is, notes say the name of the track once, on the first block that is seen.
+priv fn draw_block_names(s: StudioState, i: u64, seen: Vec<Seen>, mut v: ui.View<StudioMsg>, lane_w: f32) {
+    let p = s.song.parts[i]
+    let st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(s.row_rgb(i, word_rgb(s.ink_of(i), s.theme)), 1.0)) })
+    v.row("names", ui.Box { w: .Fixed(lane_w), h: .Fixed(NAME_LINE + 5.0), align: .End }) { mut v =>
+        let at: f32 = 0.0
+        for k in 0..seen.len() {
+            let q = seen[k]
+            let (x, end, clear) = if p.records { s.words_on_take(i, q.piece, q.x0, q.x1, lane_w) } else { (std.f32.max(q.x0, 0.0) + 6.0, std.f32.min(q.x1, lane_w) - 4.0, true) }
+            if x < at || end - x < 22.0 { continue }
+            let word = if p.records { take_word(p.pieces[q.piece].of) } else { "" }
+            if word == "" { word = live.track_read(p) }
+            if p.records {
+                // Where both have no room the level stands alone: which take it is can be seen, how loud it is cannot.
+                let level = if clear { level_note(s, p.id, p.pieces[q.piece]) } else { "" }
+                if level != "" && (word.char_count() + level.char_count()).to_f32() * 6.6 > end - x { word = level.trim() } else { word = "$word$level" }
+            }
+            v.rect("g${k}", ui.Box { w: .Fixed(x - at), h: .Fixed(1.0) })
+            v.text_box("n${k}", word, .Fixed(end - x), .Fixed(14.0), st)
+            at = end
+            if !p.records { break }
+        }
+    }
+}
+
+/// Everything in the song of one row over its ground, which is the canvas that takes the hand; see `draw_track`.
+fn draw_lane_over(s: StudioState, i: u64, seen: Vec<Seen>, mut v: ui.View<StudioMsg>, lane_w: f32, row_h: f32) {
+    if s.song.parts[i].records {
+        v.row("waves", ui.Box { w: .Fixed(lane_w), h: .Fixed(row_h) }) { mut v =>
+            let strips = (lane_w / WAVE_STRIP).ceil().to_u64()
+            for k in 0..strips {
+                let left = k.to_f32() * WAVE_STRIP
+                let wide = std.f32.min(WAVE_STRIP, lane_w - left)
+                if wide < 1.0 { break }
+                if !strip_sounds(s, i, seen, left, lane_w) { v.rect("e${k}", ui.Box { w: .Fixed(wide), h: .Fixed(1.0) }); continue }
+                v.canvas("w${k}", ui.Size { w: wide, h: row_h }) { mut c, _t => draw_wave_strip(s, i, seen, left, lane_w, mut c) }
+            }
+        }
+    } else if s.song.parts[i].notes.len() > 0u64 {
+        let (canvases, stride) = notes_plan(s, i)
+        for k in 0..canvases { v.canvas("n${k}", ui.Size { w: lane_w, h: row_h }) { mut c, _t => draw_notes_of(s, i, k, stride, mut c) } }
+    }
+    draw_block_names(s, i, seen, mut v, lane_w)
+    v.canvas("over", ui.Size { w: lane_w, h: row_h }) { mut c, _t => draw_row_over(s, i, mut c) }
+    draw_block_words(s, i, mut v, lane_w, row_h)
+}

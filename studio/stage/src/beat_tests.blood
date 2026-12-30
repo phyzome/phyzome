@@ -1,0 +1,139 @@
+namespace stage
+
+// Where a take lies that was sung to a song with late parts, once it is played in that song: after a start, a jump, a turn
+// of the loop and another tempo. None of these can happen while somebody sings, for they wait until the take is over; the
+// start of the take itself is in all of them. What is sung are pulses. In the song a second recording, which is never late,
+// has one pulse for each beat, downwards, and as high as says which beat it is: so what is heard says by itself where it is.
+
+priv const APART: u64 = 12000
+// A pulse of 33 frames around each of these places.
+priv fn pulses(id: u64, first: u64, every: u64, heights: (f32, f32)) -> takes.Tape {
+    let l: Vec<f32> = Vec.filled(720000, 0.0f32)
+    for k in 0..(720000 - first - 100) / every { for i in 0..33u64 { l[first + k * every + i - 16] = (heights.0 + heights.1 * k.to_f32()) * (0.5 + 0.5 * std.f64.cos(6.283185307179586 * (i.to_f64() - 16.0) / 34.0)).to_f32() } }
+    takes.Tape { sum: sum(id), of: takes.Facts.none(), l: move l, r: [] }
+}
+priv fn entry(id: u64) -> str { "{\"file\":\"r$id.wav\",\"sha256\":\"${sum(id)}\",\"rate\":48000,\"channels\":1,\"frames\":720000,\"peak\":-8}" }
+
+// Sings from beat 3 on, 6 s long, something having played before. The song as it is saved then.
+fn sung_to(which: str, rate: u64, late: u64) -> str needs { std.sys.Fs, std.sys.Clock, record.Drive, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("/music")?
+    let text = with_late(sung_song(120).replace("wave * amp * 0.1", "wave * amp * 0").replace("\"frames\":$SUNG", "\"frames\":720000").replace("\"to\":60", "\"to\":15"), which)
+    std.sys.Fs.write("/music/song.json", std.bytes.of_str(text))?
+    let (door, side, b) = (Door.new(), side_new(false), takes.Library.new())
+    b.keep(pulses(1, 4800, APART, (0.3, 0.0)))
+    if planned_text(text) is .Some(p) { assert send(door, ready(b, move p)) }
+    let (q, card) = (record.Queue.new(rate, 1), record.MadeCard.new(late))
+    let (heard, x, y): (Vec<f32>, Vec<f32>, Vec<f32>) = (Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32))
+    let (count, beat) = record.count_in(3.0, 2, 120.0, rate)
+    let w = record.Want { name: "sung", part: "lead", line: "words", start: 3.0, beat, bpm: 120.0, session: "s", title: "", late_ms: late.to_f64() * 1000.0 / rate.to_f64(), late_from: "card" }
+    let note = "no take"
+    let begun: Option<record.Run> = try { let r = record.begin("/music/song.json", w, rate, 1, [])?; .Some(move r) } catch { _ => .None }
+    match move begun { .None => {}, .Some(z) => {
+        let run = move z
+        for k in 0..20 + 7 * rate / 256 {
+            if k == 20 { run.n = start(door, q, 72000, count, 120.0) }
+            let _ = card.gives(mut heard[..])
+            let _ = fill_and_hear(side, door, q, heard[..], heard[..], card.frame, mut x[..], mut y[..])
+            card.takes(x[..])
+            if k % 9 == 0 && k > 20 { let _ = run.turn(q, (card.frame * 1000000000 / rate).to_i64()) }
+        }
+        q.stop()
+        while run.turn(q, 0) {}
+        match run.finish() { .Ok(d) => { note = d.into_song("/music/song.json").note }, .Err(u) => { note = u.lies() } }
+    } }
+    let _ = close(side, door)
+    b.unmake(door.watch)
+    // The pulses reach -10.6 dB, so a take of them may play 4.6 dB louder, and the note says so. With "push" and "retune" what
+    // lies between them is nothing at all: then they are all there is, as even as noise, and stay as they are.
+    let soft = which == "voice" || which == "more"
+    std.test.assert_eq("$which: '$note'", note, if soft { "It was soft, so it plays 5 dB louder." } else { "" })
+    std.sys.Fs.read_text("/music/song.json")?
+}
+
+// The frames where pulses upwards stand, and those downwards with their beat.
+priv fn found(x: [f32]) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let (up, down): (Vec<u64>, Vec<(u64, u64)>) = ([], [])
+    let i = 60u64
+    while i + 60 < x.len {
+        if x[i].abs() < 0.1 { i = i + 1; continue }
+        let top = i
+        for k in i..i + 40 { if x[k].abs() > x[top].abs() { top = k } }
+        if x[top] > 0.0 { up.push(top) } else { down.push((top, ((0.0 - x[top] - 0.2) * 100.0).round().to_u64())) }
+        i = top + 60
+    }
+    (move up, move down)
+}
+// The largest distance of a sung pulse from its place, in frames, and how many were looked at.
+priv fn off(x: [f32], beat: u64) -> (f64, u64) {
+    let (up, down) = found(x)
+    let (most, many) = (0.0f64, 0u64)
+    for at in up { for d in down {
+        if std.num.max(at, d.0) - std.num.min(at, d.0) > 6500 { continue }
+        // The frame of the song that was heard there, and from it the place in the take, which begins on beat 3.
+        let frame = d.1.to_f64() * beat.to_f64() + 9600.0 + at.to_f64() - d.0.to_f64()
+        let sung = frame - 3.0 * beat.to_f64() - 4800.0
+        let far = (sung - (sung / APART.to_f64()).round() * APART.to_f64()).abs()
+        most = std.f64.max(most, far)
+        many = many + 1
+        break
+    } }
+    (most, many)
+}
+
+// What is heard of a song of this kind, with the take in a part that is late itself where the kind has such a sound.
+fn on_the_beat(which: str, rate: u64, late: u64) -> str needs { std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad, one.Wrong, folder.TooMuch } {
+    let (told, good) = ("$which at $rate Hz:", true)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, PlainDrive } {
+        let text = sung_to(which, rate, late)?
+        // The beats, instead of what was sung to.
+        let line = ""
+        for j in 0..24u64 { line.push("${if j > 0 { "," } else { "" }}{\"as\":\"b$j\",\"at\":$j,\"of\":\"m\",\"from\":${j.to_f64() / 2.0},\"to\":${j.to_f64() / 2.0 + 0.4}}") }
+        let more: Vec<str> = ["{\"drop\":\"parts.back\"}", "{\"set\":\"recordings.m\",\"to\":${entry(2)}}", "{\"set\":\"lines.beats\",\"to\":[$line]}", "{\"set\":\"parts.meter\",\"to\":{\"sound\":\"near\",\"line\":\"beats\"}}"]
+        if text.contains("\"late\":") { more.push("{\"set\":\"parts.lead.sound\",\"to\":\"late\"}") }
+        let now = changed_to(std.json.Value.parse(text)?, more[..])
+        let slow = changed_to(now, ["{\"set\":\"bpm\",\"to\":100}"])
+        // The take's file comes from its folder.
+        let (door, side, b, notes) = (Door.new(), side_new(false), takes.Library.new(), Vec<folder.Note>.new())
+        b.keep(pulses(1, 4800, APART, (0.3, 0.0)))
+        b.keep(pulses(2, 9600, 24000, (-0.2, -0.01)))
+        let made: Result<takes.Shelf, folder.TooMuch> = try { let (_, p) = one.changed_all(std.json.Value.parse(text)?, ["{\"drop\":\"parts.back\"}", "{\"drop\":\"lines.behind\"}", "{\"drop\":\"recordings.r\"}"])?; let s = folder.shelf(mut b, p.recordings, "/music/song.json", mut notes, door.watch)?; .Ok(move s) } catch { one.Wrong { at, why } => .Err(folder.TooMuch { why: "$at $why" }), _ => .Err(folder.TooMuch { why: "too much" }) }
+        match move made { .Ok(s) => s.unmake(door.watch), .Err(err) => std.test.assert_eq("the shelf ${err.why}", false, true) }
+        let sent = sends_text(door, b, now.encode())
+        std.test.assert_eq("sent, ${notes.len()} notes", sent && notes.is_empty(), true)
+        let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(400000, 0.0f32), Vec.filled(400000, 0.0f32))
+        for step in ["start", "jump", "loop", "tempo"] {
+            // Some of the way before something is judged: what goes over is over then.
+            let settles = 14400u64
+            match step {
+                "start" => { settles = 0 },
+                "jump" => seek(door, 131000),
+                // From beat 4 to beat 7, round and round.
+                "loop" => go_round(door, true, 96000, 168000),
+                _ => { go_round(door, false, 0, 0); seek(door, 100000); for _ in 0..80u64 { assert fill(side, door, mut l[0..256], mut r[0..256]) }; assert sends_text(door, b, slow.encode()) },
+            }
+            let long = if step == "start" { 200000u64 } else { 260000 }
+            // In blocks, as a card asks for them.
+            let at = 0u64
+            while at < long { let to = std.num.min(at + 256, long); assert fill(side, door, mut l[at..to], mut r[at..to]); at = to; while fetch(door) {} }
+            if step == "jump" { seek(door, 100000) }
+            let (most, many) = off(l[settles..long], if step == "tempo" { 28800 } else { 24000 })
+            told.push(" $step $most ($many)")
+            if most > 1.0 || many < 4 { good = false }
+        }
+        let _ = close(side, door)
+        b.unmake(door.watch)
+    }
+    std.test.assert_eq(told, good, true)
+    told
+}
+priv fn changed_to(song: std.json.Value, all: [str]) -> std.json.Value needs { std.test.Asserts } {
+    try { let (n, _) = one.changed_all(song, all)?; n } catch { one.Wrong { at, why } => { std.test.assert_eq("$at $why", false, true); .Null } }
+}
+priv fn sends_text(door: Door, b: takes.Library, text: str) -> bool { if planned_text(text) is .Some(p) { send(door, ready(b, move p)) } else { false } }
+test "a take sung to a song with one late part lies on the beat after a start, a jump, a turn of the loop and another tempo" {
+    for which in ["push", "retune", "voice"] { let _ = on_the_beat(which, 48000, 777)? }
+    let _ = on_the_beat("voice", 44100, 735)?
+}
+test "a take sung to a song with several late parts lies on the beat after a start, a jump, a turn of the loop and another tempo" {
+    for (rate, late) in [(48000u64, 777u64), (44100, 735)] { let _ = on_the_beat("more", rate, late)? }
+}

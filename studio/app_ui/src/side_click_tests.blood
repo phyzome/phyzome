@@ -1,0 +1,59 @@
+namespace app_ui
+
+test "a menu of a right click has only rows of the bar that can be used, and its lines stand between two of them" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        rc_send(mut s, StudioMsg.SelectPart { index: selected_index(s) })
+        let all = menu_rows(s, "", "")
+        for t in [SideThing.Track, .Take, .Bars, .Note, .Effect] {
+            let rows = side_rows(s, t, all)
+            // The name of a group may stand first, a line may not.
+            assert !rows.is_empty() && (rows[0].id != 0u64 || rows[0].title.contains("/=")) && rows[rows.len() - 1].id != 0u64
+            for i in 0..rows.len() {
+                if rows[i].id == 0u64 { assert rows[i + 1].id != 0u64 || rows[i + 1].title.contains("/="); continue }
+                let there = false
+                for r in all { if r.id == rows[i].id && (r.on || r.why != "") && r.title == rows[i].title { there = true } }
+                assert there
+            }
+        }
+        assert side_rows(s, .Nothing, all).is_empty()
+    }
+}
+
+test "a group has no Cut, Copy and Duplicate under the right click nor in the bar, and its tracks have them" {
+    provide { std.sys.Host } {
+        for group in [false, true] {
+            let s = ph_desk()?
+            let i = selected_index(s)
+            s.song.parts[i].is_group = group
+            s.song.parts[i].records = false
+            rc_send(mut s, StudioMsg.SelectPart { index: i })
+            let all = menu_rows(s, "", "")
+            for id in [25u64, 26, 40] {
+                let (beside, bar) = (false, false)
+                for r in side_rows(s, .Track, all) { if r.id == id { beside = true } }
+                for r in all { if r.id == id && r.on { bar = true } }
+                std.test.assert_eq("$id", "$beside $bar", if group { "false false" } else { "true true" })
+            }
+        }
+    }
+}
+
+test "a right click waits for its answer once, and does nothing while a name is typed or a sheet lies over the song" {
+    provide { std.sys.Host } {
+        let s = ph_desk()?
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        let sh = ui.Window.headless(.Light)
+        let _ = w.step(s, mut sh, ui.OutlineText { advance: 7.5 })
+        assert s.side_click(w) is .Nothing
+        w.input(mut s, ui.Input.Move { x: 60.0, y: 300.0 })
+        assert !s.hears_press(true, .Right, false) && s.side_asked
+        s.show_keys_sheet = true
+        assert s.side_click(w) is .Nothing && !s.side_asked
+        s.show_keys_sheet = false
+        assert !s.hears_press(true, .Left, true) && s.side_asked && !s.hears_press(false, .Left, false)
+        rc_send(mut s, StudioMsg.PartName)
+        assert s.naming.is_some() && s.side_click(w) is .Nothing && s.naming.is_none()
+        assert s.hears_press(true, .Left, false) && !s.side_asked
+    }
+}

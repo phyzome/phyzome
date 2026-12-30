@@ -1,0 +1,157 @@
+namespace app_ui
+
+priv fn assert_color_eq(actual: ui.Color, expected_rgb: u32, expected_a: f32) {
+    let exp = ui.Color.from_rgb(expected_rgb, expected_a)
+    assert (actual.r - exp.r).abs() < 1.0e-6
+    assert (actual.g - exp.g).abs() < 1.0e-6
+    assert (actual.b - exp.b).abs() < 1.0e-6
+    assert (actual.a - exp.a).abs() < 1.0e-6
+}
+
+test "studio_color maps day and dark pairs accurately" {
+    // Paint
+    assert_color_eq(studio_color(0xfaf6ebu32, .Light), 0xfaf6ebu32, 1.0)
+    assert_color_eq(studio_color(0xfaf6ebu32, .Dark), night_ground(0x3d3831u32), 1.0)
+    assert_color_eq(studio_color(0xece4d4u32, .Dark), night_ground(0x302c25u32), 1.0)
+    assert_color_eq(studio_color(0xfdf9efu32, .Dark), night_ground(0x564e42u32), 1.0)
+    // Brushed metal
+    assert_color_eq(studio_color(0xe7e1d5u32, .Dark), night_ground(0x3b3731u32), 1.0)
+    assert_color_eq(studio_color(0x4b4539u32, .Dark), night_ground(0x100f0du32), 1.0)
+    // Walnut wood
+    assert_color_eq(studio_color(0x96603au32, .Dark), night_ground(0x4d301du32), 1.0)
+    assert_color_eq(studio_color(0x774626u32, .Dark), night_ground(0x3a2314u32), 1.0)
+    assert_color_eq(studio_color(0x8a5532u32, .Dark), night_ground(0x432919u32), 1.0)
+    // The dark grounds are of one family with the rows: no brown, and as bright by order as they were.
+    std.test.assert_eq("night", night_ground(0x3d3831u32), 0x212125u32)
+    // Ink & accent blue
+    assert_color_eq(studio_color(0x23211du32, .Light), 0x23211du32, 1.0)
+    assert_color_eq(studio_color(0x23211du32, .Dark), 0xf2e8d5u32, 1.0)
+    // Unmapped accents stay identical
+    assert_color_eq(studio_color(ACCENT, .Dark), ACCENT, 1.0)
+    assert_color_eq(studio_color(GLASS_CREAM, .Dark), GLASS_CREAM, 1.0)
+
+    // Contrast sanity: ink is much darker than paint in Light, brighter in Dark
+    let paint_l = studio_color(0xfaf6ebu32, .Light)
+    let ink_l = studio_color(0x23211du32, .Light)
+    assert paint_l.r - ink_l.r > 0.6
+    let paint_d = studio_color(0xfaf6ebu32, .Dark)
+    let ink_d = studio_color(0x23211du32, .Dark)
+    assert ink_d.r - paint_d.r > 0.5
+
+    // studio_sheer adjusts alpha in Dark mode
+    let line_l = studio_sheer(STUDIO_LINE, 0.4, .Light)
+    let line_d = studio_sheer(STUDIO_LINE, 0.4, .Dark)
+    assert (line_l.a - 0.4).abs() < 1.0e-4
+    assert (line_d.a - 0.22).abs() < 1.0e-4
+}
+
+test "phrase_blocks handles 8-bar chunking, gaps, and empty notes" {
+    let empty: [SimpleNote; 0] = []
+    let eb = phrase_blocks(empty, 32.0)
+    assert eb.len() == 0u64
+
+    // Notes in bars 0..10 (contiguous) split at bar 8; gap at bar 10..11; note in bar 12.
+    let notes: [SimpleNote; 3] = [
+        SimpleNote { beat: 0.0, len: 36.0, key: 60, vel: 100u8, fresh: false },
+        SimpleNote { beat: 36.0, len: 4.0, key: 64, vel: 90u8, fresh: false },
+        SimpleNote { beat: 48.0, len: 2.0, key: 67, vel: 80u8, fresh: true },
+    ]
+    let blocks = phrase_blocks(notes, 64.0)
+    assert blocks.len() == 3u64
+    assert blocks[0u64].from_beat == 0.0 && blocks[0u64].to_beat == 32.0
+    assert blocks[1u64].from_beat == 32.0 && blocks[1u64].to_beat == 40.0
+    assert blocks[2u64].from_beat == 48.0 && blocks[2u64].to_beat == 52.0
+}
+
+test "ruler_numbers adapts bar step across zoom levels" {
+    // 16 bars (64 beats) in 800 pt -> 50 pt/bar -> step 1.
+    let m1 = ruler_numbers(0.0, 64.0, 800.0)
+    assert m1.len() == 16u64
+    assert m1[0u64].bar_num == 1u64
+    assert m1[1u64].bar_num == 2u64
+
+    // 64 bars (256 beats) in 400 pt -> 6.25 pt/bar -> step 8 (8*6.25 = 50 >= 44).
+    let m8 = ruler_numbers(0.0, 256.0, 400.0)
+    assert m8.len() == 8u64
+    assert m8[0u64].bar_num == 1u64
+    assert m8[1u64].bar_num == 9u64
+}
+
+test "format_place, format_pan, format_decibels, and gain/turn round-trip" {
+    assert format_place(0.0) == "01.01.01"
+    assert format_place(4.25) == "02.01.02"
+    assert format_place(16.75) == "05.01.04"
+
+    assert format_pan(0.0) == "C"
+    assert format_pan(-0.5) == "L50"
+    assert format_pan(1.0) == "R100"
+    assert format_pan(-0.001) == "C"
+
+    assert format_decibels(0.0) == "−∞"
+    assert format_decibels(GAIN_OFF) == "−∞"
+    assert format_decibels(1.0) == "0.0"
+    assert format_decibels(2.0) == "6.0"
+    assert format_decibels(0.5) == "−6.0"
+
+    let gains: [f64; 5] = [0.01, 0.25, 0.5, 1.0, 2.0]
+    for i in 0u64..5u64 {
+        let g = gains[i]
+        let t = gain_to_turn(g)
+        assert t >= 0.0 && t <= 1.0
+        let rt = turn_to_gain(t)
+        assert (rt - g).abs() < 1.0e-6
+    }
+    assert gain_to_turn(2.0) == 1.0
+    assert turn_to_gain(0.0) == GAIN_OFF
+}
+
+test "TimeView zoom_around keeps pointer beat invariant, plus pan, toggle_all, and follow" {
+    let v = TimeView.new(64.0)
+    assert v.shows_all()
+    assert v.follow
+
+    let anchor = 0.35
+    let beat_before = v.from_beat + anchor * v.span_beats
+    v.zoom_around(ZOOM_STEP, anchor)
+    let beat_after1 = v.from_beat + anchor * v.span_beats
+    assert (beat_after1 - beat_before).abs() < 1.0e-4
+
+    v.zoom_around(ZOOM_STEP, anchor)
+    let beat_after2 = v.from_beat + anchor * v.span_beats
+    assert (beat_after2 - beat_before).abs() < 1.0e-4
+
+    v.zoom_around(1.0 / ZOOM_STEP, anchor)
+    let beat_after3 = v.from_beat + anchor * v.span_beats
+    assert (beat_after3 - beat_before).abs() < 1.0e-4
+
+    // beat_to_x / x_to_beat round-trip
+    let x = v.beat_to_x(beat_after3, 800.0)
+    let b_rt = v.x_to_beat(x, 800.0)
+    assert (b_rt - beat_after3).abs() < 1.0e-3
+
+    // pan_beats disables follow and clamps
+    v.pan_beats(1000.0)
+    assert !v.follow
+    assert (v.from_beat + v.span_beats - v.total_beats).abs() < 1.0e-6
+
+    // toggle_all saves zoomed view and restores it
+    let saved_from = v.from_beat
+    let saved_span = v.span_beats
+    v.toggle_all(12.0)
+    assert v.shows_all()
+    v.toggle_all(12.0)
+    assert !v.shows_all()
+    assert (v.from_beat - saved_from).abs() < 1.0e-6
+    assert (v.span_beats - saved_span).abs() < 1.0e-6
+
+    // toggle_all from fresh whole song zooms to 16-beat window around head
+    let v2 = TimeView.new(64.0)
+    v2.toggle_all(32.0)
+    assert (v2.span_beats - 16.0).abs() < 1.0e-6
+    assert (v2.from_beat - 25.6).abs() < 1.0e-6
+
+    // step_follow moves view when playhead leaves view
+    v2.follow = true
+    v2.step_follow(50.0, true)
+    assert v2.from_beat <= 50.0 && 50.0 <= v2.from_beat + v2.span_beats
+}

@@ -1,0 +1,64 @@
+namespace app_ui
+
+// The large pictures of the kits. They come from the engine itself, played once in silence beside the window (struck_sight.blood in app).
+
+fn made_of(p: live.PartInfo) -> live.Made { match p.look { .Some(look) => look.made, .None => .Voices } }
+fn main_page(stage: str) -> bool { stage == "" || stage == "Main" }
+/// A page of a kit that has a picture of its own.
+fn made_page(p: live.PartInfo, stage: str) -> bool { made_of(p) == .Kit && shows_drums(p, stage) }
+pub fn shows_drums(p: live.PartInfo, stage: str) -> bool { !p.drums.is_empty() && (main_page(stage) || stage == live.TAB_DRUMS) }
+
+/// How lately a drum was struck: 1 now, 0 a quarter of a second ago. From the same notes that sound.
+fn struck_lately(s: StudioState, p: live.PartInfo, key: i32) -> f32 {
+    if !s.playing || s.calm || p.index < 32u64 && s.part_mute[p.index] { return 0.0 }
+    let most: f64 = 0.0
+    for n in p.notes { if n.key == key && n.beat.to_f64() <= s.head_beat { most = std.f64.max(most, 1.0 - (s.head_beat - n.beat.to_f64()) * 60.0 / s.song.bpm / 0.25) } }
+    most.to_f32()
+}
+
+/// Draws the page if it is one of these. False: it is the note's.
+fn draw_struck_large(s: StudioState, p: live.PartInfo, stage: str, side: Option<u8>, mut v: ui.View<StudioMsg>, big_w: f32, big_h: f32, th: ui.tokens.Theme) -> bool {
+    if !made_page(p, stage) { return false }
+    let .Some(k) = note_of(s, p, stage) else { return false }
+    let hdr_h: f32 = 44.0
+    let plot_h = std.f32.max(60.0, big_h - hdr_h)
+    let q = large_pens(false, th)
+    v.stack("struck", ui.Box { w: .Fixed(big_w), h: .Fixed(big_h) }) { mut v =>
+        v.col("struck_box", ui.Box { w: .Fixed(big_w), h: .Fixed(big_h), gap: 0.0 }) { mut v =>
+            draw_oled_header(mut v, if stage == "" { "Main" } else { stage }, if big_w < 460.0 { "" } else { "each drum, struck once" }, hdr_h, side, th)
+            v.stack("plot", ui.Box { w: .Fixed(big_w), h: .Fixed(plot_h) }) { mut v =>
+                draw_drums(s, p, k, q, mut v, big_w, plot_h, th)
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- the kits
+
+priv fn draw_drums(s: StudioState, p: live.PartInfo, k: u64, q: Pens, mut v: ui.View<StudioMsg>, w: f32, h: f32, th: ui.tokens.Theme) {
+    let clear = v.style(ui.Style { clip_children: true })
+    let many = p.drums.len()
+    let across = if many <= 4u64 { many } else if many <= 8u64 { 4u64 } else { 6u64 }
+    let down = (many + across - 1u64) / across
+    let (cw, ch) = ((w - 40.0) / across.to_f32(), (h - 14.0) / down.to_f32())
+    for i in 0..many {
+        let d = p.drums[i]
+        let (x, y) = (20.0 + (i % across).to_f32() * cw, 4.0 + (i / across).to_f32() * ch)
+        let lit = struck_lately(s, p, d.key)
+        let f = Frame { x: x + 12.0, y: y + 26.0, w: cw - 30.0, h: std.f32.max(8.0, ch - 40.0), ink: q.ink, soft: q.soft, ground: q.ground }
+        v.canvas_styled("drum$i", ui.Size { w, h }, clear) { mut c, _t =>
+            let bed = Frame { x: x + 3.0, y: y + 3.0, w: cw - 12.0, h: ch - 9.0, ink: q.ink, soft: q.soft, ground: q.ground }
+            draw_block(mut c, bed.x, bed.x + bed.w, bed.y, bed.y + bed.h, ui.Color.from_rgb(mixed_rgb(mixed_rgb(screen(th), screen_grid(th), 0.55), now_red(th), 0.75 * lit), 1.0), 7.0)
+            c.line(f.at(0.0, 0.5), f.at(1.0, 0.5), ui.canvas.StrokeStyle { width: 1.0, ink: q.soft })
+            for seen in s.notes_seen[k].drums { if seen.key == d.key { for n in 0..seen.loud.len() {
+                let up = 0.5 * both_ways(loud_db(seen.loud[n])) / 0.5
+                let u = (n.to_f32() + 0.5) / DRUM_BARS.to_f32()
+                if up > 0.01 { c.line(f.at(u, 0.5 - up), f.at(u, 0.5 + up), ui.canvas.StrokeStyle { width: f.w / DRUM_BARS.to_f32() * 0.62, ink: q.ink, caps: ui.CAP_ROUND }) }
+            } } }
+        }
+        let room = d.name.len().to_f32() * 7.0 + 34.0 < cw - 28.0
+        draw_oled_plot_caption(mut v, "name$i", d.name, x + 12.0, y + 8.0, cw - if room { 62.0 } else { 24.0 }, .Left, th)
+        draw_oled_plot_caption(mut v, "key$i", if room { pitch_name(d.key) } else { "" }, x + cw - 56.0, y + 8.0, 38.0, .Right, th)
+    }
+}

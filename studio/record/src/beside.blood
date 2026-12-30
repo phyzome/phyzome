@@ -1,0 +1,42 @@
+namespace record
+
+// A run whose file grows beside whoever hears it. The one side gives the sound to the queue and never waits for a disk; what does not fit there stays
+// with it until there is room. The other side does nothing but write, and when the disk stands still, so does that side alone.
+
+/// So many frames still fit.
+pub fn Queue.room_left(q: Queue) -> u64 { q.room - (q.put.load(.Acquire) - q.got.load(.Acquire)) }
+
+// ---- whoever hears it
+
+/// The song plays, and whoever hears it has just given all that came. `now`: a clock in ns. Whether the card is silent counts by this clock alone:
+/// before the first call it is a long count-in, and while the window does not come round, a menu that stays open.
+pub fn Queue.plays(q: Queue, now: u64) { q.asks.store(std.num.max(1u64, now), .Release) }
+/// How many times as long as the song the file is, as it is known now (`longer_of`).
+pub fn Queue.is_longer(q: Queue, x: f64) { q.longer.store(x.to_bits(), .Release) }
+/// What the card left out in it. Before `stop`.
+pub fn Queue.left_out(q: Queue, many: u64, frames: u64, first: u64) { q.gone.store(frames, .Relaxed); q.gone_at.store(first, .Relaxed); q.holes.store(many, .Release) }
+/// Whether its paper and its file lie in the folder: only then somebody is asked to sing.
+pub fn Queue.is_ready(q: Queue) -> bool { q.ready.load(.Acquire) != 0 }
+
+// ---- whoever writes it
+
+priv const ROUND_MS: u32 = 15
+/// Writes run `r.n` until it has ended and all that was given is fetched; then `finish`.
+pub fn Run.writes_beside(mut r: Run, q: Queue) needs { std.sys.Fs, Drive } {
+    q.ready.store(1, .Release)
+    loop {
+        if !r.turn_beside(q) { break }
+        Drive.waits(ROUND_MS)
+    }
+    r.left_out(q.holes.load(.Acquire), q.gone.load(.Relaxed), q.gone_at.load(.Relaxed))
+}
+// One round of it. False: the run has ended and all of it is here.
+fn Run.turn_beside(mut r: Run, q: Queue) -> bool needs { std.sys.Fs, Drive } {
+    // Read before the queue is: what was given up to then is in it.
+    let now = q.asks.load(.Acquire)
+    if now == 0 && q.end_of(r.n) == 0 { return true }
+    let on = r.turn(q, now.to_i64())
+    let x = std.f64.from_bits(q.longer.load(.Acquire))
+    if x > 0.0 { r.runs(x) }
+    on
+}

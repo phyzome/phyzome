@@ -1,0 +1,391 @@
+namespace one
+
+// Making a player: nothing takes memory once it is made.
+
+priv fn row_new(tempo: f32) -> Row {
+    Row {
+        count: ROW,
+        at: 0,
+        part: 1.0 / 16.0,
+        tempo: tempo,
+        goes_on: false,
+        still: false,
+        k0: [lanes.k4(0.0); 48],
+        k1: [lanes.k4(0.0); 48]
+    }
+}
+fn desk_new(tempo: f32) -> Desk {
+    let none = lanes.k4(0.0)
+    let zero: [simd<f32, 4>; 16] = [none; 16]
+    Desk {
+        short: row_new(tempo),
+        a: Vec.filled(25, none),
+        b: Vec.filled(25, none),
+        wires: Vec.filled(25, zero),
+        stack: Vec.filled(9, zero),
+        ins: Vec.filled(10, zero),
+        saws: saws_new(),
+        mix: zero,
+        left: [0.0; 16],
+        right: [0.0; 16],
+        steer: Vec.filled(10, [0.0f32; 16]),
+        past_l: Vec.filled(EFFECTS + 1, [0.0f32; 16]),
+        past_r: Vec.filled(EFFECTS + 1, [0.0f32; 16]),
+        in_l: [0.0; 16],
+        in_r: [0.0; 16],
+        wet_l: [0.0; 16],
+        wet_r: [0.0; 16],
+        none: pair_new(),
+        gives: false,
+        key: [0.0; 16],
+        over: false,
+        own: [0.0; 16],
+        sheets: sheets_new(),
+        now: 0
+    }
+}
+priv fn pair_new() -> Pair {
+    let none = lanes.k4(0.0)
+    Pair {
+        key: none,
+        hz: none,
+        key1: none,
+        hz1: none,
+        vel: none,
+        vel1: none,
+        beat: none,
+        chance: none,
+        age: lanes.k4(100000000.0),
+        gate: none,
+        on: none,
+        words: [std.simd.u32x4.splat(0u32); 24],
+        state: [none; 40],
+        kept: [none; 64],
+        goes: false
+    }
+}
+
+priv fn no_note() -> Playing {
+    Playing {
+        on: false,
+        age: 0,
+        gate: 0,
+        told: Told { key: 0.0, hz: 0.0, vel: 0.0, beat: 0.0, chance: 0.0 },
+        hand: false,
+        held: false,
+        lifted: false,
+        soft: EASE,
+        leaves: false
+    }
+}
+
+/// A player for a plan, ready to play from the start.
+pub fn player_new(p: Plan, use_made: bool) -> Player {
+    let none = takes.Shelf.new()
+    let player = player_with(p, none, use_made)
+    none.end_empty()
+    player
+}
+/// The same for a song with recordings: a late part has to hear them before the first frame.
+pub fn player_with(p: Plan, shelf: takes.Shelf, use_made: bool) -> Player {
+    let player = player_bare(p, use_made)
+    stock(mut player, p)
+    all_run_up(mut player, p, shelf)
+    player
+}
+
+/// A player that can take over from another one on the audio call: it has all the
+/// memory for that. It takes memory; `take_over` takes none then, as long as
+/// `may_take_over`, and lets none go: what is left over stays in the old player.
+pub fn player_ready(p: Plan, use_made: bool) -> Player {
+    let player = player_bare(p, use_made)
+    // Also for Bigger where the song has none: the one before may still ring in it.
+    for_hands(mut player, p)
+    for i in 0..player.parts.len() {
+        player.parts[i].tail = tail_new()
+        player.parts[i].rest = tail_new()
+    }
+    for i in 0..player.others.len() {
+        if p.parts[i].early > 0 {
+            player.others[i].tail = tail_new()
+            player.others[i].rest = tail_new()
+        }
+    }
+    player.tail = tail_new()
+    player.bus_l.reserve(256)
+    player.bus_r.reserve(256)
+    makes_own(mut player, p)
+    player.ready = true
+    player
+}
+priv fn makes_own(mut player: Player, p: Plan) {
+    let i = p.parts.len()
+    while i > 0 {
+        i = i - 1
+        if !p.parts[i].group { continue }
+        player.own.push(Past { plan: p.parts[i].clone(), sound: p.sounds[p.parts[i].sound].clone(), frame: 0, hears: 0, left: 0 })
+        let q = part_bare(p, i, false)
+        q.tail = tail_new()
+        q.rest = tail_new()
+        player.own_parts.push(move q)
+    }
+    player.store = space.store_new(stores(p))
+    player.work_l = lanes.zeros(EASE)
+    player.work_r = lanes.zeros(EASE)
+}
+
+/// Lets a hand turn every knob. Bigger needs 650 KB for each part, which a
+/// song that is only played does not have to pay for: without this, `turn`
+/// refuses it where the song has none. It takes memory.
+pub fn for_hands(mut player: Player, p: Plan) {
+    player.hands = true
+    stock(mut player, p)
+}
+
+// Gives each part what its effects and its mix have to remember and lack.
+priv fn stock(mut player: Player, p: Plan) { for i in 0..p.parts.len() { stock_part(mut player, p, i) } }
+priv fn stock_part(mut player: Player, p: Plan, i: u64) {
+    part_stock(mut player.parts[i], p.parts[i], p.sounds[p.parts[i].sound], player.hands)
+    if p.parts[i].early > 0 { part_stock(mut player.others[i], p.parts[i], p.sounds[p.parts[i].sound], player.hands) }
+}
+priv fn part_stock(mut q: Part, part: PartPlan, s: Sound, hands: bool) {
+    let own = s.knobs.len()
+    let after = s.after
+    // Nobody turns the mix of one drum.
+    for k in 0..q.drums.len() { part_stock(mut q.drums[k], part.drums[k], s.kit[k].sound, false) }
+    if q.opens.is_empty() {
+        for step in after {
+            effect_new(mut q, step.kind)
+            q.opens.push(0)
+            q.before.push(lanes.zeros(2 * EASE))
+            q.begins.push(false)
+            q.ends_on.push((0.0f32, 0.0f32))
+            q.softer.push(1.0f32)
+        }
+        q.opens.push(0)
+        q.before.push(lanes.zeros(2 * EASE))
+        q.begins.push(false)
+    }
+    if q.wide.is_empty() { q.wide.push(space.width_new()) }
+    let bigger = hands || part.places[own + BIGGER] > 0.0
+    for l in part.lanes { if l.knob == own + BIGGER { bigger = true } }
+    if bigger && q.big.is_empty() { q.big.push(space.bigger_new()) }
+}
+
+priv fn effect_new(mut q: Part, kind: Kind) {
+    if kind == .Room {
+        q.rooms.push(space.room_new())
+    } else if kind == .Space {
+        q.airs.push(space.air_new())
+    } else if kind == .Echo {
+        q.echoes.push(space.echo_new())
+    } else if kind == .Chorus {
+        q.choruses.push(chorus_new())
+    } else if kind == .Tamer {
+        q.tamers.push(tamer.new())
+    } else if kind == .Opening {
+        q.openings.push(opening.new())
+    } else if kind == .Doubles {
+        q.doubles.push(doubles.new())
+    } else if kind == .Retune {
+        q.retunes.push(retune.new())
+    } else if kind == .Push {
+        q.pushes.push(push_drive.push_new())
+    } else if pedal_of(kind) is .Some(x) {
+        q.pedals.push(amps.pedal_new(x))
+    } else if is_shape(kind) {
+        q.shapes.push(shape_new())
+    } else {
+        q.tapes.push(worn_tape.new())
+    }
+}
+
+/// A player that `take_over` fills with what the one before remembers.
+pub fn player_bare(p: Plan, use_made: bool) -> Player {
+    let (parts, order) = (parts_new(p, use_made), late_order(p))
+    // In the second set nothing begins before it is a copy of the first.
+    let others: Vec<Part> = if order.is_empty() { [] } else { parts_new(p, use_made) }
+    for i in 0..others.len() {
+        others[i].next = p.parts[i].hits.len()
+        others[i].next_stop = p.parts[i].stops.len()
+    }
+    let (many, lates) = (p.parts.len(), others.len())
+    let sum_knobs: [f32; 4] = [0.0; 4]
+    let mixes = mix_knobs()
+    for k in 0..MIXES { sum_knobs[k] = knob_place(mixes[k], mixes[k].start) }
+    Player {
+        front: front_new(ceiling_of(p).is_some()),
+        row_end: 0,
+        row_moved: false,
+        asked: false,
+        came: 0,
+        sum: p.sum,
+        sum_knobs: sum_knobs,
+        most: 0.0,
+        overs: 0,
+        over_at: 0,
+        frame: 0,
+        heard: 0,
+        heard_bpm: p.bpm,
+        parts: move parts,
+        desk: desk_new((p.bpm / 60.0).to_f32()),
+        tail: no_tail(),
+        outs_l: Vec.filled(many, [0.0f32; 16]),
+        outs_r: Vec.filled(many, [0.0f32; 16]),
+        keys: Vec.filled(many, [0.0f32; 16]),
+        over: Vec.filled(many, false),
+        bus_l: Vec.filled(many, [0.0f32; 16]),
+        bus_r: Vec.filled(many, [0.0f32; 16]),
+        past: [],
+        past_parts: [],
+        ahead_l: [0.0; 16],
+        ahead_r: [0.0; 16],
+        ahead: 0,
+        hands: false,
+        stands: false,
+        clock: 0,
+        loops: false,
+        loop_from: 0,
+        loop_to: 0,
+        ready: false,
+        store: space.store_new(0),
+        own: [],
+        own_parts: [],
+        work_l: [],
+        work_r: [],
+        lasts: lasts_new(p),
+        ran: lates == 0,
+        others: move others,
+        order: move order,
+        put: HELD_ON,
+        jump: no_jump(),
+        fades: 0,
+        olds_l: Vec.filled(lates, [0.0f32; 16]),
+        olds_r: Vec.filled(lates, [0.0f32; 16])
+    }
+}
+priv fn lasts_new(p: Plan) -> Vec<Tail> {
+    let all: Vec<Tail> = []
+    for part in p.parts {
+        if part.early > 0 {
+            for q in p.parts { all.push(if q.early > 0 && q.lead == 0 { tail_new() } else { no_tail() }) }
+            break
+        }
+    }
+    all
+}
+priv fn parts_new(p: Plan, use_made: bool) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    for i in 0..p.parts.len() { parts.push(part_bare(p, i, use_made)) }
+    parts
+}
+priv fn part_bare(p: Plan, i: u64, use_made: bool) -> Part { part_made(p.parts[i], p.sounds[p.parts[i].sound], p.bpm, use_made) }
+priv fn part_made(part: PartPlan, s: Sound, bpm: f64, use_made: bool) -> Part {
+    let drums: Vec<Part> = []
+    for k in 0..part.drums.len() { drums.push(part_made(part.drums[k], s.kit[k].sound, bpm, use_made)) }
+    let notes: Vec<Playing> = []
+    for _ in 0..PLACES { notes.push(no_note()) }
+    let still: Vec<f32> = []
+    for k in 0..part.knobs.len() { still.push(one_value(part.knobs[k], part.places[k])) }
+    Part {
+        next: 0,
+        top: 0,
+        notes: move notes,
+        pairs: Vec.filled(PLACES / 2, pair_new()),
+        now: part.places.clone(),
+        goal: part.places.clone(),
+        from: part.places.clone(),
+        left: Vec.filled(part.knobs.len(), 0u64),
+        shown: still.clone(),
+        still: move still,
+        spot: Vec.filled(part.lanes.len(), 0u64),
+        tapes: [],
+        rooms: [],
+        echoes: [],
+        airs: [],
+        shapes: [],
+        choruses: [],
+        tamers: [],
+        openings: [],
+        doubles: [],
+        retunes: [],
+        pushes: [],
+        pedals: [],
+        mix0: [1.0, 0.0, 1.0, 0.0],
+        mix1: [1.0, 0.0, 1.0, 0.0],
+        wide: [],
+        big: [],
+        made: if use_made { made_for(s.mark) } else { 0 },
+        loud: 0.0,
+        hits: 0,
+        missed: 0,
+        cut: 0,
+        winds: 0,
+        stood: 0,
+        empties: 0,
+        softer: [],
+        eyes: 0,
+        always: part.always,
+        fade: 0,
+        others: lanes.zeros(EASE),
+        holds: -1.0,
+        slides: 0,
+        pedal: false,
+        look: true,
+        halves: 0,
+        joined: s.glide.is_some(),
+        line: space.line_new(),
+        lead: PLACES,
+        next_stop: 0,
+        late: 0,
+        place: part.places.clone(),
+        jump: lanes.zeros(part.knobs.len()),
+        last_at: Vec.filled(part.knobs.len(), -1000.0f32),
+        last: lanes.zeros(part.knobs.len()),
+        joins: false,
+        rests: false,
+        wakes: 0,
+        row: row_new((bpm / 60.0).to_f32()),
+        settled: false,
+        calm: false,
+        mix_stands: false,
+        mix_plain: false,
+        begins: [],
+        ends_on: [],
+        opens: [],
+        before: [],
+        tells: false,
+        told: 0,
+        tail: no_tail(),
+        down: down_new(part),
+        muted: part.mute,
+        open: if part.mute { 0.0 } else { 1.0 },
+        solo: false,
+        heard: true,
+        alone: 1.0,
+        sends: goes_to(part.into ?? MAIN),
+        plain: false,
+        hears: false,
+        rest: no_tail(),
+        ahead: ahead_new(part, s),
+        reader: reader_new(part),
+        even_from: 1.0,
+        even_left: 0,
+        quiet: true,
+        drums: move drums
+    }
+}
+
+fn one_value(k: Knob, place: f32) -> f32 {
+    let x: [f32; 1] = [place]
+    knob_values(k, mut x[..])
+    x[0]
+}
+
+// Both ends of a row. The last row most often ended where this one begins.
+priv fn two_values(k: Knob, a: f32, b: f32, mut at: f32, mut value: f32) -> (f32, f32) {
+    let first = if a == at { value } else { one_value(k, a) }
+    if b != a { value = one_value(k, b) } else { value = first }
+    at = b
+    (first, value)
+}

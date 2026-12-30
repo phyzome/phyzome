@@ -1,0 +1,229 @@
+namespace app_ui
+
+// Each button of one view: its word, x, y, width, height, the width of its outline, what a screen reader says.
+priv fn seen(app: StudioState, w0: f32, h0: f32) -> Vec<(str, f32, f32, f32, f32, f32, str)> {
+    let out: Vec<(str, f32, f32, f32, f32, f32, str)> = Vec.new()
+    let sh = ui.Window.headless(.Light)
+    let w = ui.Scene.open<StudioMsg>(4096u64, w0, h0)
+    w.prefer(.Instant)
+    let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+    let d = w.slab.v.decl
+    for i in 0..d.id.len() {
+        if !(d.kind[i] is ui.engine.Kind.Button) { continue }
+        let .Some(r) = w.rect_of(d.id[i]) else { continue }
+        out.push((node_text(d, i), r.x, r.y, r.w, r.h, d.styles[d.style[i].to_u64()].border_w, w.a11y.speak(d.id[i])))
+    }
+    out
+}
+
+priv fn views(theme: ui.tokens.Theme) -> Vec<(str, StudioState)> needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError, std.Malformed } {
+    let out: Vec<(str, StudioState)> = Vec.new()
+    let names: [str; 9] = ["song", "song, notes", "song, help", "sound", "sound, notes", "filter", "tone", "beside", "two sounds"]
+    for i in 0..names.len() {
+        let app = new_window(theme)?
+        let cm = ui.Cmds.new<StudioMsg>()
+        app.set_selected_part_by_name("growl")
+        let part = app.selected_part
+        if i >= 3 { ui.App.on(mut app, StudioMsg.OpenInstrument { index: part }, mut cm) }
+        match i {
+            1 | 4 => ui.App.on(mut app, StudioMsg.ToggleNotes, mut cm),
+            2 => ui.App.on(mut app, StudioMsg.ToggleKeysSheet, mut cm),
+            5 => { app.active_stage = "Filter" },
+            6 => { app.active_stage = "Tone"; app.second_stage = "Filter" },
+            7 => ui.App.on(mut app, StudioMsg.InstToggleBeside, mut cm),
+            8 => ui.App.on(mut app, StudioMsg.InstOpenBesidePart { index: 0u64 }, mut cm),
+            _ => {},
+        }
+        out.push((names[i].clone(), move app))
+    }
+    out
+}
+
+test "buttons: in no view has one an outline, each has a word, and none lies over another" {
+    provide { std.sys.Host } {
+        let bad = ""
+        for size in [(1440.0f32, 900.0f32), (1411.0, 860.0), (1409.0, 860.0), (1360.0, 860.0), (1240.0, 800.0), (1300.0, 760.0), (1299.0, 760.0), (1181.0, 760.0), (1100.0, 760.0), (1081.0, 760.0), (1079.0, 760.0), (981.0, 700.0), (979.0, 700.0), (900.0, 700.0)] {
+            for (name, made) in views(if size.0 == 1100.0 { .Dark } else { .Light })? {
+                let app = move made
+                // With the Mac's own buttons on the window, as it is but in full screen.
+                app.set_window_buttons([19.0, 19.0, 14.0, 42.0, 19.0, 14.0, 65.0, 19.0, 14.0, 52.0], false)
+                let all = seen(app, size.0, size.1)
+                assert all.len() >= 8
+                // Under this line a row of the song is half behind what stands below; the window lies over the song.
+                let cut = size.1 * if app.instrument_open { 0.0 } else { 0.4 }
+                let over = name == "sound, notes" || name == "song, help"
+                for i in 0..all.len() {
+                    let (word, x, y, w, h, edge, said) = all[i]
+                    if edge != 0.0 || said == "" || said == "button" || (word == "" && said.len() < 10) { bad = "${bad}${name}: '${word}' '${said}' ${edge}\n" }
+                    // A sheet lies over the rest on purpose, and a row of the song half behind the plates below is cut there.
+                    if over || ((word == "M" || word == "S") && y > cut) { continue }
+                    // One bar with the Mac's three buttons: all at their height, and none on them.
+                    if y < 52.0 && ((y + h * 0.5 - 26.0).abs() > 1.0 || x < 79.0) { bad = "${bad}${name} at ${size.0}: '${word}' at ${x}, ${y + h * 0.5} is not on the line of the three\n" }
+                    if x < 0.0 || x + w > size.0 { bad = "${bad}${name} at ${size.0}: '${word}' is outside\n" }
+                    for j in 0..i {
+                        let (o, ox, oy, ow, oh, _, _) = all[j]
+                        // The whole head of the Master is one button, and its own lie on it.
+                        if (o == "M" || o == "S") && oy > cut || (o == "Pick the Master" && x >= ox && x + w <= ox + ow && y >= oy && y + h <= oy + oh) { continue }
+                        if x + 0.5 < ox + ow && ox + 0.5 < x + w && y + 0.5 < oy + oh && oy + 0.5 < y + h { bad = "${bad}${name} at ${size.0}: '${word}' lies over '${o}'\n" }
+                    }
+                }
+            }
+        }
+        assert bad == ""
+    }
+}
+
+test "buttons: what stands at the top can be hit as easily as before" {
+    provide { std.sys.Host } {
+        // Its word, and the size it had with an outline.
+        let song: [(str, f32); 10] = [("Play", 46.0 * 25.0), ("To the start", 46.0 * 25.0), ("Record", 46.0 * 25.0), ("Loop, off", 47.0 * 25.0), ("Follow", 56.0 * 25.0), ("Show more bars", 26.0 * 25.0), ("Show fewer bars", 28.0 * 25.0), ("All", 34.0 * 25.0), ("Undo", 51.0 * 25.0), ("?", 26.0 * 25.0)]
+        let one: [(str, f32); 3] = [("Close this sound", 24.0 * 24.0), ("Filter", 40.0 * 24.0), ("growl", 60.0 * 26.0)]
+        let all = views(.Light)?
+        let bad = ""
+        let s = seen(all[0].1, 1440.0, 900.0)
+        for (word, was) in song {
+            let area: f32 = 0.0
+            for b in s { if b.0 == word { area = std.f32.max(area, b.3 * b.4) } }
+            if area < was { bad = "${bad}song, ${word}: ${area}, was ${was}\n" }
+        }
+        let t = seen(all[3].1, 1440.0, 900.0)
+        for (word, was) in one {
+            let area: f32 = 0.0
+            for b in t { if b.0 == word { area = std.f32.max(area, b.3 * b.4) } }
+            if area < was { bad = "${bad}sound, ${word}: ${area}, was ${was}\n" }
+        }
+        // Of two sounds the picked one's name opens the menu; "All tracks" was 84 by 26.
+        let area: f32 = 0.0
+        for b in seen(all[8].1, 1440.0, 900.0) { if b.6.contains("all tracks") { area = std.f32.max(area, b.3 * b.4) } }
+        if area < 84.0 * 26.0 { bad = "${bad}two sounds, the name: ${area}\n" }
+        assert bad == ""
+    }
+}
+
+test "buttons: a sign says its word when the pointer rests on it, and a word does not say it twice" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        let text = ui.OutlineText { advance: 7.5 }
+        w.prefer(.Instant)
+        let _ = w.step(app, mut sh, text)
+        for (sign, word) in [("Loop, off", "Loop, off"), ("Follow", "Follow")] {
+            let d = w.slab.v.decl
+            let at: Option<ui.Rect> = .None
+            for i in 0..d.id.len() { if d.kind[i] is ui.engine.Kind.Button && node_text(d, i) == sign { at = w.rect_of(d.id[i]) } }
+            let .Some(r) = at else { assert false; return }
+            w.input(mut app, ui.Input.Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 })
+            let _ = app.pointer_rests(w, 1000u64)
+            assert app.rested.word == ""
+            let _ = app.pointer_rests(w, 300000000u64)
+            assert app.rested.word == ""
+            let _ = app.pointer_rests(w, 700000000u64)
+            assert app.rested.word == word
+            w.invalidate()
+            let _ = w.step(app, mut sh, text)
+            if word != "" {
+                // It lies over all else: it is the last thing drawn. And a key that turns the loop on turns the word.
+                let d2 = w.slab.v.decl
+                let last = d2.id.len() - 1u64
+                assert node_text(d2, last) == "$word  (${key_beside(word)})" && key_beside(word) != ""
+                if word == "Follow" { continue }
+                w.input(mut app, ui.Input.Key { key: .Char { ch: 108u32 }, mods: ui.Mods {} })
+                let _ = w.step(app, mut sh, text)
+                let _ = app.pointer_rests(w, 720000000u64)
+                assert app.rested.word == "Loop, on"
+            }
+            w.input(mut app, ui.Input.Move { x: 700.0, y: 500.0 })
+            let _ = app.pointer_rests(w, 800000000u64)
+            assert app.rested.word == ""
+        }
+    }
+}
+
+// Of the "+ Main" buttons: how many there are, how many are drawn, and where the first one stands.
+priv fn plus_main(w: ui.Scene<StudioMsg>) -> (u64, u64, f32, f32) {
+    let (all, drawn, x, y): (u64, u64, f32, f32) = (0u64, 0u64, 0.0, 0.0)
+    let d = w.slab.v.decl
+    for i in 0..d.id.len() {
+        if !(d.kind[i] is ui.engine.Kind.Button) || node_text(d, i) != "+ Main" { continue }
+        if all == 0u64 && w.rect_of(d.id[i]) is .Some(r) { x = r.x + r.w * 0.5; y = r.y + r.h * 0.5 }
+        all = all + 1u64
+        if d.styles[d.style[i].to_u64()].color is .Some(c) && c.a > 0.0 { drawn = drawn + 1u64 }
+    }
+    (all, drawn, x, y)
+}
+
+test "+ Main shows under the pointer and with the keyboard on it, and is there for screen readers all the time" {
+    provide { std.sys.Host } {
+        for second in ["", "Filter"] {
+            let app = new_window(.Light)?
+            let cm = ui.Cmds.new<StudioMsg>()
+            app.set_selected_part_by_name("growl")
+            let part = app.selected_part
+            ui.App.on(mut app, StudioMsg.OpenInstrument { index: part }, mut cm)
+            app.settling = false
+            app.active_stage = "Tone"
+            app.second_stage = second.clone()
+            let text = ui.OutlineText { advance: 7.5 }
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+            w.prefer(.Instant)
+            for _ in 0..2u64 { let _ = app.pointer_rests(w, 1000u64); w.invalidate(); let _ = w.step(app, mut sh, text) }
+            let (all, none, x, y) = plus_main(w)
+            assert all >= 1u64 && none == 0u64
+            // On the knob, below the button, and on the button itself.
+            for (at_x, at_y) in [(x + 40.0, y + 45.0), (x, y)] {
+                w.input(mut app, ui.Input.Move { x: at_x, y: at_y })
+                for _ in 0..2u64 { let _ = app.pointer_rests(w, 2000u64); w.invalidate(); let _ = w.step(app, mut sh, text) }
+                let (_a, drawn, _x, _y) = plus_main(w)
+                assert drawn == 1u64
+            }
+            w.input(mut app, ui.Input.Move { x: 700.0, y: 300.0 })
+            for _ in 0..2u64 { let _ = app.pointer_rests(w, 3000u64); w.invalidate(); let _ = w.step(app, mut sh, text) }
+            let (_b, gone, _x2, _y2) = plus_main(w)
+            assert gone == 0u64
+            // The keyboard walks to it.
+            let found = false
+            for _ in 0..200u64 {
+                w.input(mut app, ui.Input.Key { key: .Tab, mods: ui.Mods {} })
+                for _ in 0..2u64 { let _ = app.pointer_rests(w, 4000u64); w.invalidate(); let _ = w.step(app, mut sh, text) }
+                let (_c, drawn, _x3, _y3) = plus_main(w)
+                if drawn == 1u64 { found = true; break }
+            }
+            assert found
+        }
+    }
+}
+
+test "the logo stands right of the Mac's own buttons at their height, and at the edge without them; the bar's controls are told to the system" {
+    provide { std.sys.Host } {
+        for size in [(1440.0f32, 900.0f32), (1200.0, 800.0), (900.0, 700.0)] {
+            for (name, made) in views(.Light)? {
+                let app = move made
+                for on in [false, true] {
+                    app.set_window_buttons(if on { [19.0, 19.0, 14.0, 42.0, 19.0, 14.0, 65.0, 19.0, 14.0, 52.0] } else { [0.0; 10] }, on)
+                    let sh = ui.Window.headless(.Light)
+                    let w = ui.Scene.open<StudioMsg>(4096u64, size.0, size.1)
+                    w.prefer(.Instant)
+                    let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+                    let sign = ui.key("window").child("root").child("chassis").child("header").child("brandbox").child("logo").child("sign")
+                    let .Some(r) = w.rect_of(sign) else { assert false; return }
+                    assert (r.y + r.h * 0.5 - 26.0).abs() <= 1.0
+                    if on { assert r.x >= 79.0 && r.x < 100.0 } else { assert r.x < 36.0 }
+                    // Every place of Play is one of those the system is told.
+                    let at: [f32; 192] = [0.0; 192]
+                    let n = bar_places(mut w, 52.0, mut at)
+                    assert n >= 2u64 && n < 20u64
+                    // Nothing else is told: a row scrolled under the bar would hold the window there.
+                    for i in 0..n { assert (at[4u64 * i + 1u64] + at[4u64 * i + 3u64] * 0.5 - 26.0).abs() <= 1.0 }
+                    let play = ui.key("window").child("root").child("chassis").child("header").child("play")
+                    let .Some(p) = w.rect_of(play) else { assert false; return }
+                    let told = false
+                    for i in 0..n { if at[4u64 * i] <= p.x && at[4u64 * i + 1u64] <= p.y && at[4u64 * i] + at[4u64 * i + 2u64] >= p.x + p.w && at[4u64 * i + 1u64] + at[4u64 * i + 3u64] >= p.y + p.h { told = true } }
+                    assert told
+                    let _ = name
+                }
+            }
+        }
+    }
+}

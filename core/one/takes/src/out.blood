@@ -1,0 +1,67 @@
+namespace takes
+
+// 48 kHz to the rate of a card, block by block, on the playing thread. The same windowed sine as in `to_48k`, and the
+// same clock of whole numbers: frame `k` of the card is what sounds at `k * 48000 / rate`, now and after ten hours.
+
+/// Made once for a card, before it plays. At 48 kHz it is empty, and nothing is worked out.
+pub struct Ways { pub rate: u64, radius: u64, width: u64, period: u64, table: Vec<f64> }
+/// Whether there are few enough ways. All usual rates have between 1 and 160.
+pub fn can_play(rate: u64) -> bool { rate >= 1000 && rate <= 192000 && rate / common(rate, 48000) <= 1024 }
+priv fn common(x: u64, y: u64) -> u64 { let (a, b) = (x, y); while b != 0 { let c = a % b; a = b; b = c }; a }
+pub fn Ways.new(rate: u64) -> Ways requires rate > 0 {
+    if rate == 48000 { return Ways { rate, radius: 0, width: 0, period: 1, table: [] } }
+    let scale = std.f64.min(1.0, rate.to_f64() / 48000.0)
+    let radius = (48.0 / scale).ceil().to_u64()
+    let (width, period) = (2 * radius, rate / common(rate, 48000))
+    let table: Vec<f64> = Vec.with_capacity(width * period)
+    for k in 0..period {
+        let off = (k * 48000 % rate).to_f64() / rate.to_f64()
+        let sum = 0.0f64
+        for tap in 0..width { let w = kernel(((tap + 1).to_f64() - radius.to_f64() - off).abs() * scale); sum = sum + w; table.push(w) }
+        for tap in 0..width { table[k * width + tap] = table[k * width + tap] / sum }
+    }
+    Ways { rate, radius, width, period, table: move table }
+}
+
+/// What the card has not played yet, at 48 kHz. Its room is taken once.
+pub struct Ahead {
+    pub l: Vec<f32>, pub r: Vec<f32>,
+    /// So many frames lie there; so many before them are over; and the card's frames since the beginning.
+    pub have: u64, over: u64, k: u64, rate: u64,
+}
+priv const ROOM: u64 = 8192
+pub fn Ahead.new() -> Ahead { Ahead { l: Vec.filled(ROOM, 0.0f32), r: Vec.filled(ROOM, 0.0f32), have: 0, over: 0, k: 0, rate: 0 } }
+/// The next frame of the card is the next one of the song, exactly, and nothing sounded before it.
+pub fn Ahead.begins(mut a: Ahead, w: Ways) {
+    a.have = if w.radius > 0 { w.radius - 1 } else { 0 }
+    for i in 0..a.have { a.l[i] = 0.0; a.r[i] = 0.0 }
+    a.over = 0
+    a.k = 0
+    a.rate = w.rate
+}
+/// How many frames more of the song have to be put behind `have`, for the next `count` frames of the card.
+pub fn Ahead.wants(mut a: Ahead, w: Ways, count: u64) -> u64 {
+    if a.rate != w.rate { a.begins(w) }
+    if count == 0 { return 0 }
+    // What is over makes room.
+    let first = a.k * 48000 / w.rate - a.over
+    if first > 0 {
+        for i in first..a.have { a.l[i - first] = a.l[i]; a.r[i - first] = a.r[i] }
+        a.have = a.have - std.num.min(a.have, first)
+        a.over = a.over + first
+    }
+    let need = std.num.min(ROOM, (a.k + count - 1) * 48000 / w.rate - a.over + w.width)
+    if need > a.have { need - a.have } else { 0 }
+}
+/// The next frames of the card; how many, as far as the song lies there.
+pub fn Ahead.gives(mut a: Ahead, w: Ways, mut l: [f32], mut r: [f32]) -> u64 {
+    for i in 0..l.len {
+        let first = a.k * 48000 / w.rate - a.over
+        if first + w.width > a.have { return i }
+        let at = a.k % w.period * w.width
+        l[i] = dot(a.l[first..first + w.width], w.table[at..at + w.width]).0.to_f32()
+        r[i] = dot(a.r[first..first + w.width], w.table[at..at + w.width]).0.to_f32()
+        a.k = a.k + 1
+    }
+    l.len
+}

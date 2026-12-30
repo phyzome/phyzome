@@ -1,0 +1,84 @@
+namespace app
+
+test "a card knows the numbers of a sound: which knob has them, or what stands in the description, also in a copy" {
+    provide { std.sys.Host } {
+        let info = clone_song_info(read_song(read_song_file("studio/tests/studio/new-song.json")?)?)
+        let .Some(look) = info.parts[ss_find_part(info, "lead")].look else { assert false; return }
+        let p = info.parts[ss_find_part(info, "lead")]
+        assert look.turn is .Saw && look.voices == 2u64 && look.filter == 1u8 && look.has_drive && look.has_eq && look.has_envelope
+        assert p.knobs[look.cutoff.knob ?? 0u64].id == "cutoff" && p.knobs[look.drive.knob ?? 0u64].id == "drive"
+        assert p.knobs[look.attack.knob ?? 0u64].id == "attack" && p.knobs[look.release.knob ?? 0u64].id == "release"
+        assert look.low_cut.knob.is_none() && look.low_cut.at == 250.0
+        // The hit ends by itself: it falls for as long as it lasts.
+        let k = info.parts[ss_find_part(info, "kick")]
+        let .Some(hit) = k.look else { assert false; return }
+        assert k.knobs[hit.decay.knob ?? 0u64].id == "length" && hit.sustain.at == 0.0 && hit.filter == 0u8 && !hit.has_eq
+        for q in info.parts { assert q.look.is_some() }
+        let low = info.parts[ss_find_part(info, "sub")].look ?? live.no_look()
+        assert (low.resonance.at - 0.227).abs() < 0.001 && (info.parts[ss_find_part(info, "drums")].look ?? live.no_look()).color.at == 0.25
+        assert first_number("0.5 * tone") == 0.0 && first_number("0.5 - tone") == 0.5 && first_number("tone + 1") == 0.0
+        // Worked out from more than one knob: not known, and so no picture. The noise dies by itself, however long it is held.
+        assert (info.parts[ss_find_part(info, "riser")].look ?? live.no_look()).filter == 0u8
+        let c = info.parts[ss_find_part(info, "crack")]
+        let noise = c.look ?? live.no_look()
+        assert c.knobs[noise.decay.knob ?? 0u64].id == "length" && noise.sustain.at == 0.0
+    }
+}
+
+// ---------------------------------------------------------------- the picture of the EQ band
+
+// Two seconds of a tone of `hz` through `after`, after the first second: the sum of its squares.
+priv fn lt_loud(hz: f64, after: str) -> f64 fails { one.Wrong } {
+    let text = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":8,\"sounds\":{\"tone\":{\"title\":\"t\",\"rules\":2,\"knobs\":{\"level\":{\"low\":0,\"high\":1,\"start\":0.1}},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\",\"attack\":20,\"release\":50},{\"as\":\"a\",\"do\":\"sine\",\"pitch\":69,\"times\":${hz / 440.0}}],\"out\":\"a * amp * level\",\"ends\":\"amp\",\"after\":[$after]}},\"lines\":{\"l\":[[0,8,69,100]]},\"parts\":{\"p\":{\"sound\":\"tone\",\"line\":\"l\"}}}"
+    let value = std.json.Value.parse(text) catch { _ => std.json.Value.Null }
+    let plan = one.plan_of(value)?
+    let song = one.player_new(plan, false)
+    let l = Vec.filled<f32>(256, 0.0)
+    let r = Vec.filled<f32>(256, 0.0)
+    let sum: f64 = 0.0
+    for n in 0..562u64 {
+        one.fill(mut song, plan, mut l[0..256u64], mut r[0..256u64])
+        if n >= 187u64 { for i in 0..256u64 { sum = sum + l[i].to_f64() * l[i].to_f64() } }
+    }
+    sum
+}
+
+test "the picture of the EQ band follows the engine's own block" {
+    for (db, at_hz, q) in [(7.0f32, 1200.0f32, 1.3f32), (-9.0f32, 400.0f32, 0.7f32)] {
+        for hz in [100.0f64, 400.0, 700.0, 1500.0, 6000.0] {
+            let plain = lt_loud(hz, "")?
+            let through = lt_loud(hz, "{\"as\":\"band_\",\"do\":\"bell_eq\",\"hz\":$at_hz,\"db\":$db,\"q\":$q}")?
+            assert plain > 1.0
+            let heard = 10.0 * std.f64.log10(through / plain)
+            assert (heard - live.eq_bell_db(hz.to_f32(), db, at_hz, q).to_f64()).abs() < 0.1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the song of the window's tests
+
+// The window's own tests cannot call this reader. They take what it says from this file.
+priv const TOLD: str = "studio/tests/studio/new-song-read.txt"
+
+priv fn told_of(info: live.SongInfo) -> str {
+    let out = ""
+    for p in info.parts {
+        for k in p.knobs { out.push("knob\t${p.id}\t${k.id}\t${k.name}\t${k.unit}\t${k.low}\t${k.high}\t${k.log}\t${k.start}\t${k.now}\t${k.main}\t${k.group}\t${k.ends.0}\t${k.ends.1}\t${k.hand}\n") }
+        for e in p.effects {
+            let ids = ""
+            for id in e.knobs { ids.push("$id ") }
+            out.push("effect\t${p.id}\t${e.id}\t${e.tab}\t${e.title}\t${e.short}\t${e.side}\t${ids}\t${e.value}\t${e.kind}\t${e.piece}\n")
+        }
+    }
+    out
+}
+
+test "the window's tests know the knobs and effects of their song as this reader gives them" {
+    provide { std.sys.Host } {
+        let now = told_of(read_song(read_song_file("studio/tests/studio/new-song.json")?)?)
+        let is_same = try { read_song_file(TOLD)? == now } catch { _ => false }
+        // When the reader has changed on purpose: the new file lies in tmp, beside the source.
+        if !is_same { std.sys.Fs.write("../tmp/new-song-read.txt", std.bytes.of_str(now))? }
+        assert is_same
+    }
+}

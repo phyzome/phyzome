@@ -1,0 +1,118 @@
+namespace app_ui
+
+// What stands on the instrument view and where, one line for each control. For checks that work the
+// window by its events and compare the screen with the song and the engine; the window does not use it.
+
+pub struct ControlLine {
+    pub part: u64
+    pub key: str
+    /// The words before `live` and `bus`, which the program adds.
+    pub text: str
+}
+
+priv fn put_control_side(s: StudioState, w: ui.Scene<StudioMsg>, part: u64, base: ui.Id, cs: StageControlSet, first_knob: u64, first_small: u64, mut out: Vec<ControlLine>) {
+    let p = s.song.parts[part]
+    for i in 0..cs.knobs.len() {
+        let k = cs.knobs[i]
+        let .Some(r) = w.rect_of(base.child("knobs_row").index(i).child("dialbox")) else { continue }
+        let shown = own_shown(s, p, k.param_key, k.scale)
+        let turn = scale_turn(k.scale, shown.val)
+        out.push(ControlLine { part, key: k.param_key.clone(), text:
+            "knob\t${p.id}\t${k.param_key}\t${k.label}\t${fmt_f64_6((r.x + r.w * 0.5).to_f64())}\t${fmt_f64_6((r.y + r.h * 0.5).to_f64())}\t${fmt_f64_6(shown.val)}\t${fmt_f64_6(turn)}\t${shown.text}\t${if k.disabled { "off" } else { "on" }}\t${if shown.shows_range { "moves" } else { "still" }}" })
+    }
+    for i in 0..cs.small_vals.len() {
+        let sv = cs.small_vals[i]
+        let .Some(r) = w.rect_of(base.child("small_vals_row").index(i).child("pill")) else { continue }
+        let val = own_value(s, part, sv.param_key)
+        out.push(ControlLine { part, key: sv.param_key.clone(), text:
+            "small\t${p.id}\t${sv.param_key}\t${sv.label}\t${fmt_f64_6((r.x + r.w * 0.5).to_f64())}\t${fmt_f64_6((r.y + r.h * 0.5).to_f64())}\t${fmt_f64_6(val)}\t${fmt_f64_6(scale_turn(sv.scale, val))}\t${own_shown(s, p, sv.param_key, sv.scale).text}\t${if sv.disabled { "off" } else { "on" }}\tstill" })
+    }
+}
+
+/// The controls of the open instrument view, with their places on screen.
+pub fn control_lines(s: StudioState, w: ui.Scene<StudioMsg>) -> Vec<ControlLine> {
+    let out: Vec<ControlLine> = Vec.new()
+    let part = selected_index(s)
+    if !s.instrument_open || part >= s.song.parts.len() || s.second_part.is_some() { return out }
+    let p = s.song.parts[part]
+    let body = sound_body(s)
+    if s.second_stage != "" {
+        let left = split_stage_side(stage_controls_for_part(p, s.active_stage))
+        let right = split_stage_side(stage_controls_for_part(p, s.second_stage))
+        let lk = left.knobs.len()
+        let ls = left.small_vals.len()
+        put_control_side(s, w, part, body.child("two_stage_ctrls").child("left_side"), left, 0u64, 0u64, mut out)
+        put_control_side(s, w, part, body.child("two_stage_ctrls").child("right_side"), right, lk, ls, mut out)
+    } else {
+        put_control_side(s, w, part, knobs_at(s), active_controls_for_part(s, p), 0u64, 0u64, mut out)
+    }
+    out
+}
+
+/// What the song itself has for a setting: `saved` is a window opened fresh on the song as it is written.
+pub fn saved_value(saved: StudioState, part: u64, key: str) -> f64 { own_value(saved, part, key) }
+
+/// Where the big picture is, and how far the arc of a knob is from its middle.
+pub fn place_lines(s: StudioState, w: ui.Scene<StudioMsg>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let part = selected_index(s)
+    if !s.instrument_open || part >= s.song.parts.len() { return out }
+    if w.rect_of(window_id()) is .Some(r) { out.push("window\t${fmt_f64_6(r.x.to_f64())}\t${fmt_f64_6(r.y.to_f64())}\t${fmt_f64_6(r.w.to_f64())}\t${fmt_f64_6(r.h.to_f64())}") }
+    if w.rect_of(picture_at(s).child("big_picture")) is .Some(r) { out.push("big\t${fmt_f64_6(r.x.to_f64())}\t${fmt_f64_6(r.y.to_f64())}\t${fmt_f64_6(r.w.to_f64())}\t${fmt_f64_6(r.h.to_f64())}") }
+    if w.rect_of(knobs_at(s).child("knobs_row").index(0u64).child("dialbox")) is .Some(r) { out.push("dial\t${fmt_f64_6(((r.h - 16.0) * 0.5).to_f64())}") }
+    out
+}
+
+/// The row of tabs, with their places on screen.
+pub fn tab_lines(s: StudioState, w: ui.Scene<StudioMsg>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let part = selected_index(s)
+    if !s.instrument_open || part >= s.song.parts.len() { return out }
+    let vh = if w.rect_of(ui.key("window")) is .Some(all) { all.h } else { 0.0f32 }
+    let cards = own_cards(s.song.parts[part], 0u64)
+    for i in 0..cards.len() {
+        let .Some(r) = w.rect_of(names_at(s, vh).index(i)) else { continue }
+        out.push("tab\t${s.song.parts[part].id}\t${cards[i].title}\t${cards[i].subtitle}\t${fmt_f64_6((r.x + r.w * 0.5).to_f64())}\t${fmt_f64_6((r.y + r.h * 0.5).to_f64())}")
+    }
+    let told = sight_told(s)
+    if told != "" { out.push(told) }
+    out
+}
+
+fn middle_of(w: ui.Scene<StudioMsg>, id: ui.Id) -> str { match w.rect_of(id) { .Some(r) => "${fmt_f64_6((r.x + r.w * 0.5).to_f64())}\t${fmt_f64_6((r.y + r.h * 0.5).to_f64())}\t${fmt_f64_6(r.w.to_f64())}", .None => "-" } }
+
+/// The cards of the effects and the plus before each, with their places on screen.
+pub fn chain_lines(s: StudioState, w: ui.Scene<StudioMsg>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if !s.shows_chain() { return out }
+    let p = s.song.parts[selected_index(s)]
+    let row = cards_id().child("row")
+    for k in 0..p.effects.len() { out.push("card\t${p.effects[k].id}\t${p.effects[k].title}\t${if effect_is_off(s, p.index, k) { "off" } else { "on" }}\t${hears_words(p.effects[k])}\t${middle_of(w, effect_id(s, k))}") }
+    for k in 0..p.effects.len() + 1u64 { out.push("plus\t$k\t${middle_of(w, plus_id(s, k))}") }
+    out
+}
+
+/// The peaks in the big picture, with their places on screen.
+pub fn peak_lines(s: StudioState, w: ui.Scene<StudioMsg>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let part = selected_index(s)
+    if !s.instrument_open || part >= s.song.parts.len() || s.second_part.is_some() || s.second_stage != "" { return out }
+    if s.active_stage != "" && s.active_stage != "Main" && s.active_stage != "Movement" { return out }
+    let p = s.song.parts[part]
+    let .Some(li) = primary_moving_lane_index(p) else { return out }
+    let .Some(r) = w.rect_of(picture_at(s).child("big_picture").child("canvas")) else { return out }
+    let lane = p.lanes[li]
+    let g = big_picture_geom(r.w, r.h)
+    let from = big_picture_window_start(s, lane)
+    let (lo, hi) = lane_axis(s, lane)
+    for i in 0..lane.points.len() {
+        let pt = lane.points[i]
+        if pt.beat < from || pt.beat >= from + 8.0 - 1.0e-6 || !is_handle(s, part, lane, i) { continue }
+        let x = r.x + beat_to_plot_x(pt.beat, from, g)
+        let y = r.y + lane_val_to_y(pt.value, lo, hi, lane_goes_log(lane), g)
+        out.push("peak\t${p.id}\t${lane.param}\t${i}\t${fmt_f64_6(x.to_f64())}\t${fmt_f64_6(y.to_f64())}\t${fmt_f64_6(pt.value)}")
+    }
+    let hx = r.x + beat_to_plot_x(s.head_beat, from, g)
+    out.push("head\t${fmt_f64_6(hx.to_f64())}\t${fmt_f64_6((r.y + now_height(s, lane, from, g)).to_f64())}\t${fmt_f64_6((r.x + g.plot_x0).to_f64())}\t${fmt_f64_6((r.x + g.plot_x1).to_f64())}\t${fmt_f64_6(from)}")
+    out
+}

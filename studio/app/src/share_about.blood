@@ -1,0 +1,126 @@
+namespace app
+
+// What goes along with a shared sound: what its maker wrote about it, its example, the key of a single drum, and how loud its track is.
+
+/// The last block of a shared sound: the volume of the track it came from. Studio gives it back to the new track; whoever does not know it hears it.
+const TRACK_VOLUME: str = "track_volume"
+
+/// What a text says; nothing where it cannot be read.
+fn read_value(t: str) -> std.json.Value { std.json.Value.parse(t) catch { _ => .Null } }
+
+/// The same object with this field anew, at its end if it was not there.
+priv fn with_field(v: std.json.Value, key: str, text: str) -> std.json.Value {
+    let out: Vec<str> = []
+    let there = false
+    if v is .Object { keys, values } { for i in 0..keys.len() {
+        if keys[i] == key { there = true }
+        out.push("${std.json.encode(keys[i])}:${if keys[i] == key { text.clone() } else { values[i].encode() }}")
+    } }
+    if !there { out.push("${std.json.encode(key)}:$text") }
+    std.json.Value.parse("{${std.text.join(out, ",")}}") catch { _ => v.clone() }
+}
+
+// ---------------------------------------------------------------- the key of a single drum
+
+/// The key a drum was made at: every use of the key in its recipe says `key - 36`.
+fn home_key(sound: std.json.Value) -> Option<u64> {
+    let text = "${word_at(sound, ["voice"])} ${word_at(sound, ["out"])}"
+    for w in words_of(text) { if w == "hz" { return .None } }
+    let t: [u8] = text
+    let (i, home): (u64, Option<u64>) = (0u64, .None)
+    while i + 3 <= t.len {
+        if !(t[i] == 'k' && t[i + 1] == 'e' && t[i + 2] == 'y') || in_a_word(t, i, false) || in_a_word(t, i + 3, true) { i = i + 1; continue }
+        i = skip_blanks(t, i + 3)
+        if i >= t.len || t[i] != '-' { return .None }
+        i = skip_blanks(t, i + 1)
+        let (n, from) = (0u64, i)
+        while i < t.len && i < from + 4 && t[i] >= '0' && t[i] <= '9' { n = n * 10 + (t[i] - '0').to_u64(); i = i + 1 }
+        if i == from || n > 127 || in_a_word(t, i, true) || i < t.len && t[i] == '.' { return .None }
+        if home is .Some(h) && h != n { return .None }
+        home = .Some(n)
+    }
+    home
+}
+priv fn skip_blanks(t: [u8], from: u64) -> u64 { let i = from; while i < t.len && t[i] == ' ' { i = i + 1 }; i }
+/// Whether a word goes on at `at`, or before it.
+priv fn in_a_word(t: [u8], at: u64, on: bool) -> bool {
+    if !on && at == 0 || on && at >= t.len { return false }
+    let c = if on { t[at] } else { t[at - 1] }
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
+}
+
+/// A drum that says neither what it plays nor for which keys it is: it gets its own key.
+fn with_home_key(preset: std.json.Value) -> std.json.Value {
+    if preset.get_view("about").is_some() || preset.get_view("phrase").is_some() { return preset.clone() }
+    let .Some(sound) = preset.get_view("sound") else { return preset.clone() }
+    let .Some(key) = home_key(sound) else { return preset.clone() }
+    with_field(preset, "about", about_drum(key))
+}
+priv fn about_drum(key: u64) -> str { "{\"find\":[\"drum\"],\"keys\":[$key,$key],\"licence\":\"CC0-1.0\"}" }
+
+/// The key with which a track without notes is heard in its file.
+fn shared_key(from: Origin, preset: str) -> f64 {
+    if from.about != "" || from.key != 60.0 { return from.key }
+    let v = read_value(preset)
+    if v.get_view("sound") is .Some(sound) && home_key(sound) is .Some(key) { key.to_f64() } else { 60.0 }
+}
+
+// ---------------------------------------------------------------- the volume of the track
+
+/// A track goes up to +6 dB.
+const TRACK_MOST: f64 = 1.995262
+
+/// The sound without that block, and the volume that stood in it: 1 is 0 dB. Only the very last block can be one, and only once: behind it
+/// nothing more is heard, so the track plays what was tried. Anywhere else it is a part of the sound.
+fn volume_out(preset: std.json.Value) -> (std.json.Value, f64) {
+    let .Some(sound) = preset.get_view("sound") else { return (preset.clone(), 1.0) }
+    let after = items_of(sound, "after")
+    let (out, many): (Vec<str>, u64) = ([], 0u64)
+    for b in after { if word_in(b, "as") == TRACK_VOLUME { many = many + 1 } else { out.push(b.encode()) } }
+    if many != 1u64 { return (preset.clone(), 1.0) }
+    let b = after[after.len() - 1]
+    let .Some(db) = number_at(b, "db") else { return (preset.clone(), 1.0) }
+    let by = std.f64.pow(10.0, db / 20.0)
+    if word_in(b, "as") != TRACK_VOLUME || word_in(b, "do") != "lift" || fields_of(b) != 3u64 || by > TRACK_MOST * 1.0001 { return (preset.clone(), 1.0) }
+    (with_field(preset, "sound", with_field(sound, "after", "[${std.text.join(out, ",")}]").encode()), by)
+}
+
+priv fn fields_of(v: std.json.Value) -> u64 { if v is .Object { keys, .. } { keys.len() } else { 0u64 } }
+
+priv fn volume_in(preset: std.json.Value, by: f64) -> std.json.Value {
+    let .Some(sound) = preset.get_view("sound") else { return preset.clone() }
+    let out: Vec<str> = []
+    for b in items_of(sound, "after") { out.push(b.encode()) }
+    out.push("{\"as\":\"$TRACK_VOLUME\",\"do\":\"lift\",\"db\":${short(20.0 * std.f64.log10(by), -60.0, 24.0)}}")
+    with_field(preset, "sound", with_field(sound, "after", "[${std.text.join(out, ",")}]").encode())
+}
+
+/// The same with the volume of its track, when the file `text` without it is a good one. None where there is nothing to say.
+fn with_volume(it: one.SharedSound, text: str, json: str, part: str) -> Option<one.SharedSound> fails { live.LiveError } {
+    let by = std.num.parse_f64(word_at(read_value(json), ["parts", part.clone(), "mix", "gain"])) catch { _ => 1.0 }
+    if it.kind != "sound" { return .None }
+    if by > 1.0 { by = std.f64.min(std.f64.min(by, TRACK_MOST), room_above(text)?) }
+    // A track that is turned off altogether is no reason to send a sound nobody hears.
+    if !(by > 0.001) || (by - 1.0).abs() < 0.00001 { return .None }
+    .Some(one.SharedSound { kind: it.kind.clone(), title: it.title.clone(), preset: volume_in(read_value(it.preset), by).encode(), mark: it.mark.clone() })
+}
+
+// ---------------------------------------------------------------- the file
+
+/// The sound of this track as it goes into its file.
+fn goes_along(it: one.SharedSound, from: Origin, json: str, part: str) -> one.SharedSound {
+    let (first, song) = (read_value(it.preset), read_value(json))
+    let preset = first.clone()
+    if from.about != "" {
+        let about = read_value(from.about)
+        // A glide may have come or gone since.
+        if about.get_view("one_at_a_time").is_some() { about = with_field(about, "one_at_a_time", "${word_at(first, ["sound", "glide"]) != ""}") }
+        preset = with_field(preset, "about", about.encode())
+    } else if first.get_view("sound") is .Some(sound) && home_key(sound) is .Some(key) { preset = with_field(preset, "about", about_drum(key)) }
+    if it.kind == "sound" {
+        // Notes of its own say more than the maker's example.
+        let line = name_at(song, ["parts", part.clone(), "line"])
+        if from.phrase != "" && word_at(song, ["lines", line]) == "[]" { preset = with_field(preset, "phrase", from.phrase) }
+    }
+    one.SharedSound { kind: it.kind.clone(), title: it.title.clone(), preset: preset.encode(), mark: it.mark.clone() }
+}

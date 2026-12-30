@@ -1,0 +1,45 @@
+namespace app
+
+// Whether the notes of a sound are strokes: each dies away by itself, however long its key is held. Told by what the sound is made of and never by
+// what somebody called it: a "Heartbeat pad" is a pad. By this the pencil may shorten a note, so where it cannot be told the answer is no.
+
+// Drums of ours whose voice says it in another way: known by their voice, word for word, of which this is the sum. A test goes through all the
+// lists of sounds: a new drum that is not told is red there, and its sum stands in what the test says.
+priv const DRUM_VOICES: [(str, str); 7] = [("wood_kick", "188122f641d909cf"), ("wood_snare", "9ad76b4bc0fbcce8"), ("thin_hat", "17345611d74ca3ed"), ("dusty_clap", "0689c7f0fda691e2"), ("drum", "c0a14bbdc9f7973b"), ("hihat", "f02ea4a4ba916083"), ("snare", "926ccce3b28dc110")]
+fn voice_sum(sound: std.json.Value) -> str {
+    let .Some(voice) = sound.get_view("voice") else { return "" }
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(voice.encode())))[0..16].clone()
+}
+
+fn is_struck(sound: std.json.Value) -> bool {
+    if sound.get_view("kit").is_some() { return true }
+    let .Some(voice) = sound.get_view("voice") else { return false }
+    let factors = factors_of(word_of(sound, "out"))
+    // A gate with a `hold` of its own ends after that, and all that sounds goes through it.
+    if voice is .List { items } { for i in 0..items.len() {
+        if word_of(items[i], "do") == "gate" && items[i].get_view("hold").is_some() && factors.contains(word_of(items[i], "as")) { return true }
+    } }
+    let own = voice_sum(sound)
+    for (_, sum) in DRUM_VOICES { if sum == own { return true } }
+    false
+}
+priv fn word_of(v: std.json.Value, name: str) -> str { match v.get_view(name) { .Some(x) => (x.as_str() ?? "").clone(), .None => "" } }
+
+// What a sum is multiplied from, "(a + b) * amp * vel"; nothing where it is added from several.
+priv fn factors_of(sum: str) -> Vec<str> {
+    let b: [u8] = sum
+    let (out, from, deep): (Vec<str>, u64, u64) = ([], 0u64, 0u64)
+    for i in 0..b.len {
+        if b[i] == '(' { deep = deep + 1u64 } else if b[i] == ')' && deep > 0u64 { deep = deep - 1u64 }
+        if deep > 0u64 { continue }
+        if b[i] == '+' || b[i] == '-' { return [] }
+        if b[i] == '*' || b[i] == '/' {
+            out.push(sum[from..i].trim().clone())
+            from = i + 1u64
+            // What it is divided by does not end it.
+            if b[i] == '/' { return out }
+        }
+    }
+    out.push(sum[from..b.len].trim().clone())
+    out
+}

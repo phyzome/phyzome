@@ -1,0 +1,253 @@
+namespace app
+
+// The song's file changed by somebody else, or broken: seen, taken in, refused, or put back.
+
+// Longer than a slow program takes to write a song.
+const BROKEN_NS: u64 = 3_000_000_000
+
+/// What a look at the song's file has found.
+enum Seen {
+    /// The song this window knows: what it knew of the file, or `here`, the song it has now.
+    /// `text`: not "": the same song laid out anew, and this is how the file has it now.
+    Same { here: bool, text: str },
+    /// It cannot be read just now.
+    Nothing,
+    /// No song that can be opened: another program may still be writing it. `rev` tells one such text from another, "" is none of them.
+    /// `refused`: it is whole and stays, and `why` is said once.
+    Broken { rev: str, refused: str, why: str, early: bool },
+    /// Another song. `from`: what the file holds, if its older sounds could not be written there. `why`: it could not be kept as a version.
+    New { json: str, said: str, from: str, why: str },
+}
+
+/// The file is there and is no song that can be opened. Another program may still be writing it.
+priv fn sees_broken(mut sess: SongSession, now_ns: u64, rev: str) {
+    sess.file_early = false
+    if rev == "" { return }
+    if rev != sess.broken_rev {
+        sess.broken_rev = rev.clone()
+        sess.broken_since = now_ns
+        sess.file_broken = false
+        return
+    }
+    if now_ns > sess.broken_since && now_ns - sess.broken_since >= BROKEN_NS { sess.file_broken = true }
+}
+// Which text it is that is no song.
+priv fn broken_text(path: str) -> str needs { std.sys.Fs } {
+    try { live.json_revision_hash(std.text.from_utf8_lossy(read_raw(path)?.view_of())) } catch {
+        // Never read whole; one that still grows is not finished.
+        live.LiveError { .. } => { let long = too_long(path); if long == 0u64 { "" } else { "too long: $long" } },
+        _ => "",
+    }
+}
+/// The window is told how the file stands.
+fn SongSession.tells_broken(sess: SongSession, mut app: app_ui.StudioState) {
+    app.file_broken = sess.file_broken
+    app.file_early = sess.file_early
+}
+fn all_right(mut sess: SongSession) {
+    sess.file_early = false
+    sess.broken_rev = ""
+    sess.file_broken = false
+}
+
+/// Writes the song that is open over a file that is no song. What stood there is kept beside it. What to say; "": that comes when it is done.
+pub fn SongSession.put_back(mut sess: SongSession) -> str needs { std.sys.Fs } {
+    if !sess.file_broken { return "" }
+    if sess.desk.beside { sess.desk.out.push(KeepJob.PutBack { early: sess.file_early }); return "" }
+    // As the versions know it: a song with older sounds is written over only by a step.
+    let (good, says) = puts_back(sess.path, sess.known_text(), is_from_early(no_song(sess.path)))
+    if good { all_right(mut sess) }
+    says
+}
+fn puts_back(path: str, text: str, early: bool) -> (bool, str) needs { std.sys.Fs } {
+    // It is called what it is: an early song is whole.
+    let beside = "${if path.ends_with(".json") { path[0..path.len() - 5].clone() } else { path.clone() }} ${if early { "early" } else { "broken" }}"
+    try {
+        let (kept, said) = (false, "Your song is back. The broken file is kept beside it")
+        for n in 1..1000u64 {
+            let to = if n == 1 { "$beside.json" } else { "$beside $n.json" }
+            if std.sys.Fs.exists(to)? { continue }
+            if early { said = "Your song is back. The early song is kept beside it: ${file_name(to)}" }
+            if too_long(path) > 0u64 {
+                swap_long(path, to, text)?
+                return (true, said)
+            }
+            let _ = std.sys.Fs.copy_file_with(path, to, std.sys.CopyOptions { overwrite: .FailIfExists })?
+            kept = true
+            break
+        }
+        if !kept { return (false, "Not put back: too many ${if early { "early songs" } else { "broken files" }} lie beside the song") }
+        atomic_write_text(path, text)?
+        (true, said)
+    } catch { std.sys.IoError { kind, .. } => (false, save_failed(kind)) }
+}
+pub fn SongSession.poll_external(mut sess: SongSession, now_ns: u64, force: bool)
+    -> Option<ExternalReload> needs { std.sys.Fs, std.sys.Clock }
+{
+    if !force && sess.together.waits(now_ns) { return .None }
+    if !force && sess.last_poll_ns > 0u64 && now_ns >= sess.last_poll_ns && (now_ns - sess.last_poll_ns) < 100_000_000u64 {
+        return .None
+    }
+    sess.last_poll_ns = now_ns
+
+    let known = sess.known_text()
+    let log = sess.take_log()
+    let holds = Holds {}
+    let seen = looks(sess.path, sess.history.current_json(), known, sess.refused_rev, mut log, mut holds)
+    // Nobody asks again here.
+    if !holds.owed.is_empty() { seen = seen.also(NO_VERSION) }
+    holds.ends()
+    sess.log = move log
+    sess.takes_seen(move seen, now_ns)
+}
+
+/// What the song's file holds, as far as this window knows.
+fn SongSession.known_text(sess: SongSession) -> str { if sess.brought_from != "" { sess.brought_from.clone() } else { sess.history.current_json() } }
+
+// Another song, and this is to be said with it, if nothing is yet.
+fn Seen.also(s: Seen, says: str) -> Seen {
+    match s { .New { json, said, from, why } => Seen.New { json: json.clone(), said: said.clone(), from: from.clone(), why: if why == "" { says.clone() } else { why.clone() } }, _ => s.clone() }
+}
+const NO_VERSION: str = "The change is here, but it could not be kept as a version"
+/// Songs of another program could not be written down as versions here. Most often that one, or a third, has the versions just then and does it itself: so
+/// it is asked whether they are among those that came since, and one that is not is kept now. What is to be said, once; "" with `owed` still there: they
+/// cannot be had now, ask again.
+fn Holds.asks(mut h: Holds, path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let says = ""
+    // One who writes without end and never lets go of the versions.
+    while h.owed.len() > OWED_MOST { let _ = h.owed.remove(0u64) catch { _ => break }; says = NO_VERSION.clone() }
+    try { keeps_owed(path, mut h.owed, HOLDS_NS)? } catch { std.sys.IoError { kind, .. } => {
+        if !(kind is .WouldBlock) { h.asked = h.asked + 1u64 }
+        if h.asked < ASKED_MOST { return says }
+        says = NO_VERSION.clone()
+    } }
+    h.owed = []
+    h.asked = 0u64
+    says
+}
+// In one hold of the versions: nobody keeps one of them in between. After `most` they are let go, and what is left has its turn with the next look.
+fn keeps_owed(path: str, mut owed: Vec<Owed>, most: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let v = versions.Versions.of(path)
+    let fd = v.keeps_out()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let began = std.perf.now_ns()
+    // Half a song in the file is nobody's version: it is asked again when it is whole.
+    let whole = try { let _ = read_song(read_song_file(path)?)?; true } catch { _ => false }
+    if !whole { fail std.sys.IoError { kind: .WouldBlock, path: path.clone() } }
+    while !owed.is_empty() {
+        let o = Owed { text: owed[0].text.clone(), had: owed[0].had.clone(), newest: owed[0].newest }
+        let (size, sum, there) = (o.text.len(), std.hash.crc32c(o.text).to_u64(), false)
+        let same: Vec<u64> = []
+        for e in v.list() { if e.n >= o.newest && e.size == size && e.sum == sum { same.push(e.n) } }
+        for n in same { if v.text(n)? == Option<str>.Some(o.text.clone()) { there = true; break } }
+        // It is the song still, or was written over since.
+        if !there && !v.see_held(fd, o.had, o.text)? {
+            v.aside_held(fd, [(o.text.clone(), versions.Edit { who: "on disk", what: "changed by another program", changes: [], hand: 0u64 })])?
+        }
+        let _ = owed.remove(0u64) catch { _ => break }
+        if !owed.is_empty() && std.perf.now_ns() - began >= most { fail std.sys.IoError { kind: .WouldBlock, path: path.clone() } }
+    }
+}
+priv const OWED_MOST: u64 = 200
+priv const ASKED_MOST: u64 = 10
+
+/// Looks at the song's file. `here`: the song of the window; `known`: what the file held until now. Another song is kept as a version,
+/// and its older sounds are written for the engine of now.
+fn looks(path: str, here: str, known: str, refused: str, mut log: Option<versions.Versions>, mut holds: Holds) -> Seen needs { std.sys.Fs, std.sys.Clock } {
+    let disk_json = try { read_song_file(path)? } catch {
+        std.sys.IoError { .. } => return .Nothing,
+        _ => return .Broken { rev: broken_text(path), refused: "", why: "", early: false },
+    }
+    if disk_json == here || disk_json == known { return .Same { here: disk_json == here, text: "" } }
+    // Written with other spaces, lines or digits it is the same song, and no change of anybody's.
+    let is_here = one_song(disk_json, here)
+    if is_here || one_song(disk_json, known) { return .Same { here: is_here, text: disk_json.clone() } }
+    let rev = live.json_revision_hash(disk_json)
+    // Sounds from before a curve changed are written for the curves of now, also when a program brings one in.
+    let (brought, from) = ("", "")
+    if is_new_song(disk_json) {
+        // Refused already, and still the same.
+        if rev == refused { return .Broken { rev, refused: "", why: "", early: false } }
+        try {
+            let b = read_brought_by(path, known, mut holds)?
+            let _ = read_song(b.json)?
+            if b.json != disk_json { brought = b.said.clone() }
+            disk_json = b.json.clone()
+            from = b.from.clone()
+        } catch {
+            live.LiveError { why } => return .Broken { rev: broken_text(path), refused: rev, why: "The file changed, but $why", early: false },
+            std.Malformed { .. } => return .Broken { rev: broken_text(path), refused: "", why: "", early: false },
+            _ => return .Nothing,
+        }
+    }
+    try { let _ = read_song(disk_json)? } catch {
+        // Safely ignore half-written / malformed JSON while an external tool is writing.
+        live.LiveError { why } => {
+            // That is whole, and stays: said once, at once. The file is not the one it was, so it is said in other words than at opening.
+            let early = is_from_early(why)
+            let says = if early && rev != refused { "The file is now a song from an early PHYZOME. Studio cannot read it" } else { "" }
+            return .Broken { rev: broken_text(path), refused: if early { rev } else { "" }, why: says, early }
+        },
+    }
+    let held = move log
+    log = .None
+    let why = ""
+    if move held is .Some(v) {
+        let newest = v.newest()
+        why = try { let _ = if holds.fd is .Some(fd) { v.see_held(fd, known, disk_json)? } else { v.see_after(known, disk_json)? }; "" } catch { std.sys.IoError { .. } => { holds.lets_go(); holds.owed.push(Owed { text: disk_json.clone(), had: known.clone(), newest }); holds.asks(path) } }
+        log = .Some(move v)
+    }
+    .New { json: disk_json, said: brought, from, why }
+}
+
+/// The window takes in what was seen.
+fn SongSession.takes_seen(mut sess: SongSession, move seen: Seen, now_ns: u64) -> Option<ExternalReload> needs { std.sys.Fs } {
+    match move seen {
+        .Nothing => .None,
+        .Same { here, .. } => {
+            // What was in the way before is gone; should it come back, it is said again.
+            if here { sess.brought_from = "" }
+            sess.refused_rev = ""
+            all_right(mut sess)
+            .None
+        },
+        .Broken { rev, refused, why, early } => {
+            if refused != "" { sess.refused_rev = refused.clone() }
+            sess.outside_why = why.clone()
+            sees_broken(mut sess, now_ns, rev)
+            sess.file_early = early
+            .None
+        },
+        .New { json, said, from, why } => {
+            all_right(mut sess)
+            let new_info = read_song(json) catch { live.LiveError { .. } => return .None }
+            sess.brought_from = from.clone()
+            sess.refused_rev = ""
+            let ui_diff = new_song_diff(sess.baseline_info, new_info)
+            let cleared = one_song(json, sess.baseline_json)
+            sess.look_ahead()
+            if why != "" { sess.trouble = why.clone() }
+            sess.history = live.EditHistory.new(json.clone())
+            sess.last_written_rev = live.json_revision_hash(json)
+            sess.adds = if said != "" { said.clone() } else { silent_says(json, sess.baseline_json) }
+            sess.current_info = clone_song_info(new_info)
+            sess.has_external_changes = !cleared
+            sess.question = if cleared { Option<Question>.None } else { .Some(Question { base: sess.baseline_json.clone(), base_info: clone_song_info(sess.baseline_info), changed: json.clone() }) }
+            .Some(ExternalReload { json: json.clone(), info: move new_info, ui_diff: move ui_diff, cleared })
+        },
+    }
+}
+
+pub fn SongSession.keep_external(mut sess: SongSession) {
+    sess.baseline_json = sess.history.current_json()
+    sess.baseline_info = clone_song_info(sess.current_info)
+    sess.has_external_changes = false
+    sess.question = .None
+}
+
+pub fn SongSession.refuse_external(mut sess: SongSession)
+    -> Option<UndoRedoOutcome> needs { std.sys.Fs, std.sys.Clock }
+{
+    sess.not_written = ""
+    sess.refuse_new()
+}

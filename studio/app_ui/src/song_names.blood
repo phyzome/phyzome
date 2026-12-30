@@ -1,0 +1,60 @@
+namespace app_ui
+
+// In the ruler: the loop. Its bars are tinted, a line lies under them and a post stands at each end.
+
+priv fn draw_loop_ground(s: StudioState, mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    if !s.has_loop() { return }
+    let (a, b) = (s.view.beat_to_x(s.loop_start_beat, w), s.view.beat_to_x(s.loop_end_beat, w))
+    if b <= 0.0 || a >= w { return }
+    fill_rect_seamless(mut c, std.f32.max(0.0, a), 0.0, std.f32.min(w, b), h, ui.Color.from_rgb(if s.theme is .Dark { 0xf1eadcu32 } else { 0x1b1b20u32 }, if s.loop_enabled { 0.12 } else { 0.05 }))
+}
+
+/// It only shows, the ruler under it takes the hand.
+fn draw_loop_line(s: StudioState, mut v: ui.View<StudioMsg>, lane_w: f32) {
+    if !s.has_loop() { return }
+    let th = s.theme
+    let (a, b) = (s.view.beat_to_x(s.loop_start_beat, lane_w), s.view.beat_to_x(s.loop_end_beat, lane_w))
+    if b <= 0.0 || a >= lane_w { return }
+    let ink = if s.loop_enabled { track_ink(th) } else { track_bed(th) }
+    v.canvas("loop_row", ui.Size { w: lane_w, h: RULER_H }) { mut c, _t =>
+        let st = ui.canvas.StrokeStyle { width: 3.0, ink }
+        c.line(ui.canvas.Pt.new(std.f32.max(0.0, a), RULER_H - 1.5), ui.canvas.Pt.new(std.f32.min(lane_w, b), RULER_H - 1.5), st)
+        for x in [a, b] { if x >= -2.0 && x <= lane_w + 2.0 { c.line(ui.canvas.Pt.new(x.clamp(1.5, lane_w - 1.5), 0.0), ui.canvas.Pt.new(x.clamp(1.5, lane_w - 1.5), LOOP_H + 2.0), st) } }
+    }
+    v.decorative()
+}
+
+/// While the hand has the loop, its bars are said.
+fn draw_loop_held(s: StudioState, mut v: ui.View<StudioMsg>, lane_w: f32) {
+    if !s.loop_held() || !s.has_loop() { return }
+    let st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(track_ink(s.theme)) })
+    v.row("held_row", ui.Box { w: .Fixed(lane_w), h: .Fixed(LOOP_H), align: .Center }) { mut v =>
+        v.rect("gap", ui.Box { w: .Fixed(std.f32.max(0.0, s.view.beat_to_x(s.loop_start_beat, lane_w)).min(lane_w - 80.0) + 6.0), h: .Fixed(1.0) })
+        v.text_box("held", loop_word(s, 200.0), .Fixed(200.0), .Fixed(14.0), st)
+    }
+}
+
+priv fn box_of(w: ui.Scene<StudioMsg>, id: ui.Id) -> str {
+    match w.rect_of(id) { .Some(r) => "${fmt_f64_6(r.x.to_f64())}\t${fmt_f64_6(r.y.to_f64())}\t${fmt_f64_6(r.w.to_f64())}\t${fmt_f64_6(r.h.to_f64())}", .None => "-" }
+}
+
+/// For checks: each row with what is in it, each as left, top, width and height on screen; then the names over the bars.
+pub fn track_lines(s: StudioState, w: ui.Scene<StudioMsg>) -> Vec<str> {
+    let out: Vec<str> = []
+    let chassis = ui.key("window").child("root").child("chassis")
+    for i in 0..s.song.parts.len() {
+        let row = chassis.child("tracks").index(i)
+        let id = s.song.parts[i].id
+        out.push("track\t$i\t$id\tcolour ${s.ink_of(i)}\t${if s.picked_track() == .Some(i) { "picked" } else { "-" }}\t${box_of(w, row)}")
+        for name in ["label", "m", "s", "fader", "read"] { out.push("track part\t$i\t$id\t$name\t${box_of(w, head_part(row, name))}") }
+        let lane = row.child("lanebox").child("lane")
+        let .Some(r) = w.rect_of(lane) else { continue }
+        out.push("track part\t$i\t$id\tbars\t${box_of(w, lane)}")
+        let blocks = blocks_seen(s, i, r.w)
+        for k in 0..blocks.len() {
+            let (a, z) = (std.f32.max(0.0, blocks[k].x0), std.f32.min(r.w, blocks[k].x1))
+            out.push("track block\t$i\t$id\t${if s.song.parts[i].records { s.song.parts[i].pieces[blocks[k].piece].id.clone() } else { "$k" }}\t${fmt_f64_6((r.x + a).to_f64())}\t${fmt_f64_6(r.y.to_f64())}\t${fmt_f64_6((z - a).to_f64())}\t${fmt_f64_6(r.h.to_f64())}")
+        }
+    }
+    out
+}

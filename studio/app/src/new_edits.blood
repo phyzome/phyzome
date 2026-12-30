@@ -1,0 +1,559 @@
+namespace app
+
+// What a hand did in the window, as changes to a song. The window says it in its own words
+// (`PendingFileEdit`); here it becomes what `one` calls a change, so that the file, the versions beside it and a program
+// that changes songs all speak of the same thing. Nothing is written here.
+
+struct NewEdit {
+    json: str
+    /// As they are kept with the version, one JSON text each.
+    changes: Vec<str>
+    /// The part it is about now, by its name.
+    part: str
+    /// What else happened, for the bar; or empty.
+    also: str
+    /// What makes the part as loud as before, or "-"; empty where this step needs none.
+    evens: str = ""
+}
+
+// In words that have room in the window, also behind "Not done:".
+priv fn wrong(at: str, why: str) -> live.LiveError {
+    if why.contains(" has glide") { return live.LiveError { why: "a track with glide plays one note at a time" } }
+    if why.contains("newer than this program") { return live.LiveError { why: "a sound needs a newer PHYZOME" } }
+    // Short, or the reason would be cut off in the window's line.
+    if at.starts_with("lines.") && why.starts_with("belongs to ") && why.contains(", which is locked") { let rest: Vec<str> = why.replace("belongs to ", "").split(","); return live.LiveError { why: "${rest[0]} is locked and plays these notes too" } }
+    live.LiveError { why: if at == "" { why.clone() } else { "$at $why" } }
+}
+
+/// The song after this step of the hand. The whole song is read and checked before it is given back.
+fn new_edit(text: str, info: live.SongInfo, edit: app_ui.PendingFileEdit) -> NewEdit fails { live.LiveError } {
+    let song = std.json.Value.parse(text) catch { _ => fail live.LiveError { why: "the song cannot be read" } }
+    let out = NewEdit { json: "", changes: [], part: edit.part_id.clone(), also: "" }
+    let key = edit.param_key.clone()
+    if key == app_ui.TEMPO_KEY { if short(edit.num_val, 20.0, 400.0) != short(info.bpm, 20.0, 400.0) { out.changes.push("{\"set\":\"bpm\",\"to\":${short(edit.num_val, 20.0, 400.0)}}") } }
+    else if key == app_ui.MASTER_KEY { master_changes(info, edit, mut out)? }
+    else if key == app_ui.SONG_EDIT_KEY { song_changes(song, info, edit, mut out)? }
+    else if key == app_ui.NOTES_EDIT_KEY { note_changes(song, edit, mut out)? }
+    else if key == app_ui.PART_EDIT_KEY { part_changes(song, info, edit, mut out)? }
+    else if key == app_ui.CHAIN_EDIT_KEY { chain_changes(song, info, edit, mut out)? }
+    else if key == app_ui.MASTER_CARD_KEY || key == app_ui.TAKE_EDIT_KEY { for c in edit.word_val.split("\n") { out.changes.push(c.clone()) } }
+    else if key == app_ui.PIECE_EDIT_KEY { piece_changes(song, info, edit, mut out)? }
+    else if key == app_ui.BLOCK_EDIT_KEY { block_changes(song, info, edit, mut out)? }
+    else if key == "__lane_point__" { point_changes(song, info, edit, mut out)? }
+    else if key == "mute" {
+        // Away again is as it was before, to the last byte.
+        if edit.num_val != 0.0 { out.changes.push("{\"set\":\"=parts.${edit.part_id}.mute\",\"to\":true}") }
+        else if word_at(song, ["parts", edit.part_id.clone(), "mute"]) != "" { out.changes.push("{\"drop\":\"=parts.${edit.part_id}.mute\"}") }
+    }
+    else if key == "__lock__" {
+        if edit.num_val != 0.0 { out.changes.push("{\"set\":\"=parts.${edit.part_id}.locked\",\"to\":true}") }
+        else if word_at(song, ["parts", edit.part_id.clone(), "locked"]) != "" { out.changes.push("{\"drop\":\"=parts.${edit.part_id}.locked\"}") }
+    }
+    else if key == "__off_mask__" {
+        let names = ""
+        let p = info.parts[part_in(info, edit.part_id)?]
+        let asked: Vec<str> = edit.word_val.split("|")
+        for i in 0..p.effects.len() { if if edit.word_val != "" { holds(asked, p.effects[i].id) } else { i < 32 && (edit.off_mask & (1u32 << i.to_u32())) != 0u32 } { names = "$names${if names == "" { "" } else { "," }}\"${p.effects[i].id}\"" } }
+        // A block inside a card can be off by itself, written from outside: it has no switch here, and stays off.
+        if song.get_view("parts") is .Some(all) && all.get_view(edit.part_id) is .Some(q) && q.get_view("off") is .Some(list) && list is .List { items } {
+            for i in 0..items.len() {
+                let name = (items[i].as_str() ?? "").clone()
+                let own = name == ""
+                for e in p.effects { if e.id == name { own = true } }
+                if !own { names = "$names${if names == "" { "" } else { "," }}${items[i].encode()}" }
+            }
+        }
+        if names != "" { out.changes.push("{\"set\":\"=parts.${edit.part_id}.off\",\"to\":[$names]}") }
+        else if word_at(song, ["parts", edit.part_id.clone(), "off"]) != "" { out.changes.push("{\"drop\":\"=parts.${edit.part_id}.off\"}") }
+    }
+    else { knob_changes(song, info, edit, mut out)? }
+    let next = try { let (v, _) = one.changed_all(song, out.changes[..])?; v } catch { one.Wrong { at, why } => fail if key == app_ui.CHAIN_EDIT_KEY && why.contains("40 knobs") { live.LiveError { why: "a sound has room for 40 knobs" } } else if key == app_ui.CHAIN_EDIT_KEY && why.contains("blocks at most") { live.LiveError { why: "the row is full, take an effect away first" } } else { wrong(at, why) } }
+    if EVENS && wants_evening(info, edit) {
+        out.evens = edit.evens.clone()
+        if out.evens.starts_with(EVEN_NOT) { fail live.LiveError { why: out.evens[EVEN_NOT.len()..out.evens.len()].clone() } }
+        if out.evens == "" { out.evens = try { evens_of(song, next, edit)? } catch { one.Wrong { at, why } => fail wrong(at, why) } }
+        if out.evens != "-" {
+            for c in out.evens.split("\n") { out.changes.push(c.clone()) }
+            next = try { let (v, _) = one.changed_all(song, out.changes[..])?; v } catch { one.Wrong { at, why } => fail wrong(at, why) }
+        }
+    }
+    out.json = one.song_text(next)
+    // The same song, only written another way: nothing was changed.
+    if next.encode() == song.encode() { out.json = text.clone() }
+    out
+}
+
+/// A number as a hand means it: six digits, 900 and not 899.9999. Never outside what the knob takes.
+fn short(x: f64, low: f64, high: f64) -> str {
+    let n = x
+    if x != 0.0 {
+        let step = std.f64.pow(10.0, 5.0 - std.f64.log10(x.abs()).floor())
+        n = (x * step).round() / step
+        if n < low || n > high || !std.f64.is_finite(n) { n = x }
+    }
+    plain_number(n)
+}
+
+// The text of a value under these keys; empty when it is not there.
+fn word_at(v: std.json.Value, path: [str]) -> str {
+    if path.len == 0 { return v.encode() }
+    match v.get_view(path[0]) { .Some(x) => word_at(x, path[1..path.len]), .None => "" }
+}
+// The same without the quotes: a name.
+fn name_at(v: std.json.Value, path: [str]) -> str {
+    let t = word_at(v, path)
+    if t.len() >= 2 && t.starts_with("\"") { t[1..t.len() - 1].clone() } else { "" }
+}
+fn keys_at(v: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(name) is .Some(x) { if x is .Object { keys, values: _ } { for i in 0..keys.len() { out.push(keys[i].clone()) } } }
+    out
+}
+
+fn part_in(info: live.SongInfo, id: str) -> u64 fails { live.LiveError } {
+    for i in 0..info.parts.len() { if info.parts[i].id == id { return i } }
+    fail live.LiveError { why: "there is no track $id" }
+}
+
+// The volume of the whole song. A song that writes no Master gets one with the first turn.
+priv fn master_changes(info: live.SongInfo, edit: app_ui.PendingFileEdit, mut out: NewEdit) fails { live.LiveError } {
+    let .Some(now) = info.master_gain else { fail live.LiveError { why: "a track is called ${one.MASTER}: give it another name first" } }
+    let to = short(edit.num_val.clamp(0.0, 4.0), 0.0, 4.0)
+    if to == short(now.to_f64(), 0.0, 4.0) { return }
+    out.changes.push(if info.master_written { "{\"set\":\"=parts.${one.MASTER}.mix.gain\",\"to\":$to}" } else { "{\"set\":\"=parts.${one.MASTER}\",\"to\":{\"sum\":true,\"mix\":{\"gain\":$to}}}" })
+}
+
+// ---------------------------------------------------------------- knobs, and the lines that move them
+
+priv fn knob_changes(song: std.json.Value, info: live.SongInfo, edit: app_ui.PendingFileEdit, mut out: NewEdit) fails { live.LiveError } {
+    let p = info.parts[part_in(info, edit.part_id)?]
+    // The fader and the pan of a row are knobs of the mix.
+    let id = if edit.param_key == "gain" || edit.param_key == "pan" || edit.param_key == "width" { "mix.${edit.param_key}" } else { app_ui.sound_param_name(edit.param_key) }
+    // Two steps at once on a fixed number: the first has made it a knob already.
+    if id.starts_with(FIXED) && p.knob_slot(id).is_none() { id = id[FIXED.len()..id.len()].clone() }
+    let .Some(slot) = p.knob_slot(id) else { fail live.LiveError { why: NOT_YET } }
+    let k = p.knobs[slot]
+    if id.starts_with(FIXED) { if edit.is_word { return }; fixed_changes(song, p, id, edit.num_val, mut out)?; return }
+    let at = if id.starts_with("mix.") { "=parts.${p.id}.$id" } else { "=parts.${p.id}.set.$id" }
+    if edit.is_word { fail live.LiveError { why: NOT_YET } }
+    // A double click on a knob nobody turned, or a step at its end, is no change.
+    let to = short(edit.num_val.clamp(k.low, k.high), k.low, k.high)
+    if to != short(k.now, k.low, k.high) { out.changes.push("{\"set\":\"$at\",\"to\":$to}") }
+}
+
+// One point of a drawn line. The window shows where the knob is there, turned by hand or not; the file says it
+// as if the knob stood where the sound begins, so that turning the knob takes the whole line along.
+priv fn point_changes(song: std.json.Value, info: live.SongInfo, edit: app_ui.PendingFileEdit, mut out: NewEdit) fails { live.LiveError } {
+    let p = info.parts[part_in(info, edit.part_id)?]
+    let words: Vec<str> = edit.word_val.split("|")
+    let i = if words.len() == 2 { std.num.parse_u64(words[1]) ?? 1000000u64 } else { 1000000u64 }
+    for lane in p.lanes {
+        if lane.param != words[0] || i >= lane.points.len() { continue }
+        let .Some(l) = lane.line else { continue }
+        if !l.drawn { fail live.LiveError { why: "words at the notes make this line" } }
+        // Not a list of points but the word "take": whoever wrote it reads it from the recording.
+        if name_at(song, ["parts", p.id.clone(), "drawn", lane.param.clone()]) == "take" { fail live.LiveError { why: "this line comes from the take, not from the hand" } }
+        let k = p.knobs[l.knob]
+        let v = edit.num_val.clamp(k.low, k.high)
+        let far = if l.depth is .Some(d) { p.knobs[d].now } else { 1.0 }
+        if l.times && !(k.now > 0.0) { fail live.LiveError { why: "the level stands at nothing: turn it up first" } }
+        let to = if l.times { v / k.now }
+            else if far.abs() < 0.000001 { fail live.LiveError { why: "this movement stands at nothing: turn it up first" } }
+            else {
+                let place = k.place(k.start) + (k.place(v) - k.place(k.now)) / far
+                if place < -0.000001 || place > 1.000001 { out.also = "as far as the line goes" }
+                k.value(place)
+            }
+        // The knob stands so low, or so high, that the line cannot get there.
+        if to < k.low - 0.000001 * k.low.abs() || to > k.high + 0.000001 * k.high.abs() { out.also = "as far as the line goes" }
+        out.changes.push("{\"set\":\"${p.id}.drawn.${lane.param}.$i.1\",\"to\":${short(to.clamp(k.low, k.high), k.low, k.high)}}")
+        return
+    }
+    fail live.LiveError { why: "this line is not there any more" }
+}
+
+// ---------------------------------------------------------------- notes
+
+@derive(Copy)
+priv struct Spec { key: f64, beat: f64, len: f64, vel: f64 }
+
+priv fn spec_of(raw: str) -> Spec fails { live.LiveError } {
+    let n: [f64; 4] = [0.0; 4]
+    let words: Vec<str> = raw.split(",")
+    if words.len() != 4 { fail live.LiveError { why: "a note that cannot be read" } }
+    for i in 0..4u64 { n[i] = std.num.parse_f64(words[i]) catch { _ => fail live.LiveError { why: "a note that cannot be read" } } }
+    Spec { key: n[0], beat: n[1], len: n[2], vel: n[3].clamp(1.0, 127.0) }
+}
+
+priv fn note_text(s: Spec) -> str { "[${plain_number(s.beat)},${plain_number(s.len)},${plain_number(s.key)},${plain_number(s.vel)}]" }
+
+// A word as the window sends it with a pasted note.
+fn of_hex(text: str) -> str fails { live.LiveError } {
+    let bytes: Vec<u8> = []
+    let half = 0u32
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i).to_u32()
+        let d = if b >= 97u32 && b < 103u32 { b - 87u32 } else if b >= 48u32 && b < 58u32 { b - 48u32 } else { fail live.LiveError { why: "a note that cannot be read" } }
+        if i % 2 == 0 { half = d } else { bytes.push((half * 16u32 + d).to_u8()) }
+    }
+    try { std.text.from_utf8(bytes)? } catch { _ => fail live.LiveError { why: "a note that cannot be read" } }
+}
+
+// Every step finds its note in the song as it was, so that one may go where another just left. What stays on its beat
+// stays in its place; what goes to another is taken out and put in there. What was not changed keeps its
+// number as it stands in the file.
+priv fn note_changes(song: std.json.Value, edit: app_ui.PendingFileEdit, mut out: NewEdit) fails { live.LiveError } {
+    let line = name_at(song, ["parts", edit.part_id.clone(), "line"])
+    if line == "" || line == "always" { fail live.LiveError { why: "${edit.part_id} has no notes of its own" } }
+    let rows: Vec<[f64; 4]> = []
+    // A word at the end of a note goes where the note goes.
+    let words: Vec<str> = []
+    if song.get_view("lines") is .Some(lines) { if lines.get_view(line) is .Some(list) { if list is .List { items } {
+        for n in 0..items.len() { if items[n] is .List { items: row } {
+            if row.len() < 4 { continue }
+            rows.push([row[0].as_f64() ?? -1.0, row[1].as_f64() ?? 0.0, row[2].as_f64() ?? -1.0, row[3].as_f64() ?? 0.0])
+            words.push(if row.len() > 4 { row[4].encode() } else { "" })
+        } }
+    } } }
+    let taken: Vec<bool> = Vec.filled(rows.len(), false)
+    let gone: Vec<bool> = Vec.filled(rows.len(), false)
+    let more: Vec<str> = []
+    for step in edit.word_val.split(";") {
+        let f: Vec<str> = step.split("|")
+        if f.len() != 3 && !(f.len() == 4 && f[0] == "put") { fail live.LiveError { why: "a note that cannot be read" } }
+        let (old, now) = (spec_of(f[1])?, spec_of(f[2])?)
+        if f[0] == "put" || f[0] == "add" {
+            let t = note_text(now)
+            more.push(if f.len() == 3 { t } else { "${t[0..t.len() - 1]},${std.json.Value.Str { value: of_hex(f[3])? }.encode()}]" })
+            continue
+        }
+        let at: Option<u64> = .None
+        for i in 0..rows.len() {
+            let r = rows[i]
+            if taken[i] || r[2].round() != old.key || (r[0] - old.beat).abs() > 0.001 || (r[1] - old.len).abs() > 0.001 { continue }
+            if r[3].round() == old.vel { at = .Some(i); break }
+            if at.is_none() { at = .Some(i) }
+        }
+        let .Some(i) = at else { fail live.LiveError { why: "that note is not there any more" } }
+        taken[i] = true
+        if f[0] == "del" { gone[i] = true; continue }
+        let r = rows[i]
+        let to = Spec { key: if now.key == old.key { r[2] } else { now.key }, beat: if now.beat == old.beat { r[0] } else { now.beat }, len: if now.len == old.len { r[1] } else { now.len }, vel: if now.vel == old.vel { r[3] } else { now.vel } }
+        if to.beat != r[0] {
+            gone[i] = true
+            let t = note_text(to)
+            more.push(if words[i] == "" { t } else { "${t[0..t.len() - 1]},${words[i]}]" })
+            continue
+        }
+        if to.len != r[1] { out.changes.push("{\"set\":\"=lines.$line.$i.1\",\"to\":${plain_number(to.len)}}") }
+        if to.key != r[2] { out.changes.push("{\"set\":\"=lines.$line.$i.2\",\"to\":${plain_number(to.key)}}") }
+        if to.vel != r[3] { out.changes.push("{\"set\":\"=lines.$line.$i.3\",\"to\":${plain_number(to.vel)}}") }
+    }
+    // From the back, so that the numbers of the others hold.
+    for k in 0..rows.len() { let i = rows.len() - 1 - k; if gone[i] { out.changes.push("{\"drop\":\"=lines.$line.$i\"}") } }
+    for t in more { out.changes.push("{\"add\":\"$line\",\"note\":$t}") }
+    out.also = who_else(song, line, edit.part_id)
+}
+
+/// Who else plays this line, as a sentence; or empty.
+fn who_else(song: std.json.Value, line: str, part: str) -> str {
+    let others: Vec<str> = []
+    for id in keys_at(song, "parts") { if id != part && name_at(song, ["parts", id.clone(), "line"]) == line { others.push(called_in(song, id)) } }
+    if others.is_empty() { "" } else { "${listed_words(others)} ${if others.len() == 1 { "plays" } else { "play" }} the same notes" }
+}
+
+// ---------------------------------------------------------------- whole parts
+
+const NAME_MOST: u64 = 24
+priv const SONG_WORDS: [str; 12] = ["one", "title", "bpm", "beats", "sections", "sounds", "recordings", "sessions", "takes", "lines", "parts", "master"]
+
+// Parts and lines share their names: a change must be able to tell them apart.
+fn name_free(song: std.json.Value, name: str) -> bool {
+    if name == "always" { return false }
+    for w in SONG_WORDS { if w == name { return false } }
+    for id in keys_at(song, "parts") { if id == name { return false } }
+    for id in keys_at(song, "lines") { if id == name { return false } }
+    true
+}
+
+// A name without the number behind it, and that number; 1 where it has none.
+priv fn counted(name: str) -> (str, u64) {
+    let word = stem_of(name)
+    if word == name || name.len() - word.len() > 4u64 { return (name.clone(), 1u64) }
+    (word.clone(), (std.num.parse_f64(name[word.len()..name.len()]) catch { _ => return (name.clone(), 1u64) }).to_u64())
+}
+
+// The name itself, or with the first number behind it that is free, together with a line for its notes.
+fn free_names(song: std.json.Value, base: str) -> (str, str) fails { live.LiveError } {
+    let stem = if base.len() > NAME_MOST - 8 { base[0..NAME_MOST - 8].clone() } else { base.clone() }
+    // A number behind it is counted on: after voice3 comes voice4, not voice32.
+    let (word, from) = counted(stem)
+    for n in 1..1000u64 {
+        let name = if n == 1 { stem.clone() } else { "$word${from + n - 1u64}" }
+        if name_free(song, name) && name_free(song, "${name}_line") { return (name, "${name}_line") }
+    }
+    fail live.LiveError { why: "no name is free" }
+}
+
+/// The colour of a track of this song: from its line, and where it has none of its own from its sound.
+fn colour_in(song: std.json.Value, id: str) -> u64 {
+    let line = name_at(song, ["parts", id.clone(), "line"])
+    live.track_colour(if line == "" || line == "always" { name_at(song, ["parts", id.clone(), "sound"]) } else { line })
+}
+
+priv fn runs_through(song: std.json.Value, id: str) -> bool { word_at(song, ["parts", id.clone(), "sum"]) != "" }
+
+/// A free name for the line of a track that comes to this place, so that its colour is one no other track has, or when all
+/// are taken at least not the one above or below it.
+fn line_beside(song: std.json.Value, line: str, part: str, at: u64) -> str {
+    let (all, near): (Vec<u64>, Vec<u64>) = ([], [])
+    let ids = keys_at(song, "parts")
+    let above = true
+    // The silent one of an empty song has no row, and goes when the first track comes.
+    let silent = empty_part(song) ?? ""
+    for k in 0..ids.len() {
+        if runs_through(song, ids[k]) || ids[k] == silent { continue }
+        let colour = colour_in(song, ids[k])
+        if k < at { near = [colour] } else if above { near.push(colour); above = false }
+        all.push(colour)
+    }
+    for taken in [all, near] {
+        for n in 1..60u64 {
+            let name = if n == 1 { line.clone() } else { "$line$n" }
+            if name != part && name_free(song, name) && !taken.contains(live.track_colour(name)) { return name }
+        }
+    }
+    line.clone()
+}
+
+/// The name of a sound, or it with the first number behind it that the song has no sound for: every track that comes has one of its own.
+fn free_sound(song: std.json.Value, base: str) -> str fails { live.LiveError } {
+    let stem = if base.len() > NAME_MOST - 4 { base[0..NAME_MOST - 4].clone() } else { base.clone() }
+    if word_at(song, ["sounds", base.clone()]) == "" { return base.clone() }
+    for n in 2..1000u64 { if word_at(song, ["sounds", "$stem$n"]) == "" { return "$stem$n" } }
+    fail live.LiveError { why: "no name is free" }
+}
+
+fn part_changes(song: std.json.Value, info: live.SongInfo, edit: app_ui.PendingFileEdit, mut out: NewEdit) fails { live.LiveError } {
+    let words: Vec<str> = edit.word_val.split("|")
+    let id = edit.part_id.clone()
+    // In an empty song the first part takes the place of the silent one.
+    let nothing = empty_part(song)
+    if nothing.is_some() && words[0] != "new" && words[0] != "file" && words[0] != "paste" { fail live.LiveError { why: "there is no track yet" } }
+    let i = if nothing.is_some() { 0u64 } else { part_in(info, id)? }
+    if (words[0] == "new" || words[0] == "file" || words[0] == "copy" || words[0] == "paste") && info.parts.len() >= live.PARTS_MOST { fail live.LiveError { why: "a song has room for ${live.PARTS_MOST} tracks" } }
+    // Where it stands in the file: the Master has a place there, and no row in the window.
+    let at = 0u64
+    let all = keys_at(song, "parts")
+    for k in 0..all.len() { if all[k] == id { at = k } }
+    // A new one comes to the end of the list.
+    let end = if nothing.is_some() { 0u64 } else if !all.is_empty() && all[all.len() - 1u64] == one.MASTER { all.len() - 1u64 } else { all.len() }
+    if words[0] == "new" {
+        let which = std.num.parse_u64(words[1]) ?? 1000u64
+        if which > NEW_VOICES.len() + READY_VOICES.len() { fail live.LiveError { why: "there is no such sound" } }
+        let (name, voice) = if which < NEW_VOICES.len() { NEW_VOICES[which] } else if which == NEW_VOICES.len() { NEW_RECORDING } else { READY_VOICES[which - NEW_VOICES.len() - 1u64] }
+        let (part, plain) = free_names(song, name)?
+        let line = line_beside(song, plain, part, end)
+        let sound = free_sound(song, name)?
+        out.changes.push("{\"set\":\"=sounds.$sound\",\"to\":${voice_to_begin(name, voice)}}")
+        out.changes.push("{\"set\":\"=lines.$line\",\"to\":[]}")
+        out.changes.push("{\"set\":\"=parts.$part\",\"to\":{\"sound\":\"$sound\",\"line\":\"$line\"${begins_as(name)}},\"at\":$end}")
+        if nothing is .Some(e) { out.changes.push("{\"drop\":\"=parts.$e\"}"); out.changes.push("{\"drop\":\"=sounds.$e\"}") }
+        out.part = part
+    } else if words[0] == "file" {
+        if words.len() != 2 { fail live.LiveError { why: "a step that cannot be read" } }
+        file_part(song, words[1], end, mut out)?
+        if nothing is .Some(e) { out.changes.push("{\"drop\":\"=parts.$e\"}"); out.changes.push("{\"drop\":\"=sounds.$e\"}") }
+    } else if words[0] == "copy" {
+        if info.parts[i].is_group { fail live.LiveError { why: "a group cannot be copied" } }
+        // One with a typed name has it too, with a number.
+        let typed = typed_in(song, id)
+        let called = if typed == "" { "" } else { next_typed(song, typed) }
+        let (part, plain) = names_for(song, id, called)?
+        let line = line_beside(song, plain, part, at + 1)
+        let own = name_at(song, ["parts", id.clone(), "line"])
+        // With notes of its own: what is changed in one stays as it is in the other.
+        if own != "always" { out.changes.push("{\"set\":\"=lines.$line\",\"to\":${word_at(song, ["lines", own.clone()])}}") }
+        out.changes.push("{\"set\":\"=parts.$part\",\"to\":${word_at(song, ["parts", id.clone()])},\"at\":${at + 1}}")
+        // A copy is there to be changed.
+        if info.parts[i].locked { out.changes.push("{\"drop\":\"=parts.$part.locked\"}") }
+        // Its sound is the same and its own from now on: an effect put on one is not on the other.
+        let played = name_at(song, ["parts", id.clone(), "sound"])
+        let sound = free_sound(song, played)?
+        out.changes.push("{\"set\":\"=sounds.$sound\",\"to\":${word_at(song, ["sounds", played.clone()])}}")
+        if called != "" && song.get_view("sounds") is .Some(all) && all.get_view(played) is .Some(text) { names_step(text, sound, part, called, id, mut out)? }
+        out.changes.push("{\"set\":\"=parts.$part.sound\",\"to\":\"$sound\"}")
+        if own != "always" { out.changes.push("{\"set\":\"=parts.$part.line\",\"to\":\"$line\"}") }
+        out.part = part
+    } else if words[0] == "paste" {
+        paste_changes(song, edit.word_val[6..edit.word_val.len()], if nothing.is_some() { 0u64 } else { at + 1 }, mut out)?
+        if nothing is .Some(e) { out.changes.push("{\"drop\":\"=parts.$e\"}"); out.changes.push("{\"drop\":\"=sounds.$e\"}") }
+    } else if words[0] == "name" {
+        name_changes(song, id, edit.word_val[5..edit.word_val.len()], mut out)?
+    } else if words[0] == "sound" {
+        if words.len() != 3 { fail live.LiveError { why: "a step that cannot be read" } }
+        sound_changes(song, info, id, words[1], std.num.parse_u64(words[2]) ?? 1000u64, mut out)?
+    } else {
+        let (line, sound) = (name_at(song, ["parts", id.clone(), "line"]), name_at(song, ["parts", id.clone(), "sound"]))
+        let (line_used, sound_used) = (line == "" || line == "always", false)
+        let lost: Vec<str> = []
+        let held: Vec<str> = []
+        for o in keys_at(song, "parts") {
+            if o == id || word_at(song, ["parts", o.clone(), "locked"]) != "true" { continue }
+            if name_at(song, ["parts", o.clone(), "into"]) == id || name_at(song, ["parts", o.clone(), "duck", "by"]) == id { held.push(called_in(song, o)) }
+        }
+        if !held.is_empty() { fail live.LiveError { why: if held.len() == 1 { "the track ${held[0]} belongs to it and is locked" } else { "the tracks ${listed_words(held)} belong to it and are locked" } } }
+        for o in keys_at(song, "parts") {
+            if o == id { continue }
+            if name_at(song, ["parts", o.clone(), "into"]) == id { out.changes.push("{\"drop\":\"=parts.$o.into\"}") }
+            if name_at(song, ["parts", o.clone(), "duck", "by"]) == id { lost.push(called_in(song, o)); out.changes.push("{\"drop\":\"=parts.$o.duck\"}") }
+            if name_at(song, ["parts", o.clone(), "line"]) == line { line_used = true }
+            if name_at(song, ["parts", o.clone(), "sound"]) == sound { sound_used = true }
+        }
+        out.changes.push("{\"drop\":\"=parts.$id\"}")
+        // What only this part had goes with it. Undo brings all of it back.
+        if !line_used { out.changes.push("{\"drop\":\"=lines.$line\"}") }
+        if !sound_used { out.changes.push("{\"drop\":\"=sounds.$sound\"}") }
+        if !lost.is_empty() { out.also = "; ${listed_words(lost)} no longer ${if lost.len() == 1 { "gives" } else { "give" }} way to it" }
+        if info.parts[i].is_group { out.also = "${group_goes(info, i)}${out.also}" }
+        // The last one leaves an empty song.
+        if info.parts.len() == 1 { for c in empty_changes(song)? { out.changes.push(c.clone()) }; out.part = ""; return }
+        out.part = info.parts[if i + 1 < info.parts.len() { i + 1 } else { i - 1 }].id.clone()
+    }
+}
+
+/// What becomes of the tracks of a group that goes. Louder is said only where nothing but a volume below 0 dB held them down:
+/// what its effects did to the loudness nobody knows here.
+priv fn group_goes(info: live.SongInfo, i: u64) -> str {
+    let g = info.parts[i]
+    let has = false
+    for p in info.parts { if p.group is .Some(of) && of == g.id { has = true } }
+    if !has { return "" }
+    let (level, cards) = ((g.gain - 1.0).abs() > 0.0005, !g.effects.is_empty())
+    let lost = if level && cards { ", without its volume and effects" } else if cards { ", without its effects" } else if !level { "" } else if g.gain < 1.0 { ", louder without its volume" } else { ", without its volume" }
+    "; its tracks stay$lost"
+}
+
+/// A part in the words of its song, with its sound and its notes, to be put into this song or a later state of it.
+fn part_text(song: std.json.Value, id: str) -> str {
+    let part = word_at(song, ["parts", id.clone()])
+    if part == "" { return "" }
+    let line = name_at(song, ["parts", id.clone(), "line"])
+    let notes = if line == "" || line == "always" { "" } else { ",\"notes\":${word_at(song, ["lines", line.clone()])}" }
+    let sound = name_at(song, ["parts", id.clone(), "sound"])
+    "{\"id\":\"$id\",\"part\":$part,\"sound\":${word_at(song, ["sounds", sound.clone()])}$notes}"
+}
+
+// The song may be another by now: the part comes with the sound it had, as one of its own, and what the part leaned on and is gone is said.
+priv fn paste_changes(song: std.json.Value, text: str, at: u64, mut out: NewEdit) fails { live.LiveError } {
+    let clip = std.json.Value.parse(text) catch { _ => fail live.LiveError { why: "what was copied cannot be read" } }
+    let was = name_at(clip, ["id"])
+    let typed = match clip.get_view("sound") { .Some(s) => typed_name_of(s, was), .None => "" }
+    // One that was cut comes back by its name; beside another of this name it gets a number.
+    let called = if typed == "" { "" } else { next_typed(song, typed) }
+    let (part, plain) = names_for(song, was, called)?
+    // A track that was cut comes back with the line it had, and so with its colour.
+    let had = name_at(clip, ["part", "line"])
+    let line = if had != "" && had != part && name_free(song, had) { had } else { line_beside(song, plain, part, at) }
+    let (named, voice) = (name_at(clip, ["part", "sound"]), word_at(clip, ["sound"]))
+    if named == "" || voice == "" { fail live.LiveError { why: "what was copied comes from an old song" } }
+    let sound = free_sound(song, named)?
+    out.changes.push("{\"set\":\"=sounds.$sound\",\"to\":$voice}")
+    if called != "" && clip.get_view("sound") is .Some(s) { names_step(s, sound, part, called, was, mut out)? }
+    let notes = word_at(clip, ["notes"])
+    if notes != "" { out.changes.push("{\"set\":\"=lines.$line\",\"to\":$notes}") }
+    out.changes.push("{\"set\":\"=parts.$part\",\"to\":${word_at(clip, ["part"])},\"at\":$at}")
+    if word_at(clip, ["part", "locked"]) != "" { out.changes.push("{\"drop\":\"=parts.$part.locked\"}") }
+    if sound != named { out.changes.push("{\"set\":\"=parts.$part.sound\",\"to\":\"$sound\"}") }
+    if notes != "" { out.changes.push("{\"set\":\"=parts.$part.line\",\"to\":\"$line\"}") }
+    let (into, by) = (name_at(clip, ["part", "into"]), name_at(clip, ["part", "duck", "by"]))
+    if into != "" && word_at(song, ["parts", into.clone()]) == "" { out.changes.push("{\"drop\":\"=parts.$part.into\"}"); out.also = "; there is no group $into any more" }
+    if by != "" && word_at(song, ["parts", by.clone()]) == "" { out.changes.push("{\"drop\":\"=parts.$part.duck\"}"); out.also = "${out.also}; there is no $by to give way to" }
+    out.part = part
+}
+
+// ---------------------------------------------------------------- what another program changed
+
+priv fn same_note(a: live.NoteInfo, b: live.NoteInfo) -> bool { a.key == b.key && (a.beat - b.beat).abs() < 0.001 && (a.len - b.len).abs() < 0.001 }
+
+// The notes of `a` that `b` does not have. Both stand in the order of their beats.
+priv fn notes_only_in(a: Vec<live.NoteInfo>, b: Vec<live.NoteInfo>, part: u64, mut out: Vec<live.NoteDelta>) -> u64 {
+    let (from, many) = (0u64, 0u64)
+    for n in a {
+        while from < b.len() && b[from].beat < n.beat - 0.001 { from = from + 1 }
+        let found = false
+        for k in from..b.len() { if b[k].beat > n.beat + 0.001 { break }; if same_note(n, b[k]) { found = true; break } }
+        if !found { many = many + 1; out.push(live.NoteDelta { part_idx: part, beat: n.beat, len: n.len, key: n.key }) }
+    }
+    many
+}
+
+/// What is different between two songs, for the marks and the words of the window. The sound does not
+/// need it: it goes over to the new song by itself.
+fn new_song_diff(before: live.SongInfo, after: live.SongInfo) -> live.SongDiff {
+    let d = live.SongDiff { changed_parts: [false; 32], changed_part_count: 0u64, added_notes: [], removed_notes: [], summaries: [] }
+    if before.title != after.title { d.summaries.push("Title: ${after.title}") }
+    if before.bpm != after.bpm { d.summaries.push("Tempo ${plain_number(before.bpm)} to ${plain_number(after.bpm)}") }
+    if after.master_gain is .Some(g) && before.master_gain is .Some(was) && g != was { d.summaries.push("Master volume ${app_ui.gain_words(was.to_f64())} to ${app_ui.gain_words(g.to_f64())}") }
+    if before.beats != after.beats { d.summaries.push(if after.beats > before.beats { "The song is longer" } else { "The song is shorter" }) }
+    if before.fades != after.fades { d.summaries.push(if after.fades { "A fade at the end" } else { "No fade at the end" }) }
+    for i in 0..after.parts.len() {
+        let q = after.parts[i]
+        let said = ""
+        let known = false
+        for p in before.parts {
+            if p.id != q.id { continue }
+            known = true
+            let plus = notes_only_in(q.notes, p.notes, i, mut d.added_notes)
+            let minus = notes_only_in(p.notes, q.notes, i, mut d.removed_notes)
+            if plus > 0 { said = "+$plus notes" }
+            if minus > 0 { said = "$said${if said == "" { "" } else { " " }}-$minus notes" }
+            let all: Vec<str> = []
+            if said != "" { all.push(said.clone()) }
+            let other = p.knobs.len() != q.knobs.len()
+            for k in q.knobs { if p.knob_slot(k.id) is .Some(s) { if p.knobs[s].now != k.now { all.push("${k.name} ${app_ui.own_words(p.knobs[s], p.knobs[s].now)} to ${app_ui.own_words(k, k.now)}") } } else if !k.id.starts_with(FIXED) { other = true } }
+            if other || p.lanes.len() != q.lanes.len() && q.lanes.is_empty() { all.push("another sound") }
+            if p.mute_in_song != q.mute_in_song { all.push(if q.mute_in_song { "muted" } else { "not muted" }) }
+            if p.locked != q.locked { all.push(if q.locked { "locked" } else { "unlocked" }) }
+            if !same_effects(p, q) { all.push("effects") }
+            if live.track_read(p) != live.track_read(q) { all.push("was ${live.said_name(p)}") }
+            if p.group != q.group { all.push("another group") }
+            if !same_lanes(p, q) { all.push("movement") }
+            if !same_takes(p, q) { all.push("takes") }
+            said = ""
+            for w in all { if !in_words(said, w) { said = if said == "" { w.clone() } else { "$said, $w" } } }
+        }
+        if !known { said = "new" }
+        if said == "" { continue }
+        if i < 32 { d.changed_parts[i] = true; d.changed_part_count = d.changed_part_count + 1 }
+        d.summaries.push("${live.said_name(q)}: $said")
+    }
+    for p in before.parts {
+        let there = false
+        for q in after.parts { if p.id == q.id { there = true } }
+        if !there { d.summaries.push("${live.said_name(p)}: gone") }
+    }
+    d
+}
+
+priv fn in_words(all: str, word: str) -> bool { for w in all.split(", ") { if w == word { return true } }; false }
+priv fn same_effects(p: live.PartInfo, q: live.PartInfo) -> bool {
+    if p.effects.len() != q.effects.len() || p.off_mask != q.off_mask { return false }
+    for i in 0..q.effects.len() { if p.effects[i].id != q.effects[i].id || p.effects[i].title != q.effects[i].title { return false } }
+    true
+}
+priv fn same_lanes(p: live.PartInfo, q: live.PartInfo) -> bool {
+    if p.lanes.len() != q.lanes.len() { return false }
+    for i in 0..q.lanes.len() { if q.lanes[i].param != p.lanes[i].param || !same_points(p.lanes[i], q.lanes[i]) { return false } }
+    true
+}
+priv fn same_takes(p: live.PartInfo, q: live.PartInfo) -> bool {
+    if p.pieces.len() != q.pieces.len() { return false }
+    for i in 0..q.pieces.len() { if p.pieces[i].id != q.pieces[i].id || p.pieces[i].at != q.pieces[i].at || p.pieces[i].beats != q.pieces[i].beats { return false } }
+    true
+}
+priv fn same_points(a: live.LaneInfo, b: live.LaneInfo) -> bool {
+    if a.points.len() != b.points.len() { return false }
+    for i in 0..a.points.len() { if a.points[i].beat != b.points[i].beat || (a.points[i].value - b.points[i].value).abs() > 0.000001 { return false } }
+    true
+}

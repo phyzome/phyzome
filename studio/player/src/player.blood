@@ -1,0 +1,551 @@
+namespace player
+
+// The side of the window. What can be turned while the song plays goes straight to the sound; for all else a new song is made from the
+// song's text away from both threads, and the sound goes over to it, see cross.blood.
+
+/// A song to be made: the text, and the tempo the hand holds over it, which the song's file does not say yet.
+/// `desk`: over which its sound is lent; `side`: without a sound card the one that has it.
+pub struct Job { pub text: str, pub bpm: Option<f64>, pub stamp: u64, desk: u64 = 0, side: u64 = 0, louder: Option<f32> = .None }
+
+/// A song that is ready, or why this engine does not play it.
+/// `why`: why it was refused. `left`: knobs that are not played, the rest is.
+pub struct Made { pub song: u64, pub can: Vec<u64>, pub why: str, pub left: str, pub stamp: u64, pub parts: Vec<str>, pub muted: Vec<bool>, pub per_beat: f64, long: u64,
+    // It is in the sound already. `again`: the sound did not answer, and it is to be tried once more.
+    again: bool = false, ids: Vec<Vec<str>> = [] }
+
+@derive(Copy)
+priv struct Turned { part: u64, pid: u64, a: f32, stamp: u64, lets: bool = false }
+// What the hand did to the knobs during a take, in its order, by name: the song may be another one afterwards.
+enum Did { Turns(f32), LetsGo, LetsAllGo }
+struct Kept { part: str, knob: str, did: Did }
+
+/// What the sound says about itself.
+@derive(Copy)
+pub struct Counts {
+    pub blocks: u64, pub late: u64, pub gaps: u64, pub overloads: u64, pub worst_ns: u64,
+    pub frames: u64, pub frames_most: u64, pub turns: u64, pub turn_worst_ns: u64, pub turn_sum_ns: u64, pub loud: u64,
+    // Of its time, in tenths of a percent: half of the blocks, 99 of 100, 999 of 1000.
+    pub half: u64, pub most: u64, pub nearly_all: u64,
+    /// From a move of the main line to the first sound of the new place, at the loudspeaker.
+    pub jumps: u64, pub jump_worst_ns: u64, pub jump_sum_ns: u64,
+    /// From a key to its first block, at the loudspeaker, the making included.
+    pub keys: u64, pub key_worst_ns: u64, pub key_sum_ns: u64,
+    /// How often a block came too late or the card had jumped over a time, each once, and was made a short dip. Counted
+    /// since the song was opened: when it grows by some within a minute, longer blocks help.
+    pub dips: u64,
+}
+
+pub struct Player {
+    desk: u64,
+    side: u64,
+    runs: bool,
+    /// Filled by `look`.
+    pub frame: u64,
+    /// Frames of a beat in the song `frame` counts in.
+    pub per_beat: f64,
+    // The same in the song the sound was given last: a place or a loop asked for now is counted there.
+    goes_per: f64,
+    // How long that song is, in frames.
+    long: u64,
+    pub playing: bool,
+    /// Blocks of 256 frames since the last look, at most 4.
+    pub steps: u64,
+    picture: Vec<f32>,
+    seen: u32,
+    // Asked so far, what did not fit into the queue, and the hand's time for turns.
+    asked: u64,
+    late: Vec<[u64; 8]>,
+    pub moved_at: u64,
+    // What was asked when the place was changed last, and the parts whose notes are wanted.
+    placed: u64,
+    done: u64,
+    watched: [u64; 2],
+    // The notes heard last: how many, then four numbers each; and `placed` at that time.
+    kept: [f32; 66],
+    kept_at: [u64; 2],
+    // What each part can turn: one bit a knob.
+    can: Vec<u64>,
+    seqs: Vec<u64>,
+    // The parts of the song the sound has, in its order, which another song from
+    // outside may have changed; whether the song mutes them; and what the hand did.
+    parts: Vec<str>,
+    muted: Vec<bool>,
+    mutes: Vec<bool>,
+    solos: Vec<bool>,
+    turned: Vec<Turned>,
+    stamp: u64,
+    // The song of the file, the tempo the hand holds over it, and whether a new one is wanted.
+    text: str,
+    names: Vec<str>,
+    held: Option<f64>,
+    wants: bool,
+    // The song as it was before the file changed under a hand: gone back to if the new one cannot be played.
+    before: str,
+    changed: u64,
+    left: str,
+    // Turned since the song's file was written: a key hears it too.
+    hands: Vec<Turned>,
+    // The key wanted next, how many were asked for, the first that still counts, and those the sound has.
+    key_job: Option<KeyJob>,
+    key_stamp: u64,
+    key_from: u64,
+    keys_out: Vec<u64>,
+    // The song itself for keys, and the names of each part's knobs.
+    one: Option<OneSong>,
+    // The names of the knobs in the window's song, part by part, which may be newer than the sound's.
+    knobs: Vec<Vec<str>>,
+    // A job is out: what the hand does waits for its song, and how many such songs came.
+    away: bool,
+    holds: Vec<[u64; 8]>,
+    crossed: u64,
+    spare: Vec<f32>,
+    // Somebody records: no changed song goes over, and the part recorded onto (`quiet`; empty: none) is not heard.
+    take: bool = false, stopped: bool = false, // the card, see own_card.blood
+    // Somebody is about to: the next one waits too, see `take_waits`.
+    soon: bool = false,
+    quiet: str = "",
+    lets: Vec<Kept> = [],
+    // The last count-in asked for, and by which word.
+    count_beats: u64 = 0,
+    count_asked: u64 = 0,
+    // Asked to leave its card, for the how many-th time.
+    going: bool = false,
+    left_no: u64 = 0,
+    // The sound is on another card than the desk's, or on its way there.
+    abroad: bool = false,
+    /// The last block `pull` made, left and right in turns.
+    pub out: Vec<f32>,
+    broke_told: u64,
+    // How loud the hand has made the whole song, and whether the sound knows it.
+    sum_hand: Option<f32>, with_song: Option<f32>,
+    sum_told: bool,
+}
+
+/// The recordings a song names, for its shelf. Empty also when it cannot be read: then `make` or `open` says why.
+pub fn recordings(text: str) -> Vec<takes.Recording> {
+    try { let plan = one.plan_of(std.json.Value.parse(text)?)?; plan.recordings.clone() } catch { _ => [] }
+}
+
+/// Throws away a song that was made and never taken.
+pub fn unmake(m: Made) { if m.song != 0 { let _ = std.hot.try_box_drop<OneSong>(m.song) } }
+
+/// Opens a song; its recordings, if it has any, are silent: see `open_with`.
+pub fn Player.open(text: str, _: live.SongInfo) -> Player needs { Desk } fails { live.LiveError } { Player.open_one(text)? }
+
+/// Opens a song with its recordings, in the order `recordings` names them.
+pub fn Player.open_with(text: str, _: live.SongInfo, move shelf: takes.Shelf) -> Player needs { Desk } fails { live.LiveError } { Player.open_one_with(text, move shelf)? }
+
+/// Opens the sound card. Silent: everything runs, on its own thread, but only
+/// silence leaves for the loudspeaker.
+pub fn Player.start(mut p: Player, block: u32, silent: bool) -> bool needs { Desk } {
+    let fill = Option<std.ffi.CFn<FillShape>>.Some { value: Desk.fill_one_symbol() }
+    p.runs = Desk.start(p.desk, p.side, fill, 48000, block, if silent { 1 } else { 0 }) != 0
+    p.runs
+}
+
+pub fn Player.runs(p: Player) -> bool { p.runs }
+
+/// Without a sound card: plays `frames` here and now.
+pub fn Player.pull(mut p: Player, frames: u64) needs { Desk } {
+    if p.runs { return }
+    let left = frames
+    while left > 0 || frames == 0 {
+        let n = std.num.min(256u64, left)
+        pz_fill_one(p.side, p.desk, mut p.out[0..2 * n])
+        left = left - n
+        if frames == 0 { break }
+    }
+}
+
+pub fn Player.close(mut p: Player) needs { Desk } {
+    if p.desk == 0 { return }
+    Desk.stop(p.desk)
+    p.free_old()
+    // Keys still on their way there, those that found no room on their way back, and the places of those that sound.
+    for k in p.keys_out { p.drop_key(k) }
+    p.keys_out = []
+    carrier_ends(Desk.lend_box(p.desk))
+    side_ends(p.side)
+    Desk.free(p.desk)
+    p.desk = 0
+}
+
+// The keys that are over.
+priv fn Player.free_old(mut p: Player) needs { Desk } {
+    let old = Desk.fetch(p.desk)
+    while old != 0 {
+        if p.keys_out.contains(old) {
+            p.drop_key(old)
+            let kept: Vec<u64> = []
+            for k in p.keys_out { if k != old { kept.push(k) } }
+            p.keys_out = move kept
+        }
+        old = Desk.fetch(p.desk)
+    }
+}
+
+fn Player.ask(mut p: Player, kind: u64, part: u64, what: u64, x: u64, y: u64, a: f32, b: f32) needs { Desk } {
+    let since = if p.moved_at != 0 { p.moved_at } else { Desk.now() }
+    let w: [u64; 8] = [kind, part, what, x, y, std.f32.to_bits(a).to_u64(), std.f32.to_bits(b).to_u64(), since]
+    p.asked = p.asked + 1
+    // It speaks of the song before: `take` sends it when the changed one is there. A key is for no song, and neither is LOUDER.
+    if p.away && kind != KEY && kind != KEYS_OFF && kind != LOUDER { p.holds.push(w); return }
+    p.send(w)
+}
+
+fn Player.send(mut p: Player, w: [u64; 8]) needs { Desk } {
+    if !p.late.is_empty() || Desk.ask(p.desk, w[0..8]) == 0 { p.late.push(w) }
+}
+
+// The queue was full, since the sound card slept: what waits goes first.
+priv fn Player.send_late(mut p: Player) needs { Desk } {
+    let n = 0u64
+    while n < p.late.len() && Desk.ask(p.desk, p.late[n][0..8]) != 0 { n = n + 1 }
+    if n == 0 { return }
+    let rest: Vec<[u64; 8]> = []
+    for i in n..p.late.len() { rest.push(p.late[i]) }
+    p.late = move rest
+}
+
+/// Call when a hand moved something `ago` nanoseconds before now, so that its way to the loudspeaker is measured from there.
+pub fn Player.hand_moved(mut p: Player, ago: u64) needs { Desk } { p.moved_at = Desk.before(ago) }
+
+/// The knobs and choices of the song that are not played, by name; empty when all are.
+pub fn Player.not_played(p: Player) -> str { p.left.clone() }
+/// Whoever opened it has told already what of its song is silent: `take` says it again only when it is something else.
+pub fn Player.silent(mut p: Player, why: str) { p.left = why.clone() }
+
+/// What comes now is no turn of a knob (undo, a file from outside): its way is not measured.
+pub fn Player.no_hand(mut p: Player) { p.moved_at = 0 }
+
+/// The bus was emptied for another song.
+pub fn Player.bus_emptied(mut p: Player) { p.lets = []; for i in 0..p.seqs.len() { p.seqs[i] = 0 } }
+
+pub fn Player.play(mut p: Player, on: bool) needs { Desk } { if !on || !p.names.is_empty() { p.ask(if on { PLAY } else { PAUSE }, 0, 0, 0, 0, 0.0, 0.0) } }
+pub fn Player.stop(mut p: Player) needs { Desk } {
+    // The keys stop now, also when the song has to wait.
+    p.ask(STOP, 0, if p.away { 1 } else { 0 }, 0, 0, 0.0, 0.0)
+    p.placed = p.asked
+    if p.away { p.ask(KEYS_OFF, 0, 0, 0, 0, 0.0, 0.0) }
+    p.forget_keys()
+}
+pub fn Player.seek(mut p: Player, frame: u64) needs { Desk } { p.ask(SEEK, 0, 0, frame, 0, 0.0, 0.0); p.placed = p.asked }
+pub fn Player.loop_range(mut p: Player, on: bool, from: u64, to: u64) needs { Desk } { p.ask(LOOP, 0, if on && !p.take { 1 } else { 0 }, from, to, 0.0, 0.0) }
+/// A click on each beat, or none. The song's sound stays what it is.
+pub fn Player.metronome(mut p: Player, on: bool) needs { Desk } { p.ask(CLICKS, 0, if on { 1 } else { 0 }, 0, 0, 0.0, 0.0) }
+
+pub fn Player.can_turn(p: Player, part: u64, pid: i64) -> bool {
+    if pid < 0 { return false }
+    let .Some((j, k)) = p.knob_there(part, pid.to_u64()) else { return false }
+    (p.can[j] & (1u64 << k.to_u32())) != 0
+}
+
+// Where the sound has a part of the window; none: not yet, or no longer.
+fn Player.sounding(p: Player, part: u64) -> Option<u64> {
+    if part >= p.names.len() { return .None }
+    if part < p.parts.len() && p.parts[part] == p.names[part] { return .Some(part) }
+    for j in 0..p.parts.len() { if p.parts[j] == p.names[part] { return .Some(j) } }
+    .None
+}
+
+fn Player.turn(mut p: Player, part: u64, pid: u64, a: f32) needs { Desk } {
+    p.stamp = p.stamp + 1
+    let t = Turned { part, pid, a, stamp: p.stamp }
+    // The sound keeps what it was told; only what it cannot be told yet is remembered.
+    let now = !p.away && p.can_turn(part, pid.to_i64())
+    if now { p.drop_turned(part, pid) } else { p.keep_turned(t) }
+    p.drop_hand(part, pid)
+    p.hands.push(t)
+    if !now { return }
+    let (j, k) = p.knob_there(part, pid) ?? (0u64, pid)
+    p.ask(TURN, j, k, 0, 0, a, 0.0)
+}
+
+priv fn Player.keep_turned(mut p: Player, t: Turned) {
+    for i in 0..p.turned.len() { if p.turned[i].part == t.part && p.turned[i].pid == t.pid { p.turned[i] = t; return } }
+    p.turned.push(t)
+}
+
+priv fn Player.drop_turned(mut p: Player, part: u64, pid: u64) {
+    let kept: Vec<Turned> = []
+    for t in p.turned { if t.part != part || t.pid != pid { kept.push(t) } }
+    p.turned = move kept
+}
+
+/// Takes over what the hand has put on the two buses since last time.
+pub fn Player.follow(mut p: Player, settings: live.SettingsBus, mixer: live.MixerBus) needs { Desk } {
+    let (mute, solo) = (mixer.mute_mask(), mixer.solo_mask())
+    // While a changed song is on its way nobody knows the numbers of its parts: found again by comparison after it.
+    for i in 0..(if p.away { 0u64 } else { std.num.min(live.MAX_PARTS, p.names.len()) }) {
+        let .Some(j) = p.sounding(i) else { continue }
+        let bit = 1u32 << i.to_u32()
+        let (m, s) = (mute & bit != 0 || (p.take && p.names[i] == p.quiet), solo & bit != 0)
+        // A part the song itself mutes stays so: the window has no hand on it.
+        if m != p.mutes[j] && !p.muted[j] { p.mutes[j] = m; p.ask(MUTE, j, if m { 1 } else { 0 }, 0, 0, 0.0, 0.0) }
+        if s != p.solos[j] { p.solos[j] = s; p.ask(SOLO, j, if s { 1 } else { 0 }, 0, 0, 0.0, 0.0) }
+    }
+    let dirty = settings.take_dirty_parts()
+    if dirty == 0 { return }
+    for i in 0..std.num.min(live.MAX_PARTS, p.names.len()) {
+        if dirty & (1u32 << i.to_u32()) == 0 { continue }
+        for slot in 0..live.PARAM_COUNT {
+            let at = i * live.PARAM_COUNT + slot
+            let .Some((value, seq)) = settings.poll_param(i, slot, p.seqs[at]) else { continue }
+            p.seqs[at] = seq
+            // During a take nothing that sounds is moved; it is kept until then.
+            if p.take {
+                if i < p.knobs.len() && slot < p.knobs[i].len() { let (part, knob) = (p.names[i].clone(), p.knobs[i][slot].clone()); p.keep_for_later(part, knob, value) }
+                continue
+            }
+            if p.can_turn(i, slot.to_i64()) || ((p.away || p.wants) && i < p.knobs.len() && slot < p.knobs[i].len()) { p.turn(i, slot, value) }
+        }
+    }
+}
+
+/// The line is again as the song has it.
+pub fn Player.let_go(mut p: Player, part: u64, param: str) needs { Desk } {
+    if p.take { if part < p.names.len() { p.lets.push(Kept { part: p.names[part].clone(), knob: param.clone(), did: .LetsGo }) }; return }
+    let pid = p.number(part, param)
+    if p.can_turn(part, pid) {
+        p.drop_turned(part, pid.to_u64())
+        p.drop_hand(part, pid.to_u64())
+        if p.away { p.keep_turned(Turned { part, pid: pid.to_u64(), a: 0.0, stamp: p.stamp, lets: true }); return }
+        let (j, k) = p.knob_there(part, pid.to_u64()) ?? (0u64, pid.to_u64())
+        p.ask(LET_GO, j, k, 0, 0, 0.0, 0.0)
+    }
+}
+
+/// Nothing the hand turned was saved: everything goes back to the song.
+pub fn Player.let_all_go(mut p: Player) needs { Desk } {
+    // It is made anew only for the tempo: the knobs go back by themselves.
+    p.wants = p.wants || p.held.is_some()
+    p.held = .None
+    // What waits for the take's end is only of the knobs: a tempo asked for after this stays.
+    if p.take { p.lets = [Kept { part: "", knob: "", did: .LetsAllGo }] } else { p.knobs_go() }
+}
+fn Player.knobs_go(mut p: Player) needs { Desk } {
+    p.turned = []
+    p.hands = []
+    p.stamp = p.stamp + 1
+    p.ask(LET_ALL_GO, 0, 0, 0, 0, 0.0, 0.0)
+    // The Master is not let go: the window still has it, and it follows at once.
+    p.sum_told = false
+    p.sum_follows()
+}
+
+
+/// The same parts in the same order as the song has now.
+pub fn Player.has_parts(p: Player, info: live.SongInfo) -> bool {
+    if p.names.len() != info.parts.len() { return false }
+    for i in 0..p.names.len() { if p.names[i] != info.parts[i].id { return false } }
+    true
+}
+
+/// The song at another tempo, from the same beat on. Not written anywhere: that is the window's.
+pub fn Player.tempo(mut p: Player, bpm: f64) { p.stamp = p.stamp + 1; p.wants = true; p.held = .Some(bpm) }
+
+/// A place counted at `per` frames a beat, as the sound counts it when it gets there.
+pub fn Player.counted(p: Player, frame: u64, per: f64) -> u64 { recount(frame, per, p.goes_per) }
+
+/// Where the sound is, counted at `per` frames a beat.
+pub fn Player.place(p: Player, per: f64) -> u64 { recount(p.frame, p.per_beat, per) }
+
+fn recount(frame: u64, from: f64, to: f64) -> u64 {
+    if !(from > 0.0 && to > 0.0) || (from - to).abs() < 0.0000001 * to { return frame }
+    // On a beat, or a 48th of one, it stays on it, however often the tempo is pulled: as in the engine.
+    let near = (frame.to_f64() / from * 48.0).round() / 48.0
+    if (near * from).round().to_u64() == frame { return (near * to).round().to_u64() }
+    (frame.to_f64() / from * to).round().to_u64()
+}
+
+/// The song's file says something new.
+pub fn Player.song(mut p: Player, text: str, info: live.SongInfo) {
+    let (names, knobs): (Vec<str>, Vec<Vec<str>>) = ([], [])
+    for q in info.parts {
+        names.push(q.id.clone())
+        let own: Vec<str> = []
+        for k in q.knobs { own.push(k.id.clone()) }
+        knobs.push(move own)
+    }
+    p.names_one(move names, move knobs)
+    p.new_text(text)
+}
+
+fn Player.new_text(mut p: Player, text: str) {
+    if p.held.is_some() && p.before == "" { p.before = p.text.clone() }
+    p.text = text.clone()
+    p.held = .None
+    p.hands = []
+    p.stamp = p.stamp + 1
+    p.changed = p.stamp
+    p.wants = true
+}
+
+/// The next song to make, if one is wanted.
+pub fn Player.job(mut p: Player) -> Option<Job> needs { Desk } {
+    if !p.wants || p.stopped || p.take || p.soon || p.counting() > 0 || (!p.runs && Desk.shut(p.desk) == 0) || !p.may_cross() { return .None }
+    p.wants = false
+    p.away = true
+    .Some(Job { text: p.text.clone(), bpm: p.held, stamp: p.stamp, desk: p.desk, side: if !p.runs { p.side } else { 0 }, louder: p.with_song })
+}
+
+// The parts of the song the sound has from now on.
+fn Player.parts_over(mut p: Player, m: Made) {
+    // The sound keeps a hand's mute and solo with the part, by its name, unless the song's own mute changed.
+    let mutes: Vec<bool> = []
+    let solos: Vec<bool> = []
+    for j in 0..m.parts.len() {
+        let (mu, so) = (false, false)
+        for i in 0..p.parts.len() { if p.parts[i] == m.parts[j] { mu = p.mutes[i] && p.muted[i] == m.muted[j]; so = p.solos[i]; break } }
+        mutes.push(mu)
+        solos.push(so)
+    }
+    p.mutes = move mutes
+    p.solos = move solos
+    p.parts = m.parts.clone()
+    p.muted = m.muted.clone()
+}
+
+priv fn Player.drop_hand(mut p: Player, part: u64, pid: u64) {
+    let kept: Vec<Turned> = []
+    for t in p.hands { if t.part != part || t.pid != pid { kept.push(t) } }
+    p.hands = move kept
+}
+
+/// Wants one key of a part heard at once, as it would sound in the song at that beat, for `length` beats, playing
+/// or paused, whatever is muted. `vel` 1 to 127. A newer one takes the place of one that is not being made yet.
+pub fn Player.key(mut p: Player, part: u64, key: u64, vel: u64, beat: f64, length: f64) needs { Desk } {
+    if part >= p.names.len() || !(beat >= 0.0) || !(length > 0.0) { return }
+    p.key_stamp = p.key_stamp + 1
+    let since = if p.moved_at != 0 { p.moved_at } else { Desk.now() }
+    if p.one is .Some(song) { p.key_job = .Some(one_key_job(song, p, part, key, vel, beat, length, since)) }
+}
+
+/// The key that sounds fades in 10 ms, and one that is being made is not heard. The window lets every key ring out and never asks
+/// for this; Stop does the same by itself while another song is on its way in, and the tests ask here for that fade alone.
+pub fn Player.key_off(mut p: Player) needs { Desk } {
+    p.forget_keys()
+    p.ask(KEYS_OFF, 0, 0, 0, 0, 0.0, 0.0)
+}
+
+priv fn Player.forget_keys(mut p: Player) {
+    p.key_job = .None
+    p.key_from = p.key_stamp + 1
+}
+
+/// The next key for `make_key`, if one is wanted.
+pub fn Player.key_job(mut p: Player) -> Option<KeyJob> {
+    let job = move p.key_job
+    p.key_job = .None
+    move job
+}
+
+/// Lets a key sound that was made. Not empty: why it cannot.
+pub fn Player.take_key(mut p: Player, m: KeyMade) -> str needs { Desk } {
+    if m.box == 0 { return m.why.clone() }
+    // Too late, or the sound card sleeps and hands nothing back.
+    if m.stamp < p.key_from || p.keys_out.len() >= 16 { unmake_key(m); return "" }
+    p.keys_out.push(m.box)
+    let moved = p.moved_at
+    p.moved_at = m.since
+    p.ask(KEY, 0, 0, m.box, 0, 0.0, 0.0)
+    p.moved_at = moved
+    ""
+}
+
+/// How many keys the sound has and has not handed back.
+pub fn Player.keys_there(p: Player) -> u64 { p.keys_out.len() }
+
+/// Reads where the sound is. False: nothing new since the last look.
+pub fn Player.look(mut p: Player) -> bool needs { Desk } {
+    if p.runs { Desk.check(p.desk) }
+    p.moved_at = 0
+    p.send_late()
+    p.free_old()
+    if !p.away { let _ = p.carrier_gone() }
+    let v = p.look_one()
+    if v == 0 || v == p.seen { p.steps = 0; return false }
+    p.steps = std.num.min(4u64, ((v - p.seen) / 2).to_u64())
+    p.seen = v
+    p.frame = p.picture[0].to_u64() * 65536 + p.picture[1].to_u64()
+    p.per_beat = p.picture[PER_BEAT].to_f64() + p.picture[PER_BEAT + 1].to_f64()
+    p.playing = p.picture[3] > 0.5
+    // The picture has only the last 16 bits of the count.
+    p.done = p.done + (p.picture[2].to_u64() + 65536 - p.done % 65536) % 65536
+    true
+}
+
+/// Frames the sound made that were no sound, since it was asked last. They were played as silence.
+pub fn Player.broke(mut p: Player) -> u64 {
+    let now = p.picture[BROKE].to_u64()
+    let new = (now + 65536 - p.broke_told) % 65536
+    p.broke_told = now
+    new
+}
+
+/// Everything asked for has been done: only then does `playing` answer the last wish.
+pub fn Player.caught_up(p: Player) -> bool { p.picture[2].to_u64() == p.asked % 65536 }
+
+/// The sound has gone to the last place it was sent to: only then does `frame` say where the song is.
+pub fn Player.at_its_place(p: Player) -> bool { !p.holds_jump() && p.done >= p.placed && p.picture[3] != ON_ITS_WAY }
+
+/// The loop the sound goes round in now.
+pub fn Player.round(p: Player) -> Option<(u64, u64)> {
+    if p.picture[ROUND] < 0.5 { return .None }
+    .Some((p.picture[ROUND + 1].to_u64() * 65536 + p.picture[ROUND + 2].to_u64(), p.picture[ROUND + 3].to_u64() * 65536 + p.picture[ROUND + 4].to_u64()))
+}
+
+/// Wants the sounding notes of a part, for the first or second open sound.
+pub fn Player.watch(mut p: Player, k: u64, part: Option<u64>) needs { Desk } {
+    let j = match part { .Some(i) => p.sounding(i) ?? NONE, .None => NONE }
+    if k >= 2 || p.away || p.watched[k] == j { return }
+    p.watched[k] = j
+    p.kept[33 * k] = 0.0
+    p.ask(WATCH, k, j, 0, 0, 0.0, 0.0)
+}
+
+/// The sounding notes of the watched part, newest first; for each: its age in frames, the age at which it is let
+/// go, the level of its envelope at the end of the last block, and a number that stays with it.
+/// In a pause the engine names none: they stay as they were heard last, until the song is stopped or moved.
+pub fn Player.notes(mut p: Player, k: u64, mut to: [f32]) -> u64 {
+    let at = NOTES + k * NOTE_ROW
+    if k >= 2 || p.watched[k] == NONE || p.picture[at].to_u64() != p.watched[k] || !p.at_its_place() { return 0 }
+    let row = 33 * k
+    if p.playing || p.picture[at + 1] > 0.0 {
+        p.kept[row] = p.picture[at + 1]
+        for i in 0..32u64 { p.kept[row + 1 + i] = p.picture[at + 2 + i] }
+        p.kept_at[k] = p.placed
+    } else if p.kept_at[k] != p.placed { p.kept[row] = 0.0 }
+    let n = std.num.min(p.kept[row].to_u64(), to.len() / 4)
+    for i in 0..4 * n { to[i] = p.kept[row + 1 + i] }
+    n
+}
+
+/// Where a knob stands in the sound; none: this part does not play it.
+pub fn Player.value(p: Player, part: u64, param: str) -> Option<f32> {
+    let pid = p.number(part, param)
+    if pid < 0 { return .None }
+    let .Some((j, k)) = p.knob_there(part, pid.to_u64()) else { return .None }
+    if j >= live.MAX_PARTS || k >= KNOBS { return .None }
+    let v = p.picture[HEAD + j * ROW + k]
+    if v == NOT { .None } else { .Some(v) }
+}
+
+pub fn Player.level(p: Player, part: u64) -> f32 {
+    let .Some(j) = p.sounding(part) else { return 0.0 }
+    if j < live.MAX_PARTS { p.picture[HEAD + j * ROW + KNOBS] } else { 0.0 }
+}
+
+/// The last frames that sounded, as many as asked for and at most MONO, both sides in one, before the 12 dB.
+pub fn Player.recent(p: Player, mut to: [f32]) {
+    let n = std.num.min(MONO, to.len())
+    for i in 0..n { to[i] = p.picture[HEAD + live.MAX_PARTS * ROW + MONO - n + i] }
+}
+
+pub fn Player.counts(p: Player) -> Counts needs { Desk } {
+    let c: [u64; 21] = [0; 21]
+    Desk.counts(p.desk, mut c[0..21])
+    Counts { blocks: c[0], late: c[1], gaps: c[2], overloads: c[3], worst_ns: c[4], frames: c[5], frames_most: c[6],
+        turns: c[7], turn_worst_ns: c[8], turn_sum_ns: c[9], loud: c[10], half: c[11], most: c[12], nearly_all: c[13], jumps: c[14], jump_worst_ns: c[15], jump_sum_ns: c[16],
+        keys: c[17], key_worst_ns: c[18], key_sum_ns: c[19], dips: c[20] }
+}

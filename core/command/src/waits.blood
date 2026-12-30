@@ -1,0 +1,58 @@
+namespace command
+
+// Another program may be saving the song. On a slow disk that takes its time, so whoever comes meanwhile waits for it,
+// and says so. Nothing half done lies on the disk during that: first the waiting, then a copy or a file, and if somebody else is faster then, it goes again.
+
+/// One waiting. A try inside of it takes about a second and a half (`versions` asks for so long by itself).
+struct Patience { since: std.time.Timer, told: bool }
+const TELLS_MS: u64 = 1400
+/// No try begins after this, so that all of it is over after 20 seconds.
+const LAST_TRY_MS: u64 = 18400
+fn Patience.new() -> Patience needs { std.sys.Clock } { Patience { since: std.time.Timer.start(), told: false } }
+/// After a try for which the versions were held. False: it is enough.
+fn Patience.lasts(mut p: Patience) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let ms = p.since.elapsed_ms()
+    if ms >= LAST_TRY_MS { return false }
+    if !p.told && ms >= TELLS_MS {
+        p.told = true
+        std.sys.Stdio.eprintln("wait: another program is saving this song; this goes on when it is done, or gives up after 20 seconds")
+    }
+    true
+}
+
+/// How often `add` and `finish` begin again because somebody else began to save between their waiting and their saving.
+const BEGINS_MOST: u64 = 5
+/// The place of a refusal that says: the versions were held at this moment, and nothing of ours is in them.
+const HELD: str = "the versions of this song"
+/// It does not begin at the place `AGAIN` has: that one is done over at once.
+fn held_long() -> No { no("this song", "is being saved by another program, for more than 20 seconds now", "", "nothing was changed; wait until it is done, then try again") }
+fn held_now() -> No { no(HELD, "are being written by other programs again and again", "", "nothing was changed; wait until they are done, then try again") }
+
+/// The versions of a song as they are; waits for whoever is saving.
+fn looked(path: str) -> versions.Versions needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let p = Patience.new()
+    loop {
+        let v: Option<versions.Versions> = try { .Some(versions.Versions.look(path)?) } catch { std.sys.IoError { kind, path: at } => if kind is .WouldBlock && p.lasts() { .None } else { fail std.sys.IoError { kind, path: at } } }
+        if v is .Some(x) { return move x }
+    }
+}
+/// Comes back when nobody is saving this song. Whatever else is wrong with its versions, saving says it.
+fn waits_for(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    try { let _ = looked(path)? } catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { fail held_long() } }
+}
+/// Saves, and waits for whoever else does. `at_once`: something of ours lies on the disk already, so it does not wait and fails with .WouldBlock.
+fn saved(path: str, was: Option<str>, next: str, edit: versions.Edit, at_once: bool) -> (versions.Saved, versions.Versions) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let (v, p) = (versions.Versions.of(path), Patience.new())
+    loop {
+        let done: Option<versions.Saved> = try { .Some(v.save(was, next, edit)?) } catch { std.sys.IoError { kind, path: at } => if kind is .WouldBlock && !at_once && p.lasts() { .None } else { fail std.sys.IoError { kind, path: at } } }
+        if done is .Some(s) { return (move s, move v) }
+    }
+}
+/// Undo and Redo, the same way.
+fn stepped(mut v: versions.Versions, back: bool) -> versions.Saved needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let p = Patience.new()
+    loop {
+        let done: Option<versions.Saved> = try { .Some(if back { v.undo("command")? } else { v.redo("command")? }) } catch { std.sys.IoError { kind, path } => if kind is .WouldBlock && p.lasts() { .None } else { fail std.sys.IoError { kind, path } } }
+        if done is .Some(s) { return move s }
+    }
+}

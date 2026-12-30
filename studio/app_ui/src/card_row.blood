@@ -1,0 +1,116 @@
+namespace app_ui
+
+// The row of cards below the song: the sides of the picked part, each with one short value. A card only says
+// "open this side of this part"; what opens then is not its matter.
+
+const CARDS_H: f32 = 64.0
+const CARDS_THIN: f32 = 32.0
+/// The room of the part's name before cards with pictures.
+const PICTURED_NAME: f32 = 121.0
+/// In a window lower than this there is one line of cards, and none while the notes are open.
+const CARDS_LOW: f32 = 700.0
+
+/// How high the row is at the foot of a window `vh` high; 0: there is none.
+pub fn cards_height(s: StudioState, vh: f32) -> f32 {
+    if s.panel_open() || s.song.parts.is_empty() || s.notes.open && vh < CARDS_LOW { return 0.0 }
+    if s.notes.open || vh < CARDS_LOW { CARDS_THIN } else { CARDS_H }
+}
+
+/// Where the song, or the notes below it, end.
+pub fn song_foot(s: StudioState, vh: f32) -> f32 { vh - foot_air(s) - foot_height(s, vh) }
+
+/// The cards and the row of the Master over them: what stands at the foot of the window whatever is open; the Master goes only for a sound in a low window.
+pub fn foot_height(s: StudioState, vh: f32) -> f32 { cards_height(s, vh) + master_in(s, vh) }
+
+pub fn cards_id() -> ui.Id { ui.key("window").child("root").child("chassis").child("cards") }
+
+/// A click on a card: its side of the picked part opens; another card swaps it, the same one closes it. `more`, with
+/// Option: beside the one that is open, or that one of the two goes.
+fn open_card(mut s: StudioState, stage: str, more: bool) {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return }
+    let canon = canon_stage_name(stage)
+    if !s.has_side(canon) { return }
+    if !s.instrument_open { s.open_sound(part, canon); return }
+    s.show_keys_sheet = false
+    s.bring_row = 4u8
+    // While the choice of what stands beside is open, a card is an answer to it.
+    let more = more || s.beside_picking
+    let first = canon_stage_name(s.active_stage)
+    let second = canon_stage_name(s.second_stage)
+    let two = second != "" && second != "Main"
+    if two && more && (canon == first || canon == second) { handle_close_stage(mut s, if canon == first { 0u8 } else { 1u8 }); return }
+    if more && canon != first && canon != "Main" && first != "Main" && first != "" { handle_open_beside_stage(mut s, canon); return }
+    if !two && s.other_part().is_none() && canon == first && !more { ui.App.on(mut s, StudioMsg.CloseInstrument, mut ui.Cmds.new<StudioMsg>()); return }
+    s.open_sound(part, canon)
+}
+
+/// Letters of `size` need `need`: in less room they are smaller, but never under 10.
+priv fn size_for(size: f32, need: f32, room: f32) -> f32 { if need <= room { size } else { std.f32.max(10.0, (size * room / need * 2.0).floor() * 0.5) } }
+
+/// What a card has for its name: up to its right edge, or to its picture, which stands 8 px before that.
+fn name_room(wide: f32, side: f32, pictured: bool) -> f32 { wide - side - 1.0 - if pictured { picture_w(wide) + 11.0 } else { 0.0 } }
+
+/// The name of a card on one line. Without the room its letters are smaller, and then it is a shorter word: none is broken or cut.
+fn card_name(mut v: ui.View<StudioMsg>, name: str, room: f32, size: f32) -> (str, f32) {
+    let word = name.clone()
+    let need = v.measure_text(word, ui.Font.sized(size, ui.FACE_SEMIBOLD)) + 1.0
+    if size * room / need < 10.0 {
+        word = match name { "Movement" => "Motion", "Envelope" => "Shape", "Compressor" => "Comp", _ => word }
+        need = v.measure_text(word, ui.Font.sized(size, ui.FACE_SEMIBOLD)) + 1.0
+    }
+    (word, size_for(size, need, room))
+}
+
+/// The button of a card. A screen reader reads what stands on it: a shortened name is drawn over the whole one, which is not seen.
+fn card_key(mut v: ui.View<StudioMsg>, title: str, word: str, wide: f32, tall: f32, look: ui.Style, flags: u8, says: str) {
+    let (key, drawn) = (look, word != title)
+    let over = v.style(ui.Style { blocks_input: false, font: key.font, color: key.color, opacity: key.opacity, pad: key.pad })
+    if drawn { key.color = .Some(ui.Color.clear()) }
+    v.button_box("card", title, .Fixed(wide), .Fixed(tall), v.style(key), StudioMsg.OpenCard { stage: title.clone() })
+    v.describe(flags, says)
+    if drawn { v.text_box("short", word, .Fixed(wide), .Fixed(23.0), over); v.decorative() }
+}
+
+/// The size for the name of a track: it may take two lines, but none of its words is broken.
+fn track_name_size(mut v: ui.View<StudioMsg>, name: str, room: f32, size: f32) -> f32 {
+    let need: f32 = 1.0
+    for word in name.split(" ") { need = std.f32.max(need, v.measure_text(word, ui.Font.sized(size, ui.FACE_BOLD)) + 1.0) }
+    size_for(size, need, room)
+}
+
+fn draw_cards(s: StudioState, mut v: ui.View<StudioMsg>, chassis_w: f32, vh: f32, th: ui.tokens.Theme) {
+    let high = cards_height(s, vh)
+    if high == 0.0 { return }
+    if s.master_picked() { draw_master_foot(s, mut v, chassis_w, high, th); return }
+    draw_chain(s, mut v, chassis_w, high, th)
+}
+
+fn draw_card(s: StudioState, look: live.SoundLook, pictured: bool, card: StageCard, i: u64, shown: bool, thin: bool, wide: f32, tall: f32, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let on = shown && card.active
+    let pictured = pictured && side_has_picture(card.title)
+    let (rest, hover, press, ink) = grounds(if on { .On } else { .Pale }, th)
+    let side: f32 = if wide < 90.0 { 4.0 } else { 10.0 }
+    let (word, size) = card_name(mut v, card.title, name_room(wide, side, pictured), if thin || wide < 64.0 { 12.0 } else { 13.0 })
+    let key = ui.Style {
+        bg: .Some(rest), hover_bg: .Some(hover), pressed_bg: .Some(press), radius: 7.0, corners: .Rounded,
+        pad: ui.Insets { left: side, top: if thin { 3.0 } else { 6.0 }, right: 1.0, bottom: 0.0 },
+        font: ui.Font.aligned(size, ui.FACE_SEMIBOLD, .Left), color: .Some(ink),
+    }
+    v.stack_ix(i, ui.Box { w: .Fixed(wide), h: .Fixed(tall) }) { mut v =>
+        card_key(mut v, card.title, word, wide, tall, key, if on { ui.SELECTED } else { 0u8 }, card.subtitle)
+        if !thin {
+            let small = v.style(ui.Style { blocks_input: false, font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Left), color: .Some(ink), opacity: 0.75, pad: ui.Insets { left: side, top: 27.0, right: 2.0, bottom: 0.0 } })
+            v.text_box("value", if pictured { value_beside(card.subtitle, wide - side - picture_w(wide) - 6.0) } else { card.subtitle }, .Fixed(if pictured { wide - picture_w(wide) - 6.0 } else { wide }), .Fixed(tall), small)
+            v.decorative()
+        }
+        if pictured { draw_card_picture(s, look, card.title, wide, if on { key_on_ink(th) } else { key_ink(th) }, 1.0, mut v) }
+        if card.has_moving {
+            v.canvas("moves", ui.Size { w: wide, h: tall }) { mut c, _t =>
+                let at = if pictured || wide < 90.0 { ui.canvas.Pt.new(c.bounds.w - 4.5, 4.5) } else { ui.canvas.Pt.new(c.bounds.w - 8.0, if thin { 7.0 } else { 14.0 }) }
+                c.line(at, at, ui.canvas.StrokeStyle { width: if thin { 4.4 } else { 6.0 }, ink: ui.Color.from_rgb(ACCENT, 1.0), caps: ui.CAP_ROUND })
+            }
+            v.decorative()
+        }
+    }
+}

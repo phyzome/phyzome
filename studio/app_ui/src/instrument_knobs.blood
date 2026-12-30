@@ -1,0 +1,298 @@
+namespace app_ui
+
+// The knobs and small values of the opened instrument, drawn.
+
+/// The big knob. Round strokes only: triangles show a seam where they meet.
+pub fn draw_b3_knob(
+    mut c: ui.canvas.Ctx,
+    r_arc: f32,
+    r_cap: f32,
+    val_turn: f32,
+    origin: f32,
+    is_moving: bool,
+    min_turn: f32,
+    max_turn: f32,
+    disabled: bool,
+    th: ui.tokens.Theme,
+) {
+    let cx = c.bounds.w * 0.5
+    let cy = c.bounds.h * 0.5
+    let center = ui.canvas.Pt.new(cx, cy)
+    let span = KNOB_A1 - KNOB_A0
+
+    let track_rgb: u32 = if th is .Dark { DIAL_TRACK_NIGHT } else { DIAL_TRACK_DAY }
+    let track_ink = ui.Color.from_rgb(track_rgb, if disabled { 0.45 } else { 1.0 })
+    c.arc(center, r_arc, KNOB_A0, KNOB_A1, ui.canvas.StrokeStyle { width: 5.0, ink: track_ink, caps: ui.CAP_ROUND })
+
+    let amber = ui.Color.from_rgb(ACCENT, if disabled { 0.45 } else { 1.0 })
+    let cream = ui.Color.from_rgb(PAPER, if disabled { 0.55 } else { 1.0 })
+
+    if is_moving {
+        let t0 = clamp01_f32(min_turn)
+        let t1 = clamp01_f32(max_turn)
+        let lo_t = if t0 < t1 { t0 } else { t1 }
+        let hi_t = if t1 > t0 { t1 } else { t0 }
+        let a0 = KNOB_A0 + span * lo_t
+        let a1 = KNOB_A0 + span * hi_t
+        if a1 - a0 > 0.004 {
+            c.arc(center, r_arc, a0, a1, ui.canvas.StrokeStyle { width: 6.0, ink: amber, caps: ui.CAP_ROUND })
+        }
+        let p0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * r_arc, cy + std.f32.sin(a0) * r_arc)
+        let p1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * r_arc, cy + std.f32.sin(a1) * r_arc)
+        // Plain ends: a ring would look like something to pull, and the knob moves both ends together.
+        c.line(p0, p0, ui.canvas.StrokeStyle { width: 9.0, ink: amber, caps: ui.CAP_ROUND })
+        c.line(p1, p1, ui.canvas.StrokeStyle { width: 9.0, ink: amber, caps: ui.CAP_ROUND })
+    } else {
+        let av = KNOB_A0 + span * clamp01_f32(val_turn)
+        let a_from = KNOB_A0 + span * clamp01_f32(origin)
+        if (av - a_from).abs() > 0.004 * span {
+            let static_rgb: u32 = screen_ink(th)
+            let static_ink = ui.Color.from_rgb(static_rgb, if disabled { 0.4 } else { 1.0 })
+            c.arc(center, r_arc, std.f32.min(a_from, av), std.f32.max(a_from, av), ui.canvas.StrokeStyle { width: 5.0, ink: static_ink, caps: ui.CAP_ROUND })
+        }
+    }
+
+    // The disc is one short round stroke.
+    let disc_rgb: u32 = if th is .Dark {
+        if disabled { DIAL_OFF_NIGHT } else { DIAL_NIGHT }
+    } else {
+        if disabled { DIAL_OFF_DAY } else { INK }
+    }
+    c.line(center, center, ui.canvas.StrokeStyle { width: r_cap * 2.0, ink: ui.Color.from_rgb(disc_rgb, 1.0), caps: ui.CAP_ROUND })
+
+    // Cream pointer needle
+    let av_ptr = KNOB_A0 + span * clamp01_f32(val_turn)
+    let ndx = std.f32.cos(av_ptr)
+    let ndy = std.f32.sin(av_ptr)
+    c.line(
+        ui.canvas.Pt.new(cx + ndx * (r_cap * 0.40), cy + ndy * (r_cap * 0.40)),
+        ui.canvas.Pt.new(cx + ndx * (r_cap * 0.85), cy + ndy * (r_cap * 0.85)),
+        ui.canvas.StrokeStyle { width: 4.0, ink: cream, caps: ui.CAP_ROUND },
+    )
+}
+
+/// What a knob shows now: where its pointer stands, the part of the arc it moves over, its number.
+pub struct KnobShown {
+    pub val: f64
+    pub text: str
+    pub shows_range: bool
+    pub min_turn: f32
+    pub max_turn: f32
+}
+
+priv fn draw_inst_knobs_row_offset(
+    s: StudioState,
+    p: live.PartInfo,
+    knobs: Vec<InstKnobSpec>,
+    slot_offset: u64,
+    two_stage: bool,
+    mut v: ui.View<StudioMsg>,
+    content_w: f32,
+    knob_row_h: f32,
+    th: ui.tokens.Theme,
+) {
+    let n = knobs.len()
+    if n == 0u64 { return }
+    let cell_w = content_w / n.to_f32()
+    let base_r: f32 = if two_stage || n >= 6u64 { 54.0 } else { 58.0 }
+    let col_gap: f32 = if knob_row_h < 145.0 { 2.0 } else { 3.0 }
+    let lbl_sz: f32 = if knob_row_h < 145.0 { 13.5 } else { 16.0 }
+    let val_sz: f32 = if knob_row_h < 145.0 { 12.0 } else { 14.0 }
+    let lbl_h = (lbl_sz * 1.35).ceil()
+    let val_h = (val_sz * 1.35).ceil()
+    let max_dial_h = std.f32.max(82.0, knob_row_h - lbl_h - val_h - col_gap * 2.0)
+    let r_by_h = (max_dial_h - 16.0) * 0.5
+    let r_by_w = (cell_w - 24.0) * 0.5
+    let r_arc = std.f32.min(base_r, std.f32.min(r_by_h, r_by_w)).clamp(33.0, base_r)
+    let r_cap = r_arc * (44.0 / 54.0)
+    let dial_h = r_arc * 2.0 + 16.0
+    let dial_w = std.f32.min(cell_w, r_arc * 2.0 + 56.0)
+
+    let body = sound_body(s)
+    let pin_row = (if !two_stage { knobs_at(s) } else { body.child("two_stage_ctrls").child(if slot_offset > 0u64 { "right_side" } else { "left_side" }) }).child("knobs_row")
+    v.row("knobs_row", ui.Box { w: .Fixed(content_w), h: .Fixed(knob_row_h), gap: 0.0, align: .Center }) { mut v =>
+        for ki in 0..n {
+            let slot = slot_offset + ki
+            let k = knobs[ki]
+            let shown = own_shown(s, p, k.param_key, k.scale)
+            let shows_range = shown.shows_range
+            let min_turn = shown.min_turn
+            let max_turn = shown.max_turn
+            let val_real = shown.val
+            let val_text = shown.text.clone()
+            let val_turn = scale_turn(k.scale, val_real).to_f32()
+            let origin = scale_origin(k.scale).to_f32()
+
+            v.col_ix(ki, ui.Box { w: .Fixed(cell_w), h: .Fill, gap: col_gap, align: .Center }) { mut v =>
+                let clear = v.style(ui.Style { clip_children: false })
+                v.stack("dialbox", ui.Box { w: .Fixed(dial_w), h: .Fixed(dial_h) }) { mut v =>
+                    v.canvas_styled("dial", ui.Size { w: dial_w, h: dial_h }, clear) { mut c, _t =>
+                        draw_b3_knob(mut c, r_arc, r_cap, val_turn, origin, shows_range, min_turn, max_turn, k.disabled, th)
+                    }
+                    // In an opened stage: whether the knob also stands on Main; a click changes it. "+ Main" shows only under the
+                    // pointer or with the keyboard on it; it is there all the time for the hand and for screen readers.
+                    if s.active_stage != "Main" && s.active_stage != "" && s.second_part.is_none() && !k.disabled {
+                        let on = is_on_main(p, k.param_key)
+                        let pin_wrap = v.style(ui.Style {
+                            pad: ui.Insets {
+                                left: std.f32.max(0.0, dial_w * 0.5 - r_arc - 28.0),
+                                top: std.f32.max(0.0, dial_h * 0.5 - r_arc - 8.0),
+                                right: 0.0,
+                                bottom: 0.0
+                            }
+                        })
+                        v.row("pin_wrap", ui.Box { style: pin_wrap, w: .Fixed(dial_w), h: .Fixed(dial_h), align: .Start }) { mut v =>
+                            let dial = pin_row.index(ki).child("dialbox")
+                            // Not while the knob is pulled: it would lie on the end of its arc.
+                            let near = on || (v.hover_within(dial) && !s.inst_drag_on) || s.rested.focus == dial.child("pin_wrap").child("pin")
+                            word_key(mut v, "pin", if on { "on Main" } else { "+ Main" }, .None, if on { .On } else if near { .Pale } else { .Unseen }, 50.0, 18.0, 10.0, th, StudioMsg.InstToggleMain { slot })
+                        }
+                    }
+                }
+                v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+                    match ev.kind {
+                        .Down { button: _, clicks } => {
+                            if ev.mods.opt || clicks >= 2u32 {
+                                ui.Reply.Send(StudioMsg.InstKnobReset { slot })
+                            } else {
+                                ui.Reply.Send(StudioMsg.InstKnobDrag { slot, phase: 0u8, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, fine: ev.mods.shift })
+                            }
+                        },
+                        .Move => ui.Reply.Send(StudioMsg.InstKnobDrag { slot, phase: 1u8, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, fine: ev.mods.shift }),
+                        .Up { button: _ } => ui.Reply.Send(StudioMsg.InstKnobDrag { slot, phase: 2u8, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, fine: false }),
+                        .Cancel => ui.Reply.Send(StudioMsg.InstKnobDrag { slot, phase: 3u8, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, fine: false }),
+                        _ => ui.Reply.Pass,
+                    }
+                })
+                let lbl_st = v.style(ui.Style {
+                    font: ui.Font.aligned(lbl_sz, ui.FACE_SEMIBOLD, .Center),
+                    color: .Some(b3_ink(th)),
+                })
+                v.text_box("lbl", k.label, .Fixed(cell_w), .Fixed(lbl_h), lbl_st)
+                let val_st = v.style(ui.Style {
+                    font: ui.Font.aligned(val_sz * std.f32.min(1.0, (cell_w - 4.0) / std.f32.max(1.0, v.measure_text(val_text, ui.Font.sized(val_sz, ui.FACE_REGULAR)))), ui.FACE_REGULAR, .Center),
+                    color: .Some(if shows_range { moving_word(th) } else { b3_muted(th) }),
+                })
+                v.text_box("val", val_text, .Fixed(cell_w), .Fixed(val_h), val_st)
+            }
+        }
+    }
+}
+
+priv fn draw_inst_small_vals_row_offset(
+    s: StudioState,
+    p: live.PartInfo,
+    knobs_len: u64,
+    small_vals: Vec<InstSmallValSpec>,
+    idx_offset: u64,
+    mut v: ui.View<StudioMsg>,
+    content_w: f32,
+    th: ui.tokens.Theme,
+) {
+    let n = small_vals.len()
+    if n == 0u64 { return }
+    let align_under_knobs = knobs_len == n && n > 0u64
+    let cell_w = if align_under_knobs { content_w / n.to_f32() } else { 176.0 }
+    let col_w = if align_under_knobs { cell_w } else { (content_w - 12.0 * (n - 1u64).to_f32()) / n.to_f32() }
+    let max_pill_w: f32 = if n <= 4u64 { std.f32.min(col_w - 14.0, 210.0).clamp(72.0, 210.0) } else { 160.0 }
+    let pill_w = (col_w - if align_under_knobs { 12.0 } else { 0.0 }).clamp(72.0, max_pill_w)
+    let pill_bg = b3_card(th)
+    let pill_hover = b3_card_hover(th)
+    let lbl_col = b3_muted(th)
+    let val_col = b3_ink(th)
+    let row_gap: f32 = if align_under_knobs { 0.0 } else { 12.0 }
+    let compact_text = pill_w < 140.0
+    let txt_sz: f32 = if compact_text { 11.0 } else { 13.0 }
+    let txt_pad: f32 = if compact_text { 6.0 } else { 10.0 }
+
+    v.row("small_vals_row", ui.Box { w: .Fixed(content_w), h: .Fixed(26.0), gap: row_gap, align: .Center, justify: .Center }) { mut v =>
+        for si in 0..n {
+            let sv_idx = idx_offset + si
+            let sv = small_vals[si]
+            let val_txt = own_shown(s, p, sv.param_key, sv.scale).text
+            let p_st = v.style(ui.Style {
+                bg: .Some(pill_bg),
+                hover_bg: .Some(pill_hover),
+                radius: 13.0,
+                corners: .Rounded,
+                pad: ui.Insets.xy(txt_pad, 2.0),
+                clip_children: true,
+                opacity: if sv.disabled { 0.5 } else { 1.0 },
+            })
+            let box_w = if align_under_knobs { cell_w } else { pill_w }
+            v.col_ix(si, ui.Box { w: .Fixed(box_w), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v =>
+                v.row("pill", ui.Box {
+                    style: p_st,
+                    w: .Fixed(pill_w),
+                    h: .Fixed(26.0),
+                    gap: if compact_text { 4.0 } else { 6.0 },
+                    align: .Center,
+                    justify: .Center
+                }) { mut v =>
+                    let ls = v.style(ui.Style {
+                        font: ui.Font.sized(txt_sz, ui.FACE_REGULAR),
+                        color: .Some(lbl_col),
+                    })
+                    let vs = v.style(ui.Style {
+                        font: ui.Font.sized(txt_sz, ui.FACE_BOLD),
+                        color: .Some(val_col),
+                    })
+                    v.text("lbl", sv.label, ls)
+                    v.text("val", val_txt, vs)
+                }
+                v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+                    match ev.kind {
+                        .Down { button: _, clicks } => {
+                            if ev.mods.opt || clicks >= 2u32 {
+                                ui.Reply.Send(StudioMsg.InstSmallValReset { idx: sv_idx })
+                            } else {
+                                ui.Reply.Send(StudioMsg.InstSmallValDrag { idx: sv_idx, phase: 0u8, x: ev.rect.x + ev.x, fine: ev.mods.shift })
+                            }
+                        },
+                        .Move => ui.Reply.Send(StudioMsg.InstSmallValDrag { idx: sv_idx, phase: 1u8, x: ev.rect.x + ev.x, fine: ev.mods.shift }),
+                        .Up { button: _ } => ui.Reply.Send(StudioMsg.InstSmallValDrag { idx: sv_idx, phase: 2u8, x: ev.rect.x + ev.x, fine: false }),
+                        .Cancel => ui.Reply.Send(StudioMsg.InstSmallValDrag { idx: sv_idx, phase: 3u8, x: ev.rect.x + ev.x, fine: false }),
+                        _ => ui.Reply.Pass,
+                    }
+                })
+            }
+        }
+    }
+}
+
+priv fn draw_inst_two_stage_controls(
+    s: StudioState,
+    p: live.PartInfo,
+    mut v: ui.View<StudioMsg>,
+    content_w: f32,
+    knob_row_h: f32,
+    small_gap: f32,
+    has_small: bool,
+    th: ui.tokens.Theme,
+) {
+    let left = split_stage_side(stage_controls_for_part(p, s.active_stage))
+    let right = split_stage_side(stage_controls_for_part(p, s.second_stage))
+    let lk_len = left.knobs.len()
+    let ls_len = left.small_vals.len()
+    let half_w = (content_w - 1.0) * 0.5
+    let right_w = content_w - half_w - 1.0
+    let ctrls_h = knob_row_h + (if has_small { small_gap + 26.0 } else { 0.0 })
+    let div_col = b3_divider(th)
+    let div_st = v.style(ui.Style { bg: .Some(div_col) })
+
+    v.row("two_stage_ctrls", ui.Box { w: .Fixed(content_w), h: .Fixed(ctrls_h), gap: 0.0, align: .Start }) { mut v =>
+        v.col("left_side", ui.Box { w: .Fixed(half_w), h: .Fixed(ctrls_h), gap: small_gap, align: .Center }) { mut v =>
+            draw_inst_knobs_row_offset(s, p, left.knobs, 0u64, true, mut v, half_w, knob_row_h, th)
+            if has_small && !left.small_vals.is_empty() {
+                draw_inst_small_vals_row_offset(s, p, lk_len, left.small_vals, 0u64, mut v, half_w, th)
+            }
+        }
+        v.rect("divider", ui.Box { style: div_st, w: .Fixed(1.0), h: .Fixed(ctrls_h) })
+        v.col("right_side", ui.Box { w: .Fixed(right_w), h: .Fixed(ctrls_h), gap: small_gap, align: .Center }) { mut v =>
+            draw_inst_knobs_row_offset(s, p, right.knobs, lk_len, true, mut v, right_w, knob_row_h, th)
+            if has_small && !right.small_vals.is_empty() {
+                draw_inst_small_vals_row_offset(s, p, right.knobs.len(), right.small_vals, ls_len, mut v, right_w, th)
+            }
+        }
+    }
+}

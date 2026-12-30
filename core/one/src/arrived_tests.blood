@@ -1,0 +1,121 @@
+namespace one
+
+// A level that rises with the frame says from which place of the song a sample is.
+priv fn a_song(late: bool) -> Plan fails { Wrong } { plan_of(c2_late(if late { THIRD_TUNE } else { THIRD_NO }, "[[0,1]]", ""))? }
+priv fn a_shelf() -> takes.Shelf {
+    let x: Vec<f32> = Vec.with_capacity(192000)
+    for i in 0..192000u64 { x.push(i.to_f32() / 524288.0) }
+    on_shelf([takes.Tape { sum: "a", of: takes.Facts.none(), l: move x, r: [] }, takes.missing("")])
+}
+
+test "arrived counts at the very frame from which the new place is given out, at every place inside a row" {
+    let p = a_song(false)?
+    let text = ""
+    for first in [0u64, 1, 15, 16, 4001] {
+        let shelf = a_shelf()
+        let a = player_with(p, shelf, false)
+        if first > 0 { let _ = hear(mut a, p, shelf, first, first) }
+        std.test.assert_eq("none yet", arrived(a), 0u64)
+        seek(mut a, p, 90000)
+        // Asked for is not heard.
+        if arrived(a) != 0 { text = "$text $first: at once;" }
+        for n in 0..40u64 {
+            let x = hear(mut a, p, shelf, 1, 1)
+            // The rest of the row that was worked out already is from the old place.
+            let new = n >= (16 - first % 16) % 16
+            if (arrived(a) == 1) != new { text = "$text $first: frame $n counts ${arrived(a)}, ${x[0]};" }
+        }
+        off(move shelf)
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+
+test "two jumps of which nothing was heard are one, a loop's turn is none, and standing it waits for Play" {
+    for late in [false, true] {
+        let p = a_song(late)?
+        let shelf = a_shelf()
+        let a = player_with(p, shelf, false)
+        seek(mut a, p, 30000)
+        seek(mut a, p, 50000)
+        let _ = hear(mut a, p, shelf, 9600, 64)
+        std.test.assert_eq("$late before the first block", arrived(a), 1u64)
+        assert(go_round(mut a, p, true, 60000, 62000))
+        let _ = hear(mut a, p, shelf, 20000, 64)
+        std.test.assert_eq("$late in a loop", arrived(a), 1u64)
+        let _ = go_round(mut a, p, false, 0, 0)
+        stand(mut a)
+        seek(mut a, p, 20000)
+        seek(mut a, p, 10000)
+        let _ = hear(mut a, p, shelf, 9600, 64)
+        std.test.assert_eq("$late standing", arrived(a), 1u64)
+        go(mut a, p)
+        let _ = hear(mut a, p, shelf, 9600, 64)
+        std.test.assert_eq("$late goes on", arrived(a), 2u64)
+        stand(mut a)
+        go(mut a, p)
+        let _ = hear(mut a, p, shelf, 9600, 64)
+        std.test.assert_eq("$late stop and Play alone", arrived(a), 2u64)
+        // On its way, stopped before anything was heard, and on again.
+        seek(mut a, p, 70000)
+        stand(mut a)
+        let _ = hear(mut a, p, shelf, 640, 64)
+        go(mut a, p)
+        let _ = hear(mut a, p, shelf, 9600, 64)
+        std.test.assert_eq("$late stopped on its way", arrived(a), 3u64)
+        off(move shelf)
+    }
+}
+
+test "with a late part it counts when the old place is over, not when it was asked for, and a change of the song takes it along" {
+    let p = a_song(true)?
+    for change in [false, true] {
+        let shelf = a_shelf()
+        let a = player_with(p, shelf, false)
+        let _ = hear(mut a, p, shelf, 20000, 64)
+        seek(mut a, p, 150000)
+        let (counted, at, text) = (0u64, 0u64, "")
+        if change { let b = c2_next(mut a, p, p, shelf); a = move b }
+        for n in 0..6000u64 {
+            let x = hear(mut a, p, shelf, 1, 1)
+            if arrived(a) == 1 && counted == 0 { counted = n; at = place(a) }
+            // Old place: about 0.04 to 0.05 by now. Well after the count it is the new one.
+            if counted == 0 && x[0] > 0.1 { text = "$text early sound at $n;" }
+            if counted > 0 && n == counted + 400 && x[0] < 0.1 { text = "$text old sound at $n;" }
+        }
+        std.test.assert_eq("$change: at $counted, place $at$text", counted > 0 && counted < 1920 && at >= 150000 && at < 150032 && text == "", true)
+        off(move shelf)
+    }
+}
+
+test "the old place runs through the very frame a jump goes to, just as it arrives: it is told apart, in every distance" {
+    for late in [false, true] {
+        let p = a_song(late)?
+        let (to, text, hit) = (90000u64, "", 0u64)
+        // How long after the asking it counts, from a place far away that lies at the same frame of a row.
+        let far: Vec<u64> = []
+        for k in 0..1u64 + (if late { 2400u64 } else { 48 }) {
+            let away = 20000 + (16 - k % 16) % 16
+            for from in [away, to - k] {
+                let shelf = a_shelf()
+                let a = player_with(p, shelf, false)
+                seek(mut a, p, from)
+                let _ = hear(mut a, p, shelf, 16 + k % 16, 16 + k % 16)
+                let before = arrived(a)
+                seek(mut a, p, to)
+                let (n, through) = (0u64, false)
+                while arrived(a) == before && n < 6000 {
+                    if place(a) >= to && place(a) < to + 16 { through = true }
+                    let _ = hear(mut a, p, shelf, 1, 1)
+                    n = n + 1
+                }
+                if from == away { far.push(n) } else {
+                    if n != far[k] { text = "$text from ${to - from} before: after $n, from far away ${far[k]};" }
+                    if arrived(a) != before + 1 || place(a) < to || place(a) > to + 16 { text = "$text from ${to - from} before: at ${place(a)};" }
+                    if through { hit = hit + 1 }
+                }
+                off(move shelf)
+            }
+        }
+        std.test.assert_eq("$late: $text", text == "" && hit > 0, true)
+    }
+}

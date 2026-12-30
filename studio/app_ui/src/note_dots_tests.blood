@@ -1,0 +1,92 @@
+namespace app_ui
+
+// What moves in the pictures while the song plays, looked at in what is drawn: the red dot on the large way of a note, and a small card
+// that follows a knob a line moves.
+
+// The red dots of the whole window: where they are.
+priv fn nd_red(s: StudioState, mut w: ui.Scene<StudioMsg>, mut sh: ui.Window) -> Vec<(f32, f32)> {
+    w.invalidate()
+    let _ = w.step(s, mut sh, ui.OutlineText { advance: 7.5 })
+    let out: Vec<(f32, f32)> = []
+    let d = w.slab.v.decl
+    for i in 0..d.strokes.len() {
+        let l = d.strokes[i]
+        let (x, y) = (std.simd.f32x4.lane(l.ctrl, 0), std.simd.f32x4.lane(l.ctrl, 1))
+        if x != std.simd.f32x4.lane(l.end_w, 0) || y != std.simd.f32x4.lane(l.end_w, 1) || (std.simd.f32x4.lane(l.end_w, 2) - 6.5).abs() > 0.1 { continue }
+        let ink = std.simd.f16x4.to_array(l.ink)
+        if ink[0].to_f32() > ink[1].to_f32() * 4.0 && ink[3].to_f32() > 0.5 { out.push((x, y)) }
+    }
+    out
+}
+priv fn nd_lacks(all: Vec<(f32, f32)>, some: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for a in all { let there = false; for b in some { if a.0 == b.0 && a.1 == b.1 { there = true } }; if !there { out.push(a) } }
+    out
+}
+// One note, held long, so old.
+priv fn nd_note(part: u64, age: f32) -> LiveNotes { let n = no_notes(); n.part = part; n.n = 1u64; n.notes[0] = LiveNote { age, gate: 200000.0, level: 1.0, id: 2.0 }; n }
+// The filter as it stands on the small card.
+priv fn nd_filter(s: StudioState, part: u64) -> Vec<f32> { let out: Vec<f32> = []; if shape_now(s, s.song.parts[part]).filter is .Some(f) { for y in f { out.push(y) } }; out }
+
+test "the red dot of a sounding note lies on its large envelope and goes along it, and is there only while this track plays" {
+    provide { std.sys.Host } {
+        let s = new_open("pad", .Light)?
+        ui.App.on(mut s, StudioMsg.OpenInstrument { index: s.selected_part }, mut ui.Cmds.new<StudioMsg>())
+        assert s.set_active_stage("Envelope")
+        // A note that falls evenly, as it is heard: the test plays none.
+        let seen = no_note("pad", page_own(s.song.parts[s.selected_part], s.active_stage))
+        seen.bars = NOTE_BARS
+        for i in 0..NOTE_BARS { seen.loud.push(1.0 - i.to_f32() / NOTE_BARS.to_f32()) }
+        s.notes_seen = [move seen]
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, STUDIO_W, STUDIO_H)
+        w.prefer(.Instant)
+        s.playing = false
+        s.live_notes = nd_note(s.selected_part, 4000.0)
+        let still = nd_red(s, mut w, mut sh)
+        s.playing = true
+        let was: (f32, f32) = (-1.0, -1.0)
+        for age in [4000.0f32, 20000.0, 40000.0] {
+            s.live_notes = nd_note(s.selected_part, age)
+            let new = nd_lacks(nd_red(s, mut w, mut sh), still)
+            std.test.assert_eq("dots at $age", new.len(), 1u64)
+            // Further on, and lower, as the note falls: down is more.
+            assert new[0].0 > was.0 && new[0].1 > was.1
+            was = new[0]
+        }
+        // With Reduce Motion, and when another track sounds, there is none.
+        s.calm = true
+        assert nd_lacks(nd_red(s, mut w, mut sh), still).is_empty()
+        s.calm = false
+        s.live_notes.part = s.selected_part + 1u64
+        assert nd_lacks(nd_red(s, mut w, mut sh), still).is_empty()
+    }
+}
+
+test "a small card follows a knob that a line moves, while its track plays, and stands without that" {
+    provide { std.sys.Host } {
+        let s = new_open("growl", .Light)?
+        let part = s.selected_part
+        let p = s.song.parts[part]
+        let knob = 1000u64
+        for i in 0..p.knobs.len() { if p.knobs[i].group.starts_with("Filter") && p.knobs[i].unit == "Hz" { knob = i; break } }
+        assert knob < p.knobs.len()
+        let place = live.Place { knob: .Some(knob), at: 0.0 }
+        let set = p.knobs[knob].now.to_f32()
+        let moved = (if set > 1000.0 { p.knobs[knob].low } else { p.knobs[knob].high }).to_f32()
+        let now: Vec<Option<f32>> = []
+        for i in 0..p.knobs.len() { now.push(if i == knob { .Some(moved) } else { .None }) }
+        s.sync_own_knobs(part, move now)
+        // The picture itself: the filter as it stands on the card.
+        s.playing = false
+        let stands_still = nd_filter(s, part)
+        assert stands_still.len() == 41u64 && stands(s, p, place) == set
+        s.playing = true
+        assert stands(s, p, place) == moved && !same_stand(nd_filter(s, part), stands_still)
+        s.calm = true
+        assert stands(s, p, place) == set && same_stand(nd_filter(s, part), stands_still)
+        s.calm = false
+        s.own_part = part + 1u64
+        assert stands(s, p, place) == set && same_stand(nd_filter(s, part), stands_still)
+    }
+}

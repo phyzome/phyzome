@@ -1,0 +1,31 @@
+namespace app_ui
+
+test "a take begins in the last row of a long list: the row, now higher, stands whole over the Master, and a hand that scrolls on is left alone" {
+    provide { std.sys.Host } {
+        for (vw, vh) in [(900.0f32, 600.0f32), (1000.0, 700.0), (1440.0, 900.0)] {
+            let app = new_window(.Light)?
+            app.settling = false
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, vw, vh)
+            w.prefer(.Instant)
+            // As many tracks as the list is long, and more.
+            let k = 0u64
+            while app.song.parts.len() < 20u64 { let p = app.song.parts[k].clone(); p.id = "more_$k"; app.song.parts.push(move p); k = k + 1u64 }
+            let last = app.song.parts.len() - 1u64
+            ui.App.on(mut app, StudioMsg.SelectPart { index: last }, mut ui.Cmds.new<StudioMsg>())
+            rows_come(mut app, mut w, mut sh)
+            app.rec.part = app.song.parts[last].id.clone()
+            app.rec.phase = .Runs
+            rows_come(mut app, mut w, mut sh)
+            rows_come(mut app, mut w, mut sh)
+            let row = w.rect_of(chassis().child("tracks").index(last)) ?? ui.Rect.zero()
+            let m = w.rect_of(master_id()) ?? ui.Rect.zero()
+            std.test.assert_eq("$vw: the row from ${row.y} to ${row.y + row.h}, the Master at ${m.y}", row.h >= TALL_ROW_H - 1.0 && row.y + row.h <= m.y + 0.5, true)
+            let rows = chassis().child("tracks")
+            let _ = w.eph.scroll_by(rows, -200.0, rows_h(app), 0u64)
+            let there = w.scroll_of(rows)
+            rows_come(mut app, mut w, mut sh)
+            std.test.assert_eq("$vw: scrolled by hand", w.scroll_of(rows) == there, true)
+        }
+    }
+}

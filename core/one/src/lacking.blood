@@ -1,0 +1,43 @@
+namespace one
+
+// A song may ask for an instrument that this version does not have. It opens all the same: that part is silent, all others sound as they are,
+// and the song keeps the sound as it is written, also when it is saved. Whoever opens it says so.
+
+/// The instrument behind this block of a voice, if this version does not have it; else empty.
+pub fn lacking(what: str) -> str {
+    if what == "tine" { return "electric piano" }; if what == "bar" { return "vibraphone" }
+    if what == "strings" { return "piano" }
+    ""
+}
+
+/// The block of this voice that is not here, and which instrument it is. Both empty: there is none.
+fn lacked(voice: std.json.Value) -> (str, str) {
+    if voice is .List { items } { for i in 0..items.len() {
+        let gone = match items[i].get_view("do") { .Some(x) => lacking(x.as_str() ?? ""), .None => "" }
+        if gone != "" { return (match items[i].get_view("as") { .Some(x) => (x.as_str() ?? "").clone(), .None => "" }, gone) }
+    } }
+    ("", "")
+}
+
+/// Which instrument a sound needs that is not here, in its voice or in a drum; else empty.
+pub fn sound_lacks(sound: std.json.Value) -> str {
+    if sound.get_view("voice") is .Some(v) { return lacked(v.to_owned()).1 }
+    if sound.get_view("kit") is .Some(kit) { if kit is .Object { keys: _, values } { for i in 0..values.len() {
+        if values[i].get_view("voice") is .Some(v) { let gone = lacked(v.to_owned()).1; if gone != "" { return gone } }
+    } } }
+    ""
+}
+
+/// The parts of a song that are silent for this, each with its instrument.
+pub fn song_lacks(song: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(sounds) = song.get_view("sounds") else { return out }
+    let .Some(parts) = song.get_view("parts") else { return out }
+    if parts is .Object { keys, values } { for i in 0..keys.len() {
+        let .Some(name) = values[i].get_view("sound") else { continue }
+        let .Some(sound) = sounds.get_view(name.as_str() ?? "") else { continue }
+        let gone = sound_lacks(sound.to_owned())
+        if gone != "" { out.push((keys[i].clone(), gone)) }
+    } }
+    out
+}

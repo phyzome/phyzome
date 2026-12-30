@@ -1,0 +1,166 @@
+namespace takes
+
+priv fn wave(t: f64) -> f64 { std.f64.sin(2.0 * std.f64.PI * (100.0 * t + 89500.0 * t * t)) }
+
+test "a sweep to 18 kHz at three rates is within 0.0001 of the true wave" {
+    for rate in [44100u64, 44101, 96000] {
+        let x: Vec<f32> = []
+        for i in 0..rate / 10 { x.push(wave(i.to_f64() / rate.to_f64()).to_f32()) }
+        let y = to_48k(x[..], rate)
+        std.test.assert_eq("long", y.len(), 4800u64)
+        let far = 0.0f64
+        for i in 64..y.len() - 64 { far = std.f64.max(far, (y[i].to_f64() - wave(i.to_f64() / 48000.0)).abs()) }
+        std.test.assert_eq("$rate: $far", far < 0.0001, true)
+    }
+}
+
+test "what lies above 24 kHz does not come back as another tone" {
+    for rate in [96000u64, 96001, 192000] { for hz in [24500.0f64, 37000.0] {
+        let x: Vec<f32> = []
+        for i in 0..rate / 20 { x.push(std.f64.sin(2.0 * std.f64.PI * hz * i.to_f64() / rate.to_f64()).to_f32()) }
+        let y = to_48k(x[..], rate)
+        let top = 0.0f32
+        for i in 64..y.len() - 64 { top = std.f32.max(top, y[i].abs()) }
+        std.test.assert_eq("$rate $hz: $top", top < 0.0002, true)
+    } }
+}
+
+test "a constant stays one to both ends, and 48 kHz goes through to the bit" {
+    for (rate, n) in [(1000u64, 1u64), (44100, 441), (96001, 31), (768000, 5)] {
+        let y = to_48k(Vec.filled<f32>(n, -0.75)[..], rate)
+        std.test.assert_eq("$rate", y.len(), frames_48k(n, rate))
+        for v in y { assert v == -0.75 }
+    }
+    let x: Vec<f32> = [0.1, -0.0, 1.0]
+    assert to_48k(x[..], 48000) == x
+}
+
+// The middle of a click, from the three highest samples.
+priv fn middle(y: Vec<f32>, near: u64) -> f64 {
+    let most = near
+    for i in near - 6..near + 7 { if y[i] > y[most] { most = i } }
+    let (a, b, c) = (y[most - 1].to_f64(), y[most].to_f64(), y[most + 1].to_f64())
+    most.to_f64() + 0.5 * (a - c) / (a - 2.0 * b + c)
+}
+
+test "clicks over ten minutes, the last as exact as the first" {
+    let rate = 44100u64
+    let x: Vec<f32> = Vec.filled(600 * rate, 0.0f32)
+    // Every 30 s, on the same place in the round of 160 frames.
+    for k in 0..20u64 { x[(30 * k + 1) * rate] = 1.0 }
+    let y = to_48k(x[..], rate)
+    std.test.assert_eq("long", y.len(), 28800000u64)
+    let first = middle(y, 48000)
+    assert (first - 48000.0).abs() < 0.001
+    for k in 0..20u64 {
+        let at = (30 * k + 1) * 48000
+        assert middle(y, at) - at.to_f64() == first - 48000.0
+        for d in 0..60u64 { assert y[at - d] == y[48000 - d] && y[at + d] == y[48000 + d] }
+    }
+}
+
+priv fn put(mut b: Vec<u8>, x: u64, n: u64) { for k in 0..n { b.push(((x >> (8 * k)) & 255).to_u8()) } }
+priv fn name(mut b: Vec<u8>, s: str) { let x: [u8] = s; for c in x { b.push(c) } }
+priv fn file(kind: u64, channels: u64, rate: u64, bits: u64, more: bool, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    name(mut b, "RIFF"); put(mut b, 0, 4); name(mut b, "WAVE")
+    if more { name(mut b, "LIST"); put(mut b, 3, 4); put(mut b, 0, 4) }
+    name(mut b, "fmt ")
+    put(mut b, if more { 40 } else { 16 }, 4)
+    put(mut b, if more { 65534 } else { kind }, 2); put(mut b, channels, 2); put(mut b, rate, 4); put(mut b, rate * channels * bits / 8, 4); put(mut b, channels * bits / 8, 2); put(mut b, bits, 2)
+    if more { put(mut b, 22, 2); put(mut b, bits, 2); put(mut b, 0, 4); put(mut b, kind, 2); put(mut b, 0, 6); put(mut b, 0, 8) }
+    name(mut b, "data"); put(mut b, data.len, 4)
+    for x in data { b.push(x) }
+    b
+}
+priv fn why(b: Vec<u8>) -> str { try { let _ = wav(b[..])?; "read" } catch { Bad { why } => why } }
+
+test "all kinds of WAV give the same numbers, and what cannot be read is refused with the reason" {
+    let want: Vec<f32> = [0.5, -1.0, 0.25, -0.125]
+    for (kind, bits) in [(1u64, 16u64), (1, 24), (1, 32), (3, 32)] { for more in [false, true] { for channels in [1u64, 2] {
+        let data: Vec<u8> = []
+        for x in want {
+            if kind == 3 { put(mut data, x.to_bits().to_u64(), 4); continue }
+            let whole = (x.to_f64() * (1u64 << (bits - 1)).to_f64()).to_i64()
+            put(mut data, (if whole < 0 { whole + (1u64 << bits).to_i64() } else { whole }).to_u64(), bits / 8)
+        }
+        let s = wav(file(kind, channels, 44100, bits, more, data[..])[..])?
+        let got: Vec<f32> = []
+        for f in 0..s.frames { got.push(s.l[f]); if channels == 2 { got.push(s.r[f]) } }
+        std.test.assert_eq("$kind $bits $more $channels", got == want && s.rate == 44100 && s.channels == channels && s.peak() == 0.0, true)
+    } } }
+    assert why([]) == "is no WAV file"
+    assert why(file(1, 6, 48000, 16, false, [])).starts_with("has 6 channels")
+    assert why(file(1, 1, 48000, 8, false, [])).starts_with("is of a kind (1, 8 bits)")
+    assert why(file(1, 1, 0, 16, false, [])).starts_with("has a rate of 0")
+    assert why(file(1, 2, 48000, 16, false, [1, 2, 3])) == "ends in the middle of a frame"
+    let cut = file(1, 1, 48000, 16, false, [1, 2, 3, 4])
+    cut.truncate(cut.len() - 1)
+    assert why(cut) == "ends before its sound does"
+    let bad: Vec<u8> = []
+    put(mut bad, 2143289344, 4)
+    assert why(file(3, 1, 48000, 32, false, bad[..])).starts_with("holds a number at frame 0")
+    // Cut anywhere, it never reads past its end.
+    let whole = file(1, 1, 48000, 16, true, [1, 2, 3, 4])
+    for n in 0..whole.len() { let b = whole.clone(); b.truncate(n); assert why(b) != "read" }
+}
+
+test "on the way to the card each frame sounds in its own time, at any rate and in any blocks" {
+    let all = ""
+    for (rate, block) in [(44100u64, 256u64), (44100, 37), (88200, 512), (96000, 100), (32000, 480), (192000, 1024), (8000, 64)] {
+        let (w, a) = (Ways.new(rate), Ahead.new())
+        a.begins(w)
+        let (l, r, song): (Vec<f32>, Vec<f32>, u64) = (Vec.filled(block, 0.0f32), Vec.filled(block, 0.0f32), 0)
+        let (at, far) = (0u64, 0.0f64)
+        for _ in 0..rate / block {
+            let done = 0u64
+            while done < block {
+                let more = a.wants(w, block - done)
+                for i in a.have..a.have + more { let x = std.f64.sin(6.283185307179586 * 997.0 * song.to_f64() / 48000.0).to_f32(); a.l[i] = x; a.r[i] = 0.0 - x; song = song + 1 }
+                a.have = a.have + more
+                let got = a.gives(w, mut l[done..block], mut r[done..block])
+                assert got > 0
+                done = done + got
+            }
+            // Its first 10 ms come out of the silence before.
+            for i in 0..block { if at + i > rate / 100 { far = std.f64.max(far, (l[i].to_f64() - std.f64.sin(6.283185307179586 * 997.0 * (at + i).to_f64() / rate.to_f64())).abs()); assert l[i] == 0.0 - r[i] } }
+            at = at + block
+        }
+        if !(far < 0.0003) { all.push("$rate Hz, blocks of $block: $far off. ") }
+    }
+    std.test.assert_eq(all, all, "")
+}
+
+test "a file that is longer than the song: ten minutes, and every click on its place" {
+    for (rate, longer) in [(44100u64, 1.0001f64), (48000, 0.9999), (96000, 1.00003)] {
+        let n = 600 * rate
+        // A narrow bump each 60 s of the song, where a crystal that runs so much faster has put it.
+        let x: Vec<f32> = Vec.filled(n, 0.0f32)
+        for k in 0..10u64 {
+            let at = (60 * k + 1).to_f64() * rate.to_f64() * longer
+            for i in at.to_u64() - 20..at.to_u64() + 21 { let d = (i.to_f64() - at) * 48000.0 / rate.to_f64() / 3.0; x[i] = std.f64.exp(0.0 - d * d).to_f32() }
+        }
+        let y = as_long(x[..], rate, longer)
+        std.test.assert_eq("long", y.len(), frames_as_long(n, rate, longer))
+        std.test.assert_eq("$rate: ${y.len()}", (y.len().to_f64() - 28800000.0 / longer).abs() <= 0.51, true)
+        for k in 0..10u64 {
+            let (a, b) = (0.0f64, 0.0f64)
+            let at = (60 * k + 1) * 48000
+            for i in at - 12..at + 13 { a = a + y[i].to_f64() * i.to_f64(); b = b + y[i].to_f64() }
+            std.test.assert_eq("$rate, click $k: ${a / b - at.to_f64()}", (a / b - at.to_f64()).abs() < 0.01, true)
+        }
+    }
+}
+
+test "a sweep of a file that is longer is within 0.0001 of the true wave, and a constant stays one to both ends" {
+    for rate in [44100u64, 48000, 96000] {
+        let longer = 1.0002
+        let x: Vec<f32> = []
+        for i in 0..rate / 10 { x.push(wave(i.to_f64() / rate.to_f64() / longer).to_f32()) }
+        let (y, far) = (as_long(x[..], rate, longer), 0.0f64)
+        for i in 64..y.len() - 64 { far = std.f64.max(far, (y[i].to_f64() - wave(i.to_f64() / 48000.0)).abs()) }
+        std.test.assert_eq("$rate: $far", far < 0.0001, true)
+        for n in [1u64, 5, 441] { let c = as_long(Vec.filled<f32>(n, -0.75)[..], rate, 0.9998); std.test.assert_eq("many", c.len(), frames_as_long(n, rate, 0.9998)); for v in c { assert (v + 0.75).abs() < 0.000001 } }
+    }
+    assert as_long([0.1f32, -0.0, 1.0][..], 48000, 1.0) == [0.1f32, -0.0, 1.0]
+}

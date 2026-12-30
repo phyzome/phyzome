@@ -1,0 +1,424 @@
+namespace one
+
+// The chain of a sound as a person sees it: a row of cards. A card is a piece (an amp, a pedal, a voice chain, an effect
+// of one's own) with all its blocks, or a single block that belongs to none. All functions here give the changes that
+// have to be made, for `changed_all` or `changed_back`; made together they are one step of undo.
+//
+// What a card hears (`hears`) when the row changes:
+//   - in a piece `dry` is what comes into it, and its blocks hear only each other: so a piece may stand anywhere, and
+//     nothing is changed in it.
+//   - a single block that adds its sound (room, echo, space, chorus) hears, once moved, what stands before it.
+//   - one that only listens (`only_listens` in the list of blocks) goes on hearing the same: a gate behind a drive that
+//     heard the drive could not tell noise from playing. Where it did not say what it hears, it says so from then on.
+//   - who names a card that now stands behind it hears what stands before it.
+//   - who names a card that is taken away hears what stood before that one; who names an amp that another one takes the
+//     place of hears the new one, if that stands before it.
+
+pub struct Card {
+    /// Its name: that of the piece or of the single block. `off` takes both.
+    pub name: str,
+    /// Whether it is a piece; else a single block.
+    pub piece: bool,
+    /// Its blocks in `after`: the first one, and how many.
+    pub from: u64, pub count: u64,
+}
+
+priv fn c_text(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => (x.as_str() ?? "").clone(), .None => "" } }
+priv fn c_sound(song: std.json.Value, name: str) -> std.json.Value fails { Wrong } {
+    if song.get_view("sounds") is .Some(all) { if all.get_view(name) is .Some(x) { return x.to_owned() } }
+    fail Wrong { at: "sounds.$name", why: "is not a sound of this song" }
+}
+priv fn c_items(sound: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if sound.get_view("after") is .Some(list) { if list is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } } }
+    out
+}
+// The names of a sound's blocks, to those that are taken already.
+priv fn c_takes(mut taken: Vec<str>, sound: std.json.Value) {
+    for key in ["voice", "after"] { if sound.get_view(key) is .Some(list) { if list is .List { items } { for i in 0..items.len() { taken.push(c_text(items[i], "as")) } } } }
+}
+priv fn c_list(texts: Vec<str>) -> str { let t = "["; for i in 0..texts.len() { if i > 0 { t.push(",") }; t.push(texts[i]) }; t.push("]"); t }
+priv fn c_quoted(s: str) -> str { std.json.encode(s) }
+
+/// The cards of a sound, in their order.
+pub fn cards_of(sound: std.json.Value) -> Vec<Card> {
+    let cards: Vec<Card> = []
+    let items = c_items(sound)
+    let last = ""
+    for i in 0..items.len() {
+        let piece = c_text(items[i], "piece")
+        if piece != "" && piece == last { let n = cards.len() - 1; cards[n].count = cards[n].count + 1; continue }
+        cards.push(Card { name: if piece == "" { c_text(items[i], "as") } else { piece.clone() }, piece: piece != "", from: i, count: 1 })
+        last = move piece
+    }
+    cards
+}
+priv fn card_at(cards: Vec<Card>, sound: str, name: str) -> u64 fails { Wrong } {
+    for i in 0..cards.len() { if cards[i].name == name { return i } }
+    let names: Vec<str> = []
+    for c in cards { names.push(c.name.clone()) }
+    fail Wrong { at: "sounds.$sound.after", why: "$name is no card here; there are ${listed(names)}" }
+}
+
+// A block of the description with another field, or without it.
+priv fn c_with(v: std.json.Value, key: str, text: str) -> str {
+    let .Object { keys, values } = v else { return v.encode() }
+    let (t, found) = ("{", false)
+    for i in 0..keys.len() {
+        if keys[i] == key && text == "" { continue }
+        if t.len > 1 { t.push(",") }
+        if keys[i] == key { found = true }
+        t.push("${c_quoted(keys[i])}:${if keys[i] == key { text.clone() } else { values[i].encode() }}")
+    }
+    if !found && text != "" { if t.len > 1 { t.push(",") }; t.push("${c_quoted(key)}:$text") }
+    t.push("}")
+    t
+}
+priv fn c_kind(item: std.json.Value) -> (bool, bool) {
+    let what = c_text(item, "do")
+    for b in blocks() { if b.after && b.name == what { return (b.listens, b.only_listens) } }
+    (false, false)
+}
+
+// The blocks in the order of these cards, each hearing what it should.
+priv fn in_order(items: Vec<std.json.Value>, cards: Vec<Card>, moved: str, before: str) -> str {
+    let out: Vec<str> = []
+    for c in 0..cards.len() {
+        let card = cards[c]
+        for i in card.from..card.from + card.count {
+            let hears = c_text(items[i], "hears")
+            let (_, only_listens) = c_kind(items[i])
+            // Without a word it heard what stood before it.
+            let silent = hears == "" && only_listens && card.name == moved && before != (if c == 0 { "dry" } else { cards[c - 1].name.clone() })
+            if silent { hears = before.clone() }
+            if card.piece || hears == "" { out.push(items[i].encode()); continue }
+            let holds = hears == "dry"
+            for b in 0..c { if cards[b].name == hears { holds = true } }
+            if card.name == moved && !only_listens { holds = false }
+            out.push(if holds { if silent { c_with(items[i], "hears", c_quoted(hears)) } else { items[i].encode() } } else { c_with(items[i], "hears", "") })
+        }
+    }
+    c_list(out)
+}
+
+// Where a card goes that is to stand at the end: in front of the ceiling, if there is one and it is not that itself.
+priv fn c_end(sound: std.json.Value, moved: str) -> str {
+    let (items, cards) = (c_items(sound), cards_of(sound))
+    if items.is_empty() || c_text(items[items.len() - 1], "do") != "ceiling" { return "" }
+    let last = cards[cards.len() - 1].name.clone()
+    if last == moved { "" } else { last }
+}
+
+/// Puts a card before another one, or at the end (""); a ceiling stays behind it.
+pub fn card_moved(song: std.json.Value, sound: str, card: str, before: str) -> Vec<str> fails { Wrong } {
+    let v = c_sound(song, sound)?
+    let cards = cards_of(v)
+    let which = card_at(cards, sound, card)?
+    let end = c_end(v, card)
+    let to = if before == "" && end == "" { cards.len() } else { card_at(cards, sound, if before == "" { end } else { before })? }
+    // Where it stands already.
+    if to == which || to == which + 1 { return [] }
+    let row: Vec<Card> = []
+    for i in 0..cards.len() + 1 {
+        if i == to { row.push(cards[which].clone()) }
+        if i < cards.len() && i != which { row.push(cards[i].clone()) }
+    }
+    ["{\"set\":${c_quoted("=sounds.$sound.after")},\"to\":${in_order(c_items(v), row, card, if which == 0 { "dry" } else { cards[which - 1].name.clone() })}}"]
+}
+
+priv fn is_in(c: Card, i: u64) -> bool { i >= c.from && i < c.from + c.count }
+priv fn c_short(card: str, n: str) -> str { let t = ""; t.push(if n.starts_with("${card}_") { n[card.len + 1..n.len] } else { n[0..n.len] }); t }
+
+// The words of a sum, or of any text.
+priv fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.' }
+priv fn says_word(t: str, word: str) -> bool {
+    let b: [u8] = t
+    let at = 0u64
+    while at < b.len {
+        if !is_word(b[at]) { at = at + 1; continue }
+        let from = at
+        while at < b.len && is_word(b[at]) { at = at + 1 }
+        if t[from..at] == word { return true }
+    }
+    false
+}
+// Whether a block names this knob in one of its sums.
+priv fn c_uses(item: std.json.Value, knob: str) -> bool {
+    let .Object { keys, values } = item else { return false }
+    for i in 0..keys.len() {
+        if keys[i] == "as" || keys[i] == "do" || keys[i] == "piece" || keys[i] == "hears" { continue }
+        if says_word(values[i].as_str() ?? "", knob) { return true }
+    }
+    false
+}
+// Whether a block or a knob may be called so.
+priv fn c_good(n: str) -> bool { try { an_id(n, "")?; free_name(n, "", ["dry", "line", "sound", "drawn", "set"])?; true } catch { Wrong { .. } => false } }
+// What a piece says of itself: `kind`, `main`, `made_for`.
+priv fn c_piece(v: std.json.Value, name: str) -> std.json.Value { if v.get_view("pieces") is .Some(all) { if all.get_view(name) is .Some(p) { return p.to_owned() } }; .Null }
+// How loud the pieces were made for, without `gone`: the amp says it, or else the first that does. "": none.
+priv fn c_level(v: std.json.Value, gone: str) -> str {
+    let said = ""
+    for n in c_keys(v, "pieces") {
+        if n == gone { continue }
+        let p = c_piece(v, n)
+        if p.get_view("made_for") is .Some(x) { if said == "" || c_text(p, "kind") == "amp" { said = x.encode() } }
+    }
+    said
+}
+// A sum in which these names have others.
+priv fn c_renamed(v: std.json.Value, names: Vec<str>, now: Vec<str>) -> str {
+    let .Some(s) = v.as_str() else { return v.encode() }
+    let b: [u8] = s
+    let (t, at) = ("", 0u64)
+    while at < b.len {
+        let from = at
+        if !is_word(b[at]) { at = at + 1; t.push(s[from..at]); continue }
+        while at < b.len && is_word(b[at]) { at = at + 1 }
+        let word: str = s[from..at]
+        let known = names.len()
+        for i in 0..names.len() { if names[i] == word { known = i } }
+        if known < names.len() { t.push(now[known]) } else { t.push(word) }
+    }
+    c_quoted(t)
+}
+priv fn c_keys(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(all) { if all is .Object { keys, values: _ } { for k in 0..keys.len() { out.push(keys[k].clone()) } } }
+    out
+}
+priv fn c_names(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(all) { if all is .List { items } { for i in 0..items.len() { out.push((items[i].as_str() ?? "").clone()) } } }
+    out
+}
+priv fn c_without(names: Vec<str>, gone: Vec<str>) -> Option<str> {
+    let (left, fewer): (Vec<str>, bool) = ([], false)
+    for n in names { if gone.contains(n) { fewer = true } else { left.push(c_quoted(n)) } }
+    if fewer { .Some(c_list(left)) } else { .None }
+}
+
+/// Takes a card away: its blocks, the knobs only it used, and what every part with this sound has set, drawn and
+/// switched off of it.
+pub fn card_gone(song: std.json.Value, sound: str, card: str) -> Vec<str> fails { Wrong } {
+    let v = c_sound(song, sound)?
+    let (cards, items) = (cards_of(v), c_items(v))
+    let which = card_at(cards, sound, card)?
+    let it = cards[which].clone()
+    let path = "=sounds.$sound"
+    // Who named it hears what stood before it.
+    let after: Vec<str> = []
+    for i in 0..items.len() {
+        if is_in(it, i) { continue }
+        if c_text(items[i], "piece") == "" && c_text(items[i], "hears") == card {
+            let next = i == it.from + it.count
+            after.push(c_with(items[i], "hears", if next { "" } else if which == 0 { "\"dry\"" } else { c_quoted(cards[which - 1].name) }))
+        } else { after.push(items[i].encode()) }
+    }
+    let changes: Vec<str> = ["{\"set\":${c_quoted("$path.after")},\"to\":${c_list(after)}}"]
+    if it.piece { changes.push(if c_keys(v, "pieces").len() == 1 { "{\"drop\":${c_quoted("$path.pieces")}}" } else { "{\"drop\":${c_quoted("$path.pieces.$card")}}" }) }
+    // Its knobs: those it uses or brought along, and nothing else does.
+    let own = if it.piece { c_names(c_piece(v, card), "main") } else { [] }
+    if it.piece && c_piece(v, card).get_view("made_for").is_some() {
+        let left = c_level(v, card)
+        if left != "" || v.get_view("made_for").is_some() { changes.push(if left == "" { "{\"drop\":${c_quoted("$path.made_for")}}" } else { "{\"set\":${c_quoted("$path.made_for")},\"to\":$left}" }) }
+    }
+    let names: Vec<str> = [card.clone()]
+    let knobs: Vec<str> = []
+    for k in c_keys(v, "knobs") {
+        let (uses, others) = (own.contains(k) || (it.piece && k.starts_with("${card}_")), false)
+        for n in c_keys(v, "pieces") {
+            if n == card { continue }
+            if c_names(c_piece(v, n), "main").contains(k) || (n.len > card.len && k.starts_with("${n}_")) { others = true }
+        }
+        for i in 0..items.len() { if c_uses(items[i], k) { if is_in(it, i) { uses = true } else { others = true } } }
+        if v.get_view("voice") is .Some(x) { if x is .List { items: voice } { for i in 0..voice.len() { if c_uses(voice[i], k) { others = true } } } }
+        for field in ["out", "glide", "words"] { if v.get_view(field) is .Some(x) { if says_word(x.encode(), k) { others = true } } }
+        if uses && !others { knobs.push(k.clone()) }
+    }
+    for i in it.from..it.from + it.count { let id = c_text(items[i], "as"); if !names.contains(id) { names.push(move id) } }
+    if c_without(c_names(v, "main"), knobs) is .Some(list) { changes.push("{\"set\":${c_quoted("$path.main")},\"to\":$list}") }
+    for k in knobs { changes.push("{\"drop\":${c_quoted("$path.knobs.$k")}}") }
+    if song.get_view("parts") is .Some(all) { if all is .Object { keys, values } { for i in 0..keys.len() {
+        if c_text(values[i], "sound") != sound { continue }
+        for field in ["set", "drawn"] { for k in c_keys(values[i], field) { if knobs.contains(k) { changes.push("{\"drop\":${c_quoted("=parts.${keys[i]}.$field.$k")}}") } } }
+        if c_without(c_names(values[i], "off"), names) is .Some(list) { changes.push(if list == "[]" { "{\"drop\":${c_quoted("=parts.${keys[i]}.off")}}" } else { "{\"set\":${c_quoted("=parts.${keys[i]}.off")},\"to\":$list}" }) }
+    } } }
+    changes
+}
+
+/// Switches a card of a part off or on. On again the part is as it was; a list of what is off that holds nothing goes.
+pub fn card_switched(song: std.json.Value, part: str, card: str, on: bool) -> Vec<str> fails { Wrong } {
+    let .Some(all) = song.get_view("parts") else { fail Wrong { at: "parts", why: "is missing" } }
+    let .Some(p) = all.get_view(part) else { fail Wrong { at: "parts.$part", why: "is not a part of this song" } }
+    let sound = c_text(p, "sound")
+    let _ = card_at(cards_of(c_sound(song, sound)?), sound, card)?
+    let (off, path) = (c_names(p, "off"), c_quoted("=parts.$part.off"))
+    if on {
+        let .Some(list) = c_without(off, [card.clone()]) else { return [] }
+        return [if list == "[]" { "{\"drop\":$path}" } else { "{\"set\":$path,\"to\":$list}" }]
+    }
+    if off.contains(card) { return [] }
+    let list: Vec<str> = []
+    for n in off { list.push(c_quoted(n)) }
+    list.push(c_quoted(card))
+    ["{\"set\":$path,\"to\":${c_list(list)}}"]
+}
+
+/// Brings a recipe into the chain as a piece: a sound without a voice, as `chains.blood` has them (title, knobs, main, after).
+/// `name`: how it is to be called, small letters; it gets a number if there is one already. `kind`: pedal, amp, voice or
+/// effect. It stands before the card `before`, or at the end (""), in front of a ceiling. There is one amp: a second one takes the first out,
+/// and stands in its place if `before` is "".
+/// Gives the changes and the name it got.
+pub fn card_added(song: std.json.Value, sound: str, recipe: std.json.Value, name: str, kind: str, before: str) -> (Vec<str>, str) fails { Wrong } {
+    let read = sound_of(recipe, "recipe")?
+    if !read.group { fail Wrong { at: "recipe.voice", why: "a piece of a chain has no voice" } }
+    if read.after.is_empty() { fail Wrong { at: "recipe.after", why: "holds no block" } }
+    if recipe.get_view("pieces").is_some() { fail Wrong { at: "recipe.pieces", why: "is a whole chain, no piece of one" } }
+    an_id(name, "name")?
+    let changes: Vec<str> = []
+    let (now, place, instead) = (song.clone(), before.clone(), false)
+    // The single blocks that heard the first amp: they hear the second.
+    let heard: Vec<str> = []
+    if kind == "amp" {
+        let v = c_sound(song, sound)?
+        for n in c_keys(v, "pieces") {
+            if v.get_view("pieces") is .Some(all) { if all.get_view(n) is .Some(p) { if c_text(p, "kind") != "amp" { continue } } }
+            let cards = cards_of(v)
+            if place == n || place == "" { let at = card_at(cards, sound, n)?; place = if at + 1 < cards.len() { cards[at + 1].name.clone() } else { "" } }
+            for b in c_items(v) { if c_text(b, "piece") == "" && c_text(b, "hears") == n { heard.push(c_text(b, "as")) } }
+            changes = card_gone(song, sound, n)?
+            let (next, _) = there_and_back(song, changes)?
+            now = move next
+            instead = true
+        }
+    }
+    let v = c_sound(now, sound)?
+    if place == "" && read.after[read.after.len() - 1].kind != .Ceiling { place = c_end(v, "") }
+    if v.get_view("knobs").is_none() { fail Wrong { at: "sounds.$sound.knobs", why: "is missing" } }
+    // What it brings along, and a name before it under which all of that is free.
+    let blocks = c_items(recipe)
+    let (inner, long): (Vec<str>, u64) = (c_keys(recipe, "knobs"), 0)
+    for b in blocks { inner.push(c_text(b, "as")) }
+    for n in inner { long = std.num.max(long, n.len) }
+    if long > 20 { fail Wrong { at: "recipe", why: "has a name longer than 20 letters" } }
+    let taken: Vec<str> = c_keys(v, "knobs")
+    for field in ["pieces", "words"] { for n in c_keys(v, field) { taken.push(n.clone()) } }
+    c_takes(mut taken, v)
+    let called = ""
+    for n in 1..100u64 {
+        let end = if n == 1 { "" } else { "$n" }
+        let room = 23 - long - end.len
+        let trial = "${name[0..std.num.min(name.len, room)]}$end"
+        let free = !taken.contains(trial) && c_good(trial)
+        for i in inner { if taken.contains("${trial}_$i") { free = false } }
+        // Nothing else may begin with it: it would go away with it.
+        for t in taken { if t.starts_with("${trial}_") { free = false } }
+        if free { called = move trial; break }
+    }
+    if called == "" { fail Wrong { at: "name", why: "$name is there too often" } }
+    let new: Vec<str> = []
+    for i in inner { new.push("${called}_$i") }
+    let path = "=sounds.$sound"
+    if recipe.get_view("knobs") is .Some(all) { if all is .Object { keys, values } { for i in 0..keys.len() { changes.push("{\"set\":${c_quoted("$path.knobs.${new[i]}")},\"to\":${values[i].encode()}}") } } }
+    let main: Vec<str> = []
+    for k in c_names(recipe, "main") { main.push(c_quoted("${called}_$k")) }
+    // How loud it was made for. A sound that says so itself, and not by its pieces, keeps its own, unless its amp is another now.
+    let (made, own) = (if recipe.get_view("made_for") is .Some(x) { x.encode() } else { "" }, v.get_view("made_for").is_some() && c_level(v, "") == "")
+    let says = made != "" && (!own || instead)
+    let piece = "{\"title\":${c_quoted(if read.title == "" { called.clone() } else { read.title.clone() })},\"kind\":${c_quoted(kind)},\"main\":${c_list(main)}${if says { ",\"made_for\":$made" } else { "" }}}"
+    changes.push(if v.get_view("pieces").is_some() { "{\"set\":${c_quoted("$path.pieces.$called")},\"to\":$piece}" } else { "{\"set\":${c_quoted("$path.pieces")},\"to\":{${c_quoted(called)}:$piece}}" })
+    if says && (kind == "amp" || v.get_view("made_for").is_none()) { changes.push("{\"set\":${c_quoted("$path.made_for")},\"to\":$made}") }
+    // Its blocks, all names in them with its own before.
+    let brought: Vec<str> = []
+    for b in blocks {
+        let .Object { keys, values } = b else { continue }
+        let t = "{\"as\":${c_quoted("${called}_${c_text(b, "as")}")},\"piece\":${c_quoted(called)}"
+        for i in 0..keys.len() {
+            if keys[i] == "as" { continue }
+            let hears = c_text(b, "hears")
+            t.push(",${c_quoted(keys[i])}:")
+            t.push(if keys[i] == "do" { values[i].encode() } else if keys[i] == "hears" { if hears == "dry" { "\"dry\"" } else { c_quoted("${called}_$hears") } } else { c_renamed(values[i], inner, new) })
+        }
+        t.push("}")
+        brought.push(t)
+    }
+    let (cards, items) = (cards_of(v), c_items(v))
+    let to = if place == "" { items.len() } else { cards[card_at(cards, sound, place)?].from }
+    let all: Vec<str> = []
+    for i in 0..items.len() + 1 {
+        if i == to { for b in brought { all.push(b.clone()) } }
+        if i < items.len() { all.push(if i >= to && heard.contains(c_text(items[i], "as")) { c_with(items[i], "hears", c_quoted(called)) } else { items[i].encode() }) }
+    }
+    changes.push("{\"set\":${c_quoted("$path.after")},\"to\":${c_list(all)}}")
+    (move changes, move called)
+}
+
+// What a name of a piece is called in its recipe. `used`: what is there already.
+priv fn c_saved_name(card: str, n: str, mut used: Vec<str>) -> str {
+    let short = c_short(card, n)
+    if !c_good(short) { short = n.clone() }
+    if short.len > 20 || used.contains(short) {
+        for i in 2..100u64 { let trial = "${short[0..std.num.min(short.len, 17)]}_$i"; if c_good(trial) && !used.contains(trial) { short = move trial; break } }
+    }
+    used.push(short.clone())
+    short
+}
+/// A piece as a recipe of its own, as it sounds in this part: with the knobs where they stand, and without those of its
+/// blocks that are switched off. Its kind, and the text.
+pub fn card_saved(song: std.json.Value, part: str, card: str) -> (str, str) fails { Wrong } {
+    let .Some(all) = song.get_view("parts") else { fail Wrong { at: "parts", why: "is missing" } }
+    let .Some(p) = all.get_view(part) else { fail Wrong { at: "parts.$part", why: "is not a part of this song" } }
+    let sound = c_text(p, "sound")
+    let v = c_sound(song, sound)?
+    let (cards, items) = (cards_of(v), c_items(v))
+    let it = cards[card_at(cards, sound, card)?].clone()
+    if !it.piece { fail Wrong { at: "sounds.$sound.after.$card", why: "is a single block and no piece" } }
+    let about = c_piece(v, card)
+    let (title, kind, main) = (c_text(about, "title"), c_text(about, "kind"), c_names(about, "main"))
+    let off = c_names(p, "off")
+    let on: Vec<u64> = []
+    for n in it.from..it.from + it.count { if !off.contains(c_text(items[n], "as")) { on.push(n) } }
+    if on.is_empty() { for n in it.from..it.from + it.count { on.push(n) } }
+    // The names lose the piece's own, unless they never had it, or what is left is no name or there already.
+    let used: Vec<str> = []
+    let ids: Vec<str> = []
+    for n in on { ids.push(c_saved_name(card, c_text(items[n], "as"), mut used)) }
+    let (names, now, knobs): (Vec<str>, Vec<str>, str) = ([], [], "{")
+    if v.get_view("knobs") is .Some(list) { if list is .Object { keys, values } { for i in 0..keys.len() {
+        let uses = main.contains(keys[i])
+        for n in on { if c_uses(items[n], keys[i]) { uses = true } }
+        if !uses { continue }
+        let text = values[i].encode()
+        if p.get_view("set") is .Some(set) { if set.get_view(keys[i]) is .Some(x) { text = c_with(values[i], "start", x.encode()) } }
+        if knobs.len > 1 { knobs.push(",") }
+        let called = c_saved_name(card, keys[i], mut used)
+        knobs.push("${c_quoted(called)}:$text")
+        now.push(move called)
+        names.push(keys[i].clone())
+    } } }
+    knobs.push("}")
+    let first: Vec<str> = []
+    for k in main { for i in 0..names.len() { if names[i] == k { first.push(c_quoted(now[i])) } } }
+    let after: Vec<str> = []
+    for o in 0..on.len() {
+        let n = on[o]
+        let .Object { keys, values } = items[n] else { continue }
+        let t = "{"
+        for i in 0..keys.len() {
+            if keys[i] == "piece" { continue }
+            if t.len > 1 { t.push(",") }
+            t.push("${c_quoted(keys[i])}:")
+            t.push(if keys[i] == "do" { values[i].encode() } else if keys[i] == "as" { c_quoted(ids[o]) } else if keys[i] == "hears" {
+                // Who heard one that is off hears what came into it.
+                let heard = "dry"
+                for m in it.from..n { if c_text(items[m], "as") == (values[i].as_str() ?? "") { for q in 0..on.len() { if on[q] <= m { heard = ids[q].clone() } } } }
+                c_quoted(heard)
+            } else { c_renamed(values[i], names, now) })
+        }
+        t.push("}")
+        after.push(t)
+    }
+    let made = ""
+    if about.get_view("made_for") is .Some(x) { made = ",\"made_for\":${x.encode()}" } else if c_level(v, "") == "" { if v.get_view("made_for") is .Some(x) { made = ",\"made_for\":${x.encode()}" } }
+    (move kind, "{\"title\":${c_quoted(title)}$made,\"knobs\":$knobs,\"main\":${c_list(first)},\"after\":${c_list(after)}}")
+}

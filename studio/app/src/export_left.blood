@@ -1,0 +1,39 @@
+namespace app
+
+// What an export leaves behind that was cut off in the middle, by a crash or by Force Quit: a hidden half file beside the one it was to
+// be. The next export to the same place clears it away. Only what is surely ours goes: made for this very file, by its name, untouched
+// for a minute, and by a program that does not run any more.
+
+const LEFT_FOR: u64 = 60
+
+/// The hidden names of the small file's two steps begin so; the sum stands for its own name, which may be long.
+fn small_beside(to: str) -> str { ".phyzome-${std.hash.crc32c(file_name(to))}-" }
+
+/// The program that made it, from `PID-NUMBER`.
+priv fn maker(t: str) -> Option<u64> {
+    let words: Vec<str> = t.split("-")
+    if words.len() != 2 { return .None }
+    let _ = std.num.parse_u64(words[1]) catch { _ => return .None }
+    try { .Some(std.num.parse_u64(words[0])?) } catch { _ => .None }
+}
+
+/// Of a hidden file of an export to `to` the program that made it: `.NAME.blood-tmp-1-2`, `.phyzome-SUM-1-2.wav` or `.m4a`, or the
+/// first of that. None: any other file.
+fn left_by_export(name: str, to: str) -> Option<u64> {
+    let (whole, small) = (".${file_name(to)}.blood-tmp-", small_beside(to))
+    if name.starts_with(whole) { return maker(name[whole.len()..name.len()]) }
+    if name.starts_with(".$small") {
+        let at = std.text.find(name, ".wav.blood-tmp-") catch { std.NotFound { .. } => return .None }
+        return maker(name[at + 15..name.len()])
+    }
+    if name.starts_with(small) && (name.ends_with(".wav") || name.ends_with(".m4a")) { maker(name[small.len()..name.len() - 4]) } else { .None }
+}
+
+fn clears_left(to: str) needs { std.sys.Fs, Coder } {
+    let all = std.sys.Fs.list(file_beside(to, ".")) catch { std.sys.IoError { .. } => return }
+    for f in all {
+        let .Some(pid) = left_by_export(f.name, to) else { continue }
+        // The number is of this Mac; on a shared drive another one may be at work: then the file is not a minute old.
+        if Coder.runs(pid) == 0 && Coder.seconds_old(std.bytes.of_str(file_beside(to, f.name))) >= LEFT_FOR { gone(file_beside(to, f.name)) }
+    }
+}

@@ -1,0 +1,260 @@
+namespace one
+
+// Strips, even, cuts, and tempo while the song stands.
+priv fn rs_json(t: str) -> std.json.Value { std.json.Value.parse(t) catch { _ => .Null } }
+priv fn rs_over(mut a: Player, p: Plan, q: Plan) -> Player { let b = player_bare(q, false); take_over(mut b, q, mut a, p); move b }
+
+// 1. even changed while the part is at rest, then a stroke.
+test "even changed at rest is there when the next stroke comes" {
+    let text = ""
+    let bad = false
+    for (name, stands, wait) in [("stands, key 1 s later", true, 48000u64), ("plays, 21 ms before the stroke", false, 1000)] { for (was, now) in [("8", "1"), ("0.1", "1")] {
+        let v = after(song(), ["{\"drop\":\"parts.bass\"}", "{\"set\":\"sounds.drum.knobs.length.start\",\"to\":30}", "{\"set\":\"lines.beat\",\"to\":[[0,0.1,45,127],[2,0.1,45,127]]}", "{\"set\":\"kick.even\",\"to\":$was}"])?
+        let w = after(v, ["{\"set\":\"kick.even\",\"to\":$now}"])?
+        let (p, q) = (plan(v)?, plan(w)?)
+        let got: Vec<Vec<f32>> = []
+        for changes in [true, false] {
+            let first = if changes { p.clone() } else { q.clone() }
+            let a = player_new(first, false)
+            let _ = play(mut a, first, 48000 - 1000, 256)
+            if stands { stand(mut a) }
+            let b = rs_over(mut a, first, q)
+            let _ = play(mut b, q, wait, 64)
+            if stands { assert press(mut b, q, 0, 45.0, 127.0) }
+            got.push(play(mut b, q, 2400, 64))
+        }
+        let (x, y) = (loudest_of(got[0][0..384]), loudest_of(got[1][0..384]))
+        if (x - y).abs() > 0.02 * y { bad = true; text = "$text ${if stands { "key" } else { "stroke" }} $was to $now: $x for $y;" }
+    } }
+    std.test.assert_eq(text, bad, false)
+}
+
+// 2. Another tempo while the song stands, with a line drawn on a knob: where the knob is then.
+test "a drawn knob of a late part stays at its beat when the tempo changes while the song stands" {
+    let text = ""
+    let bad = false
+    for late in [false, true] { for bpm in ["60", "200", "240"] {
+        let it = if late { THIRD_TUNE } else { THIRD_NO }
+        let v = after(song(), ["{\"drop\":\"parts.kick\"}", "{\"set\":\"lines.low\",\"to\":[]}", "{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp\"}", "{\"set\":\"sounds.growl.after\",\"to\":[$it]}", "{\"set\":\"bass.drawn.mix.gain\",\"to\":[[0,0],[4,1]]}"])?
+        let q = plan(after(v, ["{\"set\":\"bpm\",\"to\":$bpm}"])?)?
+        let p = plan(v)?
+        let a = player_new(p, false)
+        let _ = play(mut a, p, 48000, 256)
+        stand(mut a)
+        assert press(mut a, p, 0, 57.0, 127.0)
+        let _ = play(mut a, p, 24000, 256)
+        let was = loudest_of(play(mut a, p, 4800, 64)[..])
+        let b = rs_over(mut a, p, q)
+        let _ = play(mut b, q, 9600, 64)
+        let now = loudest_of(play(mut b, q, 4800, 64)[..])
+        if (now - was).abs() > 0.1 * was { bad = true; text = "$text late $late to $bpm: $was then $now;" }
+    } }
+    std.test.assert_eq(text, bad, false)
+}
+
+// 3. The song stops in the middle of a drawn line; the strip beside the part.
+test "a strip keeps a drawn knob where it is when the song stops" {
+    let sound = "{\"title\":\"C\",\"knobs\":{\"db\":{\"name\":\"D\",\"low\":-24,\"high\":0,\"start\":-24}},\"after\":[{\"as\":\"it\",\"do\":\"lift\",\"db\":\"db\"}]}"
+    let text = ""
+    let bad = false
+    for points in ["[[0,-24],[4,0]]", "[[0,0],[2,0],[4,-24]]"] {
+        let s = strip_of(rs_json("{\"bpm\":120,\"beats\":16,\"sound\":$sound,\"drawn\":{\"db\":$points}}"))?
+        let (x, l, r) = ([0.5f32; 16], [0.0f32; 16], [0.0f32; 16])
+        // To beat 3.
+        for row in 0..4500u64 { strip_row(mut s, x, .Some(16 * row), mut l, mut r) }
+        let (was, step_, last) = (l[15], 0.0f32, l[15])
+        for _ in 0..600u64 { strip_row(mut s, x, .None, mut l, mut r); for n in 0..16u64 { step_ = std.f32.max(step_, (l[n] - last).abs()); last = l[n] } }
+        text = "$text $points: $was then $last, step $step_;"
+        if (last - was).abs() > 0.02 { bad = true }
+    }
+    std.test.assert_eq(text, bad, false)
+}
+
+// 4. A take that begins at beat 4: silence goes into the strip before, or it is made there.
+test "a strip gives the samples of a part whose take begins later" {
+    let text = ""
+    for whole in [true, false] { for (name, block) in s_blocks() {
+        // These two go by a clock of their own; strip.blood says so.
+        if name == "crush" || name == "worn_tape" { continue }
+        let sound = "{\"title\":\"Chain\",\"knobs\":{},\"after\":[$block]}"
+        let (v, _) = changed_all(s_song(sound, "", ""), ["{\"set\":\"bpm\",\"to\":120}", "{\"set\":\"lines.words\",\"to\":[{\"as\":\"a\",\"at\":4,\"of\":\"memo\",\"from\":0,\"to\":4,\"fades\":[0,0]}]}"])?
+        let p = plan_of(v)?
+        let shelf = s_shelf()
+        let a = player_with(p, shelf, false)
+        let heard = hear(mut a, p, shelf, 96000 + 24000, 64)
+        off(move shelf)
+        let s = strip_of(rs_json(strip_text(v, "lead", "")?))?
+        let x = s_sung(0.3)
+        let (wrong, most, first) = (0u64, 0.0f32, 0u64)
+        for row in (if whole { 0u64 } else { 6000 })..7500 {
+            let (y, l, r) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
+            if row >= 6000 { for n in 0..16u64 { y[n] = x[16 * (row - 6000) + n] } }
+            strip_row(mut s, y, .Some(16 * row), mut l, mut r)
+            if row < 6010 { continue }
+            for n in 0..16u64 {
+                let i = 2 * (16 * row + n - s.late)
+                if l[n] != heard[i] || r[n] != heard[i + 1] { if wrong == 0 { first = 16 * row + n - 96000 }; wrong = wrong + 1; most = std.f32.max(most, std.f32.max((l[n] - heard[i]).abs(), (r[n] - heard[i + 1]).abs())) }
+            }
+        }
+        if wrong > 0 { text = "$text $name (from the start $whole): $wrong wrong from $first, $most;" }
+    } }
+    std.test.assert_eq(text, text == "", true)
+}
+
+// 5. The loudest that is let in, for a second, through each block.
+test "a strip bears the loudest numbers and is itself again after them" {
+    let text = ""
+    for (name, block) in s_blocks() {
+        let s = strip_of(rs_json("{\"bpm\":120,\"level\":-30,\"sound\":{\"title\":\"C\",\"made_for\":{\"peak\":0},\"knobs\":{},\"after\":[$block]}}"))?
+        let x = s_sung(0.3)
+        let (l, r, nan, end, then) = ([0.0f32; 16], [0.0f32; 16], 0u64, 0.0f32, 0.0f32)
+        for row in 0..40000u64 {
+            let y = [0.0f32; 16]
+            if row < 3000 { for n in 0..16u64 { y[n] = if (row * 16 + n) / 7 % 2 == 0 { 99.0 } else { -99.0 } } }
+            if row >= 37000 { for n in 0..16u64 { y[n] = x[16 * (row - 37000) + n] * 0.03 } }
+            strip_row(mut s, y, .None, mut l, mut r)
+            for n in 0..16u64 {
+                if !(l[n].abs() < 1.0e9) || !(r[n].abs() < 1.0e9) { nan = nan + 1 }
+                if row >= 36000 && row < 37000 { end = std.f32.max(end, l[n].abs()) }
+                if row >= 37000 { then = std.f32.max(then, l[n].abs()) }
+            }
+        }
+        if nan > 0 || end > 0.001 || then < 0.0001 || then > 4.0 { text = "$text $name: $nan no numbers, 11 s later $end, then $then;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+
+// 6. A steady recording, another even together with something else, once or twice, around a jump.
+test "even with another change beside it stays between its two levels and makes no step" {
+    let text = ""
+    let bad = false
+    let cases: Vec<(str, str, str)> = [("plain", THIRD_NO.clone(), ""), ("plain group", THIRD_NO.clone(), THIRD_NO.clone()), ("tune", THIRD_TUNE.clone(), ""), ("in late group", THIRD_NO.clone(), THIRD_TUNE.clone()), ("late in late", THIRD_TUNE.clone(), THIRD_TUNE.clone())]
+    for (name, own, sum) in cases { for who in ["lead", "g"] {
+        if who == "g" && sum == "" { continue }
+        let v = third_steady(own, sum)
+        let where = if who == "g" { "far" } else { "near" }
+        let mine = if who == "g" { sum.clone() } else { own.clone() }
+        let more = "{\"set\":\"sounds.$where.after\",\"to\":[$mine,{\"as\":\"more\",\"do\":\"lift\",\"db\":0}]}"
+        for (kind, edit) in [("alone", ""), ("sound", more.clone()), ("bpm", "{\"set\":\"bpm\",\"to\":113}"), ("mix", "{\"set\":\"$who.mix.pan\",\"to\":0}")] { for twice in [false, true] { for jumps in [false, true] {
+            let one = after(v, ["{\"set\":\"$who.even\",\"to\":0.5}"])?
+            if edit != "" { one = after(one, [edit.clone()])? }
+            let two = after(one, ["{\"set\":\"$who.even\",\"to\":0.75}"])?
+            let (p, q, z) = (plan(v)?, plan(one)?, plan(two)?)
+            let (low, high, most, last) = (1.0f32, 0.0f32, 0.0f32, 0.0f32)
+            for wait in [0u64, 48, 176, 240, 320, 2000] {
+                if !jumps && wait > 48 { continue }
+                let shelf = on_shelf([takes.missing(""), level(4800000, 0.5, 0.5)])
+                let a = player_with(p, shelf, false)
+                let _ = hear(mut a, p, shelf, 30000, 256)
+                if jumps { seek(mut a, p, 90000) }
+                let out = hear(mut a, p, shelf, 16 + wait, 16)
+                let b = player_bare(q, false)
+                take_over_with(mut b, q, shelf, mut a, p, shelf)
+                for x in hear(mut b, q, shelf, if twice { 80 } else { 6000 }, 16) { out.push(x) }
+                if twice {
+                    let c = player_bare(z, false)
+                    take_over_with(mut c, z, shelf, mut b, q, shelf)
+                    for x in hear(mut c, z, shelf, 6000, 16) { out.push(x) }
+                }
+                off(move shelf)
+                for x in out { low = std.f32.min(low, x); high = std.f32.max(high, x) }
+                most = std.f32.max(most, step(out[..]))
+                last = out[out.len() - 1]
+            }
+            let end = if twice { 0.375f32 } else { 0.25 }
+            let (least, top, steps) = if jumps { (0.17f32, 0.66f32, 0.012f32) } else { (0.245f32, 0.505f32, 0.006f32) }
+            if low < least || high > top || most > steps || (last - end).abs() > 0.002 { bad = true; text = "$text $name/$who/$kind twice $twice jump $jumps: $low to $high, step $most, end $last;" }
+        } } }
+    } }
+    std.test.assert_eq(text, bad, false)
+}
+
+// 7. Cuts: a hand at the ends is the same as none; hand-overs change nothing; blocks change nothing.
+test "cuts turned to their ends by hand are off again" {
+    let text = ""
+    for kind in ["\"do\":\"echo\",\"add\":1,\"beats\":0.02,\"again\":0,\"cutoff\":16000", "\"do\":\"room\",\"add\":1,\"time\":0.2"] {
+        let knobs = "\"a\":{\"name\":\"A\",\"low\":20,\"high\":3000,\"start\":500,\"scale\":\"log\"},\"b\":{\"name\":\"B\",\"low\":300,\"high\":20000,\"start\":2000,\"scale\":\"log\"}"
+        let s = strip_of(rs_json("{\"bpm\":120,\"sound\":{\"title\":\"C\",\"knobs\":{$knobs},\"after\":[{\"as\":\"it\",$kind,\"low\":\"a\",\"high\":\"b\"}]}}"))?
+        let o = strip_of(rs_json("{\"bpm\":120,\"sound\":{\"title\":\"C\",\"knobs\":{$knobs},\"after\":[{\"as\":\"it\",$kind}]}}"))?
+        let (x, wrong) = (s_sung(0.3), 0.0f32)
+        for row in 0..11000u64 {
+            if row == 500 { strip_turn(mut s, 0, 20.0)?; strip_turn(mut s, 1, 20000.0)? }
+            let (y, l, r, u, w) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
+            for n in 0..16u64 { y[n] = x[16 * row + n] }
+            strip_row(mut s, y, .None, mut l, mut r); strip_row(mut o, y, .None, mut u, mut w)
+            if row > 10000 { for n in 0..16u64 { wrong = std.f32.max(wrong, (l[n] - u[n]).abs()) } }
+        }
+        if wrong > 0.00001 { text = "$text $kind: $wrong;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+priv const RS_CUT: str = ",{\"as\":\"hall\",\"do\":\"room\",\"add\":0.6,\"time\":2,\"low\":400,\"high\":3000},{\"as\":\"back\",\"do\":\"echo\",\"add\":0.6,\"beats\":0.25,\"again\":0.4,\"low\":400,\"high\":3000}"
+test "cuts go along in every hand-over, late or not, and blocks change nothing" {
+    let text = ""
+    let bad = false
+    for tune in [THIRD_NO, THIRD_TUNE] {
+        let v = change(taped("", "{\"as\":\"a\",\"at\":0,\"of\":\"memo\",\"from\":0,\"to\":3.9}", ",\"after\":[$tune$RS_CUT]"))
+        let p = plan(v)?
+        let far_ = plan(after(v, ["{\"add\":\"lines.words\",\"item\":{\"as\":\"z\",\"at\":15.9,\"of\":\"memo\",\"from\":0,\"to\":0.05}}"])?)?
+        for (name, q) in [("same", p.clone()), ("another line", far_.clone())] { for wait in [0u64, 100, 400, 3000] {
+            let shelf = on_shelf([third_tone(), takes.missing("")])
+            let (a, b) = (player_ready(p, false), player_ready(p, false))
+            let _ = hear(mut a, p, shelf, 50000, 256); let _ = hear(mut b, p, shelf, 50000, 256)
+            if wait > 0 { seek(mut a, p, 60000); seek(mut b, p, 60000); let _ = hear(mut a, p, shelf, wait, 16); let _ = hear(mut b, p, shelf, wait, 16) }
+            let fresh = player_ready(q, false)
+            let before = std.perf.heap_allocs() + std.perf.buffer_copies()
+            take_over_with(mut fresh, q, shelf, mut a, p, shelf)
+            let took = std.perf.heap_allocs() + std.perf.buffer_copies() - before
+            let d = far(hear(mut fresh, q, shelf, 20000, 64)[..], hear(mut b, p, shelf, 20000, 64)[..])
+            off(move shelf)
+            text = "$text ${if tune == THIRD_NO { "plain" } else { "late" }} $name $wait: $d;"
+            if took > 0 || d > 0.02 { bad = true }
+        } }
+        let all: Vec<Vec<f32>> = []
+        for block in [16u64, 1, 997] {
+            let shelf = on_shelf([third_tone(), takes.missing("")])
+            let a = player_with(p, shelf, false)
+            let out = hear(mut a, p, shelf, 20000, block)
+            seek(mut a, p, 70000)
+            for x in hear(mut a, p, shelf, 20000, block) { out.push(x) }
+            off(move shelf)
+            all.push(move out)
+        }
+        if all[0] != all[1] || all[0] != all[2] { bad = true; text = "$text blocks differ;" }
+    }
+    std.test.assert_eq(text, bad, false)
+}
+
+// 8. Play after another tempo while it stood: as one that was opened at that tempo and played from there.
+test "Play after another tempo while the song stood is the song at that beat" {
+    let text = ""
+    let bad = false
+    for (name, own, sum) in [("tune", THIRD_TUNE, ""), ("in late group", THIRD_NO, THIRD_TUNE), ("late in late", THIRD_TUNE, THIRD_PUSH)] { for loops in [false, true] { for quick in [false, true] {
+        let v = change(taped(if sum == "" { "" } else { ",\"into\":\"g\"},\"g\":{\"sound\":\"far\"" }, "{\"as\":\"a\",\"at\":0,\"of\":\"memo\",\"from\":0,\"to\":3.9}", ",\"after\":[$own]${if sum == "" { "" } else { "},\"far\":{\"title\":\"Far\",\"knobs\":{},\"after\":[$sum]" }}"))
+        let (p, q) = (plan(v)?, plan(after(v, ["{\"set\":\"bpm\",\"to\":150}"])?)?)
+        let shelf = on_shelf([third_tone(), takes.missing("")])
+        let a = player_with(p, shelf, false)
+        if loops { let _ = go_round(mut a, p, true, 12000, 60000) }
+        let _ = hear(mut a, p, shelf, 48000, 256)
+        stand(mut a)
+        if !quick { let _ = hear(mut a, p, shelf, 24000, 256) }
+        // Play is pressed before the change arrives, or behind it.
+        if quick { go(mut a, p) }
+        let b = player_bare(q, false)
+        take_over_with(mut b, q, shelf, mut a, p, shelf)
+        if !quick { let _ = hear(mut b, q, shelf, 4800, 64); go(mut b, q) }
+        let waited = 0u64
+        while b.stands && waited < 10000 { let _ = hear(mut b, q, shelf, 16, 16); waited = waited + 16 }
+        let from = place(b)
+        let c = player_with(q, shelf, false)
+        if loops { let _ = go_round(mut c, q, true, 9600, 48000) }
+        let _ = hear(mut c, q, shelf, 24000, 256)
+        seek(mut c, q, 38400); ready_with(mut c, q, shelf)
+        while place(c) < from { let _ = hear(mut c, q, shelf, 16, 16) }
+        let _ = hear(mut b, q, shelf, 4800, 64); let _ = hear(mut c, q, shelf, 4800, 64)
+        let d = far(hear(mut b, q, shelf, 20000, 64)[..], hear(mut c, q, shelf, 20000, 64)[..])
+        off(move shelf)
+        if d > 0.02 || b.stands { bad = true; text = "$text $name loop $loops quick $quick: place $from after $waited, apart $d;" }
+    } } }
+    std.test.assert_eq(text, bad, false)
+}

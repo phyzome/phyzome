@@ -1,0 +1,62 @@
+namespace app
+
+// The colours that the first try of the new window kept beside a song and never in it: a small file in the folder of its versions,
+// which goes where the song goes. No song gets one any more; without it, or without a track in it, a colour comes from the line. Nothing of the song depends on it: damaged or missing it never keeps a song from opening.
+
+const INKS: str = "colours.json"
+priv const INKS_MOST: u64 = 65536
+
+priv fn inks_text(app: app_ui.StudioState) -> str {
+    let t = ""
+    for x in app.inks { t.push("${if t == "" { "" } else { ",\n  " }}${std.json.encode(x.id)}: ${x.n}") }
+    "{\"colours\": {$t}}\n"
+}
+
+// Not a link, not another kind of thing, not too long.
+priv fn inks_read(folder: str) -> str needs { std.sys.Fs } {
+    let path = "$folder/$INKS"
+    try {
+        if !versions.folder_there(folder)? { return "" }
+        let s = std.sys.Fs.lstat(path)?
+        if !(s.kind is .File) || s.len > INKS_MOST { return "" }
+        std.sys.Fs.read(path)?.to_str()?
+    } catch { _ => "" }
+}
+
+/// The colours a song had when it was last open. What is no track with a colour is passed over.
+fn inks_open(mut app: app_ui.StudioState, song: str) -> str needs { std.sys.Fs } {
+    let text = inks_read(versions_folder(song))
+    let v = std.json.Value.parse(text) catch { _ => return "" }
+    let kept: Vec<app_ui.TrackInk> = []
+    for id in keys_at(v, "colours") {
+        let n = std.num.parse_u64(word_at(v, ["colours", id.clone()])) ?? 99u64
+        if n < 12u64 { kept.push(app_ui.TrackInk { id: id.clone(), n }) }
+    }
+    if !kept.is_empty() { app.takes_inks(kept) }
+    move text
+}
+
+/// What is to be written when they have changed; "": nothing. Asked once a round.
+fn inks_new(app: app_ui.StudioState, mut last: str) -> str {
+    if app.inks.is_empty() { return "" }
+    let text = inks_text(app)
+    if text == last { return "" }
+    last = text.clone()
+    text
+}
+/// Only where the song has versions already: a song that is only looked at gets nothing beside it. A disk that refuses is asked again at the
+/// next change; a colour is no reason to say anything.
+fn inks_over(song: str, text: str) needs { std.sys.Fs } {
+    let folder = versions_folder(song)
+    let there = try { versions.folder_there(folder)? } catch { std.sys.IoError { .. } => false }
+    if !there { return }
+    try { atomic_write_text("$folder/$INKS", text)? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Into a copy of the song. "": there are none.
+fn inks_beside(song: str, text: str) needs { std.sys.Fs } {
+    if text == "" { return }
+    let folder = versions_folder(song)
+    try { std.sys.Fs.make_dir_all(folder)?; write_new("$folder/$INKS", text)? } catch { std.sys.IoError { .. } => {} }
+}
+fn inks_told(app: app_ui.StudioState) -> str { if app.inks.is_empty() { "" } else { inks_text(app) } }

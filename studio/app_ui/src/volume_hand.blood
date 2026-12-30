@@ -1,0 +1,59 @@
+namespace app_ui
+
+// A hand on the volume or the pan of a track. It shows that track in the panel and nothing more: what Delete takes is never picked by
+// it, and Undo gives back what was picked before the pull.
+
+/// What was picked: the track that is shown, and what is outlined on it.
+pub struct HandWas { part: str, last: LastPick, row: str, piece: Option<PiecePick>, block: Option<BlockPick>, notes: Vec<bool> }
+/// Of every pull of a volume, as long as nothing else was done since: what was picked before it, and for Redo what after it.
+pub struct HandTurns { now: Option<HandWas> = .None, was: Vec<HandWas> = [], again: Vec<HandWas> = [] }
+
+fn StudioState.hand_now(s: StudioState) -> HandWas {
+    let i = selected_index(s)
+    HandWas { part: if i < s.song.parts.len() { s.song.parts[i].id.clone() } else { "" }, last: s.last_pick, row: s.row_pick.clone(), piece: s.piece_pick.clone(), block: s.block_pick.clone(), notes: s.notes_hand.picked.clone() }
+}
+priv fn hand_is(mut s: StudioState, move h: HandWas) {
+    s.show_part(h.part)
+    let HandWas { last, row, piece, block, notes, .. } = move h
+    s.last_pick = last
+    s.row_pick = move row
+    s.piece_pick = move piece
+    s.block_pick = move block
+    s.notes_hand.picked = move notes
+}
+
+/// The hand takes a volume or a pan. The rows stay where they are.
+fn picks_by_volume(mut s: StudioState, i: u64, mut cmds: ui.Cmds<StudioMsg>) {
+    s.mix_hand.now = .Some(s.hand_now())
+    if i >= s.song.parts.len() { return }
+    if i != s.selected_part || s.master_picked() {
+        ui.App.on(mut s, StudioMsg.SelectPart { index: i }, mut cmds)
+        s.rows_stay()
+        s.row_pick = ""
+        s.last_pick = .Volume
+    }
+    // What is outlined on this very track stays meant: a take, bars, notes, or the track itself where its name was clicked.
+    else if s.picked_track() is .None && (s.last_pick is .Part || s.last_pick is .Nothing) { s.last_pick = .Volume }
+}
+
+/// The pull has made a step.
+fn mix_made(mut s: StudioState) {
+    let .Some(h) = (move s.mix_hand.now) else { s.mix_hand.now = .None; return }
+    s.mix_hand.now = .None
+    s.mix_hand.was.push(move h)
+    s.mix_hand.again.clear()
+}
+
+/// What keeps the way back: the song is played and looked at, or another volume pulled.
+fn keeps_mix_hand(msg: StudioMsg) -> bool {
+    match msg { .MixDrag { .. } | .MixReset { .. } | .Spot { .. } | .Undo | .Redo | .TogglePlay | .Stop | .ZoomIn | .ZoomOut | .ToggleAll | .ToggleFollow | .Wheel { .. } | .Look { .. } => true, _ => only_passes(msg) }
+}
+
+/// After Undo (`back`) or Redo of such a pull: what was picked then is picked again. False: it was another step.
+pub fn StudioState.mix_hand_back(mut s: StudioState, back: bool) -> bool {
+    let h = if back { s.mix_hand.was.pop() ?? return false } else { s.mix_hand.again.pop() ?? return false }
+    let now = s.hand_now()
+    if back { s.mix_hand.again.push(move now) } else { s.mix_hand.was.push(move now) }
+    hand_is(mut s, move h)
+    true
+}

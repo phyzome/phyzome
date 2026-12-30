@@ -1,0 +1,234 @@
+namespace one
+
+priv const L_TOP: str = "{\"as\":\"top\",\"do\":\"ceiling\"}"
+priv const L_UP: str = "{\"as\":\"up\",\"do\":\"lift\",\"db\":6}"
+// The tone of the Master's tests, `gain` loud, with a ceiling or without.
+priv fn l_song(top: bool, gain: str) -> Plan fails { Wrong } { plan_of(m_song(false, if top { "$L_UP,$L_TOP" } else { L_UP }, ",\"mix\":{\"gain\":$gain}"))? }
+priv fn l_top(x: Vec<f32>) -> f64 {
+    let m = loudness_new()
+    let (l, r): (Vec<f32>, Vec<f32>) = ([], [])
+    for n in 0..x.len() / 2 { l.push(x[2 * n]); r.push(x[2 * n + 1]) }
+    loudness_hears(mut m, l[..], r[..])
+    loudness_ends(mut m)
+    match highest_point(m) { .Some((db, _)) => db, .None => -200.0 }
+}
+priv fn l_same(x: Vec<f32>, y: Vec<f32>) -> bool { if x.len() != y.len() { return false }; for n in 0..x.len() { if x[n] != y[n] { return false } }; true }
+// A sound of its own straight through it.
+priv fn l_through(x: Vec<f32>, release: f64) -> Vec<f32> {
+    let f = front_new(true)
+    f.by = (1.0 - std.f64.exp(-1000.0 / (release * 48000.0))).to_f32()
+    let out: Vec<f32> = []
+    for n in 0..x.len() / 2 + CEILING_AHEAD {
+        let there = n < x.len() / 2
+        front_in(mut f, if there { x[2 * n] } else { 0.0 }, if there { x[2 * n + 1] } else { 0.0 })
+        if f.queued > CEILING_AHEAD { let gain = f.gain; let (l, r) = front_out(mut f, gain); out.push(l); out.push(r) }
+    }
+    out
+}
+test "nothing goes over the ceiling, not between the samples either, whatever comes" {
+    let text = ""
+    let s = 1u64
+    for kind in 0..13u64 {
+        let x: Vec<f32> = []
+        for n in 0..24000u64 {
+            s = (s * 16807) % 2147483647
+            let noise = s.to_f64() / 1073741824.0 - 1.0
+            let t = n.to_f64() / 48000.0
+            let v = if kind == 0 { 4.0 * noise }
+                else if kind == 1 { if n % 2 == 0 { 3.0 } else { -3.0 } }
+                else if kind == 2 { if (n / 7) % 2 == 0 { 9.0 } else { -9.0 } }
+                else if kind == 3 { if n % 997 == 0 { 20.0 } else { 0.0 } }
+                else if kind == 4 { 5.0 * std.f64.sin(2.0 * std.f64.PI * 12000.0 * t + 0.7854) }
+                else if kind == 5 { 3.0 * std.f64.sin(2.0 * std.f64.PI * 21000.0 * t) }
+                else if kind == 6 { 3.0 * std.f64.sin(2.0 * std.f64.PI * 45.0 * t) + 0.5 * noise }
+                // It gets louder and softer at every rate there is.
+                else if kind == 7 { 6.0 * noise * std.f64.sin(20.0 * t * t * 1000.0) }
+                else if kind == 8 { 2.0 * std.f64.sin(2.0 * std.f64.PI * 24000.0 * t * t) }
+                // The worst for a point between two samples: signs that all add up there.
+                else if kind == 9 { let k = n % 64; if k < 32 { if k % 2 == 0 { 1.5 } else { -1.5 } } else { if k % 2 == 0 { -1.5 } else { 1.5 } } }
+                else if kind == 10 { if n > 12000 { 1000000.0 * noise } else { 0.5 * noise } }
+                else if kind == 11 { if n % 5000 < 3 { 8.0 } else { 0.8 * std.f64.sin(2.0 * std.f64.PI * 200.0 * t) } }
+                else { if n % 100 == 0 { 0.0 / 0.0 } else { 2.0 * noise } }
+            x.push(v.to_f32())
+            // Only one side is loud now and then: both are turned down alike.
+            x.push(if kind % 3 == 0 { (0.1 * v).to_f32() } else { v.to_f32() })
+        }
+        for release in [5.0f64, 100.0, 1000.0] {
+            let y = l_through(x, release)
+            let top = l_top(y)
+            if top > -1.0 || top < -9.0 { text = "$text $kind/${release.to_u64()} ${hundredths(top)};" }
+            if y.len() != x.len() { text = "$text $kind length;" }
+            for n in 0..y.len() / 2 {
+                if y[2 * n].abs() > 0.8709637 || y[2 * n + 1].abs() > 0.8709637 { text = "$text $kind sample ${y[2 * n]};"; break }
+                if kind % 3 == 0 && kind < 12 && (y[2 * n + 1] - 0.1 * y[2 * n]).abs() > 0.000001 { text = "$text $kind sides;"; break }
+            }
+        }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a sound that stays under the ceiling comes out as it came in, on the frame, in blocks of any size" {
+    let text = ""
+    let (without, with_) = (m_play(l_song(false, "1")?, 60000, 64), l_song(true, "1")?)
+    for block in [1u64, 16, 37, 64, 512, 4096] { if !l_same(without, m_play(with_, 60000, block)) { text = "$text $block;" } }
+    // Loud, it is held, and the block size changes nothing.
+    let loud = l_song(true, "4")?
+    let x = m_play(loud, 60000, 64)
+    for block in [1u64, 37, 512] { if !l_same(x, m_play(loud, 60000, block)) { text = "$text loud $block;" } }
+    let much = m_play(plan_of(m_song(false, "{\"as\":\"up\",\"do\":\"lift\",\"db\":18},$L_TOP", ",\"mix\":{\"gain\":4}"))?, 60000, 64)
+    if (l_top(much) + 1.3).abs() > 0.25 { text = "$text top ${l_top(much)};" }
+    std.test.assert_eq(text, text == "", true)
+}
+test "with a ceiling one hears what the song has at the place it names, through a loop, a jump, Stop and Play" {
+    let text = ""
+    let plain = m_play(l_song(false, "1")?, 70000, 64)
+    for event in 0..5u64 { for top in [false, true] {
+        let p = l_song(top, "1")?
+        let shelf = h_tone()
+        let a = player_with(p, shelf, false)
+        if event == 1 { let _ = go_round(mut a, p, true, 6000, 18000) }
+        let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+        let (bad, late, turns, was) = (0u64, 0u64, 0u64, 0u64)
+        for k in 0..1500u64 {
+            if k == 500 && event == 2 { seek(mut a, p, 40001) }
+            if k == 500 && event == 3 { stand(mut a) }
+            if k == 900 && event == 3 { go(mut a, p) }
+            if k == 500 && event == 4 { stand(mut a); seek(mut a, p, 3000); go(mut a, p) }
+            let (here, came) = (place(a), arrived(a))
+            fill_with(mut a, p, shelf, mut l[..], mut r[..])
+            // The count goes up with the first block from the new place.
+            if here < was { turns = turns + 1 }
+            was = here
+            if event == 2 || event == 4 { if k >= 500 && arrived(a) == 0 { late = late + 1 }; if (arrived(a) == 1) != (if event == 2 { here >= 40001 } else { turns == 1 }) { bad = bad + 1000 } }
+            // Not where one place goes over into the other, nor while it stands.
+            if event == 1 && (here < 6300 || here > 17900) && k > 380 { continue }
+            if k >= 500 && (event == 2 || event == 4) && k < 530 || (event == 3 && k >= 500 && k < 930) { continue }
+            if (l[0] - plain[2 * here]).abs() > 0.00001 { bad = bad + 1; if bad == 1 { text = "$text event $event $top block $k at $here: ${l[0]} for ${plain[2 * here]};" } }
+        }
+        off(move shelf)
+        if bad > 0 || late > (if top { 7 } else { 0 }) || turns != (if event == 1 || event == 4 { 1 } else { 0 }) { text = "$text event $event $top: $bad bad, $late late, $turns turns;" }
+    } }
+    std.test.assert_eq(text, text == "", true)
+}
+// From one plan to the next and back while it plays; before every block what `place` says.
+priv fn l_there(p: Plan, q: Plan, ) -> (Vec<f32>, u64) {
+    let shelf = h_tone()
+    let a = player_with(p, shelf, false)
+    let x = hear(mut a, p, shelf, 10000, 64)
+    let b = player_ready(q, false)
+    take_over_with(mut b, q, shelf, mut a, p, shelf)
+    let bad = 0u64
+    if place(b) != 10000 { bad = 1 }
+    for k in 0..200u64 { if place(b) != 10000 + 37 * k { bad = bad + 1 }; for v in hear(mut b, q, shelf, 37, 37) { x.push(v) } }
+    let c = player_ready(p, false)
+    take_over_with(mut c, p, shelf, mut b, q, shelf)
+    for k in 0..200u64 { if place(c) != 17400 + 37 * k { bad = bad + 1 }; for v in hear(mut c, p, shelf, 37, 37) { x.push(v) } }
+    off(move shelf);
+    (x, bad)
+}
+test "a ceiling put in and taken out while the song plays: nothing is missing, nothing jumps" {
+    let text = ""
+    // Quiet: every sample is the one without it.
+    let plain = m_play(l_song(false, "1")?, 24800, 64)
+    for first in [false, true] {
+        let (x, bad) = l_there(l_song(first, "1")?, l_song(!first, "1")?)
+        let far = m_far(plain, x, 1.0)
+        if bad > 0 || far > 0.0000001 { text = "$text quiet $first $bad $far;" }
+    }
+    let (steady, held) = (m_play(l_song(false, "4")?, 24800, 64), m_play(l_song(true, "4")?, 24800, 64))
+    for first in [false, true] {
+        let (x, bad) = l_there(l_song(first, "4")?, l_song(!first, "4")?)
+        let own = std.f32.max(h_step(steady, 5000, 24000), h_step(held, 5000, 24000))
+        if bad > 0 || h_step(x, 5000, 24000) > 1.05 * own { text = "$text loud $first $bad ${h_step(x, 5000, 24000) / own};" }
+        for (from, to, on) in [(5000u64, 10000u64, first), (10300, 17400, !first), (18400, 24800, first)] { for n in 2 * from..2 * to {
+            if (x[n] - (if on { held[n] } else { steady[n] })).abs() > 0.0005 { text = "$text loud $first at ${n / 2}: ${x[n]} ${held[n]} ${steady[n]};"; break }
+        } }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "the lamp, the level and the sheet go by what comes out of the ceiling" {
+    let text = ""
+    for top in [false, true] {
+        let p = plan_of(m_song(false, if top { "{\"as\":\"up\",\"do\":\"lift\",\"db\":18},$L_TOP" } else { "{\"as\":\"up\",\"do\":\"lift\",\"db\":18}" }, ""))?
+        let shelf = h_tone()
+        let a = player_with(p, shelf, false)
+        if top { if eye_of(p, MASTER, "top", "top") is .Some(eye) { let _ = watch(mut a, p, 0, eye) } else { text = "$text eye;" } }
+        let x = hear(mut a, p, shelf, 20000, 64)
+        let loud = how_loud(mut a)
+        off(move shelf)
+        if (loud.overs > 0) == top || (loud.most - loudest_of(x)).abs() > 0.0000001 || a.parts[p.sum].loud != loud.most { text = "$text $top ${loud.overs} ${loud.most} ${a.parts[p.sum].loud} ${loudest_of(x)};" }
+        if !top { continue }
+        let wave: Vec<f32> = Vec.filled(WAVE, 0.0f32)
+        let s = look(mut a, p, 0, mut wave[..])
+        let off_ = 0.0f32
+        for k in 0..WAVE { off_ = std.f32.max(off_, (wave[k] - 0.5 * (x[2 * (20000 - WAVE + k)] + x[2 * (20000 - WAVE + k) + 1])).abs()) }
+        if !s.there || off_ > 0.0 || s.ahead != 0 || s.most_out != loud.most || !(s.most_in > 1.2) || !(s.tells[0] > 2.0) || s.tells[0] > 6.0 { text = "$text sheet $off_ ${s.ahead} ${s.most_in} ${s.most_out} ${s.tells[0]};" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "where a ceiling may stand" {
+    let text = ""
+    for (after, more, says) in [("$L_TOP,$M_LOW", "", "comes last"), ("$L_TOP,{\"as\":\"two\",\"do\":\"ceiling\"}", "", "comes last"), ("$M_LOW,$L_TOP", "", ""), (L_TOP, ",\"off\":[\"top\"]", "")] {
+        let said = try { let _ = plan_of(m_song(false, after, more))?; "" } catch { Wrong { why, .. } => move why }
+        if says == "" && said != "" || !said.contains(says) { text = "$text $after: $said;" }
+    }
+    let said = try { let _ = plan_of(c2_late(M_LIFT, "[[0,1]]", L_TOP))?; "" } catch { Wrong { why, .. } => move why }
+    if !said.contains("only the Master") { text = "$text group: $said;" }
+    std.test.assert_eq(text, text == "", true)
+}
+test "what is added or moved to the end of the Master goes in front of its ceiling, and back again to the last byte" {
+    let text = ""
+    let song = m_song(false, "$M_LOW,$L_TOP", "")
+    let cases: Vec<(str, Vec<str>, str)> = []
+    cases.push(("add", ["{\"add\":\"sounds.all.after\",\"item\":$M_ECHO}"], "low e top"))
+    cases.push(("add at", ["{\"add\":\"sounds.all.after\",\"item\":$M_ECHO,\"at\":0}"], "e low top"))
+    let (card, _) = card_added(song, "all", h_json("{\"title\":\"P\",\"knobs\":{},\"after\":[$M_CLIP]}"), "p", "effect", "")?
+    cases.push(("card", move card, "low p top"))
+    let two = h_json(song.encode().replace(M_LOW, "$M_LOW,$M_ECHO"))
+    let moved = card_moved(two, "all", "low", "")?
+    for k in 0..cases.len() + 1 {
+        let last = k == cases.len()
+        let (from, changes, wants) = if last { (two.clone(), moved.clone(), "e low top") } else { (song.clone(), cases[k].1.clone(), cases[k].2.clone()) }
+        let (next, back) = there_and_back(from, changes)?
+        let _ = plan_of(next)?
+        let names = ""
+        for c in cards_of(c_sound(next, "all")?) { if names != "" { names.push(" ") }; names.push(c.name) }
+        if names != wants { text = "$text $k: $names;" }
+        let (again, _) = there_and_back(next, back)?
+        if again.encode() != from.encode() { text = "$text $k back;" }
+    }
+    // The first ceiling goes to the very end.
+    let (first, _) = there_and_back(m_song(false, M_LOW, ""), ["{\"add\":\"sounds.all.after\",\"item\":$L_TOP}"])?
+    let _ = plan_of(first)?
+    std.test.assert_eq(text, text == "", true)
+}
+
+priv fn c_loop(top: bool) -> Plan fails { Wrong } {
+    let master = if top { ",\"master\":{\"sum\":true,\"sound\":\"end\"}" } else { "" }
+    plan_of(json("{\"one\":1,\"title\":\"T\",\"bpm\":120,\"beats\":16,\"lines\":{\"l\":[[0,0.2,50,60],[1,0.2,57,60]]},\"sounds\":{$H_SAW,\"end\":{\"title\":\"E\",\"knobs\":{},\"after\":[{\"as\":\"top\",\"do\":\"ceiling\"}]}},\"parts\":{\"a\":{\"sound\":\"s\",\"line\":\"l\",\"mix\":{\"gain\":0.2}}$master}}"))?
+}
+test "a loop that ends in silence keeps its length under a ceiling, turn after turn" {
+    let (plain, topped) = (c_loop(false)?, c_loop(true)?)
+    for block in [37u64, 64, 512] {
+        let (a, b) = (player_new(plain, false), player_new(topped, false))
+        assert(go_round(mut a, plain, true, 0, 48000) && go_round(mut b, topped, true, 0, 48000))
+        let (x, y) = (play(mut a, plain, 300000, block), play(mut b, topped, 300000, block))
+        assert(loudest_of(x) > 0.05)
+        std.test.assert_eq("blocks of $block, ${far(x, y)} apart", x == y, true)
+        std.test.assert_eq("the place", place(b), place(a))
+    }
+}
+test "after Stop the place goes on with what a ceiling still gives out, and never back" {
+    let p = c_loop(true)?
+    let a = player_new(p, false)
+    let _ = play(mut a, p, 30000, 1)
+    stand(mut a)
+    let (last, back) = (place(a), 0u64)
+    std.test.assert_eq("at once", last, 30000)
+    for _ in 0..50u64 { let _ = play(mut a, p, 1, 1); if place(a) < last { back = back + 1 }; last = place(a) }
+    go(mut a, p)
+    for _ in 0..400u64 { let _ = play(mut a, p, 1, 1); if place(a) < last { back = back + 1 }; last = place(a) }
+    std.test.assert_eq("went back", back, 0)
+    stand(mut a)
+    seek(mut a, p, 50000)
+    std.test.assert_eq("a jump while it stands", place(a), 50000)
+}

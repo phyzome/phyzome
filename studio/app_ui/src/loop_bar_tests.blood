@@ -1,0 +1,306 @@
+namespace app_ui
+
+priv fn looping(from: f64, to: f64) -> StudioState needs { std.sys.Fs } fails { live.LiveError, std.sys.IoError, std.Malformed } {
+    let app = new_window(.Light)?
+    app.loop_start_beat = from
+    app.loop_end_beat = to
+    app.loop_enabled = true
+    app
+}
+
+test "loop: every loop on screen, however narrow, can be taken by both ends and by its middle" {
+    provide { std.sys.Host } {
+        let app = looping(80.0, 84.0)?
+        let w: f32 = 948.0
+        for zoom in [360.0f64, 200.0, 64.0, 16.0] {
+            app.view.span_beats = zoom
+            app.view.from_beat = if zoom > 300.0 { 0.0 } else { 78.0 }
+            let (a, b) = (app.view.beat_to_x(80.0, w), app.view.beat_to_x(84.0, w))
+            assert loop_hold_at(app, a, 8.0, w) is .Start
+            assert loop_hold_at(app, b, 8.0, w) is .End
+            assert loop_hold_at(app, (a + b) * 0.5, 8.0, w) is .Middle
+            assert loop_hold_at(app, a - 9.0, 8.0, w) is .Outside
+            assert loop_hold_at(app, b + 9.0, 8.0, w) is .Outside
+            assert loop_hold_at(app, (a + b) * 0.5, LOOP_H + 1.0, w) is .Place
+        }
+    }
+}
+
+test "loop: taken away in the middle of a pull it is as before; let go it is told to the sound once" {
+    provide { std.sys.Host } {
+        let app = looping(80.0, 112.0)?
+        let w: f32 = 900.0
+        let x = app.view.beat_to_x(96.0, w)
+        app.loop_dirty = false
+        ruler_hand(mut app, 0u8, x, 8.0, w)
+        ruler_hand(mut app, 1u8, x + 100.0, 8.0, w)
+        assert app.loop_start_beat == 120.0 && app.loop_end_beat == 152.0 && !app.loop_dirty
+        ruler_hand(mut app, 3u8, x + 100.0, 8.0, w)
+        assert app.loop_start_beat == 80.0 && app.loop_end_beat == 112.0 && app.loop_enabled && !app.loop_dirty
+        // Back where it began is no click: it was pulled.
+        ruler_hand(mut app, 0u8, x, 8.0, w)
+        ruler_hand(mut app, 1u8, x + 100.0, 8.0, w)
+        ruler_hand(mut app, 2u8, x, 8.0, w)
+        assert app.loop_start_beat == 80.0 && app.loop_enabled && app.loop_dirty
+    }
+}
+
+test "loop: behind it the sound goes on, before its end it goes round, and touching it brings it back" {
+    provide { std.sys.Host } {
+        let app = looping(80.0, 112.0)?
+        assert app.loop_turns()
+        StudioState.seek_to(mut app, 112.0)
+        assert app.loop_passed && !app.loop_turns() && app.loop_enabled && app.loop_dirty
+        StudioState.seek_to(mut app, 111.0)
+        assert !app.loop_passed && app.loop_turns()
+        StudioState.seek_to(mut app, 200.0)
+        app.loop_changed()
+        assert app.loop_turns()
+    }
+}
+
+// The same song from outside, with fewer beats.
+priv fn reload(mut app: StudioState, beats: f64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError } { let song = new_song()?; song.beats = beats; app.apply_reloaded_song(move song, [false; 32], Vec.new(), Vec.new(), "") }
+
+test "loop: another song keeps what it can of it, and a pull half done goes back" {
+    provide { std.sys.Host } {
+        let app = looping(320.0, 360.0)?
+        app.loop_dirty = false
+        let w: f32 = 900.0
+        let x = app.view.beat_to_x(340.0, w)
+        ruler_hand(mut app, 0u8, x, 8.0, w)
+        ruler_hand(mut app, 1u8, x - 200.0, 8.0, w)
+        assert app.loop_start_beat < 300.0
+        reload(mut app, 346.0)?
+        // The last bar of this song has two beats.
+        assert app.loop_start_beat == 320.0 && app.loop_end_beat == 346.0 && app.loop_enabled && !app.loop_dirty && app.ruler.hold is .Nothing
+        let x = app.view.beat_to_x(330.0, w)
+        ruler_hand(mut app, 0u8, x, 8.0, w)
+        ruler_hand(mut app, 2u8, x + 300.0, 8.0, w)
+        assert app.loop_start_beat == 320.0 && app.loop_end_beat == 346.0
+        app.loop_start_beat = 340.0
+        app.loop_end_beat = 346.0
+        reload(mut app, 300.0)?
+        assert !app.has_loop() && !app.loop_enabled && loop_word(app, 500.0) == ""
+    }
+}
+
+test "loop: a key, another view or a stop during a pull puts it back first" {
+    provide { std.sys.Host } {
+        let w: f32 = 900.0
+        for what in 0..6u64 {
+            let app = looping(80.0, 112.0)?
+            let x = app.view.beat_to_x(96.0, w)
+            ruler_hand(mut app, 0u8, x, 8.0, w)
+            ruler_hand(mut app, 1u8, x + 100.0, 8.0, w)
+            assert app.loop_start_beat == 120.0
+            let cm = ui.Cmds.new<StudioMsg>()
+            match what {
+                0 => ui.App.on(mut app, StudioMsg.ToggleLoop, mut cm),
+                1 => ui.App.on(mut app, StudioMsg.Stop, mut cm),
+                4 => ui.App.on(mut app, StudioMsg.ToggleKeysSheet, mut cm),
+                5 => ui.App.on(mut app, StudioMsg.HandleEscape, mut cm),
+                2 => ui.App.on(mut app, StudioMsg.OpenInstrument { index: 3u64 }, mut cm),
+                _ => StudioState.seek_to(mut app, 130.0),
+            }
+            assert app.loop_start_beat == 80.0 && app.loop_end_beat == 112.0 && app.loop_enabled == (what != 0) && app.ruler.hold is .Nothing
+            assert app.loop_passed == (what == 3) && !app.quit
+            // The rest of the pull is nobody's.
+            ruler_hand(mut app, 2u8, x + 200.0, 8.0, w)
+            assert app.loop_start_beat == 80.0
+        }
+    }
+}
+
+test "loop: a click just before its end stays inside, and L begins at the bar where the sound stands" {
+    provide { std.sys.Host } {
+        let app = looping(80.0, 112.0)?
+        let w: f32 = 900.0
+        for beat in [110.5f64, 111.9] {
+            ruler_hand(mut app, 0u8, app.view.beat_to_x(beat, w), LOOP_H + 8.0, w)
+            ruler_hand(mut app, 2u8, app.view.beat_to_x(beat, w), LOOP_H + 8.0, w)
+            assert app.head_beat == 108.0 && !app.loop_passed
+        }
+        let new = looping(0.0, 0.0)?
+        new.loop_enabled = false
+        new.head_beat = 91.99998
+        toggle_loop(mut new)
+        assert new.loop_start_beat == 92.0 && new.loop_end_beat == 108.0 && new.loop_enabled
+    }
+}
+
+test "loop: the words fit the bar and name only a whole section" {
+    provide { std.sys.Host } {
+        let app = looping(80.0, 144.0)?
+        assert loop_word(app, 200.0) == "drop 1 · 16 bars"
+        assert loop_word(app, 80.0) == "16 bars" && loop_word(app, 40.0) == "16" && loop_word(app, 12.0) == ""
+        app.loop_end_beat = 84.0
+        assert loop_word(app, 200.0) == "1 bar"
+        // A section beside the bars is looped in whole bars, and still has its name.
+        app.song.sections[1].end_beat = 78.0
+        app.song.sections[2].start_beat = 78.0
+        let .Some((from, to)) = section_bars(app, 100.0) else { assert false; return }
+        put_loop(mut app, from, to)
+        assert app.loop_start_beat == 76.0 && app.loop_end_beat == 144.0 && loop_word(app, 200.0) == "drop 1 · 17 bars"
+    }
+}
+
+priv fn press_play(mut app: StudioState, mut cm: ui.Cmds<StudioMsg>) { ui.App.on(mut app, StudioMsg.TogglePlay, mut cm) }
+
+test "Play begins at the loop's start, or once at a place chosen while paused" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        let cm = ui.Cmds.new<StudioMsg>()
+        // No loop: on from where it was.
+        app.seek_to(50.0)
+        press_play(mut app, mut cm)
+        app.head_beat = 60.0
+        press_play(mut app, mut cm)
+        press_play(mut app, mut cm)
+        assert app.playing && app.head_beat == 60.0
+        press_play(mut app, mut cm)
+        // A loop made while paused, and one turned on: its start. Turned off: from the playhead.
+        app.loop_start_beat = 80.0
+        app.loop_end_beat = 112.0
+        app.loop_enabled = true
+        app.loop_changed()
+        press_play(mut app, mut cm)
+        assert app.head_beat == 80.0
+        app.head_beat = 91.0
+        press_play(mut app, mut cm)
+        assert !app.playing && app.head_beat == 91.0
+        ui.App.on(mut app, StudioMsg.ToggleLoop, mut cm)
+        press_play(mut app, mut cm)
+        assert app.head_beat == 91.0
+        press_play(mut app, mut cm)
+        ui.App.on(mut app, StudioMsg.ToggleLoop, mut cm)
+        press_play(mut app, mut cm)
+        assert app.head_beat == 80.0
+        press_play(mut app, mut cm)
+        // Chosen while paused, in the loop and behind it: there, once.
+        for place in [100.0f64, 200.0] {
+            app.seek_to(place)
+            press_play(mut app, mut cm)
+            assert app.head_beat == place && app.loop_passed == (place > 112.0)
+            press_play(mut app, mut cm)
+            press_play(mut app, mut cm)
+            assert app.head_beat == 80.0 && !app.loop_passed
+            press_play(mut app, mut cm)
+        }
+        // By the keys for a bar, too. Chosen while it plays, it counts for that time only.
+        ui.App.on(mut app, StudioMsg.StepForward, mut cm)
+        press_play(mut app, mut cm)
+        assert app.head_beat == 84.0
+        app.seek_to(96.0)
+        press_play(mut app, mut cm)
+        press_play(mut app, mut cm)
+        assert app.head_beat == 80.0
+        ui.App.on(mut app, StudioMsg.Stop, mut cm)
+        assert !app.playing && app.head_beat == 80.0
+        press_play(mut app, mut cm)
+        assert app.head_beat == 80.0
+    }
+}
+
+test "a bar back or on while it plays leaves the place Stop goes to; a click in the ruler sets it" {
+    provide { std.sys.Host } {
+        let s = new_window(.Light)?
+        s.seek_to(16.0)
+        start_playing(mut s)
+        rc_send(mut s, StudioMsg.StepForward)
+        rc_send(mut s, StudioMsg.StepForward)
+        assert s.head_beat > 20.0 && s.played_from == 16.0
+        s.seek_to(40.0)
+        rc_send(mut s, StudioMsg.StepBack)
+        rc_send(mut s, StudioMsg.Stop)
+        assert !s.playing && s.head_beat == 40.0
+        // Jumped while nothing plays: Play begins there, and Stop goes back there.
+        rc_send(mut s, StudioMsg.StepForward)
+        let at = s.head_beat
+        start_playing(mut s)
+        assert s.played_from == at && at > 40.0
+    }
+}
+
+test "Stop goes back to where Play began, and when nothing plays to the first bar" {
+    provide { std.sys.Host } {
+        let app = new_window(.Light)?
+        let cm = ui.Cmds.new<StudioMsg>()
+        app.seek_to(50.0)
+        press_play(mut app, mut cm)
+        app.head_beat = 60.0
+        ui.App.on(mut app, StudioMsg.Stop, mut cm)
+        assert !app.playing && app.head_beat == 50.0
+        // Again and again, Play begins at the same place.
+        press_play(mut app, mut cm)
+        assert app.head_beat == 50.0
+        app.head_beat = 58.0
+        // Paused and on again: it is still the same going, and Stop goes back to its beginning.
+        press_play(mut app, mut cm)
+        press_play(mut app, mut cm)
+        assert app.head_beat == 58.0
+        app.head_beat = 59.0
+        ui.App.on(mut app, StudioMsg.Stop, mut cm)
+        assert !app.playing && app.head_beat == 50.0
+        // Paused somewhere is stopped: to the start at once.
+        press_play(mut app, mut cm)
+        app.head_beat = 59.0
+        press_play(mut app, mut cm)
+        ui.App.on(mut app, StudioMsg.Stop, mut cm)
+        assert app.head_beat == 0.0
+        // A third time stays there.
+        ui.App.on(mut app, StudioMsg.Stop, mut cm)
+        assert app.head_beat == 0.0
+        press_play(mut app, mut cm)
+        assert app.head_beat == 0.0
+        // Gone somewhere while it plays: back to there.
+        app.seek_to(120.0)
+        app.head_beat = 131.0
+        ui.App.on(mut app, StudioMsg.Stop, mut cm)
+        assert app.head_beat == 120.0
+        // The engine counts in whole frames and names the place a hair beside it: once more is still once more.
+        app.head_beat = 119.999993
+        ui.App.on(mut app, StudioMsg.Stop, mut cm)
+        assert app.head_beat == 0.0
+        // With a loop on: its start, however often.
+        app.loop_start_beat = 80.0
+        app.loop_end_beat = 112.0
+        app.loop_enabled = true
+        app.loop_changed()
+        press_play(mut app, mut cm)
+        app.head_beat = 90.0
+        for _ in 0..2u64 {
+            ui.App.on(mut app, StudioMsg.Stop, mut cm)
+            assert app.head_beat == 80.0
+        }
+        // The loop off again: Play goes on from there, and Stop comes back to it.
+        ui.App.on(mut app, StudioMsg.ToggleLoop, mut cm)
+        press_play(mut app, mut cm)
+        app.head_beat = 95.0
+        ui.App.on(mut app, StudioMsg.Stop, mut cm)
+        assert app.head_beat == 80.0
+    }
+}
+
+test "the keys for a bar: one press is one bar, held they run on and stop at both ends, with and without a loop" {
+    provide { std.sys.Host } {
+        for (playing, round) in [(false, false), (true, false), (true, true)] {
+            let app = new_window(.Light)?
+            let end = app.total_beats()
+            if round { app.loop_start_beat = 32.0; app.loop_end_beat = 64.0; app.loop_enabled = true; app.loop_changed() }
+            app.playing = playing
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+            w.prefer(.Instant)
+            let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+            for (ch, from, one, far) in [(46u32, 40.0f64, 44.0f64, end), (44u32, 40.0, 36.0, 0.0f64)] {
+                app.seek_to(from)
+                w.input(mut app, ui.Input.Key { key: .Char { ch } })
+                assert app.head_beat == one
+                // A key that is held comes again and again.
+                for _ in 0..200u64 { w.input(mut app, ui.Input.Key { key: .Char { ch } }) }
+                assert (app.head_beat - far).abs() < 4.01 && app.head_beat >= 0.0 && app.head_beat <= end
+            }
+        }
+    }
+}

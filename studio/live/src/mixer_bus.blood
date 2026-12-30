@@ -1,0 +1,36 @@
+namespace live
+
+pub const MAX_PARTS: u64 = 32
+
+/// Which tracks the hand has muted and which play alone, one bit each. The window writes it and the player reads it; nobody waits.
+/// Volume and pan are knobs like all others and go over the SettingsBus.
+pub struct MixerBus {
+    priv mutes: std.sync.Atomic<u32>,
+    priv solos: std.sync.Atomic<u32>,
+}
+
+pub fn MixerBus.new() -> MixerBus { MixerBus { mutes: std.sync.Atomic.new<u32>(0u32), solos: std.sync.Atomic.new<u32>(0u32) } }
+
+priv fn mask_set_bit(mask: std.sync.Atomic<u32>, part_idx: u64, on: bool) {
+    if part_idx >= MAX_PARTS { return }
+    let bit = 1u32 << part_idx.to_u32()
+    loop {
+        let cur = mask.load(.Acquire)
+        let next = if on { cur | bit } else { cur & (0xffffffffu32 ^ bit) }
+        if next == cur { return }
+        let (_, ok) = mask.compare_exchange(cur, next, .AcqRel, .Acquire)
+        if ok { return }
+    }
+}
+
+pub fn MixerBus.set_mute(bus: MixerBus, part_idx: u64, mute: bool) { mask_set_bit(bus.mutes, part_idx, mute) }
+
+pub fn MixerBus.set_solo(bus: MixerBus, part_idx: u64, solo: bool) { mask_set_bit(bus.solos, part_idx, solo) }
+
+pub fn MixerBus.get_mute(bus: MixerBus, part_idx: u64) -> bool { part_idx < MAX_PARTS && (bus.mute_mask() & (1u32 << part_idx.to_u32())) != 0u32 }
+
+pub fn MixerBus.get_solo(bus: MixerBus, part_idx: u64) -> bool { part_idx < MAX_PARTS && (bus.solo_mask() & (1u32 << part_idx.to_u32())) != 0u32 }
+
+pub fn MixerBus.mute_mask(bus: MixerBus) -> u32 { bus.mutes.load(.Acquire) }
+
+pub fn MixerBus.solo_mask(bus: MixerBus) -> u32 { bus.solos.load(.Acquire) }

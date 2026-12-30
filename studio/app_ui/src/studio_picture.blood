@@ -1,0 +1,119 @@
+namespace app_ui
+
+// The window drawn from what it knows.
+
+priv fn studio_rgb(day: u32, theme: ui.tokens.Theme) -> u32 {
+    match theme {
+        .Light => day,
+        .Dark => studio_night_rgb(day),
+    }
+}
+
+// ---------------------------------------------------------------- drawing
+
+priv fn col_of(day: u32, theme: ui.tokens.Theme) -> ui.Color {
+    studio_color(day, theme)
+}
+
+priv fn txt(mut v: ui.View<StudioMsg>, key: str, text: str, size: f32, face: u8, day: u32, theme: ui.tokens.Theme) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(size, face),
+        color: .Some(col_of(day, theme)),
+    })
+    v.text(key, text, st)
+}
+
+priv fn txt_fixed(mut v: ui.View<StudioMsg>, key: str, text: str, w: f32, size: f32, face: u8, align: ui.TextAlign, day: u32, theme: ui.tokens.Theme) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(size, face, align),
+        color: .Some(col_of(day, theme)),
+    })
+    v.text_box(key, text, .Fixed(w), .Fixed(size * 1.35), st)
+}
+
+priv fn hair(mut v: ui.View<StudioMsg>, key: str, w: ui.Sizing, h: ui.Sizing, day: u32, theme: ui.tokens.Theme) {
+    let st = v.style(ui.Style { bg: .Some(col_of(day, theme)) })
+    v.rect(key, ui.Box { style: st, w, h })
+}
+
+/// Left and right of the whole window: the bar, the strip, the song and all that stands below it end here.
+pub const SONG_EDGE: f32 = 0.0
+
+priv fn draw_studio_main(s: StudioState, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme, narrow: bool, chassis_w: f32, lane_w: f32, vh: f32) {
+    let cheeks = v.style(ui.Style {
+        bg: .Some(col_of(ENAMEL, th)),
+        pad: ui.Insets { left: SONG_EDGE, top: 0.0, right: SONG_EDGE, bottom: foot_air(s) },
+    })
+    v.col("root", ui.Box { style: cheeks, w: .Fill, h: .Fill }) { mut v =>
+        bind_keys(s, mut v)
+
+        let enamel = v.style(ui.Style { bg: .Some(col_of(ENAMEL, th)) })
+        v.col("chassis", ui.Box { style: enamel, w: .Fill, h: .Fill }) { mut v =>
+            // Under this the row has no room for the title of the song and the name of the section.
+            draw_header(s, mut v, narrow, chassis_w < 1390.0)
+            draw_banner(s, mut v)
+            draw_strip(s, mut v, lane_w)
+            draw_ruler(s, mut v, lane_w)
+            let beside = v.style(ui.Style { bg: .Some(song_paper(th)), pad: ui.Insets { left: s.panel_w(), top: 0.0, right: 0.0, bottom: 0.0 } })
+            v.scroll("tracks", ui.Box { style: beside, w: .Fill, h: .Fill }) { mut v =>
+                let n = s.song.parts.len()
+                if n == 0u64 {
+                    draw_first_steps(s, mut v, lane_w, th)
+                }
+                for i in 0..n {
+                    draw_track(s, mut v, i, lane_w)
+                }
+                draw_free_rows(s, mut v, lane_w, song_foot(s, vh) - (if s.notes.open { below_height(s, vh) } else { 0.0 }) - HEAD_H - banner_h(s) - STRIP_H - RULER_H)
+            }
+            if s.notes.open {
+                let high = below_height(s, vh)
+                draw_below_line(s.panel_w(), mut v, chassis_w, high, song_foot(s, vh), th)
+                draw_notes_drawer(s, mut v, high - 10.0, chassis_w - s.panel_w())
+            }
+            draw_master(s, mut v, lane_w, vh)
+            draw_cards(s, mut v, chassis_w, vh, th)
+        }
+    }
+}
+
+// The second press of a double click on a name is nobody's, whatever has come under the pointer meanwhile. Only there: all else hears at once.
+priv fn draw_settling(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32) {
+    let known = s.settled_at != 0u64
+    let (left, top) = if known { (std.f32.max(0.0, s.settle_x - 12.0), std.f32.max(0.0, s.settle_y - 12.0)) } else { (0.0f32, HEAD_H + STRIP_H + RULER_H) }
+    let (wide, high) = if known { (24.0f32, 24.0f32) } else { (vw, vh - top) }
+    let over = v.style(ui.Style { blocks_input: false, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } })
+    v.col("settling", ui.Box { style: over, w: .Fixed(vw), h: .Fixed(vh) }) { mut v =>
+        v.col("cover", ui.Box { w: .Fixed(wide), h: .Fixed(high) }) { mut v => v.space() }
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+            match ev.kind { .Down { .. } => ui.Reply.Take, _ => ui.Reply.Pass }
+        })
+    }
+}
+
+priv fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let th = s.theme
+    let vp = v.vp()
+    let vw = if vp.w > 200.0 { vp.w } else { STUDIO_W }
+    let vh = if vp.h > 200.0 { vp.h } else { STUDIO_H }
+    let narrow = vw < NARROW_W
+    let chassis_w = vw - 2.0 * SONG_EDGE
+    let lane_w = std.f32.max(120.0, chassis_w - MIX_W - s.panel_w())
+
+    v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        draw_studio_main(s, mut v, th, narrow, chassis_w, lane_w, vh)
+        draw_goes_on(s, mut v, vw, lane_w, th)
+        draw_panel(s, mut v, vh, th)
+        draw_sound_window(s, mut v, vw, vh, lane_w, th)
+        draw_chain_over(s, mut v, vw, vh, th)
+        if s.settling { draw_settling(s, mut v, vw, vh) }
+        draw_tool_list(s, mut v, vw, vh, th)
+        if s.show_keys_sheet { draw_keys_sheet(s, mut v, vw, vh) }
+        draw_rested(s, mut v, vw, vh, th)
+        draw_said_near(s, mut v, vw, vh, th)
+        draw_button_marks(s, mut v)
+    }
+    // A click on nothing closes the window of the input; one on something does what that is for, see `leaves_input`.
+    if s.input_open {
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> { match ev.kind { .Down { .. } => ui.Reply.Send(StudioMsg.Chain { step: ChainStep.Close }), _ => ui.Reply.Pass } })
+    }
+}

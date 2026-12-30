@@ -1,0 +1,86 @@
+namespace app_ui
+
+// What another program, an AI agent for example, has changed in the song: at the left of the strip, so that no row moves. It says
+// what changed, on two lines if need be, and waits for an answer. Where its place is too small it takes the whole strip
+// until it is answered: the rows stand still under the hand all the same.
+
+priv const CHANGE_FROM: f32 = 400.0
+// So much of a sentence fits on its two lines.
+priv const CHANGE_WORDS: u64 = 84
+
+/// Whether the question stands in the strip and not in a bar of its own.
+pub fn change_has_room(s: StudioState) -> bool { s.has_external_changes && !s.file_broken && !s.rec.stuck }
+
+/// Whether it stands at the left of it, beside the song in small.
+fn change_beside(s: StudioState) -> bool {
+    s.panel_w() + MIX_W >= CHANGE_FROM && s.change_summary.len() <= CHANGE_WORDS
+}
+
+fn draw_change_card(s: StudioState, mut v: ui.View<StudioMsg>, wide: f32, th: ui.tokens.Theme) {
+    let paper = v.style(ui.Style { bg: .Some(col_of(STUDIO_AGENT_PAPER, th)), pad: ui.Insets { left: SIDE, top: 0.0, right: 8.0, bottom: 0.0 } })
+    v.row("change", ui.Box { style: paper, w: .Fixed(wide), h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        v.rect("dot", ui.Box { style: v.style(ui.Style { bg: .Some(col_of(STUDIO_AGENT, th)), corners: .Rounded, radius: 3.5 }), w: .Fixed(7.0), h: .Fixed(7.0) })
+        let room = wide - SIDE - 8.0 - 15.0 - 52.0 - 64.0 - 74.0 - 24.0
+        let said = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(track_ink(th)) })
+        v.col("says", ui.Box { w: .Fixed(room), h: .Hug, gap: 1.0 }) { mut v =>
+            let soft = s.notice_text.starts_with("Changed by another program")
+            // Something else that was said meanwhile keeps the first line. Of several tracks all are named there, and what there
+            // is to say of them follows as far as it has room.
+            let names = if v.measure_text(s.change_summary, ui.Font.sized(11.5, ui.FACE_SEMIBOLD)) > room { changed_names(s, mut v, room) } else { "" }
+            if s.notice_text == HELD_EVEN { v.text_box("msg", s.notice_text.clone(), .Fixed(room), .Hug, said) } else if s.notice_text != "" && s.notice_text != s.change_summary && !soft {
+                v.text_box("notice", s.notice_text.clone(), .Fixed(room), .Fixed(15.0), v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(track_soft(th)) }))
+                v.text_box("msg", s.change_summary.clone(), .Fixed(room), .Fixed(15.0), said)
+            } else if names != "" {
+                v.text_box("tracks", names, .Fixed(room), .Fixed(15.0), said)
+                v.text_box("msg", s.change_summary.clone(), .Fixed(room), .Fixed(15.0), v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(track_ink(th)) }))
+            } else { v.text_box("msg", s.change_summary.clone(), .Fixed(room), .Hug, said) }
+            // A press on the words leads to what changed.
+            v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> { match ev.kind { .Down { button: .Left, .. } => ui.Reply.Send(StudioMsg.ShowChange), _ => ui.Reply.Pass } })
+        }
+        before_key(s, mut v, 52.0, 22.0, th)
+        word_key(mut v, "keep", "Keep (K)", .None, .Pale, 64.0, 22.0, 11.0, th, StudioMsg.KeepChanges)
+        word_key(mut v, "refuse", "Refuse (R)", .None, .Clear, 74.0, 22.0, 11.0, th, StudioMsg.RefuseChanges)
+    }
+}
+
+/// Studio says what closing would lose.
+fn StudioState.warns(s: StudioState) -> bool { s.warning != "" && s.warning == s.notice_text }
+
+// Looks as `word_key` does, and takes no click.
+priv fn still_key(mut v: ui.View<StudioMsg>, key: str, word: str, ground: Ground, w: f32, th: ui.tokens.Theme) {
+    let (rest, _, _, ink) = grounds(ground, th)
+    v.text_box(key, word, .Fixed(w), .Fixed(22.0), v.style(ui.Style { bg: .Some(rest), radius: 9.0, corners: .Rounded, pad: ui.Insets { left: 2.0, top: 2.75, right: 2.0, bottom: 2.75 }, font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center), color: .Some(ink) }))
+}
+
+/// That has to be read before anybody closes again: it takes the whole strip, on two lines if need be. The answers to another program's change stay
+/// at its right.
+fn draw_warning(s: StudioState, mut v: ui.View<StudioMsg>, wide: f32, th: ui.tokens.Theme) {
+    let paper = v.style(ui.Style { bg: .Some(col_of(STUDIO_AGENT_PAPER, th)), pad: ui.Insets { left: SIDE, top: 0.0, right: 8.0, bottom: 0.0 } })
+    v.row("warning", ui.Box { style: paper, w: .Fixed(wide), h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        let asks = change_has_room(s)
+        let room = wide - SIDE - 8.0 - if asks { 64.0 + 74.0 + 16.0 } else { 0.0 }
+        v.text_box("says", s.warning.clone(), .Fixed(room), .Hug, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(track_ink(th)) }))
+        if asks && s.warning_new {
+            still_key(mut v, "keep_soon", "Keep (K)", .Pale, 64.0, th)
+            still_key(mut v, "refuse_soon", "Refuse (R)", .Clear, 74.0, th)
+        } else if asks {
+            word_key(mut v, "keep", "Keep (K)", .None, .Pale, 64.0, 22.0, 11.0, th, StudioMsg.KeepChanges)
+            word_key(mut v, "refuse", "Refuse (R)", .None, .Clear, 74.0, 22.0, 11.0, th, StudioMsg.RefuseChanges)
+        }
+    }
+}
+
+/// `Changed: bass, kick` and how many more there are; empty where it is about one track only.
+fn changed_names(s: StudioState, mut v: ui.View<StudioMsg>, room: f32) -> str {
+    let names: Vec<str> = []
+    for i in 0..std.num.min(32u64, s.song.parts.len()) { if s.changed_parts[i] { names.push(live.track_read(s.song.parts[i])) } }
+    if names.len() < 2u64 { return "" }
+    let out = "Changed: ${names[0]}"
+    for k in 1..names.len() {
+        let more = "$out, ${names[k]}"
+        let left = names.len() - k - 1u64
+        if v.measure_text(if left == 0u64 { more } else { "$more and $left more" }, ui.Font.sized(11.5, ui.FACE_SEMIBOLD)) > room { return "$out and ${left + 1u64} more" }
+        out = more
+    }
+    out
+}

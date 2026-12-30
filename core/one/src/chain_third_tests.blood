@@ -1,0 +1,268 @@
+namespace one
+
+// The row of cards, and squeeze, highs, lows. Made-up sound only.
+priv fn c3_of(knobs: str, pieces: str, after: str, more: str) -> std.json.Value { c2_song("{\"title\":\"M\"$more,\"knobs\":{$knobs}${if pieces == "" { "" } else { ",\"pieces\":{$pieces}" }},\"after\":[$after]}", C2_LEAD) }
+priv fn c3_try(song: std.json.Value, part: str, card: str) -> str {
+    try { let (kind, saved) = card_saved(song, part, card)?; let _ = h_add(h_song(), saved, "again", kind, "")?; "" } catch { Wrong { at, why } => "$at $why" }
+}
+
+test "a piece that says its level in a sound that does not can be taken away" {
+    let v = c3_of("", "\"x\":{\"title\":\"X\",\"kind\":\"amp\",\"made_for\":{\"peak\":-12}}", "{\"as\":\"xa\",\"piece\":\"x\",\"do\":\"push\",\"amount\":0.2}", "")
+    let _ = plan_of(v)?
+    let said = c2_says(v, card_gone(v, "mine", "x")?)
+    std.test.assert_eq(said, said == "", true)
+}
+test "a saved piece may have had a knob called set, line, sound or drawn after its own name" {
+    let text = ""
+    for n in ["set", "line", "sound", "drawn"] {
+        let v = c3_of("\"x_$n\":${c2_knob("")}", "\"x\":{\"title\":\"X\",\"kind\":\"pedal\"}", "{\"as\":\"xa\",\"piece\":\"x\",\"do\":\"push\",\"amount\":\"x_$n\"}", "")
+        let _ = plan_of(v)?
+        let said = c3_try(v, "lead", "x")
+        if said != "" { text = "$text $said;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a room that hears the amp hears the second amp too" {
+    let v = h_add(h_add(h_add(h_song(), H_DRIVE, "drive", "pedal", "")?, H_AMP, "amp", "amp", "")?, H_SWING, "swing", "pedal", "")?
+    let w = h_after(v, ["{\"add\":\"sounds.mine.after\",\"item\":{\"as\":\"hall\",\"do\":\"room\",\"hears\":\"amp\"}}"])?
+    let x = h_add(w, H_HEAVY, "heavy", "amp", "")?
+    std.test.assert_eq("row ${h_row(x)}, ears ${h_ears(x)}", h_ears(x).ends_with("hall<heavy"), true)
+}
+priv fn c3_made(recipe: str, db: u64) -> str { let t = recipe.replace("\"made_for\":{\"peak\":-12},", ""); if db == 0 { t } else { t.replace("\"knobs\":", "\"made_for\":{\"peak\":-$db},\"knobs\":") } }
+test "wild steps with other levels: the sound's level is that of its pieces, every piece can be saved, all goes back" {
+    let recipes = [H_GATE, H_DRIVE, H_AMP, H_HEAVY, H_SWING, H_RADIO, H_BASS, H_EVEN]
+    let (text, done, saved, refused) = ("", 0u64, 0u64, 0u64)
+    for seed in 1..5u64 {
+        let v = h_after(h_song(), ["{\"set\":\"twin.off\",\"to\":[]}"])?
+        let first = v.encode()
+        let wild = 7919 * seed
+        let (texts, backs): (Vec<str>, Vec<Vec<str>>) = ([], [])
+        for _ in 0..50u64 {
+            wild = (wild * 1103515245 + 12345) % 2147483648
+            let (what, pick, part) = ((wild / 7) % 7, wild / 64, if wild % 3 == 0 { "lead" } else { "twin" })
+            let cards = cards_of(h_sound(v))
+            let many = cards.len()
+            let name = if many == 0 { "" } else { cards[pick % many].name.clone() }
+            let to = if many == 0 || pick % 4 == 0 { "" } else { cards[(pick / 5) % many].name.clone() }
+            let changes: Vec<str> = []
+            if what < 3 || many == 0 { let k = pick % 8; let (c, _) = card_added(v, "mine", h_json(c3_made(recipes[k], 6 * ((pick / 11) % 4))), ["drive", "voice", "key"][(pick / 3) % 3], if k == 2 || k == 3 || k == 6 { "amp" } else { "pedal" }, to)?; changes = move c }
+            else if what == 3 { changes = card_moved(v, "mine", name, to)? }
+            else if what == 4 { let items = c_items(h_sound(v)); let b = c_text(items[pick % items.len()], "as"); changes = card_switched(v, part, name, pick % 2 == 0)?; if pick % 5 == 0 { changes = ["{\"set\":\"parts.lead.off\",\"to\":[\"$b\"]}"] } }
+            else if what == 5 { changes = card_gone(v, "mine", name)? }
+            else { let ks = c_keys(h_sound(v), "knobs"); if ks.is_empty() { continue }; let k = ks[pick % ks.len()].clone(); let c: Vec<str> = ["{\"set\":\"parts.lead.drawn\",\"to\":{\"$k\":[]}}"]; changes = move c }
+            let (next, back, _) = changed_back(v, changes) catch { Wrong { at, why } => { refused = refused + 1; if !why.contains("at most") && !at.contains("drawn") { text = "$text $at $why;" }; continue } }
+            done = done + 1
+            texts.push(v.encode())
+            backs.push(move back)
+            v = move next
+            let (level, own) = (c_level(h_sound(v), ""), if h_sound(v).get_view("made_for") is .Some(x) { x.encode() } else { "" })
+            if level != own { text = "$text level $own, pieces $level;" }
+            for c in cards_of(h_sound(v)) { if c.piece { saved = saved + 1; let said = c3_try(v, "lead", c.name); if said != "" { text = "$text ${c.name}: $said;" } } }
+        }
+        for i in 0..backs.len() { let k = backs.len() - 1 - i; let (was, _) = changed_all(v, backs[k])?; v = move was; if v.encode() != texts[k] { text = "$text back $seed $k;" } }
+        std.test.assert_eq("first", v.encode(), first)
+    }
+    std.test.assert_eq("$done done, $refused refused, $saved saved:$text", text == "" && done > 80, true)
+}
+test "two cards sharing knobs: the first leaves them, the second takes them" {
+    let a = "{\"as\":\"xa\",\"piece\":\"x\",\"do\":\"push\",\"amount\":\"x_tone * wide\"},{\"as\":\"ya\",\"piece\":\"y\",\"do\":\"push\",\"amount\":\"wide * 0.5 + x_tone\"}"
+    let v = c3_of("\"x_tone\":${c2_knob("")},\"wide\":${c2_knob("")}", "\"x\":{\"title\":\"X\",\"kind\":\"pedal\",\"main\":[\"wide\"]},\"y\":{\"title\":\"Y\",\"kind\":\"pedal\",\"main\":[\"wide\",\"x_tone\"]}", a, "")
+    for order in [("x", "y"), ("y", "x")] {
+        let w = h_after(v, card_gone(v, "mine", order.0)?)?
+        std.test.assert_eq("both there", c2_has(w, "x_tone") && c2_has(w, "wide"), true)
+        let x = h_after(w, card_gone(w, "mine", order.1)?)?
+        std.test.assert_eq("both gone", c2_has(x, "x_tone") || c2_has(x, "wide"), false)
+    }
+    std.test.assert_eq("saved", "${c3_try(v, "lead", "x")}${c3_try(v, "lead", "y")}", "")
+}
+
+// ---- lows
+priv const C3_UP: str = "{\"as\":\"up\",\"do\":\"lift\",\"db\":12},"
+priv const C3_HI: str = "{\"as\":\"above\",\"do\":\"highs\",\"hz\":HZ},"
+priv const C3_DRIVE: str = "{\"as\":\"bend\",\"do\":\"push\",\"amount\":0.4},"
+priv const C3_MORE: str = "{\"as\":\"bend2\",\"do\":\"push\",\"amount\":0.2},"
+priv const C3_LOW: str = "{\"as\":\"below\",\"do\":\"lows\",\"hz\":HZ,\"hears\":\"EAR\"}"
+priv fn c3_low(row: str, hz: str, ear: str) -> std.json.Value { c3_of("", "", row.replace("HZ", hz).replace("EAR", ear), "") }
+priv struct C3Case { name: str, p: Plan, q: Plan }
+priv fn c3_rough(p: Plan, q: Plan, wait: u64, jump: u64) -> (f32, f32) {
+    let shelf = h_tone()
+    let (own, most, end) = c2_twice(p, q, shelf, wait, jump)
+    let (_, one_, _) = c2_twice(p, p, shelf, wait, jump)
+    let (_, two_, _) = c2_twice(q, q, shelf, wait, jump)
+    off(move shelf)
+    (most, std.f32.max(std.f32.max(own, end), std.f32.max(one_, two_)))
+}
+priv fn c3_between(low: str) -> (str, u64) fails { Wrong } {
+    let (text, bad, tried, worst) = ("", 0u64, 0u64, 0.0f32)
+    let cases: Vec<C3Case> = []
+    for late in ["", "{\"as\":\"tunes\",\"do\":\"retune\",\"to\":0},"] { for hz in ["250", "1000", "4000"] {
+        let v = c3_low("$late$C3_UP$C3_HI$C3_DRIVE$C3_MORE$low", hz, "up")
+        for (what, next) in [("up off", h_after(v, card_switched(v, "lead", "up", false)?)?), ("up gone", h_after(v, card_gone(v, "mine", "up")?)?), ("drive off", h_after(v, card_switched(v, "lead", "bend", false)?)?), ("both drives off", h_after(v, ["{\"set\":\"lead.off\",\"to\":[\"bend\",\"bend2\"]}"])?), ("drive last", h_after(v, card_moved(v, "mine", "bend", "")?)?), ("up last", h_after(v, card_moved(v, "mine", "up", "")?)?), ("lows off", h_after(v, card_switched(v, "lead", "below", false)?)?), ("lows to dry", if late == "" { h_after(v, ["{\"set\":\"sounds.mine.after.below.hears\",\"to\":\"dry\"}"])? } else { v.clone() })] {
+            // Behind retune it may not hear what stands before that.
+            if late != "" && what == "lows to dry" { continue }
+            cases.push(C3Case { name: "${if late == "" { "" } else { "late " }}$hz $what", p: plan_of(v)?, q: plan_of(next)? })
+        }
+    } }
+    for c in cases { for (wait, jump) in [(80u64, 0u64), (400, 0), (80, 1), (80, 2)] {
+        let (most, plain) = c3_rough(c.p, c.q, wait, jump)
+        tried = tried + 1
+        worst = std.f32.max(worst, most / plain)
+        if most > 1.3 * plain + 0.002 { bad = bad + 1; text = "$text ${c.name} $wait $jump ${(most / plain * 10.0).round() / 10.0};" }
+    } }
+    ("$bad of $tried, worst $worst:$text", bad)
+}
+test "a change before or between makes no step in what lows brings back" { let (t, bad) = c3_between(C3_LOW)?; std.test.assert_eq(t, bad, 0) }
+test "lows wait right: with highs at the same place the whole comes together again, whatever stands between is late or off" {
+    let (text, x) = ("", h_plucks(48000))
+    let clean = "{\"as\":\"bend\",\"do\":\"push\",\"amount\":0.3,\"mix\":0},"
+    let more = clean.replace("bend", "bend2")
+    let rest = "{\"as\":\"soft\",\"do\":\"tamer\",\"over\":0},{\"as\":\"twice\",\"do\":\"doubles\",\"add\":0},"
+    for (name, between, off, late) in [("nothing", "", "", 0u64), ("one", clean.clone(), "", 31), ("two", "$clean$more", "", 62), ("one of two off", "$clean$more", "\"bend\"", 31), ("both off", "$clean$more", "\"bend\",\"bend2\"", 0), ("others", "$clean$rest", "", 31)] {
+        let v = c3_low("$C3_HI$between$C3_LOW", "250", "dry")
+        // The same highs and lows with nothing late between; then only the wait is another.
+        let bare = c3_low("$C3_HI$C3_LOW", "250", "dry")
+        let (a, b) = (c2_off(h_sound(v), off, x)?, c2_off(h_sound(bare), "", x)?)
+        let d = 0.0f32
+        for n in 4800..47000u64 { d = std.f32.max(d, (a[n + late] - b[n]).abs()) }
+        if d > 0.005 { text = "$text $name: $d;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "strip and song give the same with lows, highs and squeeze" {
+    let text = ""
+    let x = h_plucks(96000)
+    let cases: Vec<C3Case> = []
+    let sounds: Vec<std.json.Value> = []
+    for (name, v) in [("amp", h_add(h_add(h_song(), H_EVEN, "even", "pedal", "")?, H_BASS, "bass", "amp", "")?), ("two", c3_low("$C3_UP$C3_HI$C3_DRIVE$C3_MORE$C3_LOW", "400", "up"))] {
+        // The gain in front is that of a session; here there is none.
+        cases.push(C3Case { name: name.clone(), p: plan_of(v)?, q: plan_of(v)? })
+        sounds.push(h_sound(v))
+    }
+    for i in 0..cases.len() {
+        let (s, late) = h_through(sounds[i], x, 0)?
+        let shelf = on_shelf([takes.Tape { sum: "a", of: takes.Facts.none(), l: x.clone(), r: [] }, takes.missing("")])
+        let a = player_with(cases[i].p, shelf, false)
+        let y = hear(mut a, cases[i].p, shelf, 90000, 64)
+        off(move shelf)
+        let (d, loud) = (0.0f32, 0.0f32)
+        for n in 0..80000u64 { d = std.f32.max(d, (y[2 * n] - s[n + late]).abs()); loud = std.f32.max(loud, s[n].abs()) }
+        if d > 0.00001 || loud < 0.01 { text = "$text ${cases[i].name}: apart $d, late $late, loud $loud;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a jump of a late part begins alone: nothing of the old place is left in highs and lows" {
+    // From a loud low tone to a place where nothing is: 0.1 s of it, as with tone and lift, which begin anew.
+    let text = ""
+    let cases: Vec<C3Case> = []
+    for (name, row) in [("tone", "$C3_DRIVE{\"as\":\"t\",\"do\":\"tone\",\"low\":12}"), ("highs", "$C3_DRIVE{\"as\":\"above\",\"do\":\"highs\",\"hz\":40}"), ("lows", "$C3_DRIVE{\"as\":\"below\",\"do\":\"lows\",\"hz\":40,\"hears\":\"dry\"}"), ("lows 250", "$C3_DRIVE{\"as\":\"below\",\"do\":\"lows\",\"hz\":250,\"hears\":\"dry\"}")] {
+        cases.push(C3Case { name: name.clone(), p: plan_of(c3_low(row, "40", "dry"))?, q: plan_of(c3_low(row, "40", "dry"))? })
+    }
+    for c in cases {
+        let x: Vec<f32> = Vec.with_capacity(192000)
+        // Loud at 45 Hz for a second, then nothing, then a soft tone from the third on.
+        for i in 0..192000u64 { let t = i.to_f64() / 48000.0; x.push(if i < 48000 { (0.5 * std.f64.sin(6.283185307179586 * std.f64.fract(t * 45.0))).to_f32() } else if i < 96000 { 0.0 } else { (0.05 * std.f64.sin(6.283185307179586 * std.f64.fract(t * 200.0))).to_f32() }) }
+        let shelf = on_shelf([takes.Tape { sum: "a", of: takes.Facts.none(), l: move x, r: [] }, takes.missing("")])
+        for to in [60000u64, 96000] {
+            let a = player_with(c.p, shelf, false)
+            let _ = hear(mut a, c.p, shelf, 40000, 64)
+            seek(mut a, c.p, to)
+            // Until it is there, and 4 ms.
+            let took = 0u64
+            while on_its_way(a) && took < 9600 { let _ = hear(mut a, c.p, shelf, 16, 16); took = took + 16 }
+            let _ = hear(mut a, c.p, shelf, 208, 16)
+            let from = place(a)
+            let y = hear(mut a, c.p, shelf, 9600, 16)
+            let b = player_with(c.p, shelf, false)
+            seek(mut b, c.p, to)
+            let w = hear(mut b, c.p, shelf, from - to + 9600, 16)
+            let d = 0.0f32
+            for n in 0..9600u64 { d = std.f32.max(d, (y[2 * n] - w[2 * (from - to + n)]).abs()) }
+            if d > 0.0005 { text = "$text ${c.name} to $to: $d;" }
+        }
+        off(move shelf)
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "nothing still to come is cut off when the part goes to rest" {
+    // A short click, then silence: at rest or kept awake by a second quiet sound, the same.
+    let row = "$C3_DRIVE$C3_MORE{\"as\":\"sq\",\"do\":\"squeeze\"},$C3_LOW"
+    let v = c3_low(row, "40", "dry")
+    let p = plan_of(v)?
+    let x: Vec<f32> = Vec.filled(192000, 0.0f32)
+    for n in 5000..5040u64 { x[n] = 0.8 }
+    let s = h_strip(h_sound(v))?
+    let (l, r, want) = ([0.0f32; 16], [0.0f32; 16], Vec<f32>.with_capacity(48000))
+    for q in 0..3000u64 { let y = [0.0f32; 16]; for n in 0..16u64 { y[n] = x[16 * q + n] }; strip_row(mut s, y, .None, mut l, mut r); for z in l { want.push(z) } }
+    let shelf = on_shelf([takes.Tape { sum: "a", of: takes.Facts.none(), l: move x, r: [] }, takes.missing("")])
+    let a = player_with(p, shelf, false)
+    let y = hear(mut a, p, shelf, 40000, 64)
+    off(move shelf)
+    let d = 0.0f32
+    for n in 0..40000u64 { d = std.f32.max(d, (y[2 * n] - want[n + s.late]).abs()) }
+    std.test.assert_eq("apart $d", d < 0.0000001 && loudest_of(want[..]) > 0.01, true)
+}
+
+// ---- notes and keys
+priv fn c3_notes(recipes: Vec<(str, str, str)>) -> (str, u64) fails { Wrong } {
+    let (text, bad, tried, worst) = ("", 0u64, 0u64, 0.0f32)
+    let base = after(song(), ["{\"drop\":\"parts.kick\"}", "{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp * level\"}", "{\"set\":\"sounds.growl.after\",\"to\":[]}"])?
+    for late in [false, true] { for held in [false, true] {
+        let v = h_after(base, ["{\"set\":\"lines.low\",\"to\":${if held { "[]" } else { "[[0,3.9,57,127]]" }}}"])?
+        if late { v = h_after(v, ["{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"tunes\",\"do\":\"retune\",\"to\":0}}"])? }
+        for (recipe, name, kind) in recipes {
+            let (c, called) = card_added(v, "growl", h_json(recipe), name, kind, "")?
+            v = h_after(v, c)?
+            let _ = called
+        }
+        let cards = cards_of(match v.get_view("sounds") { .Some(all) => match all.get_view("growl") { .Some(x) => x.to_owned(), .None => .Null }, .None => .Null })
+        let nexts: Vec<(str, std.json.Value)> = []
+        for c in cards {
+            if c.name == "tunes" { continue }
+            nexts.push(("${c.name} gone", h_after(v, card_gone(v, "growl", c.name)?)?))
+            nexts.push(("${c.name} off", h_after(v, card_switched(v, "bass", c.name, false)?)?))
+            if c.name != "dirt" { nexts.push(("${c.name} first", h_after(v, card_moved(v, "growl", c.name, "dirt")?)?)) }
+        }
+        for (name, next) in nexts { for wait in [0u64, 80, 4000] {
+            let (p, q) = (plan_of(v)?, plan_of(next)?)
+            let runs: Vec<Vec<f32>> = []
+            for (one_, two_) in [(0u64, 1u64), (0, 0), (1, 1)] {
+                let (f, g) = (if one_ == 0 { plan_of(v)? } else { plan_of(next)? }, if two_ == 0 { plan_of(v)? } else { plan_of(next)? })
+                let a = player_new(f, false)
+                if held { assert press(mut a, f, 0, 57.0, 127.0) }
+                let x = play(mut a, f, 24016, 16)
+                let b = rs_over(mut a, f, g)
+                for y in play(mut b, g, wait, 16) { x.push(y) }
+                let d = rs_over(mut b, g, f)
+                for y in play(mut d, f, 12000, 16) { x.push(y) }
+                if held && !holds(d, 0, 57.0) { text = "$text key lost;" }
+                runs.push(move x)
+            }
+            let _ = p.parts.len() + q.parts.len()
+            let from = 2 * 18000
+            let (most, plain) = (step(runs[0][from..runs[0].len()]), std.f32.max(step(runs[1][from..runs[1].len()]), step(runs[2][from..runs[2].len()])))
+            tried = tried + 1
+            worst = std.f32.max(worst, most / plain)
+            if most > 4.0 * plain { bad = bad + 1; text = "$text ${if late { "L" } else { "" }}${if held { "k" } else { "n" }} $name $wait ${(most * 1000.0).round()}/${(plain * 1000.0).round()};" }
+        } }
+    } }
+    ("$bad of $tried, worst $worst:$text", bad)
+}
+priv const C3_PUSH: str = "{\"title\":\"P\",\"knobs\":{},\"after\":[{\"as\":\"bend\",\"do\":\"push\",\"amount\":0.4}]}"
+priv const C3_TONE: str = "{\"title\":\"T\",\"knobs\":{},\"after\":[{\"as\":\"t\",\"do\":\"tone\",\"low\":3}]}"
+test "notes and keys: a push and a tone" { let (t, bad) = c3_notes([(C3_PUSH, "dirt", "pedal"), (C3_TONE, "tone", "pedal")])?; std.test.assert_eq(t, bad, 0) }
+test "notes and keys: drive, compressor, echo" { let (t, bad) = c3_notes([(H_DRIVE, "dirt", "pedal"), (H_EVEN, "even", "pedal"), (H_TAPE, "echo", "pedal")])?; std.test.assert_eq(t, bad, 0) }
+test "notes and keys: compressor and bass amp" { let (t, bad) = c3_notes([(H_EVEN, "dirt", "pedal"), (H_BASS, "bassamp", "amp")])?; std.test.assert_eq(t, bad, 0) }
+test "notes and keys: the bass amp and a push" { let (t, bad) = c3_notes([(H_EVEN, "dirt", "pedal"), (H_BASS, "bassamp", "amp"), (C3_PUSH, "again", "pedal")])?; std.test.assert_eq(t, bad, 0) }
+test "highs and lows begin anew as cut and tone do when a part gets another lateness" {
+    let text = ""
+    let cases: Vec<C3Case> = []
+    let cut = "{\"as\":\"c1\",\"do\":\"cut\",\"from\":250},{\"as\":\"c2\",\"do\":\"cut\",\"from\":250},"
+    let low = C3_LOW.replace("HZ", "250").replace("EAR", "up")
+    // Two drives, one of them switched off, and back.
+    for (name, row) in [("two cuts", "$C3_UP$cut$C3_DRIVE$C3_MORE{\"as\":\"end\",\"do\":\"lift\",\"db\":0}"), ("highs", "$C3_UP${C3_HI.replace("HZ", "250")}$C3_DRIVE$C3_MORE{\"as\":\"end\",\"do\":\"lift\",\"db\":0}"), ("lows", "$C3_UP$C3_DRIVE$C3_MORE$low")] {
+        let v = c3_low(row, "250", "up")
+        cases.push(C3Case { name: name.clone(), p: plan_of(v)?, q: plan_of(h_after(v, card_switched(v, "lead", "bend", false)?)?)? })
+    }
+    for c in cases { let (most, plain) = c3_rough(c.p, c.q, 4000, 0); if most > 1.3 * plain + 0.002 { text = "$text ${c.name}: step $most, without the change $plain;" } }
+    std.test.assert_eq(text, text == "", true)
+}

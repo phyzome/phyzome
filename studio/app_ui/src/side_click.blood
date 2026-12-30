@@ -1,0 +1,240 @@
+namespace app_ui
+
+// A click with the right button, or with Control: what lies under the pointer is picked by it, and nothing else happens to it.
+// Then the Mac shows a menu about it: rows of the one menu table, those that can be used now.
+
+/// What the click was on.
+@derive(Copy, Eq)
+/// The last five open at a button: what can be put between two effects, the inputs, the outputs, the tracks, the sounds. `Empty`: the ground below the last track. `Place`: the bar numbers. `Volume`: that of a track, or where it stands left and right. `Roll`: in the notes beside a note. `View`: the whole song, small.
+pub enum SideThing { Nothing, Track, Take, Bars, Note, Effect, Empty, Place, Loop, Volume, Master, Knob, Window, Input, Roll, Piano, View, Tempo, Effects, Microphone, Headphones, Tracks, Sound }
+pub fn side_word(t: SideThing) -> str { match t { .Effects => "Effects", .Microphone => "Microphone", .Headphones => "Headphones", .Tracks => "Tracks", .Sound => "Sound", .Nothing => "Nothing", .Track => "Track", .Take => "Take", .Bars => "Bars", .Note => "Note", .Effect => "Effect", .Empty => "Empty", .Place => "Place", .Loop => "Loop", .Volume => "Volume", .Master => "Master", .Knob => "Knob", .Window => "Window", .Input => "Input", .Roll => "Roll", .Piano => "Piano", .View => "View", .Tempo => "Tempo" } }
+
+// Their numbers in the table; 0 is a line between two groups.
+/// `MENU_SOUNDS`: all of the menu Sound.
+const SIDE_TRACK: [u64; 20] = [43, 44, MENU_SOUNDS, 0, 45, 46, 47, 0, 25, 26, 27, 40, 41, 0, 76, MENU_EFFECTS, 0, MENU_SHARE, 0, 42]
+const SIDE_TAKE: [u64; 8] = [25, 26, 27, MENU_REPEAT, 0, 28, 0, 23]
+const SIDE_BARS: [u64; 10] = [44, 0, 25, 26, 27, MENU_REPEAT, 0, 28, 0, 23]
+const SIDE_NOTE: [u64; 9] = [25, 26, 27, MENU_REPEAT, 0, 22, 24, 0, 23]
+const SIDE_EFFECT: [u64; 6] = [49, 55, 0, MENU_EFFECTS, 0, 23]
+const SIDE_PLACE: [u64; 14] = [70, 71, 0, 74, 0, 62, 60, 61, 0, 50, 51, 52, 53, 75]
+const SIDE_LOOP: [u64; 4] = [74, 0, 70, 71]
+const SIDE_VOLUME: [u64; 5] = [MENU_HOME, 0, 45, 46, 47]
+const SIDE_MASTER: [u64; 9] = [MENU_HOME, 0, 64, 65, 66, 67, 0, 68, 63]
+
+/// The rows of the menu about this thing: with their lines, none at an end and never two together.
+/// `s`: after the click has picked. A track of recordings has no notes to show.
+pub fn side_rows(s: StudioState, t: SideThing, all: Vec<MenuRow>) -> Vec<MenuRow> {
+    let out: Vec<MenuRow> = []
+    let line = false
+    let i = selected_index(s)
+    let audio = i < s.song.parts.len() && s.song.parts[i].records
+    if t is .Empty {
+        // What can be put there: a new track, and what was copied.
+        for r in all { if r.on && (r.id == 27u64 || r.id == MENU_MIDI || r.id == MENU_TAKES || r.title.starts_with("$WITH_SOUND/") && r.id != 0u64) || r.title.starts_with("$WITH_SOUND/=") { out.push(r.clone()) } }
+        return no_empty_groups(out)
+    }
+    if at_a_button(t) { return choice_rows(s, t, all) }
+    let ids: [u64] = match t { .Nothing => SIDE_TRACK[0..0], .Track => SIDE_TRACK[0..20], .Take => SIDE_TAKE[0..8], .Bars => SIDE_BARS[0..10], .Note => SIDE_NOTE[0..9], .Effect => SIDE_EFFECT[0..6], .Place => SIDE_PLACE[0..14], .Loop => SIDE_LOOP[0..4], .Volume => SIDE_VOLUME[0..5], .Master => SIDE_MASTER[0..9], .Knob => SIDE_KNOB[0..3], .Window => SIDE_WINDOW[0..if s.other_part().is_some() { 1u64 } else { 5u64 }], .Input => SIDE_INPUT[0..7], .Roll => SIDE_ROLL[0..12], .Piano => SIDE_PIANO[0..9], .View => SIDE_VIEW[0..10], .Tempo => SIDE_TEMPO[0..2], _ => SIDE_TRACK[0..0] }
+    for id in ids {
+        if id == 0u64 { line = !out.is_empty(); continue }
+        if id == 44u64 && audio || id == 76u64 && !audio { continue }
+        // In a take only what can be done then.
+        if id == MENU_SHARE && s.rec.busy() { continue }
+        if id == MENU_SOUNDS || id == MENU_EFFECTS {
+            // Whole, with the lines and groups in it.
+            let can = if id == MENU_SOUNDS { s.takes_a_sound() } else { s.shows_chain() && !s.song.parts[i].locked }
+            for r in all { if r.title.starts_with(if id == MENU_SOUNDS { "Sound/" } else { "Add Effect/" }) && can && (r.on || r.id == 0u64) { if line { menu_line("", mut out); line = false }; out.push(r.clone()) } }
+            continue
+        }
+        for r in all { if r.id == id && (r.on || r.why != "") {
+            if line { menu_line("", mut out); line = false }
+            out.push(r.clone())
+        } }
+    }
+    no_empty_groups(out)
+}
+
+// Where nothing of a group can be had, its name says nothing.
+fn no_empty_groups(all: Vec<MenuRow>) -> Vec<MenuRow> {
+    let out: Vec<MenuRow> = []
+    for k in 0..all.len() {
+        let name = all[k].id == 0u64 && (all[k].title.contains("/=") || all[k].title.starts_with("="))
+        if name && (k + 1u64 >= all.len() || all[k + 1u64].id == 0u64) { continue }
+        out.push(all[k].clone())
+    }
+    move out
+}
+
+fn holds(r: Option<ui.Rect>, x: f32, y: f32) -> bool { match r { .Some(q) => x >= q.x && x < q.x + q.w && y >= q.y && y < q.y + q.h, .None => false } }
+
+/// The click that waits is done: what it picked. Nothing: the window has no menu there, or cannot have one now.
+pub fn StudioState.side_click(mut s: StudioState, w: ui.Scene<StudioMsg>) -> SideThing {
+    if !s.side_asked { return .Nothing }
+    s.side_asked = false
+    // As any other press: a name that is typed is kept by it.
+    if s.naming.is_some() { end_name(mut s, true); return .Nothing }
+    if !(s.pop is .Nothing) { let t = s.pop; s.pop = .Nothing; return t }
+    // Something is in the other hand, or a list or a sheet lies over the song.
+    if s.hand_holds() || s.settling || s.show_keys_sheet || s.notes.list != 0u8 { return .Nothing }
+    let (x, y) = (w.eph.pointer_x, w.eph.pointer_y)
+    let window = ui.key("window")
+    s.spot = SideSpot {}
+    if s.instrument_open && holds(w.rect_of(window_id()), x, y) { return s.spot_in_sound(w, x, y) }
+    let input = window.child("chain_over").child("card")
+    if s.input_open && holds(w.rect_of(input), x, y) { return if holds(w.rect_of(input.child("mic").child("choice")), x, y) { .Microphone } else if holds(w.rect_of(input.child("ears").child("choice")), x, y) { .Headphones } else { .Input } }
+    let busy = s.rec.busy()
+    if holds(w.rect_of(new_track_id()), x, y) { return if busy { .Nothing } else { .Empty } }
+    // An effect of the picked track.
+    let i = selected_index(s)
+    if s.shows_chain() { for k in 0..s.song.parts[i].effects.len() { if holds(w.rect_of(effect_id(s, k)), x, y) {
+        if busy { return .Nothing }
+        s.chain_pick = ChainPick { part: s.song.parts[i].id.clone(), id: s.song.parts[i].effects[k].id.clone() }
+        s.only_picks(.Card)
+        return .Effect
+    } } }
+    if s.panel_open() && holds(w.rect_of(panel_id()), x, y) { return s.spot_in_panel(w, x, y) }
+    if s.notes.open && !(s.notes_hand.over.area is .Away) && i < s.song.parts.len() { return s.spot_in_notes(i) }
+    let chassis = window.child("root").child("chassis")
+    if holds(w.rect_of(tempo_place()), x, y) { return .Tempo }
+    if holds(w.rect_of(chassis.child("strip").child("ovbox").child("overview")), x, y) { return .View }
+    let ruler = w.rect_of(chassis.child("ruler").child("bars").child("ticks"))
+    if holds(ruler, x, y) && ruler is .Some(r) {
+        if loop_hold_at(s, x - r.x, y - r.y, r.w) is .Start | .Middle | .End { return .Loop }
+        // The line goes there, as with a click; while something plays it goes on where it is.
+        if !busy && !s.playing { ruler_hand(mut s, 0u8, x - r.x, LOOP_H + 1.0, r.w); s.ruler = no_hand() }
+        return .Place
+    }
+    if holds(w.rect_of(master_id()), x, y) && s.song.master_gain.is_some() {
+        if holds(w.rect_of(master_part("fader")), x, y) { s.spot.home = .Master }
+        return if busy { .Nothing } else { .Master }
+    }
+    let .Some(at) = s.row_at(y) else { return if !busy && holds(w.rect_of(chassis.child("tracks")), x, y) { .Empty } else { .Nothing } }
+    let row = chassis.child("tracks").index(at)
+    let lane = w.rect_of(row.child("lanebox").child("lane"))
+    let on_lane = holds(lane, x, y)
+    if !on_lane && !holds(w.rect_of(row.child("mix")), x, y) { return .Nothing }
+    if on_lane && !busy && lane is .Some(r) && r.w > 1.0 {
+        let ratio = ((x - r.x) / r.w).clamp(0.0, 1.0)
+        let beat = s.view.from_beat + ratio.to_f64() * s.view.span_beats
+        let take = s.piece_at(at, beat, r.w).is_some()
+        let p = s.song.parts[at]
+        if take || !p.records && s.block_at(at, beat).is_some() && (!note_part_readonly(p) || p.locked) {
+            if at != i { ui.App.on(mut s, StudioMsg.SelectPart { index: at }, mut ui.Cmds.new<StudioMsg>()) }
+            // As a press, but nothing is in the hand afterwards.
+            if take { s.press_piece(at, ratio, r.w) } else { s.press_block(at, ratio) }
+            s.piece = PieceHold {}
+            s.block = no_block()
+            s.only_picks(if take { .Take } else { .Bars })
+            return if take { .Take } else { .Bars }
+        }
+    }
+    ui.App.on(mut s, StudioMsg.SelectPart { index: at }, mut ui.Cmds.new<StudioMsg>())
+    for is_pan in [false, true] { if holds(w.rect_of(head_part(row, if is_pan { "pan" } else { "fader" })), x, y) { s.spot.home = .Level { is_pan }; return .Volume } }
+    .Track
+}
+
+/// What a menu was opened for. Meanwhile a take may land, or another program take something away: what is chosen in the menu is
+/// still for this, or for nothing.
+pub struct SideHeld { pub what: SideThing, pub part: str, id: str, from: f64, to: f64, notes: Vec<live.NoteInfo> }
+pub fn no_side_held() -> SideHeld { SideHeld { what: .Nothing, part: "", id: "", from: 0.0, to: 0.0, notes: [] } }
+pub fn StudioState.side_held(s: StudioState, what: SideThing) -> SideHeld {
+    let h = no_side_held()
+    h.what = what
+    let i = selected_index(s)
+    if i >= s.song.parts.len() || what is .Empty | .Place | .Loop | .Master | .Microphone | .Headphones | .View | .Tempo { return h }
+    h.part = s.song.parts[i].id.clone()
+    match what {
+        .Take => { if s.picked_piece() is .Some(n) { h.id = s.song.parts[i].pieces[n].id.clone() } },
+        .Bars => { if s.picked_block() is .Some((a, b)) { h.from = a; h.to = b } },
+        .Effect => { h.id = s.chain_pick.id.clone() },
+        .Effects => { h.from = s.pop_place.to_f64() },
+        .Knob => { h.id = s.spot_called() },
+        .Note => { for k in 0..s.song.parts[i].notes.len() { if has(s.notes_hand.picked, k) { h.notes.push(s.song.parts[i].notes[k]) } } },
+        _ => {},
+    }
+    h
+}
+fn take_held(part: str, id: str) -> SideHeld { let h = no_side_held(); h.what = .Take; h.part = part.clone(); h.id = id.clone(); h }
+fn SideHeld.twin(h: SideHeld) -> SideHeld { let q = take_held(h.part, h.id); q.what = h.what; q.from = h.from; q.to = h.to; for n in h.notes { q.notes.push(n) }; q }
+fn SideHeld.same(h: SideHeld, q: SideHeld) -> bool { h.what == q.what && h.part == q.part && h.id == q.id && h.from == q.from && h.to == q.to && h.notes.len() == q.notes.len() }
+/// An effect that was chosen at a plus goes in there, and not at the end as from the bar.
+pub fn StudioState.held_step(s: StudioState, h: SideHeld, id: u64) -> Option<StudioMsg> { if h.what is .Effects { choice_step(s, id, h.from.to_u64()) } else { menu_step(s, id) } }
+/// Where the button is that such a menu opens at: its left edge, its top and its foot in the window.
+pub fn button_place(s: StudioState, w: ui.Scene<StudioMsg>, t: SideThing) -> (f32, f32, f32) {
+    let lines = ui.key("window").child("chain_over").child("card")
+    let at: Option<ui.Rect> = match t {
+        .Effects => w.rect_of(plus_id(s, s.pop_place)),
+        .Microphone => w.rect_of(lines.child("mic").child("choice")),
+        .Headphones => w.rect_of(lines.child("ears").child("choice")),
+        .Sound => w.rect_of(sound_name_id()),
+        _ => .None,
+    }
+    match at { .Some(r) => (r.x, r.y, r.y + r.h), .None => (w.eph.pointer_x - 8.0, w.eph.pointer_y - 14.0, w.eph.pointer_y + 14.0) }
+}
+
+/// It is picked again. False: it is not there any more, and nothing is picked instead.
+pub fn StudioState.side_again(mut s: StudioState, h: SideHeld) -> bool {
+    if h.what is .Nothing { return true }
+    let at: Option<u64> = .None
+    for i in 0..s.song.parts.len() { if s.song.parts[i].id == h.part { at = .Some(i) } }
+    let .Some(i) = at else { return h.part == "" }
+    if i != selected_index(s) && !(h.what is .Tracks) || h.what is .Track && s.picked_track() != .Some(i) { ui.App.on(mut s, StudioMsg.SelectPart { index: i }, mut ui.Cmds.new<StudioMsg>()) }
+    let p = s.song.parts[i]
+    match h.what {
+        .Knob => return h.id == s.spot_called(),
+        .Take => {
+            let there = false
+            for x in p.pieces { if x.id == h.id { there = true } }
+            if !there { return false }
+            s.show_piece(h.part, h.id)
+            s.only_picks(.Take)
+        },
+        .Bars => {
+            if begins_in(p, h.from, h.to) == false { return false }
+            s.block_pick = .Some(BlockPick { id: h.part.clone(), from: h.from, to: h.to })
+            s.only_picks(.Bars)
+        },
+        .Effect => {
+            let there = false
+            for e in p.effects { if e.id == h.id { there = true } }
+            if !there { return false }
+            s.chain_pick = ChainPick { part: h.part.clone(), id: h.id.clone() }
+            s.only_picks(.Card)
+        },
+        .Note => {
+            full_picking(mut s)
+            for k in 0..s.notes_hand.picked.len() { s.notes_hand.picked[k] = false }
+            for n in h.notes {
+                let there = false
+                for k in 0..s.song.parts[i].notes.len() { let q = s.song.parts[i].notes[k]; if q.key == n.key && q.beat == n.beat { s.notes_hand.picked[k] = true; there = true } }
+                if !there { pick_none(mut s); return false }
+            }
+            s.only_picks(.Notes)
+        },
+        _ => {},
+    }
+    true
+}
+
+// This is meant now, and nothing that was picked before.
+fn StudioState.only_picks(mut s: StudioState, what: LastPick) {
+    if !(what is .Notes) { pick_none(mut s) }
+    if !(what is .Bars) { s.block_pick = .None }
+    if !(what is .Take) { s.piece_pick = .None }
+    s.row_pick = ""
+    s.last_pick = what
+}
+
+/// For a hand without a window: the notes that are seen, with their places, and which are picked.
+pub fn note_lines(s: StudioState, w: ui.Scene<StudioMsg>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = selected_index(s)
+    if !s.notes.open || i >= s.song.parts.len() { return out }
+    let .Some(r) = w.rect_of(ui.key("window").child("root").child("chassis").child("notes_drawer").child("body").child("roll_area").child("roll")) else { return out }
+    let g = notes_grid_for(s, r.w, r.h)
+    for n in 0..s.song.parts[i].notes.len() {
+        let note = s.song.parts[i].notes[n]
+        if NoteGrid.rect_of(g, note) is .Some(b) { out.push("seen\t${fmt_f64_6(note.beat.to_f64())}\t${note.key}\t${fmt_f64_6((r.x + b.x + b.w * 0.5).to_f64())}\t${fmt_f64_6((r.y + b.y + b.h * 0.5).to_f64())}\t${if has(s.notes_hand.picked, n) { "picked" } else { "-" }}") }
+    }
+    out
+}

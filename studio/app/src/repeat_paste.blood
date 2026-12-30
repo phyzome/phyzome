@@ -1,0 +1,47 @@
+namespace app
+
+// Repeat, and a Paste that finds its place: one more of what is there already, behind it and never over anything. A take is
+// asked for with `copy|piece|behind`, bars with `copy|from|to|behind`; for notes see `live/src/notes_again.blood`.
+
+/// Instead of a number: right behind what is copied, or behind what lies there.
+const RIGHT_BEHIND: str = "behind"
+
+/// The first beat from `at` on at which a take of so many beats lies on no other one of its track.
+fn free_place(pieces: Vec<live.PieceInfo>, at: f64, beats: f64) -> f64 {
+    let (x, moved) = (at, true)
+    while moved {
+        moved = false
+        for p in pieces { if p.at < x + beats - 0.001 && p.at + p.beats > x + 0.001 { x = p.at + p.beats; moved = true } }
+    }
+    // Without the dust of the sum.
+    later(x, 0.0)
+}
+
+/// Where these bars of a track go once more: right behind themselves, or as many times further as there are notes there.
+/// None: the song ends before.
+fn free_bars(p: live.PartInfo, from: f64, to: f64, beats: f64) -> Option<f64> {
+    let long = to - from
+    if !(long > NEAR) { return .None }
+    let at = to
+    while at + long <= beats + NEAR {
+        let free = true
+        for n in p.notes {
+            let (a, b) = (n.beat.to_f64(), (n.beat + n.len).to_f64())
+            // What rings out of the bars themselves ends where they begin again.
+            if a >= from - HAIR && a < to - HAIR { continue }
+            if a < at + long - HAIR && b > at + HAIR { free = false }
+        }
+        if free { return .Some(later(at, 0.0)) }
+        at = at + long
+    }
+    .None
+}
+
+/// The bars that such a step brought: they are picked, so that the next one goes on from them.
+fn bars_behind(before: live.SongInfo, edit: app_ui.PendingFileEdit) -> Option<(str, f64, f64)> {
+    let words: Vec<str> = edit.word_val.split("|")
+    if words.len() != 4 { return .None }
+    let (from, to) = (std.num.parse_f64(words[1]) ?? 0.0, std.num.parse_f64(words[2]) ?? 0.0)
+    for p in before.parts { if p.id == edit.part_id { let at = free_bars(p, from, to, before.beats) ?? return .None; return .Some((edit.part_id.clone(), at, at + to - from)) } }
+    .None
+}

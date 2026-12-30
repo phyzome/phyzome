@@ -1,0 +1,204 @@
+namespace amps
+
+pub const FIRM: f32 = push_drive.FIRM
+@inline(always)
+priv fn k4(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+/// What is broken or absurdly loud counts as silence.
+@inline(always)
+priv fn fine(x: f32) -> f32 { if x.abs() < 1000000.0 { x } else { 0.0 } }
+
+// Blocks that listen to how loud it is played, and a swing. Frame by frame, so
+// rows of any length give the same samples.
+
+/// Knobs on their way: one that jumps is there within some 10 ms, or at once
+/// where nothing sounds.
+@derive(Copy)
+pub struct Glides { now: [f32; 7], fresh: bool }
+pub fn glides_new() -> Glides { Glides { now: [0.0; 7], fresh: true } }
+priv const SOON: f32 = 0.0104
+@inline(always)
+priv fn glide(mut g: Glides, i: u64, goal: f32, by: f32) -> f32 {
+    g.now[i] = if g.fresh { goal } else { g.now[i] + by * (goal - g.now[i]) }
+    g.now[i]
+}
+
+/// A noise gate. It listens to the sound as it came from the instrument, and
+/// turns down what the amp made of it.
+@derive(Copy)
+pub struct Hush { env: f32, open: bool, waits: u32, much: f32, at: f32, over: f32, by: f32, least: f32, fresh: bool, dry: u32 }
+pub fn hush_new() -> Hush { Hush { env: 0.0, open: false, waits: 0, much: 0.0, at: 1000.0, over: 0.0, by: 0.0, least: 0.0, fresh: true, dry: 64 } }
+pub fn hush_rests(q: Hush) -> bool { q.env == 0.0 && !q.open && q.dry >= 64 }
+pub fn hush_fresh(mut q: Hush) { q = hush_new() }
+fn hush_tells(q: Hush) -> (f32, f32) { (6.0206 * octaves_small(q.env), if q.least < 1.0 { std.f32.min(std.f32.max((q.much - q.least) / (1.0 - q.least), 0.0), 1.0) } else { 1.0 }) }
+/// `below` in dB, -90 to -10: softer than that is not played but noise. It opens
+/// at `below` and closes 6 dB under it, after 40 ms; `by` in dB, 0 to 90: how far it
+/// turns down; `release` in ms, 5 to 2000: how long that takes.
+@inline(never)
+pub fn hush_row(mut q: Hush, k: [[f32; 16]], l: [f32; 16], r: [f32; 16], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    for n in 0..count {
+        if q.fresh || q.at != k[0][n] { q.at = k[0][n]; q.over = std.f64.exp2(q.at.to_f64() / 6.020599913279624).to_f32() }
+        if q.fresh || q.by != k[1][n] { q.by = k[1][n]; q.least = if q.by >= 89.9 { 0.0 } else { std.f64.exp2(-q.by.to_f64() / 6.020599913279624).to_f32() } }
+        // At rest it is shut, whether it was worked out until then or left out.
+        if q.fresh || hush_rests(q) { q.fresh = false; q.much = q.least }
+        let x = std.f32.max(fine(l[n]).abs(), fine(r[n]).abs())
+        q.env = if x > q.env { x } else { q.env - 0.00104 * (q.env - x) }
+        if q.env < 0.000001 { q.env = 0.0 }
+        if q.env > q.over { q.open = true; q.waits = 1920 } else if q.env < 0.5 * q.over && q.open { if q.waits == 0 { q.open = false } else { q.waits = q.waits - 1 } }
+        // Open in a millisecond, so the pick is not lost.
+        q.much = if q.open { q.much + 0.0206 * (1.0 - q.much) } else { q.much - (q.much - q.least) / (16.0 * std.f32.max(k[2][n], 1.0)) }
+        if left[n] != 0.0 || right[n] != 0.0 { q.dry = 0 } else if q.dry < 64 { q.dry = q.dry + 1 }
+        left[n] = fine(left[n]) * q.much
+        right[n] = fine(right[n]) * q.much
+    }
+}
+
+/// A filter that opens when a string is hit, and closes as it rings off.
+pub struct Touch { bank: Bank, env: f32, hand: f32, knobs: Glides }
+pub fn touch_new() -> Touch { Touch { bank: bank_new(), env: 0.0, hand: 0.0, knobs: glides_new() } }
+pub fn touch_rests(q: Touch) -> bool { bank_rests(q.bank) && q.env == 0.0 && q.hand == 0.0 }
+pub fn touch_fresh(mut q: Touch) { q = touch_new() }
+/// `low` and `high` in Hz: where it stands at rest, and where a firm note takes
+/// it (`high` may lie below `low`); `sense` 0 to 1: how soft a touch is enough;
+/// `peak` 0 to 1: how much it sings; `mix` 0 to 1.
+@inline(never)
+pub fn touch_row(mut q: Touch, k: [[f32; 16]], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    for n in 0..count {
+        left[n] = fine(left[n])
+        right[n] = fine(right[n])
+        let x = std.f32.max(left[n].abs(), right[n].abs())
+        q.env = if x > q.env { x } else { q.env - 0.0005 * (q.env - x) }
+        if q.env < 0.00001 { q.env = 0.0 }
+        q.hand = q.hand + (if q.env > q.hand { 0.004 } else { 0.0005 }) * (q.env - q.hand)
+        if q.hand < 0.00001 { q.hand = 0.0 }
+        if q.bank.turn == 0 {
+            // At half of `sense` a firm note, FIRM, takes it two thirds of the way.
+            let u = q.hand / FIRM * std.f64.exp2((6.0 * k[2][n] - 2.0).to_f64()).to_f32()
+            let place = u / (1.0 + u)
+            let (low, high) = (octaves(k[0][n]), octaves(k[1][n]))
+            if asked_of(mut q.bank, [low + place * (high - low), k[3][n], 0.0, 0.0, 0.0], [0.3, 0.034, 0.0, 0.0, 0.0]) {
+                let peak = (1.5 + 5.0 * q.bank.at[1]).to_f64()
+                // The band around where it stands, and a little of all below.
+                let w = way(.Above, hz_of(q.bank.at[0]), peak, 0.0)
+                w.m = k4((2.5 / peak).to_f32())
+                w.n = k4(0.3)
+                set(mut q.bank, [w])
+            }
+        }
+        let (l, r) = frame(mut q.bank, left[n], right[n])
+        q.knobs.fresh = q.knobs.fresh || (q.env == 0.0 && q.hand == 0.0)
+        let mix = glide(mut q.knobs, 0, k[4][n], SOON)
+        q.knobs.fresh = false
+        left[n] = left[n] + mix * (l - left[n])
+        right[n] = right[n] + mix * (r - right[n])
+    }
+}
+
+/// A compressor: what is louder than `over` dB rises only by 1 / `ratio`, and it
+/// begins softly: from `knee` / 2 dB before `over` to as much after it.
+@derive(Copy)
+pub struct Squeeze { env: f32, rise: f32, fall: f32, at: [f32; 2], dry: bool, knobs: Glides }
+pub fn squeeze_new() -> Squeeze { Squeeze { env: 0.0, rise: 0.0, fall: 0.0, at: [-1.0; 2], dry: true, knobs: glides_new() } }
+pub fn squeeze_rests(q: Squeeze) -> bool { q.env == 0.0 && q.dry }
+pub fn squeeze_fresh(mut q: Squeeze) { q = squeeze_new() }
+/// So many dB a sound loses that is mixed with itself made `less` dB softer.
+pub fn taken(less: f32, mix: f32) -> f32 { (0.0 - 20.0 * std.f64.log10(std.f64.max(1.0 + mix.to_f64() * (std.f64.exp2(-0.16609640474436813 * less.to_f64()) - 1.0), 0.00001))).to_f32() }
+// What `squeeze_row` works out for each frame, from where its knobs are. `up` is not in it.
+fn squeeze_tells(q: Squeeze) -> (f32, f32) {
+    let level = 6.0206 * octaves_small(q.env)
+    let far = level - q.knobs.now[0]
+    let half = 0.5 * std.f32.max(q.knobs.now[1], 0.01)
+    let above = if q.env == 0.0 || far <= -half { 0.0 } else if far >= half { far } else { (far + half) * (far + half) / (4.0 * half) };
+    (taken(above * q.knobs.now[2], q.knobs.now[4]), level)
+}
+/// `over` -60 to 0 dB; `ratio` 1 to 20; `attack` 0.1 to 200 ms; `release` 5 to 2000 ms;
+/// `knee` 0 to 24 dB; `up` 0 to 30 dB; `mix` 0 to 1.
+@inline(never)
+pub fn squeeze_row(mut q: Squeeze, k: [[f32; 16]], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    for n in 0..count {
+        if q.at[0] != k[2][n] { q.at[0] = k[2][n]; q.rise = slow_of(q.at[0]) }
+        if q.at[1] != k[3][n] { q.at[1] = k[3][n]; q.fall = slow_of(q.at[1]) }
+        let (l, r) = (fine(left[n]), fine(right[n]))
+        q.dry = l == 0.0 && r == 0.0
+        let x = std.f32.max(l.abs(), r.abs())
+        q.env = q.env + (if x > q.env { q.rise } else { q.fall }) * (x - q.env)
+        if x < 0.000001 && q.env < 0.000001 { q.env = 0.0 }
+        if q.env == 0.0 { q.knobs.fresh = true }
+        let far = 6.0206 * octaves_small(q.env) - glide(mut q.knobs, 0, k[0][n], SOON)
+        let half = 0.5 * std.f32.max(glide(mut q.knobs, 1, k[4][n], SOON), 0.01)
+        let less = glide(mut q.knobs, 2, 1.0 - 1.0 / std.f32.max(k[1][n], 1.0), SOON)
+        let (up, mix) = (glide(mut q.knobs, 3, k[5][n], SOON), glide(mut q.knobs, 4, k[6][n], SOON))
+        q.knobs.fresh = false
+        let above = if far <= -half { 0.0 } else if far >= half { far } else { (far + half) * (far + half) / (4.0 * half) }
+        let db = up - above * less
+        let much = 1.0 + mix * (std.f64.exp2(db.to_f64() * 0.16609640474436813).to_f32() - 1.0)
+        left[n] = l * much
+        right[n] = r * much
+    }
+}
+priv fn slow_of(ms: f32) -> f32 { (1.0 - std.f64.exp(-1.0 / (48.0 * std.f32.max(ms, 0.05).to_f64()))).to_f32() }
+priv fn octaves_small(x: f32) -> f32 { std.f64.log2(std.f32.max(x, 0.000001).to_f64()).to_f32() }
+
+/// Louder or softer, in dB, -60 to 24. It remembers how much, for a knob that
+/// jumps; after silence it is at once where the knob stands.
+@derive(Copy)
+pub struct Lift { much: f32, at: f32, goal: f32, fresh: bool, quiet: u64 }
+pub fn lift_new() -> Lift { Lift { much: 1.0, at: 0.0, goal: 1.0, fresh: true, quiet: 64 } }
+/// How many times as loud it makes the sound now.
+pub fn lift_now(q: Lift) -> f32 { q.much }
+pub fn lift_rests(q: Lift) -> bool { q.quiet >= 64 }
+pub fn lift_fresh(mut q: Lift) { q = lift_new() }
+@inline(never)
+pub fn lift_row(mut q: Lift, k: [[f32; 16]], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    for n in 0..count {
+        if left[n] != 0.0 || right[n] != 0.0 { if q.quiet >= 64 { q.fresh = true }; q.quiet = 0 } else { q.quiet = std.num.min(q.quiet + 1, 64u64) }
+        if q.fresh || q.at != k[0][n] { q.at = k[0][n]; q.goal = std.f64.exp2(q.at.to_f64() * 0.16609640474436813).to_f32() }
+        q.much = if q.fresh { q.goal } else { q.much + 0.0052 * (q.goal - q.much) }
+        q.fresh = false
+        left[n] = fine(left[n]) * q.much
+        right[n] = fine(right[n]) * q.much
+    }
+}
+
+/// No place in a song: it stands, or there is none.
+pub const NOWHERE: u64 = 18446744073709551615
+/// A swing in loudness, in step with the song.
+@derive(Copy)
+pub struct Tremble { phase: f64, next: u64, much: f32, off: f32, quiet: u64, knobs: Glides }
+pub fn tremble_new() -> Tremble { Tremble { phase: 0.0, next: NOWHERE, much: 1.0, off: 0.0, quiet: 64, knobs: glides_new() } }
+/// Where in its swing it is, 0 to 1 with 0 the loudest, and how many times as loud it makes the sound. In silence both stand.
+pub fn tremble_tells(q: Tremble) -> (f32, f32) { (q.phase.to_f32(), q.much) }
+pub fn tremble_rests(q: Tremble) -> bool { q.quiet >= 64 }
+pub fn tremble_fresh(mut q: Tremble) { q = tremble_new() }
+/// `hz` 0 to 20; `depth` 0 to 1; `square` 0 to 1: from a round swing to on and off.
+/// `at` is the frame of the song this row begins with. The swing is loudest at
+/// frame 0 and goes on from there at `hz`, so it is in step wherever one begins to
+/// listen, after a jump and after a pause. While `hz` moves it swings on from where
+/// it is, and finds its step anew from the `hz` of the moment after silence or a
+/// jump. Where the song is nowhere it begins loud.
+@inline(never)
+pub fn tremble_row(mut q: Tremble, k: [[f32; 16]], at: u64, count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    let jumps = at != NOWHERE && at != q.next
+    q.next = if at == NOWHERE { NOWHERE } else { at + count }
+    for n in 0..count {
+        let wakes = false
+        if left[n] != 0.0 || right[n] != 0.0 { wakes = q.quiet >= 64; q.quiet = 0 } else if q.quiet < 64 { q.quiet = q.quiet + 1 }
+        if q.quiet >= 64 { continue }
+        let turns = jumps && n == 0
+        if wakes { q.knobs.fresh = true; q.off = 0.0; q.phase = 0.0 }
+        if at != NOWHERE && (wakes || turns) { let far = (at + n).to_f64() * k[0][n].to_f64() / 48000.0; q.phase = far - far.floor() }
+        let steep = 1.0 + 7.0 * glide(mut q.knobs, 0, k[2][n], SOON)
+        let depth = glide(mut q.knobs, 1, k[1][n], SOON)
+        q.knobs.fresh = false
+        let c = std.f64.cos(6.283185307179586 * q.phase).to_f32() * steep
+        let swing = 0.5 + 0.5 * c / (1.0 + c * c).sqrt() * (1.0 + 1.0 / (steep * steep)).sqrt()
+        let much = 1.0 - depth * (1.0 - swing)
+        // After a jump it gets there within some 10 ms.
+        q.off = if turns && !wakes { q.much - much } else { q.off - SOON * q.off }
+        if q.off.abs() < 0.000001 { q.off = 0.0 }
+        q.much = if q.off == 0.0 { much } else { std.f32.min(std.f32.max(much + q.off, 0.0), 1.0) }
+        left[n] = fine(left[n]) * q.much
+        right[n] = fine(right[n]) * q.much
+        q.phase = q.phase + k[0][n].to_f64() / 48000.0
+        if q.phase >= 1.0 { q.phase = q.phase - 1.0 }
+    }
+}

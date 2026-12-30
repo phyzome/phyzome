@@ -1,0 +1,166 @@
+namespace one
+
+/// The knobs of a sound as a window needs them, whatever the sound is.
+/// `knobs` are those of a part: behind the sound's own stand the four of its
+/// mix, whose names begin with `mix.`.
+pub fn knob_list(s: Sound, knobs: [Knob], places: [f32]) -> str {
+    let t = "{\"title\":${std.json.encode(s.title)},\"knobs\":["
+    for i in 0..knobs.len {
+        let k = knobs[i]
+        let mains = 0u64
+        for m in 0..s.mains.len() { if s.mains[m] == i { mains = m + 1 } }
+        if i > 0 { t.push(",") }
+        let by = ""
+        for m in s.moves { for f in m.follows { if f.knob == i { by = m.id.clone() } } }
+        t.push("\n {\"id\":\"${k.id}\",\"name\":${std.json.encode(k.name)},\"unit\":${std.json.encode(k.unit)},\"low\":${k.low},\"high\":${k.high},\"start\":${k.start},\"now\":${one_value(k, places[i])},\"scale\":\"${if k.log { "log" } else { "even" }}\",\"hand\":${k.hand},\"words\":${k.words},\"ends\":[${std.json.encode(k.ends.0)},${std.json.encode(k.ends.1)}],\"main\":$mains,\"moved_by\":${std.json.encode(by)}}")
+    }
+    t.push("\n]}")
+    t
+}
+
+/// All parts of a song with their knobs. `at` is where a part's numbers begin
+/// in what `ask` gives: how loud, how many hits, then one number a knob.
+pub fn song_list(p: Plan) -> str {
+    let t = "{\"parts\":["
+    let at = 0u64
+    for i in 0..p.parts.len() {
+        if i > 0 { t.push(",") }
+        t.push("\n{\"id\":\"${p.parts[i].id}\",\"at\":$at")
+        // Where it goes, whom it gives way to, and what it is.
+        if i == p.sum { t.push(",\"sum\":true") } else if p.parts[i].group { t.push(",\"group\":true") }
+        if p.parts[i].recorded { t.push(",\"recorded\":true") }
+        if p.parts[i].into is .Some(g) { t.push(",\"into\":\"${p.parts[g].id}\"") }
+        if p.parts[i].duck is .Some(d) { t.push(",\"duck\":{\"by\":\"${p.parts[d.by].id}\",\"down\":${d.down},\"attack\":${d.attack},\"release\":${d.release}}") }
+        if p.parts[i].mute { t.push(",\"mute\":true") }
+        t.push(",\"sound\":${knob_list(p.sounds[p.parts[i].sound], p.parts[i].knobs, p.parts[i].places)}}")
+        at = at + 2 + p.parts[i].knobs.len()
+    }
+    t.push("\n]}")
+    t
+}
+
+/// How each part stands on its way out, two numbers a part: how far it gives
+/// way now, 1 for not at all; and 0 when it is heard, 1 when it is muted, 2 when
+/// others are heard alone. A part that never goes below 1 while the other plays
+/// gives way to one that is too quiet for it. Takes no memory.
+pub fn ways(player: Player, mut out: [f32]) -> u64 {
+    let many = std.num.min(player.parts.len(), out.len / 2)
+    for i in 0..many {
+        out[2 * i] = player.parts[i].down.gain
+        out[2 * i + 1] = if player.parts[i].muted { 1.0 } else if player.parts[i].heard { 0.0 } else { 2.0 }
+    }
+    2 * many
+}
+
+/// What happened since the last question, part by part: the loudest sample,
+/// the notes that began, and where each knob stands now, its line included.
+/// Takes no memory. Gives how many numbers there were.
+pub fn ask(mut player: Player, mut out: [f32]) -> u64 {
+    let at = 0u64
+    for i in 0..player.parts.len() {
+        if at + 2 + player.parts[i].shown.len() > out.len { return at }
+        out[at] = player.parts[i].loud
+        out[at + 1] = player.parts[i].hits.to_f32()
+        player.parts[i].loud = 0.0
+        player.parts[i].hits = 0
+        for k in 0..player.parts[i].shown.len() { out[at + 2 + k] = player.parts[i].shown[k] }
+        at = at + 2 + player.parts[i].shown.len()
+    }
+    at
+}
+
+/// Where a knob is with its line at the frame that is heard next, with every
+/// turn done: also for a song that is not playing. Takes no memory.
+pub fn knob_here(player: Player, p: Plan, part: u64, knob: u64) -> f32 {
+    if part >= p.parts.len() || knob >= p.parts[part].knobs.len() { return 0.0 }
+    one_value(p.parts[part].knobs[knob], place_here(player, p, part, knob, p.parts[part].lanes.len()))
+}
+// With the first `lanes` of its lines. How far a line goes may be drawn too: then as the lines before it left it, as the
+// engine does it row by row.
+priv fn place_here(player: Player, p: Plan, part: u64, knob: u64, lanes: u64) -> f32 {
+    let q = player.parts[part]
+    let own = p.sounds[p.parts[part].sound].knobs.len()
+    let at = if q.left[knob] > 0 { q.goal[knob] } else { q.now[knob] }
+    for l in 0..lanes {
+        let lane = p.parts[part].lanes[l]
+        if lane.knob != knob { continue }
+        let spot = 0u64
+        let x = line_at(lane.points.view_of(), mut spot, player.frame, false)
+        if knob == own + GAIN { at = at * 4.0 * x; continue }
+        let much = if lane.depth is .Some(d) { 2.0 * place_here(player, p, part, d, l) } else { 1.0f32 }
+        at = at + much * (x - lane.base)
+    }
+    at
+}
+
+/// Every turned knob, mute and solo is there at once instead of in 4 ms. For a song of which
+/// nothing is heard. Takes no memory.
+pub fn arrive(mut player: Player, p: Plan) {
+    for i in 0..player.parts.len() {
+        player.parts[i].open = if player.parts[i].muted { 0.0 } else { 1.0 }
+        player.parts[i].alone = if player.parts[i].heard { 1.0 } else { 0.0 }
+        player.parts[i].plain = false
+    }
+    for i in 0..player.parts.len() {
+        knobs_there(mut player.parts[i], p.parts[i])
+        if both(player, i) { knobs_there(mut player.others[i], p.parts[i]) }
+    }
+}
+priv fn knobs_there(mut q: Part, part: PartPlan) {
+    for k in 0..q.drums.len() { knobs_there(mut q.drums[k], part.drums[k]) }
+    for k in 0..q.left.len() {
+        if q.left[k] == 0 { continue }
+        q.left[k] = 0
+        q.now[k] = q.goal[k]
+        q.still[k] = one_value(part.knobs[k], q.goal[k])
+    }
+}
+
+/// The notes of a part that sound, the newest first, four numbers each: its age
+/// in frames, the age at which it is let go, 1 while it is held and 0 after,
+/// and a number that stays with it. Takes no memory.
+pub fn sounding(player: Player, part: u64, mut out: [f32]) -> u64 {
+    if part >= player.parts.len() { return 0 }
+    let most = out.len / 4
+    let q = player.parts[part]
+    // What a late part has begun early is not shown before it is heard.
+    let early = if q.ahead.is_empty() || player.stands { 0u64 } else { q.ahead[0].early }
+    let found = notes_shown(q.notes, early, player.clock, mut out, most, 0, 0)
+    for k in 0..q.drums.len() { found = notes_shown(q.drums[k].notes, early, player.clock, mut out, most, found, k + 1) }
+    found
+}
+// Those of one list among those found so far.
+priv fn notes_shown(notes: [Playing], early: u64, clock: u64, mut out: [f32], most: u64, before: u64, list: u64) -> u64 {
+    let found = before
+    for v in 0..notes.len {
+        let n = notes[v]
+        if !n.on || n.leaves { continue }
+        found = note_shown(n.age, n.gate, early, clock, mut out, most, found, v + 5 * list)
+    }
+    found
+}
+// One among those found so far.
+fn note_shown(old: u64, shut: u64, early: u64, clock: u64, mut out: [f32], most: u64, before: u64, place: u64) -> u64 {
+    let found = before
+    if old < early { return found }
+    let (since, gate) = (old - early, if shut == HELD_ON { shut } else { shut - std.num.min(shut, early) })
+    let age = since.to_f32()
+    let at = 0u64
+    while at < found && out[4 * at] <= age { at = at + 1 }
+    if at >= most { return found }
+    if found < most { found = found + 1 }
+    let j = found - 1
+    while j > at { for k in 0..4u64 { out[4 * j + k] = out[4 * j - 4 + k] }; j = j - 1 }
+    out[4 * at] = age
+    out[4 * at + 1] = std.num.min(gate, 1000000000000).to_f32()
+    out[4 * at + 2] = if since < gate { 1.0 } else { 0.0 }
+    // Where it began and which place it has.
+    out[4 * at + 3] = (((clock + (1u64 << 40) - since) % 262144) * 32 + place % 32).to_f32()
+    found
+}
+
+/// Nothing is heard any more and nothing is on its way.
+pub fn all_silent(player: Player, p: Plan) -> bool { nothing_sounds(player, p) }
+
+/// Where the song puts a knob, without its line and without any hand.
+pub fn start_of(p: Plan, part: u64, knob: u64) -> f32 { one_value(p.parts[part].knobs[knob], p.parts[part].places[knob]) }

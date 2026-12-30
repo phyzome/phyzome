@@ -1,0 +1,136 @@
+namespace versions
+
+// Song folders that come from strangers.
+
+priv const AT: str = "/music/song versions"
+priv fn signed(n: str, size: str, whole: str, cuts: str) -> str {
+    let body = "{\"n\":$n,\"time\":\"2001-01-01T00:00:00Z\",\"who\":\"x\",\"made\":\"edit\",\"never\":[],\"what\":\"w\",\"size\":$size,\"sum\":${std.hash.crc32c("ab")},\"whole\":\"$whole\",\"cuts\":[$cuts]"
+    "$body,\"check\":\"${body.len()} ${std.hash.crc32c(body)}\"}\n"
+}
+priv fn lay(log: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(AT)?
+    for f in [(SONG, "ab"), ("$AT/whole 1.json", "ab"), ("/music/ab", "ab"), ("$AT/versions.jsonl", log.clone())] { std.sys.Fs.write_durable(f.0, std.bytes.of_str(f.1), .Stable)? }
+}
+
+test "a link in the place of the versions is refused, and what it leads to stays as it is" {
+    for log_only in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            std.sys.Fs.make_dir_all("/else")?
+            std.sys.Fs.write_durable("/else/mine", std.bytes.of_str("mine"), .Stable)?
+            std.sys.Fs.make_dir_all(if log_only { "/music/song versions" } else { "/music" })?
+            std.sys.Fs.write_durable(SONG, std.bytes.of_str("ab"), .Stable)?
+            std.sys.Fs.symlink(if log_only { "/else/mine" } else { "/else" }, if log_only { "$AT/versions.jsonl" } else { AT.clone() })?
+            let refused = 0u64
+            for how in 0..5u64 {
+                let v = Versions.of(SONG)
+                let ok = try { match how {
+                    0u64 => { let _ = v.save(.Some("ab"), "abc", edit("x"))?; true },
+                    1u64 => { let _ = Versions.open(SONG)?; true },
+                    2u64 => { let _ = Versions.look(SONG)?; true },
+                    3u64 => { let _ = v.undo("x")?; true },
+                    _ => { let _ = versions_list(AT)?; true },
+                } } catch { std.sys.IoError { .. } => false }
+                if !ok { refused = refused + 1u64 }
+            }
+            assert(refused == 5u64 && now()? == "ab")
+            assert(std.sys.Fs.list("/else")?.len() == 1u64 && std.sys.Fs.read_text("/else/mine")? == "mine")
+            assert(in_the_way(AT) == (if log_only { "this link is gone: versions.jsonl" } else { "this link is gone: song versions" }))
+        }
+    }
+}
+
+test "numbers no log can have are damaged lines, and the next version has a number that is read again" {
+    let first = signed("1", "2", "whole 1.json", "")
+    let logs: Vec<(str, u64)> = [
+        (signed("18446744073709551615", "2", "whole 1.json", ""), 1u64),
+        ("$first${signed("18446744073709551615", "2", "whole 1.json", "")}", 1u64),
+        ("$first${signed("1000000000", "2", "whole 1.json", "")}${signed("1000000001", "2", "whole 1.json", "")}${signed("1000000003", "2", "whole 1.json", "")}", 1u64),
+        ("$first${signed("-2", "2", "whole 1.json", "")}${signed("2e9", "2", "whole 1.json", "")}", 2u64),
+        ("$first${signed("2", "18446744073709551615", "", "\"0 0 x\"")}${signed("3", "-1", "", "")}", 1u64),
+        ("$first${signed("2", "2", "", "\"1 18446744073709551615 x\",\"18446744073709551615 1 \"")}", 0u64),
+        ("\n\n\n$first\n\n", 0u64),
+    ]
+    for (log, bad) in logs {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            lay(log)?
+            let v = Versions.open(SONG)?
+            assert(v.damaged == bad)
+            for n in 1..4u64 { assert(v.save(.Some(now()?), made(n), edit("x"))? is .Done { .. }) }
+            let w = Versions.open(SONG)?
+            assert(w.damaged == bad && w.list().len == v.list().len && is_kept(w, made(3u64))?)
+            let _ = w.undo("x")?
+            assert(now()? == made(2u64))
+        }
+    }
+}
+
+test "a whole copy is a plain file of the folder with the size that was told" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        lay("")?
+        std.sys.Fs.symlink("/music/ab", "$AT/whole 2.json")?
+        std.sys.Fs.make_dir_all("$AT/whole 3.json")?
+        std.sys.Fs.write_durable("$AT/whole 4.json", std.bytes.of_str("abc"), .Stable)?
+        assert(kept_copy(AT, "whole 1.json", 2u64) == Option<str>.Some("ab"))
+        for name in ["whole 2.json", "whole 3.json", "whole 4.json", "whole 5.json", "../ab", "/music/ab", "whole /../../ab", "whole ../whole 1.json", "versions.jsonl", ".", "..", ""] { assert(kept_copy(AT, name, 2u64).is_none()) }
+        assert(kept_copy(AT, "whole 1.json", 1u64 << 62u32).is_none())
+    }
+}
+
+test "many versions one after the other: each is put together once, back and forth, and there is an end" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/music")?
+        let v = Versions.of(SONG)
+        let was: Option<str> = .None
+        for n in 1..251u64 { assert(v.save(was, made(n), edit("x"))? is .Done { .. }); was = .Some(made(n)) }
+        let a = Ahead.of(AT)?
+        assert(v.all_ahead(true).len() == 249u64 && v.all_ahead(false).is_empty())
+        // The nearest alone costs no more than the way from its whole copy.
+        assert(a.text(249u64) is .Text { .. } && a.steps <= 101u64)
+        a = Ahead.of(AT)?
+        let n = 250u64
+        for m in v.all_ahead(true) {
+            n = n - 1u64
+            assert(m == n)
+            match a.text(m) { .Text { text } => assert(text == made(m)), _ => assert(false) }
+        }
+        // Only the first of each group is made twice.
+        assert(a.tried == 249u64 && a.steps <= 249u64 + 101u64 * 4u64)
+        a = Ahead.of(AT)?
+        for m in 1..251u64 { match a.text(m) { .Text { text } => assert(text == made(m)), _ => assert(false) } }
+        assert(a.steps <= 255u64)
+        a.no_good(7u64)
+        assert(a.text(7u64) is .Not && a.text(999u64) is .Not)
+        for i in 0..800u64 { let _ = a.text(1u64 + i % 6u64) }
+        assert(a.text(1u64) is .Enough && a.tried == 1000u64)
+        a.again()
+        assert(a.text(1u64) is .Text { .. })
+    }
+}
+
+test "very many undo lines that lead nowhere take no time, and Undo and Redo go on as they should" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        // Older lines do not say where they lead; the newer ones do, here to a number that is not there.
+        for to in ["", ",\"to\":77777"] {
+            let log = ""
+            for n in 1..20001u64 {
+                let body = "{\"n\":$n,\"time\":\"2001-01-01T00:00:00Z\",\"who\":\"x\",\"made\":\"${if n > 10000u64 { "undo" } else { "edit" }}\",\"never\":[],\"what\":\"w\",\"size\":2,\"sum\":${if n > 10000u64 { n } else { std.hash.crc32c("ab").to_u64() }},\"whole\":\"whole 1.json\",\"cuts\":[]$to"
+                log.push("$body,\"check\":\"${body.len()} ${std.hash.crc32c(body)}\"}\n")
+            }
+            lay(log)?
+            let v = Versions.look(SONG)?
+            let from = std.perf.now_ns()
+            let steps = v.steps()
+            let took = (std.perf.now_ns() - from) / 1000000u64
+            assert(steps == (19999u64, 0u64) && took < 3000u64)
+            let a = Option<str>.Some("ab")
+            assert(v.save(a, made(1u64), edit("one"))? is .Done { .. } && v.save(.Some(made(1u64)), made(2u64), edit("two"))? is .Done { .. })
+            let _ = v.undo("x")?
+            assert(now()? == made(1u64))
+            let _ = v.redo("x")?
+            assert(now()? == made(2u64))
+            let _ = v.undo("x")?
+            let _ = v.undo("x")?
+            assert(now()? == "ab" && v.steps().1 == 2u64)
+        }
+    }
+}

@@ -1,0 +1,127 @@
+namespace record
+
+// Between the card's call and the thread that writes: a ring of ten seconds. The call copies its block into it and
+// does nothing else. It never waits, takes no memory and touches no file. If a block does not fit, or the card has left
+// some out, the take ends right before it: there is never a hole in it that nobody knows of.
+
+/// Why a run has ended.
+pub const STOPPED: u64 = 1
+pub const FULL: u64 = 2
+pub const GONE: u64 = 3
+pub const GAP: u64 = 4
+pub const LOW: u64 = 5
+pub const BROKEN: u64 = 6
+pub const LONG: u64 = 7
+pub const NO_SONG: u64 = 8
+pub const CLOSED: u64 = 9
+pub const NOT_THERE: u64 = 10
+pub fn why_of(end: u64) -> str {
+    match end {
+        1 => "", 2 => "the program or the disk stood still for more than ten seconds", 3 => "the card gave nothing any more", 4 => "the card left something out",
+        5 => "the disk was nearly full", 6 => "the disk could not write", 7 => "it was as long as a take in this song can be",
+        8 => "there was no song to sing to", 9 => "the player was closed", 10 => "the song did not get to the place where it was to begin", _ => "it did not end",
+    }
+}
+
+/// One for as long as the card stays the same. The runs have numbers, from 1 on.
+pub struct Queue {
+    pub rate: u64, pub channels: u64,
+    /// How the song, which is at 48 kHz, comes to the rate of the card.
+    pub ways: takes.Ways,
+    cells: Vec<std.sync.Atomic<u32>>, room: u64,
+    /// Frames, counted over all runs: put in by the call, and fetched by the writing thread.
+    put: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>,
+    /// The run that is wanted; the one the call has begun, with its first frame here; and the last that has ended,
+    /// times 16, with the reason.
+    wanted: std.sync.Atomic<u64>, begun: std.sync.Atomic<u64>, first: std.sync.Atomic<u64>, ended: std.sync.Atomic<u64>,
+    /// The card's frame that has to come next.
+    next: std.sync.Atomic<u64>,
+    /// What both sides tell each other when the file is written beside whoever hears it. See beside.blood.
+    ready: std.sync.Atomic<u64>, asks: std.sync.Atomic<u64>, longer: std.sync.Atomic<u64>, holes: std.sync.Atomic<u64>, gone: std.sync.Atomic<u64>, gone_at: std.sync.Atomic<u64>,
+}
+pub fn Queue.new(rate: u64, channels: u64) -> Queue requires rate > 0 && (channels == 1 || channels == 2) {
+    Queue { rate, channels, ways: takes.Ways.new(rate), cells: Vec.zeroed_atomic_u32(10 * rate * channels), room: 10 * rate, put: std.sync.Atomic.new<u64>(0), got: std.sync.Atomic.new<u64>(0), wanted: std.sync.Atomic.new<u64>(0),
+        begun: std.sync.Atomic.new<u64>(0), first: std.sync.Atomic.new<u64>(0), ended: std.sync.Atomic.new<u64>(0), next: std.sync.Atomic.new<u64>(0),
+        ready: std.sync.Atomic.new<u64>(0), asks: std.sync.Atomic.new<u64>(0), longer: std.sync.Atomic.new<u64>(0), holes: std.sync.Atomic.new<u64>(0), gone: std.sync.Atomic.new<u64>(0), gone_at: std.sync.Atomic.new<u64>(0) }
+}
+
+// ---- the hand
+
+/// So many frames were given in all, and so many of them were fetched.
+pub fn Queue.stands_at(q: Queue) -> (u64, u64) { (q.put.load(.Acquire), q.got.load(.Acquire)) }
+
+/// Another run, with the next call. Only when the one before has ended and its file is closed.
+pub fn Queue.start(q: Queue) -> u64 {
+    q.got.store(q.put.load(.Acquire), .Release)
+    let n = q.wanted.load(.Relaxed) + 1
+    q.wanted.store(n, .Release)
+    n
+}
+pub fn Queue.stop(q: Queue) { q.ends(q.wanted.load(.Relaxed), STOPPED) }
+/// How long the run is: 0 until the call has begun it, never the time of the one before.
+pub fn Queue.frames(q: Queue) -> u64 { if q.begun.load(.Acquire) != q.wanted.load(.Relaxed) { 0 } else { q.put.load(.Acquire) - q.first.load(.Relaxed) } }
+
+// ---- the card's call
+
+/// The run that goes on, or is wanted and has not begun; 0: none.
+pub fn Queue.runs(q: Queue) -> u64 { let n = q.wanted.load(.Acquire); if n == 0 || q.end_of(n) != 0 { 0 } else { n } }
+/// Whether the call has begun it.
+pub fn Queue.has_begun(q: Queue, n: u64) -> bool { q.begun.load(.Acquire) == n }
+/// One block, of which the first frame is `frame` in the card's own count. With two channels both are as long.
+/// False: there is no run, or it has just ended.
+pub fn Queue.hears(q: Queue, l: [f32], r: [f32], frame: u64) -> bool {
+    let n = q.runs()
+    if n == 0 { return false }
+    let put = q.put.load(.Relaxed)
+    if q.begun.load(.Relaxed) != n {
+        q.first.store(put, .Relaxed)
+        q.next.store(frame, .Relaxed)
+        q.begun.store(n, .Release)
+    }
+    if q.next.load(.Relaxed) != frame { q.ends(n, GAP); return false }
+    if put + l.len - q.got.load(.Acquire) > q.room { q.ends(n, FULL); return false }
+    let cells: [std.sync.Atomic<u32>] = q.cells[..]
+    for i in 0..l.len {
+        let at = (put + i) % q.room * q.channels
+        std.sync.Atomic.store<u32>(cells[at], l[i].to_bits(), .Relaxed)
+        if q.channels == 2 { std.sync.Atomic.store<u32>(cells[at + 1], r[i].to_bits(), .Relaxed) }
+    }
+    q.next.store(frame + l.len, .Relaxed)
+    q.put.store(put + l.len, .Release)
+    true
+}
+
+// ---- all sides
+
+/// The first reason stays.
+pub fn Queue.ends(q: Queue, n: u64, why: u64) {
+    loop {
+        let was = q.ended.load(.Acquire)
+        if n == 0 || was / 16 >= n { return }
+        let (_, done) = q.ended.compare_exchange(was, 16 * n + why, .AcqRel, .Acquire)
+        if done { return }
+    }
+}
+/// 0: it goes on.
+pub fn Queue.end_of(q: Queue, n: u64) -> u64 { let e = q.ended.load(.Acquire); if e / 16 == n { e % 16 } else if e / 16 > n { STOPPED } else { 0 } }
+
+// ---- the writing thread
+
+// What is there of run `n`, at most `most` frames, as samples of 24 bits; `peak` is the highest of them.
+fn Queue.fetch(q: Queue, n: u64, most: u64, mut into: Vec<u8>, mut peak: u64) -> u64 {
+    if !q.has_begun(n) { return 0 }
+    let got = std.num.max(q.got.load(.Relaxed), q.first.load(.Relaxed))
+    let many = std.num.min(most, q.put.load(.Acquire) - got)
+    let cells: [std.sync.Atomic<u32>] = q.cells[..]
+    into.reserve(3 * many * q.channels)
+    for f in got..got + many { for c in 0..q.channels {
+        let x = std.f32.from_bits(std.sync.Atomic.load<u32>(cells[f % q.room * q.channels + c], .Relaxed)).to_f64()
+        // No number is silence, and what is too loud stays at the top.
+        let whole = if x - x == 0.0 { std.f64.max(-8388608.0, std.f64.min(8388607.0, (x * 8388608.0).round())).to_i64() } else { 0 }
+        peak = std.num.max(peak, (if whole < 0 { 0 - whole } else { whole }).to_u64())
+        let bits = (if whole < 0 { whole + 16777216 } else { whole }).to_u64()
+        into.push((bits & 255).to_u8()); into.push(((bits >> 8) & 255).to_u8()); into.push((bits >> 16).to_u8())
+    } }
+    q.got.store(got + many, .Release)
+    many
+}

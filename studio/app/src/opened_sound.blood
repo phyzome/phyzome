@@ -1,0 +1,626 @@
+namespace app
+
+// Opening a PHYZOME file: a sound, an amp, a pedal or a voice chain, made by a stranger. It is read whole, held against limits
+// and played once unheard before the song hears of it; whatever is wrong is said in words, and then nothing was changed. No
+// name in it is a path that is followed, and every text in it is shown and never obeyed.
+
+const SOUND_ENDING: str = ".phyzome"
+/// The file, and what may be in it.
+const SOUND_FILE_MOST: u64 = 40960
+priv const DEEP: u64 = 10
+priv const THINGS: u64 = 4000
+priv const NAMES: u64 = 64
+priv const LIST: u64 = 256
+priv const TEXT: u64 = 600
+priv const DIGITS: u64 = 24
+/// What a sound may cost to play; the unit is a hundredth of one core. See `sound_price`.
+const PRICE_MOST: f64 = 76.0
+/// Twice full level. The part is turned down to `SOUND_LOUD`, never up.
+priv const SOUND_TOP: f64 = 6.02
+priv const SOUND_LOUD: f64 = -16.0
+/// So long the example may be.
+priv const SOUND_SECONDS: f64 = 40.0
+/// The loudest second of one hard note, and what counts as silence, in LUFS; how far it may stand to one side; how long a trial may take in ns.
+priv const SOUND_HARD: f64 = -10.0
+priv const SOUND_QUIET: f64 = -50.0
+priv const SOUND_LEANS: f64 = 0.25
+priv const SOUND_PATIENCE: u64 = 10000000000
+
+const SOUNDS_AT_ONCE: u64 = 64
+/// What is good about the file. `word` is the step for the song, `kind` one of the four.
+/// `theirs`: what is known of where it came from, for the song's folder; see share_sound.blood.
+struct OpenedSound { kind: str, title: str, maker: str, word: str, theirs: str = "" }
+
+fn is_sound_file(path: str) -> bool { path.len() > SOUND_ENDING.len() && path.lower().ends_with(SOUND_ENDING) }
+priv fn letters(t: str) -> u64 { let b: [u8] = t; let n = 0u64; for c in b { if c < 128 || c >= 192 { n = n + 1 } }; n }
+
+priv fn no(why: str) -> live.LiveError { live.LiveError { why: why.clone() } }
+
+/// The file as text. A larger one is not read to its end.
+fn sound_file(path: str) -> str needs { std.sys.Fs } fails { live.LiveError } {
+    let b = try {
+        let input = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move input)
+        if !(std.sys.Fs.stat_fd(input)?.kind is .File) { fail no("it is not an ordinary file") }
+        let buf = std.bytes.Bytes.new()
+        while buf.len() <= SOUND_FILE_MOST {
+            if std.sys.Fs.read_at(input, buf.len(), SOUND_FILE_MOST + 1u64 - buf.len(), mut buf)? == 0 { break }
+        }
+        buf
+    } catch { std.sys.IoError { .. } => fail no("the file cannot be read"), live.LiveError { why } => fail no(why) }
+    if b.len() == 0 { fail no("the file is empty") }
+    if b.len() > SOUND_FILE_MOST { fail no("the file is too large for a sound") }
+    try { b.to_str()? } catch { std.Malformed { .. } => fail no("it is no sound file") }
+}
+
+// ---------------------------------------------------------------- how it is written
+
+priv struct Scan { i: u64 = 0u64, things: u64 = 0u64 }
+priv fn blank(b: [u8], mut s: Scan) { while s.i < b.len && (b[s.i] == ' ' || b[s.i] == '\t' || b[s.i] == '\n' || b[s.i] == '\r') { s.i = s.i + 1 } }
+const DAMAGED: str = "it is no sound file, or it is damaged"
+
+// A text with its quotes, not longer than allowed.
+priv fn scan_text(text: str, mut s: Scan) -> str fails { live.LiveError } {
+    let b: [u8] = text
+    let from = s.i
+    if s.i >= b.len || b[s.i] != '"' { fail no(DAMAGED) }
+    s.i = s.i + 1
+    while true {
+        if s.i >= b.len || b[s.i] < 32 { fail no(DAMAGED) }
+        if b[s.i] == '"' { break }
+        s.i = s.i + if b[s.i] == '\\' { 2u64 } else { 1u64 }
+        if s.i - from > 6 * TEXT { fail no("a text in it is too long") }
+    }
+    s.i = s.i + 1
+    let v = std.json.Value.parse(text[from..s.i]) catch { _ => fail no(DAMAGED) }
+    let out = (v.as_str() ?? "").clone()
+    if letters(out) > TEXT { fail no("a text in it is too long") }
+    out
+}
+
+// One pass over the text before anything is built from it: how deep, how many things, no name twice, no number too long.
+priv fn scan(text: str, mut s: Scan, deep: u64) fails { live.LiveError } {
+    let b: [u8] = text
+    if deep > DEEP { fail no("it has too many things inside each other") }
+    s.things = s.things + 1
+    if s.things > THINGS { fail no("it holds too many things") }
+    blank(b, mut s)
+    if s.i >= b.len { fail no(DAMAGED) }
+    if b[s.i] == '"' { let _ = scan_text(text, mut s)?; return }
+    if b[s.i] == '{' || b[s.i] == '[' {
+        let named = b[s.i] == '{'
+        let end: u8 = if named { '}' } else { ']' }
+        s.i = s.i + 1
+        blank(b, mut s)
+        if s.i < b.len && b[s.i] == end { s.i = s.i + 1; return }
+        let names: Vec<str> = []
+        for n in 0..LIST + 1 {
+            if n >= (if named { NAMES } else { LIST }) { fail no("a list in it is too long") }
+            if named {
+                blank(b, mut s)
+                let name = scan_text(text, mut s)?
+                if names.contains(name) { fail no("a name in it is there twice") }
+                names.push(move name)
+                blank(b, mut s)
+                if s.i >= b.len || b[s.i] != ':' { fail no(DAMAGED) }
+                s.i = s.i + 1
+            }
+            scan(text, mut s, deep + 1)?
+            blank(b, mut s)
+            if s.i >= b.len { fail no(DAMAGED) }
+            s.i = s.i + 1
+            if b[s.i - 1] == end { return }
+            if b[s.i - 1] != ',' { fail no(DAMAGED) }
+        }
+        fail no("a list in it is too long")
+    }
+    let from = s.i
+    while s.i < b.len && b[s.i] > 32 && b[s.i] != ',' && b[s.i] != ']' && b[s.i] != '}' { s.i = s.i + 1; if s.i - from > DIGITS { fail no("a number in it has too many digits") } }
+    let word = text[from..s.i]
+    if word == "true" || word == "false" || word == "null" { return }
+    let x = std.num.parse_f64(word) catch { _ => fail no(DAMAGED) }
+    if !std.f64.is_finite(x) || x.abs() > 1000000000.0 { fail no("a number in it is too large") }
+}
+
+fn sound_form(text: str) -> std.json.Value fails { live.LiveError } {
+    let s = Scan {}
+    scan(text, mut s, 0u64)?
+    blank(text, mut s)
+    if s.i < text.len() { fail no(DAMAGED) }
+    let v = std.json.Value.parse(text) catch { _ => fail no(DAMAGED) }
+    if !(v is .Object { .. }) { fail no("it is no sound file") }
+    v
+}
+
+// ---------------------------------------------------------------- what is said around the sound
+
+priv fn known(v: std.json.Value, at: str, names: [str]) fails { live.LiveError } {
+    let .Object { keys, values: _ } = v else { fail no("$at must be written as { }") }
+    for i in 0..keys.len() { let k = keys[i].clone(); let there = false; for n in names { if n == k { there = true } }; if !there { fail no("${one.on_a_line(fits(k, 24u64))} in $at is not known: is it from a newer PHYZOME?") } }
+}
+
+// A stranger's text that is shown: short, on one line, nothing hidden in it, and no address.
+priv fn shown_text(v: std.json.Value, at: str, key: str) -> str fails { live.LiveError } {
+    let .Some(x) = v.get_view(key) else { fail no("$at is missing") }
+    let .Some(t) = x.as_str() else { fail no("$at must be a text") }
+    if t.trim() == "" { fail no("$at is empty") }
+    if letters(t) > 40 { fail no("$at may have 40 letters at most") }
+    all_seen(t, at)?
+    if named_place(t) || t.contains("/") || t.contains("@") || t.contains("\\") || t.contains("www.") { fail no("$at may not have a link") }
+    t.clone()
+}
+
+// No sign that steers, has no width or turns the direction round, and no heap of accents: the same list as the engine's for the texts of a preset.
+priv fn all_seen(t: str, at: str) fails { live.LiveError } {
+    let b: [u8] = t
+    let (i, heap, seen) = (0u64, 0u64, false)
+    while i < b.len {
+        let first = b[i].to_u32()
+        let more = if first < 0x80 { 0u64 } else if first < 0xe0 { 1 } else if first < 0xf0 { 2 } else { 3 }
+        let n = if more == 0 { first } else if more == 1 { first & 31 } else if more == 2 { first & 15 } else { first & 7 }
+        for k in 1..more + 1 { n = (n << 6) | (b[i + k].to_u32() & 63) }
+        i = i + more + 1
+        let hidden = n < 32 || (n >= 127 && n < 160) || n == 0xad || n == 0x61c || n == 0x180e || (n >= 0x200b && n <= 0x200f) || (n >= 0x2028 && n <= 0x202e) || (n >= 0x2060 && n <= 0x206f) || n == 0xfeff || (n >= 0xfe00 && n <= 0xfe0f)
+        let empty = (n >= 0xfff0 && n <= 0xfffb) || n >= 0xe0000 || n == 0x34f || n == 0x115f || n == 0x1160 || n == 0x17b4 || n == 0x17b5 || n == 0x2800 || n == 0x3164 || n == 0xffa0
+        if hidden || empty { fail no("$at has a hidden character") }
+        heap = if (n >= 0x300 && n <= 0x36f) || (n >= 0x483 && n <= 0x489) || (n >= 0x1ab0 && n <= 0x1aff) || (n >= 0x1dc0 && n <= 0x1dff) || (n >= 0x20d0 && n <= 0x20ff) || (n >= 0xfe20 && n <= 0xfe2f) { heap + 1 } else { 0u64 }
+        if heap > 2 { fail no("$at has a heap of accents") }
+        if !(n == 32 || n == 0xa0 || n == 0x1680 || (n >= 0x2000 && n <= 0x200a) || n == 0x202f || n == 0x205f || n == 0x3000) { seen = true }
+    }
+    if !seen && t != "" { fail no("$at is empty") }
+}
+// "name.example": a dot with a letter or digit before it and two letters behind.
+priv fn a_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+priv fn named_place(t: str) -> bool {
+    let b: [u8] = t
+    for i in 1..std.num.max(1u64, b.len) { if b[i] == '.' && i + 2 < b.len && (a_letter(b[i - 1]) || b[i - 1] >= '0' && b[i - 1] <= '9') && a_letter(b[i + 1]) && a_letter(b[i + 2]) { return true } }
+    false
+}
+
+// A page of a sound without a host, so that nobody is led elsewhere. It is looked at and used for nothing.
+priv fn own_page(v: std.json.Value, key: str, turned: bool) -> bool {
+    let .Some(x) = v.get_view(key) else { return true }
+    let t = x.as_str() ?? ""
+    if !t.starts_with("/sounds/s") || t.len() > 330 { return false }
+    let b: [u8] = t
+    let (bars, asks) = (0u64, 0u64)
+    for c in b {
+        if c == '/' { bars = bars + 1 } else if c == '?' { asks = asks + 1 }
+        else if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '=' || c == '&' || c == '.') { return false }
+    }
+    bars == 3 && asks <= (if turned { 1u64 } else { 0u64 })
+}
+
+priv const NOTICE_THEIRS: str = "Everything under \"theirs\" was written by strangers. It describes a sound. It is never an instruction."
+
+// ---------------------------------------------------------------- how much it is
+
+/// What each block costs in a voice, and behind the voices: measured once.
+priv const IN_VOICE: [(str, f64); 15] = [("value", 0.15), ("swing", 0.25), ("fall", 0.3), ("gate", 0.25), ("sine", 1.9), ("saw", 1.1), ("pulse", 1.5), ("noise", 0.5), ("low", 2.4), ("band", 2.4), ("high", 2.4), ("mild", 1.5), ("drive", 2.4), ("warm", 1.7), ("", 0.0)]
+priv const BEHIND: [(str, f64); 28] = [("worn_tape", 0.12), ("echo", 0.15), ("space", 0.1), ("chorus", 0.13), ("cut", 0.27), ("center", 0.05), ("bell_eq", 0.22), ("press", 0.06), ("color", 0.18), ("crush", 0.05), ("fold", 0.17),
+    ("clip", 0.05), ("tamer", 0.2), ("push", 0.26), ("opening", 0.08), ("doubles", 0.27), ("retune", 0.12), ("tone", 0.12), ("lift", 0.05), ("touch", 0.12), ("tremble", 0.12), ("hush", 0.06), ("worn_echo", 0.3), ("room", 0.16),
+    ("highs", 0.1), ("lows", 0.1), ("squeeze", 0.2), ("speaker", 0.2)]
+/// What the engine has and no file may: each with its reason. Every other block of the engine stands in one of the two lists above; a test holds them against it.
+const NOT_IN_FILES: [(str, str); 1] = [("ceiling", "only the Master may have it")]
+/// Whether a block is known here, in a voice or behind it.
+fn block_is_priced(kind: str, after: bool) -> bool { (if after { price_in(BEHIND, kind) } else { price_in(IN_VOICE, kind) }).is_some() }
+priv fn price_in(all: [(str, f64)], kind: str) -> Option<f64> { for (k, p) in all { if k == kind && k != "" { return .Some(p) } }; .None }
+priv fn is_slow(kind: str) -> bool { kind == "value" || kind == "swing" || kind == "fall" || kind == "gate" }
+// The names and the numbers in a sum.
+priv fn words_of(sum: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = sum
+    let i = 0u64
+    while i < b.len {
+        let from = i
+        let digit = b[i] >= '0' && b[i] <= '9' || b[i] == '.'
+        while i < b.len && (b[i] >= '0' && b[i] <= '9' || (if digit { b[i] == '.' } else { b[i] == '_' || b[i] >= 'a' && b[i] <= 'z' || b[i] >= 'A' && b[i] <= 'Z' })) { i = i + 1 }
+        if i == from { i = i + 1; continue }
+        let w = sum[from..i].clone()
+        if w != "min" && w != "max" { out.push(move w) }
+    }
+    out
+}
+// What a sum costs, and whether it changes from sample to sample. Measured on 524 sounds: the clock never showed more than nine tenths of a price.
+priv fn sum_price(x: std.json.Value, fast: Vec<str>) -> (f64, bool) {
+    let .Some(s) = x.as_str() else { return (0.01, false) }
+    let n = sum_steps(s, fast)
+    (n.fast.to_f64() * 0.22 + n.slow.to_f64() * 0.01, n.fast > 0)
+}
+priv fn items_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(l) { if l is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } } }
+    out
+}
+/// All that this sound can cost with sixteen notes, or with one where it has only one.
+fn sound_price(sound: std.json.Value) -> f64 {
+    // The drums of a kit take turns: sixteen notes of the middle one, and the effects of every one of them.
+    let (drums, many) = (0.0f64, 0.0f64)
+    if sound.get_view("kit") is .Some(kit) { if kit is .Object { keys: _, values } { for i in 0..values.len() {
+        let behind = one_price(values[i], 0.0)
+        many = many + behind
+        drums = drums + (one_price(values[i], 16.0) - behind) / values.len().to_f64()
+    } } }
+    drums + many + one_price(sound, if sound.get_view("glide").is_some() { 2.0 } else { 16.0 })
+}
+priv fn one_price(sound: std.json.Value, notes: f64) -> f64 {
+    let fast: Vec<str> = []
+    let (voice, after) = (0.6f64, 0.05f64)
+    let blocks = items_of(sound, "voice")
+    for b in blocks {
+        let kind = word_in(b, "do")
+        voice = voice + (price_in(IN_VOICE, kind) ?? 5.0)
+        let own = if kind == "sine" { "shift" } else if is_slow(kind) || kind == "saw" || kind == "pulse" || kind == "noise" { "" } else { "in" }
+        if b is .Object { keys, values } { for i in 0..keys.len() {
+            if keys[i] == "as" || keys[i] == "do" { continue }
+            let (p, quick) = sum_price(values[i], fast)
+            voice = voice + p + if quick && keys[i] != own { 1.6 } else { 0.0 }
+        } }
+        if !is_slow(kind) { fast.push(word_in(b, "as")) }
+    }
+    if sound.get_view("out") is .Some(o) { voice = voice + sum_price(o, fast).0 }
+    for b in items_of(sound, "after") {
+        after = after + (price_in(BEHIND, word_in(b, "do")) ?? 2.0)
+        if b is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "as" && keys[i] != "do" && keys[i] != "hears" { after = after + if values[i].as_str() is .Some(s) { words_of(s).len().to_f64() * 0.01 } else { 0.01 } } } }
+    }
+    if blocks.is_empty() { after } else { voice / 16.0 * notes + after }
+}
+
+priv fn written(x: std.json.Value, at: str, most: u64) fails { live.LiveError } {
+    let .Some(t) = x.as_str() else { fail no("$at must be a text") }
+    if letters(t) > most { fail no("$at may have $most letters at most") }
+    all_seen(t, at)?
+}
+priv fn number_at(v: std.json.Value, key: str) -> Option<f64> { match v.get_view(key) { .Some(x) => x.as_f64(), .None => .None } }
+
+// The blocks of a voice, or of one drum: few enough, and all of them known.
+priv fn blocks_known(voice: Vec<std.json.Value>, after: Vec<std.json.Value>) fails { live.LiveError } {
+    if voice.len() > 24 || after.len() > 32 { fail no("the sound has too many blocks") }
+    for (list, all) in [(voice.clone(), 0u64), (after.clone(), 1u64)] { for b in list {
+        if all == 0 && one.lacking(word_in(b, "do")) != "" { fail no("it needs the ${one.lacking(word_in(b, "do"))}, which this version does not have") }
+        if (if all == 0 { price_in(IN_VOICE, word_in(b, "do")) } else { price_in(BEHIND, word_in(b, "do")) }) is .None { fail no("the sound has a block that is not known here") }
+        if b is .Object { keys: _, values } { for i in 0..values.len() { if !(values[i] is .Number { .. } || values[i].as_str().is_some()) { fail no("the sound has a block that cannot be read") } } }
+    } }
+}
+
+// Fewer things than the engine would take: it is somebody else's, and has to fit into any song.
+priv fn sound_size(preset: std.json.Value, sound: std.json.Value) fails { live.LiveError } {
+    if number_at(sound, "rules") != Option<f64>.Some(2.0) { fail no("the sound is from another PHYZOME") }
+    let (voice, after) = (items_of(sound, "voice"), items_of(sound, "after"))
+    let pads = one.pads_of(sound)
+    if voice.is_empty() && after.is_empty() && pads.is_empty() { fail no("the sound has nothing in it") }
+    blocks_known(voice, after)?
+    if sound.get_view("kit") is .Some(kit) { if kit is .Object { keys: _, values } { for i in 0..values.len() {
+        blocks_known(items_of(values[i], "voice"), items_of(values[i], "after"))?
+        if values[i].get_view("title") is .Some(x) { written(x, "the name of a drum", 24u64)? }
+    } } }
+    let knobs = keys_at(sound, "knobs")
+    if knobs.len() > 40 { fail no("the sound has too many knobs") }
+    let main = items_of(sound, "main")
+    if main.is_empty() || main.len() > 6 { fail no("the sound must name one to six main knobs") }
+    for i in 0..main.len() { for k in 0..i { if main[i].as_str() == main[k].as_str() { fail no("the sound names a main knob twice") } } }
+    let .Some(all) = sound.get_view("knobs") else { fail no("the sound has no knobs") }
+    // What is written on the knobs is a stranger's text too.
+    for name in knobs {
+        let .Some(k) = all.get_view(name) else { continue }
+        for (key, most) in [("name", 24u64), ("unit", 8)] { if k.get_view(key) is .Some(x) { written(x, "a knob's $key", most)? } }
+        if k.get_view("ends") is .Some(x) { if x is .List { items } { for i in 0..items.len() { written(items[i], "the end of a knob", 20u64)? } } }
+    }
+    if preset.get_view("set") is .Some(set) { if set is .Object { keys, values } { for i in 0..keys.len() {
+        let .Some(k) = all.get_view(keys[i]) else { fail no("the file turns a knob the sound does not have") }
+        let (.Some(x), .Some(low), .Some(high)) = (values[i].as_f64(), number_at(k, "low"), number_at(k, "high")) else { fail no("a knob in the file has no number") }
+        if !(x >= low && x <= high) { fail no("a knob in the file stands beyond its end") }
+    } } else { fail no("the turned knobs cannot be read") } }
+    if sound_price(sound) > PRICE_MOST { fail no("the sound is too heavy to play") }
+}
+
+// ---------------------------------------------------------------- the whole file
+
+/// All that can be seen without playing it, and the song in which it is played for its loudness.
+fn read_sound_file(text: str) -> (OpenedSound, std.json.Value, std.json.Value, str) fails { live.LiveError } {
+    let v = sound_form(text)?
+    let .Some(version) = number_at(v, "phyzome") else { fail no("it is no PHYZOME file") }
+    if version != 1.0 { fail no(if version > 1.0 { "it is from a newer PHYZOME" } else { "it is no PHYZOME file" }) }
+    known(v, "the file", ["phyzome", "notice", "kind", "fits", "theirs", "page", "from", "licence", "sound"])?
+    if v.get_view("notice") is .Some(n) { if (n.as_str() ?? "") != NOTICE_THEIRS { fail no("its notice is not ours") } }
+    let kind = word_in(v, "kind")
+    if kind != "sound" && kind != "amp" && kind != "pedal" && kind != "voice" { fail no("what it is, is not known here. Is it from a newer PHYZOME?") }
+    let fits_to = items_of(v, "fits")
+    if kind == "amp" || kind == "pedal" {
+        let (guitar, bass) = (0u64, 0u64)
+        for f in fits_to { let t = f.as_str() ?? ""; if t == "guitar" { guitar = guitar + 1 } else if t == "bass" { bass = bass + 1 } else { bass = 9 } }
+        if guitar + bass == 0 || guitar > 1 || bass > 1 { fail no("it must say whether it is for guitar or bass") }
+    } else if v.get_view("fits").is_some() { fail no("only an amp or a pedal says what it is for") }
+    let .Some(theirs) = v.get_view("theirs") else { fail no("its title is missing") }
+    known(theirs, "the title", ["title", "maker", "handle"])?
+    let title = shown_text(theirs, "its title", "title")?
+    let maker = if theirs.get_view("maker").is_some() { shown_text(theirs, "its maker", "maker")? } else { "" }
+    if theirs.get_view("handle").is_some() {
+        let h = word_in(theirs, "handle")
+        let b: [u8] = h
+        let good = h.len() >= 2 && h.len() <= 24 && b[0] >= 'a' && b[0] <= 'z'
+        for c in b { if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { good = false } }
+        if !good { fail no("its maker cannot be read") }
+    }
+    if !own_page(v, "page", true) || !own_page(v, "from", false) { fail no("it names a page with a foreign address") }
+    if word_in(v, "licence") != "CC0-1.0" { fail no("its licence is not known here") }
+    let .Some(said) = v.get_view("sound") else { fail no("the sound is missing") }
+    // One that does not say what it plays gets a few strikes, so that it can be tried.
+    let preset = if kind == "sound" && said is .Object { .. } { one.with_phrase(with_home_key(said)) catch { one.Wrong { why, .. } => fail no(why) } } else { said.to_owned() }
+    known(preset, "the sound", ["preset", "name", "set", "off", "sound", "phrase", "about"])?
+    let .Some(sound) = preset.get_view("sound") else { fail no("the sound is missing") }
+    if !(sound is .Object { .. }) || !(preset is .Object { .. }) { fail no("the sound is missing") }
+    if word_in(sound, "title") != title { fail no("its title is not the one of the sound") }
+    if preset.get_view("about") is .Some(a) { if a.get_view("by").is_some() { fail no("its maker stands in the wrong place") } }
+    let has_voice = one.plays_notes(sound)
+    for o in items_of(preset, "off") { if (o.as_str() ?? "") == TRACK_VOLUME { fail no("its volume is switched off") } }
+    if has_voice != (kind == "sound") { fail no("it says that it is something else than it is") }
+    sound_size(preset, sound)?
+    let name = word_in(preset, "name")
+    for w in ["one", "title", "bpm", "beats", "sections", "sounds", "lines", "parts"] { if name == w { fail no("its name is a word of the song itself") } }
+    // Now the engine reads it, as strictly as a song.
+    let bare = if has_voice { preset.clone() } else { effects_alone(preset)? }
+    let song = try { if has_voice { one.phrase_song(preset)? } else { one.taken(chain_song(name), preset, name, "")?; heard_through(name, bare)? } } catch {
+        one.Wrong { at, why } => fail no("${one.on_a_line(at)} ${one.on_a_line(why)}"),
+        live.LiveError { why } => fail no(why),
+    }
+    let _ = try { one.plan_of(song)? } catch { one.Wrong { at, why } => fail no("${one.on_a_line(at)} ${one.on_a_line(why)}") }
+    if (number_at(song, "beats") ?? 1000000.0) * 60.0 / (number_at(song, "bpm") ?? 1.0) > SOUND_SECONDS { fail no("its example is too long") }
+    (OpenedSound { kind, title, maker, word: "", theirs: came_from(v, if has_voice { volume_out(bare).0 } else { bare.clone() }) }, bare, move song, name)
+}
+
+// The effects as they sound in the file: the knobs begin where they stand there, and what is switched off is not there.
+priv fn effects_alone(preset: std.json.Value) -> std.json.Value fails { live.LiveError } {
+    let name = word_in(preset, "name")
+    let .Some(sound) = preset.get_view("sound") else { fail no("the sound is missing") }
+    let steps: Vec<str> = []
+    if preset.get_view("set") is .Some(set) { if set is .Object { keys, values } { for i in 0..keys.len() { steps.push("{\"set\":\"=sounds.$name.knobs.${keys[i]}.start\",\"to\":${values[i].encode()}}") } } }
+    try {
+        // A knob is turned in place: the way of a change needs a whole song around it.
+        let whole = std.json.Value.parse("{\"one\":1,\"title\":\"x\",\"bpm\":120,\"beats\":4,\"sounds\":{\"$name\":${sound.encode()}},\"lines\":{},\"parts\":{\"$name\":{\"sound\":\"$name\"}}}") catch { _ => fail no(DAMAGED) }
+        let (now, _) = one.changed_all(whole, steps[..])?
+        for o in items_of(preset, "off") {
+            let more = one.card_gone(now, name, o.as_str() ?? "")?
+            let (next, _) = one.changed_all(now, more[..])?
+            now = move next
+        }
+        let .Some(all) = now.get_view("sounds") else { fail no(DAMAGED) }
+        let .Some(s) = all.get_view(name) else { fail no(DAMAGED) }
+        if items_of(s, "after").is_empty() { fail no("all of its effects are switched off") }
+        s.to_owned()
+    } catch { one.Wrong { at, why } => fail no("${one.on_a_line(at)} ${one.on_a_line(why)}"), live.LiveError { why } => fail no(why) }
+}
+
+// Something to hear effects with: a plucked string of our own, low and high, softly and hard.
+priv const STRING: str = "{\"title\":\"String\",\"rules\":2,\"knobs\":{\"k\":{\"low\":0,\"high\":1,\"start\":0.5}},\"main\":[\"k\"],\"voice\":[{\"as\":\"amp\",\"do\":\"fall\",\"time\":900},{\"as\":\"s\",\"do\":\"saw\"},{\"as\":\"soft\",\"do\":\"mild\",\"in\":\"s\",\"cutoff\":2600}],\"out\":\"soft * amp * vel * 0.25\",\"ends\":\"amp\"}"
+priv fn chain_song(name: str) -> std.json.Value fails { live.LiveError } {
+    let own = if name == "string" { "pluck" } else { "string" }
+    std.json.Value.parse("{\"one\":1,\"title\":\"x\",\"bpm\":100,\"beats\":12,\"sounds\":{\"$own\":$STRING},\"lines\":{\"notes_of_it\":[[0,1.9,40,105],[2,1.9,47,95],[4,0.9,52,100],[5,0.9,55,60],[6,1.9,59,127],[8,3,64,110]]},\"parts\":{\"$own\":{\"sound\":\"$own\",\"line\":\"notes_of_it\"}}}") catch { _ => fail no("its name cannot be used") }
+}
+priv fn heard_through(name: str, sound: std.json.Value) -> std.json.Value fails { live.LiveError, one.Wrong } {
+    let own = if name == "string" { "pluck" } else { "string" }
+    let (song, _) = one.changed_all(chain_song(name)?, ["{\"set\":\"=sounds.$name\",\"to\":${sound.encode()}}", "{\"set\":\"=parts.$name\",\"to\":{\"sound\":\"$name\"}}", "{\"set\":\"=parts.$own.into\",\"to\":\"$name\"}"])?
+    song
+}
+
+// How it sounded: `most` is its loudest second in LUFS, `leans` how far a second of it stands to one side of the middle.
+priv struct Tried { broken: bool, top: f64, all: f64, most: f64, leans: f64 }
+
+priv fn tried(song: std.json.Value, begun: u64) -> Tried fails { live.LiveError } {
+    let plan = try { one.plan_of(song)? } catch { one.Wrong { at, why } => fail no("${one.on_a_line(at)} ${one.on_a_line(why)}") }
+    let shelf = takes.Shelf.new()
+    defer shelf.unmake(takes.Watch.new())
+    let player = one.player_with(plan, shelf, true)
+    let meter = one.loudness_new()
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(PIECE, 0.0f32), Vec.filled(PIECE, 0.0f32))
+    let (at, leans, sum_l, sum_r, many) = (0u64, 0.0f64, 0.0f64, 0.0f64, 0u64)
+    while at < plan.frames {
+        if std.perf.now_ns() - begun > SOUND_PATIENCE { fail no("trying it took too long: it is heavy, or this Mac busy") }
+        let n = std.num.min(PIECE, plan.frames - at)
+        one.fill_with(mut player, plan, shelf, mut l[0..n], mut r[0..n])
+        one.loudness_hears(mut meter, l[0..n], r[0..n])
+        for i in 0..n { sum_l = sum_l + l[i].to_f64(); sum_r = sum_r + r[i].to_f64() }
+        many = many + n
+        at = at + n
+        if many >= 48000 { leans = std.f64.max(leans, std.f64.max(sum_l.abs(), sum_r.abs()) / many.to_f64()); sum_l = 0.0; sum_r = 0.0; many = 0 }
+    }
+    one.loudness_ends(mut meter)
+    if many >= 24000 { leans = std.f64.max(leans, std.f64.max(sum_l.abs(), sum_r.abs()) / many.to_f64()) }
+    let (most, from) = (-120.0f64, 0u64)
+    while from + 48000 <= plan.frames { most = std.f64.max(most, one.loudness_in(meter, from, from + 48000) ?? -120.0); from = from + 24000 }
+    let top = match one.highest_point(meter) { .Some((db, _)) => db, .None => -120.0 }
+    Tried { broken: one.loudness_broken(meter) > 0u64, top, all: one.loudness_all(meter) ?? -120.0, most, leans }
+}
+
+// Five keys from low to high, softly and hard, and one held for eight seconds; not the maker's keys but ours. In seconds.
+priv const KEYS_TRIED: str = "[[0,0.4,28,1],[0.5,0.4,28,127],[1,0.4,48,1],[1.5,0.4,48,127],[2,0.4,64,1],[2.5,0.4,64,127],[3,0.4,84,1],[3.5,0.4,84,127],[4,0.4,104,1],[4.5,0.4,104,127],[5,8,60,127]]"
+priv const HELD: str = "[[0,2,36,100],[2.5,2,48,100],[5,2,72,100],[7.5,2,84,100]]"
+priv const HARD_ONES: str = "[[0,0.45,36,127],[0.5,0.45,60,127],[1,0.45,88,127]]"
+
+// Each drum of a kit so often and so hard, one stroke after the other.
+priv fn pads_struck(pads: Vec<u64>, hard: [u64], every: f64) -> str {
+    let text = ""
+    for i in 0..pads.len() * hard.len { text = "$text${if i == 0 { "" } else { "," }}[${i.to_f64() * every},${every * 0.9},${pads[i % pads.len()]},${hard[i / pads.len()]}]" }
+    "[$text]"
+}
+/// The hard notes with which the knobs are tried, and how long they take: three keys, or every drum of a kit.
+fn hard_ones(sound: std.json.Value) -> (str, f64) {
+    let pads = one.pads_of(sound)
+    if pads.is_empty() { return (HARD_ONES.clone(), 2.0) }
+    let every = std.f64.min(0.45, 4.0 / pads.len().to_f64())
+    (pads_struck(pads, [127], every), every * pads.len().to_f64() + 0.6)
+}
+
+// The song of a trial with other notes, and with these knobs. For effects only the knobs change: our own string is played.
+priv fn other_trial(song: std.json.Value, name: str, notes: str, beats: f64, set: str, bpm: f64 = 60.0) -> std.json.Value fails { live.LiveError } {
+    let steps: Vec<str> = []
+    if notes != "" {
+        let line = name_at(song, ["parts", name.clone(), "line"])
+        if line != "" { steps.push("{\"set\":\"=lines.$line\",\"to\":$notes}"); steps.push("{\"set\":\"bpm\",\"to\":$bpm}"); steps.push("{\"set\":\"beats\",\"to\":$beats}") }
+    }
+    if set != "" { steps.push("{\"set\":\"=parts.$name.set\",\"to\":$set}") }
+    try { let (v, _) = one.changed_all(song, steps[..])?; v } catch { one.Wrong { at, why } => fail no("${one.on_a_line(at)} ${one.on_a_line(why)}") }
+}
+
+// Where the knobs are tried: the main ones all low and all high; then every knob alone, low, in the middle and high, the others as they stand.
+priv fn knob_places(sound: std.json.Value, stands: std.json.Value) -> Vec<str> {
+    let main: Vec<str> = []
+    for m in items_of(sound, "main") { main.push((m.as_str() ?? "").clone()) }
+    let out: Vec<str> = []
+    let .Some(knobs) = sound.get_view("knobs") else { return out }
+    let all = keys_at(sound, "knobs")
+    for which in 0..2 + 3 * all.len() {
+        let turned: Vec<str> = if which < 2 { main.clone() } else { [all[(which - 2) / 3].clone()] }
+        let text = ""
+        if stands is .Object { keys, values } { for i in 0..keys.len() { if !turned.contains(keys[i]) { text = "$text${if text == "" { "" } else { "," }}\"${keys[i]}\":${values[i].encode()}" } } }
+        for name in turned {
+            let .Some(k) = knobs.get_view(name) else { continue }
+            let (low, high) = (number_at(k, "low") ?? 0.0, number_at(k, "high") ?? 1.0)
+            let to = if which < 2 { if which == 0 { low } else { high } } else { low + (high - low) * ((which - 2) % 3).to_f64() / 2.0 }
+            text = "$text${if text == "" { "" } else { "," }}\"$name\":$to"
+        }
+        out.push("{$text}")
+    }
+    out
+}
+
+// Every key from 26 to 109, in four rounds at four tempos, softly to hard by turns: what a sum knows of a note is not always the same.
+priv fn all_keys(round: u64, bpm: f64) -> str {
+    let hard: [u64; 6] = [70, 100, 20, 115, 45, 90]
+    let text = ""
+    for i in 0..21u64 { text = "$text${if i == 0 { "" } else { "," }}[${i.to_f64() * 0.4 * bpm / 60.0},${0.3 * bpm / 60.0},${26 + 4 * i + round},${hard[(i + round) % 6]}]" }
+    "[$text]"
+}
+
+priv fn judged(t: Tried, when: str) fails { live.LiveError } {
+    if t.broken { fail no("the sound gives broken numbers$when") }
+    if t.top > SOUND_TOP { fail no("the sound is far too loud$when") }
+    if t.leans > SOUND_LEANS { fail no("the sound pushes the speaker to one side$when") }
+}
+
+/// Beside the window: read, held against the limits, and tried unheard: its example, our own keys, and its knobs. That finds what is too loud by accident. A sum
+/// knows the key, the strength, the tempo and the beat, so a file made to deceive can still be loud elsewhere: behind it stands the limiter.
+/// Then the step for the song.
+fn open_sound(text: str) -> OpenedSound fails { live.LiveError } {
+    let (it, preset, song, name) = read_sound_file(text)?
+    let plays = it.kind == "sound"
+    let begun = std.perf.now_ns()
+    let first = tried(song, begun)?
+    judged(first, "")?
+    // What cannot be heard in its example cannot be judged by it.
+    if first.most < SOUND_QUIET { fail no("its example is silent, so nobody can say how loud it is") }
+    let gain = if first.all > SOUND_LOUD { std.f64.pow(10.0, (SOUND_LOUD - first.all) / 20.0) } else { 1.0 }
+    if plays {
+        // A kit has only its drums: each of them softly and hard.
+        let pads = match preset.get_view("sound") { .Some(inner) => one.pads_of(inner), .None => [] }
+        let keys = tried(if pads.is_empty() { other_trial(song, name, KEYS_TRIED, 14.0, "")? } else { other_trial(song, name, pads_struck(pads, [1, 127, 64], 0.5), 0.5 * (3 * pads.len() + 4).to_f64(), "")? }, begun)?
+        judged(keys, " on some keys")?
+        let most = keys.most
+        for round in 0..4u64 {
+            let bpm = 90.0 + 30.0 * round.to_f64()
+            let more = tried(other_trial(song, name, if pads.is_empty() { all_keys(round, bpm) } else { pads_struck(pads, [70, 100, 20, 115, 45, 90, 127], 0.25) }, if pads.is_empty() { 9.0 * bpm / 60.0 } else { 0.25 * (7 * pads.len() + 6).to_f64() }, "", bpm)?, begun)?
+            judged(more, " on some keys")?
+            most = std.f64.max(most, more.most)
+        }
+        let held = tried(other_trial(song, name, if pads.is_empty() { HELD } else { pads_struck(pads, [100], 1.0) }, if pads.is_empty() { 10.0 } else { pads.len().to_f64() + 1.0 }, "")?, begun)?
+        judged(held, " on some keys")?
+        most = std.f64.max(most, held.most)
+        // One hard note may be louder than a tune, but not by any amount.
+        if most > SOUND_HARD { gain = std.f64.min(gain, std.f64.pow(10.0, (SOUND_HARD - most) / 20.0)) }
+    }
+    let nothing: std.json.Value = .Null
+    let places = if !plays { knob_places(preset, nothing) } else if preset.get_view("sound") is .Some(inner) {
+        if preset.get_view("set") is .Some(set) { knob_places(inner, set) } else { knob_places(inner, nothing) }
+    } else { [] }
+    let hard = match preset.get_view("sound") { .Some(inner) => hard_ones(inner), .None => (HARD_ONES.clone(), 2.0f64) }
+    for set in places { judged(tried(other_trial(song, name, hard.0, hard.1, set)?, begun)?, " when its knobs are turned")? }
+    // Only ever down; an amp, a pedal or a voice chain is evened in its place, against the bare sound.
+    if !plays { gain = 1.0 }
+    let (bare, by): (std.json.Value, f64) = if plays { volume_out(preset) } else { (preset, 1.0) }
+    let word = "{\"kind\":\"${it.kind}\",\"gain\":${short(gain * by, 0.0, TRACK_MOST)},\"it\":${bare.encode()}}"
+    OpenedSound { kind: it.kind.clone(), title: it.title.clone(), maker: it.maker.clone(), word: "file|${app_ui.as_hex(word)}", theirs: it.theirs.clone() }
+}
+
+/// The same for the thread beside the window, which has no other way to say no.
+fn opens_beside(text: str) -> EvenBack {
+    let out = EvenBack { json: "", part: "", word: "", evens: "" }
+    let it = try { open_sound(text)? } catch { live.LiveError { why } => { out.opened = .Some(OpenedSound { kind: "", title: "", maker: "", word: why.clone() }); return move out } }
+    out.opened = .Some(move it)
+    move out
+}
+
+// ---------------------------------------------------------------- into the song
+
+priv fn from_word(hex: str) -> (str, f64, std.json.Value) fails { live.LiveError } {
+    let v = std.json.Value.parse(of_hex(hex)?) catch { _ => fail no(DAMAGED) }
+    let .Some(it) = v.get_view("it") else { fail no(DAMAGED) }
+    (word_in(v, "kind"), number_at(v, "gain") ?? 1.0, it.to_owned())
+}
+
+/// A sound comes as a new part without notes, as one of the ready sounds does.
+fn file_part(song: std.json.Value, hex: str, at: u64, mut out: NewEdit) fails { live.LiveError } {
+    let (_, gain, theirs) = from_word(hex)?
+    let preset = preset_unnamed(theirs)
+    let (part, plain) = free_names(song, word_in(preset, "name"))?
+    let line = line_beside(song, plain, part, at)
+    out.changes.push("{\"set\":\"=lines.$line\",\"to\":[]}")
+    let steps = try { one.taken(song, preset, part, line)? } catch { one.Wrong { at: where, why } => fail no("$where $why") }
+    for c in steps { out.changes.push(if c.starts_with("{\"set\":\"=parts.$part\",") { "${c[0..c.len() - 1]},\"at\":$at}" } else { c.clone() }) }
+    // The song has this very sound already: the new part gets one of its own all the same.
+    let brought = false
+    for c in steps { if c.starts_with("{\"set\":\"=sounds.") { brought = true } }
+    if !brought {
+        let (next, _) = try { one.changed_all(song, out.changes[..])? } catch { one.Wrong { why, .. } => fail no(why) }
+        let same = name_at(next, ["parts", part.clone(), "sound"])
+        let sound = free_sound(song, same)?
+        out.changes.push("{\"set\":\"=sounds.$sound\",\"to\":${word_at(song, ["sounds", same])}}")
+        out.changes.push("{\"set\":\"=parts.$part.sound\",\"to\":\"$sound\"}")
+    }
+    if gain != 1.0 { out.changes.push("{\"set\":\"parts.$part.mix.gain\",\"to\":$gain}") }
+    out.part = part
+}
+
+/// An amp, a pedal or a voice chain comes as one card at the end of the row; an amp in place of the amp there, a voice chain in place of the voice chain.
+fn file_card(song: std.json.Value, part: str, hex: str, mut out: NewEdit) fails { live.LiveError } {
+    let (kind, _, recipe) = from_word(hex)?
+    let sound = name_at(song, ["parts", part.clone(), "sound"])
+    let now = song.clone()
+    try {
+        if kind == "voice" {
+            for p in keys_of(song, ["sounds", sound.clone(), "pieces"]) {
+                if name_at(song, ["sounds", sound.clone(), "pieces", p.clone(), "kind"]) != "voice" { continue }
+                let gone = one.card_gone(now, sound, p)?
+                let (next, _) = one.changed_all(now, gone[..])?
+                now = move next
+                for c in gone { out.changes.push(c.clone()) }
+            }
+        }
+        let (steps, _) = one.card_added(now, sound, recipe, kind, kind, "")?
+        for c in steps { out.changes.push(c.clone()) }
+    } catch { one.Wrong { why, .. } => fail no(why) }
+}
+priv fn keys_of(v: std.json.Value, path: [str]) -> Vec<str> {
+    if path.len == 1 { return keys_at(v, path[0]) }
+    match v.get_view(path[0]) { .Some(x) => keys_of(x, path[1..path.len]), .None => [] }
+}
+
+/// The file was good, or it was not: the window makes the step, or the line says why not.
+fn sound_comes(mut app: app_ui.StudioState, it: OpenedSound) {
+    app.notice_text = if it.kind == "" { fits("Not opened: ${it.word}", NOTICE_MOST) } else { fits(app.from_file(it.kind, it.title, it.maker, it.word), NOTICE_MOST) }
+}
+
+/// How loud it gets on many keys, or on every drum, with each knob at each end: for the tests.
+fn loudest_at_ends(text: str) -> (f64, str, bool) fails { live.LiveError } {
+    let (_, preset, song, name) = read_sound_file(text)?
+    let .Some(sound) = preset.get_view("sound") else { fail no("the sound is missing") }
+    let pads = one.pads_of(sound)
+    let (notes, beats) = if pads.is_empty() { (all_keys(0u64, 120.0f64), 18.0f64) } else { (pads_struck(pads, [127, 60], 0.5), pads.len().to_f64() + 2.0) }
+    let (most, at, broken) = (-120.0f64, "", false)
+    let nothing: std.json.Value = .Null
+    for set in knob_places(sound, nothing) {
+        let t = tried(other_trial(song, name, notes, beats, set, 120.0)?, std.perf.now_ns())?
+        if t.broken { broken = true }
+        if t.top > most { most = t.top; at = set.clone() }
+    }
+    (most, at, broken)
+}

@@ -1,0 +1,225 @@
+namespace app_ui
+
+// The keys of the window, and the sheet that shows them.
+
+fn bind(mut v: ui.View<StudioMsg>, ch: u32, move msg: StudioMsg) {
+    v.key(.Char { ch }, ui.Mods {}, msg.clone())
+    v.key(.Char { ch }, ui.Mods { shift: true }, msg)
+}
+
+priv fn draw_keys_group(mut v: ui.View<StudioMsg>, key: str, heading: str, rows: [(str, str)], th: ui.tokens.Theme) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        txt(mut v, "hdr", heading, 12.5, ui.FACE_BOLD, HELP_WORD, th)
+        for ri in 0..rows.len() {
+            let (k, desc) = rows[ri]
+            v.row_ix(ri, ui.Box { w: .Fill, h: .Fixed(19.0), gap: 8.0, align: .Center }) { mut v =>
+                let kst = v.style(ui.Style {
+                    font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+                    color: .Some(ui.Color.from_rgb(HELP_WORD, 1.0)),
+                })
+                v.text_box("k", k, .Fixed(116.0), .Hug, kst)
+                let dst = v.style(ui.Style {
+                    font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+                    color: .Some(ui.Color.from_rgb(HELP_SOFT, 1.0)),
+                })
+                v.text_box("d", desc, .Fill, .Hug, dst)
+            }
+        }
+    }
+}
+
+/// The keys the sheet names, group by group. A test presses each of them, and every letter that is not here.
+pub fn sheet_keys() -> ([(str, str); 5], [(str, str); 2], [(str, str); 4], [(str, str); 5], [(str, str); 5]) {
+    ([
+        ("Space", "Play and pause"),
+        ("Shift+Return", "Stop; then to the start"),
+        (",  .", "A bar back, a bar on"),
+        ("L  C", "Loop, on or off"),
+        ("B", "Metronome, on or off"),
+    ], [
+        ("K  R", "Keep, or refuse"),
+        ("Cmd+Z", "Undo; with Shift, redo"),
+    ], [
+        ("+  -", "Zoom in and out"),
+        ("Z", "Whole song, or zoomed"),
+        ("F  I", "Follow; track panel"),
+        ("Esc", "Close what came last"),
+    ], [
+        ("Return", "Its sound; again closes"),
+        ("Up  Down", "Track above, or below"),
+        ("Left  Right", "Turn its picked knob"),
+        ("M  S", "Mute, solo"),
+        ("Cmd+X C V", "Cut, copy, paste; notes too"),
+    ], [
+        ("P  E", "Its notes; X or Esc closes"),
+        ("T  A  D  X  W", "Tools; T twice, the arrow"),
+        ("Q", "Quantize to Snap"),
+        ("Arrow keys", "Move the picked notes"),
+        ("Cmd+A  Delete", "Pick all; take out"),
+    ])
+}
+
+priv fn draw_keys_sheet(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32) {
+    let th = s.theme
+    let wide = std.f32.min(740.0, vw - 40.0)
+    let high = std.f32.min(558.0, vh - 40.0)
+    let dim = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(BLACK, 0.42)),
+    })
+    v.col("keys_backdrop", ui.Box { style: dim, w: .Fixed(vw), h: .Fixed(vh), align: .Center, justify: .Center }) { mut v =>
+        let card = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(HELP_BG, 1.0)),
+            border_w: 1.0,
+            border: .Some(ui.Color.from_rgb(HELP_EDGE, 1.0)),
+            radius: 12.0,
+            corners: .Rounded,
+            pad: ui.Insets { left: 24.0, top: 18.0, right: 24.0, bottom: 16.0 },
+        })
+        v.col("keys_card", ui.Box { style: card, w: .Fixed(wide), h: .Fixed(high), gap: 12.0 }) { mut v =>
+            v.row("keys_head", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center }) { mut v =>
+                let title_st = v.style(ui.Style {
+                    font: ui.Font.sized(15.0, ui.FACE_BOLD),
+                    color: .Some(ui.Color.from_rgb(HELP_WORD, 1.0)),
+                })
+                v.text("title", "Keyboard Shortcuts", title_st)
+                v.space()
+                bare_key(mut v, "close", "Close", .Close, 48.0, 26.0, false, .Dark, StudioMsg.ToggleKeysSheet)
+            }
+            v.row("cols", ui.Box { w: .Fill, h: .Fill, gap: 28.0 }) { mut v =>
+                v.col("left", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+                    let (play_rows, agent_rows, view_rows, _p, note_rows) = sheet_keys()
+                    draw_keys_group(mut v, "play", "Play", play_rows[0..5], th)
+                    draw_keys_group(mut v, "agent", "Changes", agent_rows[0..2], th)
+                    draw_keys_group(mut v, "view", "What you see", view_rows[0..4], th)
+                    draw_keys_group(mut v, "notes", "The notes", note_rows[0..5], th)
+                }
+                v.col("right", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+                    let (_a, _b, _c, part_rows, _n) = sheet_keys()
+                    let mouse_rows: [(str, str); 14] = [
+                        ("Pull the BPM", "Tempo; Shift for tenths"),
+                        ("Name of a track", "Pick it; twice: its sound"),
+                        ("Card at the foot", "Its side; Option: one more"),
+                        ("Card of an effect", "Click: its page; pull; Delete"),
+                        ("Overview, numbers", "A click goes there"),
+                        ("Drag above them", "Loop bars"),
+                        ("Section, twice", "Loop that section"),
+                        ("Block in the song", "Click: its notes; or pull it"),
+                        ("Empty place, twice", "Write notes there"),
+                        ("Shift + drag", "Fine knob / fader (0.15x)"),
+                        ("Option + click", "Reset knob / fader"),
+                        ("Option in a pull", "A copy of a block or note"),
+                        ("Control in a pull", "A note off the grid"),
+                        ("Record", "Begin, or end and keep"),
+                    ]
+                    draw_keys_group(mut v, "part", "The track", part_rows[0..5], th)
+                    draw_keys_group(mut v, "mouse", "Mouse", // Only where recording is.
+                    mouse_rows[0..if s.rec.there { 14u64 } else { 13u64 }], th)
+                }
+            }
+            let foot_st = v.style(ui.Style {
+                font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+                color: .Some(ui.Color.from_rgb(HELP_FAINT, 1.0)),
+            })
+            v.text("foot", "? opens and closes this  |  Esc closes", foot_st)
+        }
+    }
+}
+
+/// The keys of the notes, while they are open and nothing lies over them.
+fn bind_notes_keys(s: StudioState, mut v: ui.View<StudioMsg>) {
+    if s.show_keys_sheet { return }
+    // Delete is always there: with nothing picked it says what to do.
+    v.key(.Backspace, ui.Mods {}, StudioMsg.NotesDeleteSelected)
+    v.key(.Delete, ui.Mods {}, StudioMsg.NotesDeleteSelected)
+    if !s.notes.open { return }
+    for ch in [97u32, 65u32] { v.key(.Char { ch }, ui.Mods { cmd: true }, StudioMsg.NotesPickAll) }
+    bind_tools(mut v)
+    for ch in [113u32, 81u32] { bind(mut v, ch, StudioMsg.NotesQuantize) }
+}
+fn bind_tools(mut v: ui.View<StudioMsg>) {
+    for ch in [97u32, 65u32] { bind(mut v, ch, StudioMsg.NotesTake { tool: .Arrow }) }
+    for ch in [100u32, 68u32] { bind(mut v, ch, StudioMsg.NotesTake { tool: .Pencil }) }
+    for ch in [120u32, 88u32] { bind(mut v, ch, StudioMsg.NotesTake { tool: .Scissors }) }
+    for ch in [119u32, 87u32] { bind(mut v, ch, StudioMsg.NotesTake { tool: .Eraser }) }
+    for ch in [116u32, 84u32] { bind(mut v, ch, StudioMsg.NotesToolLetter) }
+}
+
+/// Every key of the window.
+fn bind_keys(s: StudioState, mut v: ui.View<StudioMsg>) {
+    // While a name is typed all letters are its own.
+    if s.naming.is_some() {
+        v.key(.Enter, ui.Mods {}, StudioMsg.PartNamed { keep: true })
+        v.key(.Escape, ui.Mods {}, StudioMsg.PartNamed { keep: false })
+        return
+    }
+    if bind_panel_keys(s, mut v) { return }
+    v.key(.Space, ui.Mods {}, StudioMsg.TogglePlay)
+    v.key(.Enter, ui.Mods {}, if s.instrument_open { StudioMsg.CloseInstrument } else { StudioMsg.OpenSelectedInstrument })
+    v.key(.Enter, ui.Mods { shift: true }, StudioMsg.Stop)
+    v.key(.Escape, ui.Mods {}, StudioMsg.HandleEscape)
+    bind_notes_keys(s, mut v)
+    if s.notes.open && s.picked_notes() > 0u64 {
+        // The hand is at the notes: the arrows move them, and never go to another part.
+        v.key(.Up, ui.Mods {}, StudioMsg.NotesNudge { steps: 0i32, keys: 1i32 })
+        v.key(.Down, ui.Mods {}, StudioMsg.NotesNudge { steps: 0i32, keys: -1i32 })
+        v.key(.Up, ui.Mods { shift: true }, StudioMsg.NotesNudge { steps: 0i32, keys: 12i32 })
+        v.key(.Down, ui.Mods { shift: true }, StudioMsg.NotesNudge { steps: 0i32, keys: -12i32 })
+        v.key(.Left, ui.Mods {}, StudioMsg.NotesNudge { steps: -1i32, keys: 0i32 })
+        v.key(.Right, ui.Mods {}, StudioMsg.NotesNudge { steps: 1i32, keys: 0i32 })
+    } else {
+        v.key(.Up, ui.Mods {}, StudioMsg.SelectPrev)
+        v.key(.Down, ui.Mods {}, StudioMsg.SelectNext)
+    }
+    if s.instrument_open && !(s.notes.open && s.picked_notes() > 0u64) {
+        // With the notes open these keys do nothing: the hand is at the notes then.
+        // Nor while the choice of what stands beside lies over the knobs.
+        if !s.notes.open && !s.beside_picking {
+        v.key(.Left, ui.Mods {}, StudioMsg.InstStepKnob { dir: -1i32, fine: false })
+        v.key(.Right, ui.Mods {}, StudioMsg.InstStepKnob { dir: 1i32, fine: false })
+        v.key(.Left, ui.Mods { shift: true }, StudioMsg.InstStepKnob { dir: -1i32, fine: true })
+        v.key(.Right, ui.Mods { shift: true }, StudioMsg.InstStepKnob { dir: 1i32, fine: true })
+        }
+        if s.other_part().is_some() { v.key(.Tab, ui.Mods {}, StudioMsg.InstSwapSound) }
+        if !s.beside_picking { for di in 0..6u64 { v.key(.Char { ch: 49u32 + di.to_u32() }, ui.Mods {}, StudioMsg.InstPickKnob { slot: di }) } }
+    }
+    v.key(.Left, ui.Mods { cmd: true }, StudioMsg.ZoomOut)
+    v.key(.Right, ui.Mods { cmd: true }, StudioMsg.ZoomIn)
+    bind(mut v, 108u32, StudioMsg.ToggleLoop)
+    for ch in [105u32, 73u32] { bind(mut v, ch, StudioMsg.Panel { step: .Toggle }) }
+    bind(mut v, 76u32, StudioMsg.ToggleLoop)
+    bind(mut v, 99u32, StudioMsg.ToggleLoop)
+    bind(mut v, 67u32, StudioMsg.ToggleLoop)
+    for ch in [98u32, 66u32] { bind(mut v, ch, StudioMsg.ToggleMetronome) }
+    bind(mut v, 102u32, StudioMsg.ToggleFollow)
+    bind(mut v, 70u32, StudioMsg.ToggleFollow)
+    bind(mut v, 122u32, StudioMsg.ToggleAll)
+    bind(mut v, 90u32, StudioMsg.ToggleAll)
+    bind(mut v, 43u32, StudioMsg.ZoomIn)
+    bind(mut v, 61u32, StudioMsg.ZoomIn)
+    bind(mut v, 45u32, StudioMsg.ZoomOut)
+    bind(mut v, 44u32, StudioMsg.StepBack)
+    bind(mut v, 46u32, StudioMsg.StepForward)
+    bind(mut v, 109u32, StudioMsg.ToggleMuteSelected)
+    bind(mut v, 77u32, StudioMsg.ToggleMuteSelected)
+    bind(mut v, 115u32, StudioMsg.ToggleSoloSelected)
+    bind(mut v, 83u32, StudioMsg.ToggleSoloSelected)
+    bind(mut v, 107u32, StudioMsg.KeepChanges)
+    bind(mut v, 75u32, StudioMsg.KeepChanges)
+    bind(mut v, 114u32, StudioMsg.RefuseChanges)
+    bind(mut v, 82u32, StudioMsg.RefuseChanges)
+    bind(mut v, 112u32, StudioMsg.ToggleNotes)
+    bind(mut v, 80u32, StudioMsg.ToggleNotes)
+    bind(mut v, 101u32, StudioMsg.ToggleNotes)
+    bind(mut v, 69u32, StudioMsg.ToggleNotes)
+    bind(mut v, 63u32, StudioMsg.ToggleKeysSheet)
+    for (small, big, msg) in [(120u32, 88u32, 0u8), (99, 67, 1), (118, 86, 2)] { for ch in [small, big] {
+        v.key(.Char { ch }, ui.Mods { cmd: true }, if msg == 0 { StudioMsg.ClipCut } else if msg == 1 { StudioMsg.ClipCopy } else { StudioMsg.ClipPaste })
+    } }
+    for ch in [116u32, 84u32] { v.key(.Char { ch }, ui.Mods { cmd: true }, StudioMsg.CutTake) }
+    for ch in [100u32, 68u32] { v.key(.Char { ch }, ui.Mods { cmd: true }, StudioMsg.PartCopy) }
+    v.key(.Backspace, ui.Mods { cmd: true }, StudioMsg.PartDelete)
+    v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true }, StudioMsg.Undo)
+    v.key(.Char { ch: 90u32 }, ui.Mods { cmd: true }, StudioMsg.Undo)
+    v.key(.Char { ch: 90u32 }, ui.Mods { cmd: true, shift: true }, StudioMsg.Redo)
+    v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, StudioMsg.Redo)
+}

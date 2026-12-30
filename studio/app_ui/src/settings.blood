@@ -1,0 +1,84 @@
+namespace app_ui
+
+// What the window Settings offers: the input, the headphones and the clicks before a take. (Light and dark stand in appearance.blood.)
+// The rows are in no menu of the bar; app/c/settings.m shows them. An input chosen there is only remembered: Record opens it.
+
+const MENU_BARS: u64 = 101
+const MENU_SET_IN: u64 = 4000
+const MENU_SET_OUT: u64 = 5000
+const MENU_SET_END: u64 = 6000
+const BARS_WORDS: [str; 3] = ["None", "One Bar", "Two Bars"]
+/// As long is waited for an input that Record opens; after that Record is to be pressed again.
+const OPENS_MOST: u64 = 5000000000
+
+fn Recorder.clicks_before(r: Recorder) -> u64 { r.bars * 4u64 }
+
+/// `failed`: the input fell away while it was open. It is not opened again by itself before it is chosen, or comes back.
+/// How the devices of the settings stand in the lists of now, and the names of those that are not connected.
+pub struct SetDevices { pub input: Option<(u64, u64)> = .None, pub ears: Option<(u64, u64)> = .None, pub lost_input: str = "", pub lost_ears: str = "", pub failed: bool = false }
+
+fn settings_rows(s: StudioState, free: bool, mut out: Vec<MenuRow>) {
+    for i in 0..BARS_WORDS.len() { menu_add(mut out, "Play", MENU_BARS + i, "Count In/${BARS_WORDS[i]}", "", "", free, s.rec.bars == i) }
+    let can = free && !s.rec.busy()
+    set_rows("Settings Input", s.rec.devices, MENU_SET_IN, false, s.rec.set.input, s.rec.set.lost_input, can, mut out)
+    set_rows("Settings Headphones", s.rec.outs, MENU_SET_OUT, true, s.rec.set.ears, s.rec.set.lost_ears, can, mut out)
+}
+priv fn set_rows(head: str, all: Vec<RecDevice>, from: u64, ears: bool, now: Option<(u64, u64)>, lost: str, can: bool, mut out: Vec<MenuRow>) {
+    for d in 0..all.len() {
+        let q = all[d]
+        if q.why != "" { menu_add(mut out, "Play", from + d * OF_A_DEVICE, "$head/${plain(q.name)}: ${q.why}", "", "", false, false); continue }
+        let many = if ears { std.num.min(PAIRS_SHOWN, q.outputs / 2u64) } else { std.num.min(INPUTS_SHOWN, q.inputs) }
+        for i in 0..many { menu_add(mut out, "Play", from + d * OF_A_DEVICE + i, "$head/${if ears { ear_title(q, i) } else { mic_title(q, i) }}", "", "", can, now == .Some((d, i))) }
+    }
+    if lost != "" { menu_add(mut out, "Play", from + all.len() * OF_A_DEVICE, "$head/${plain(lost)}: not connected", "", "", false, true) }
+}
+
+fn settings_step(id: u64) -> Option<StudioMsg> {
+    if id >= MENU_BARS && id < MENU_BARS + BARS_WORDS.len() { return .Some(StudioMsg.Record { step: RecStep.Bars { bars: id - MENU_BARS } }) }
+    if id < MENU_SET_IN || id >= MENU_SET_END { return .None }
+    let ears = id >= MENU_SET_OUT
+    let n = id - (if ears { MENU_SET_OUT } else { MENU_SET_IN })
+    .Some(StudioMsg.Record { step: RecStep.Set { ears, device: n / OF_A_DEVICE, nth: n % OF_A_DEVICE } })
+}
+
+/// An input that is open changes as in its own window. Else it is written down and nothing is opened.
+fn set_device(mut s: StudioState, ears: bool, device: u64, nth: u64) {
+    if s.rec.chosen.is_some() { record_step(mut s, if ears { RecStep.Ears { device, pair: nth } } else { RecStep.Choose { device, input: nth } }); return }
+    if s.rec.busy() || device >= (if ears { s.rec.outs.len() } else { s.rec.devices.len() }) { return }
+    let q = if ears { s.rec.outs[device] } else { s.rec.devices[device] }
+    if q.why == "" { s.rec.asks.push(RecAsk.Set { ears, nth, id: q.id.clone() }) }
+}
+
+/// Record, and the input of the settings is not open yet: it opens, and the take begins with it. False: there is none.
+fn opens_the_set(mut s: StudioState, from: Option<f64>) -> bool {
+    if s.rec.set.input.is_none() || s.rec.set.failed || s.rec.refused {
+        if s.rec.set.lost_input != "" { s.input_open = true; s.notice_text = "${s.rec.set.lost_input} is not connected. Choose an input"; return true }
+        return false
+    }
+    hear_through(mut s, .Off)
+    s.rec.last_time = ""
+    s.rec.asks.push(RecAsk.Last)
+    waits_with_take(mut s, from)
+    s.rec.opens = .Some(s.rec.now)
+    true
+}
+/// Whether that input is still on its way. Where it does not come, or a question is open, the take is let go.
+fn still_opens(mut s: StudioState) -> bool {
+    let .Some(since) = s.rec.opens else { return false }
+    for a in s.rec.asks { if a is .Last { return true } }
+    if s.rec.input != "" { s.rec.opens = .None; return false }
+    let asks = s.rec.unsaid || s.rec.chosen.is_some() && s.rec.phones.is_none()
+    if s.rec.now == since || s.rec.chosen.is_some() && !asks && s.rec.now < since + OPENS_MOST { return true }
+    s.rec.opens = .None
+    s.rec.waits = false
+    if asks { s.input_open = true; s.notice_text = if s.rec.unsaid { "Say first whether these are headphones" } else { "Choose your headphones too" } }
+    true
+}
+
+/// The headphones of the settings are away: the bar says so with each take, and what the song comes out of instead.
+fn other_ears(s: StudioState) -> str {
+    if s.rec.set.lost_ears == "" { return "" }
+    let .Some((d, _)) = s.rec.phones else { return "" }
+    if d >= s.rec.outs.len() { return "" }
+    "${s.rec.set.lost_ears} is not connected. The song comes out of ${s.rec.outs[d].name}"
+}

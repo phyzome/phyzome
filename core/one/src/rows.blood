@@ -1,0 +1,380 @@
+namespace one
+
+// One row of notes worked out from the sound's description, where no program was made for it.
+
+// A slow piece at one end of the row.
+@inline(always)
+priv fn slow_at(ops: Vec<Op>, v: Pair, tempo: f32, age: simd<f32, 4>, wires: [simd<f32, 4>], knobs: [simd<f32, 4>], far: bool) -> simd<f32, 4> {
+    let stack: [simd<f32, 4>; 9] = [lanes.k4(0.0); 9]
+    let top = 0u64
+    for op in ops {
+        if op.code == .Add || op.code == .Take || op.code == .Times || op.code == .Over || op.code == .Least || op.code == .Most {
+            let (a, b) = (stack[top - 2], stack[top - 1])
+            stack[top - 2] = two_of(op.code, a, b)
+            top = top - 1
+            continue
+        }
+        stack[top] = match op.code {
+            .Key => if far { v.key1 } else { v.key },
+            .Vel => if far { v.vel1 } else { v.vel },
+            .Hz => if far { v.hz1 } else { v.hz },
+            .Beat => v.beat,
+            .Chance => v.chance,
+            .Tempo => lanes.k4(tempo),
+            .Side => std.simd.f32x4.from_array([-1.0, 1.0, -1.0, 1.0]),
+            .Seconds => age / lanes.k4(RATE),
+            .Knob => knobs[op.n],
+            .Wire => wires[op.n],
+            _ => lanes.k4(op.x),
+        }
+        top = top + 1
+    }
+    fine(stack[0])
+}
+@inline(always)
+priv fn two_of(code: Code, a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    if code == .Add { a + b } else if code == .Take { a - b } else if code == .Times { a * b } else if code == .Over { a / b }
+    else if code == .Least { std.simd.f32x4.min(a, b) } else { std.simd.f32x4.max(a, b) }
+}
+
+// A sum for each frame of the row, by the description.
+priv fn sum_row(s: Sum, v: Pair, row: Row, age: simd<f32, 4>, mut d: Desk, k: u64) {
+    let n = row.count
+    let far = age + lanes.k4(n.to_f32())
+    if s.fast.is_empty() {
+        let x = slow_at(s.slows[0].ops, v, row.tempo, age, d.a.view_of(), row.k0[..], false)
+        let by = if s.slows[0].still { lanes.k4(0.0) } else { (slow_at(s.slows[0].ops, v, row.tempo, far, d.b.view_of(), row.k1[..], true) - x) * lanes.k4(row.part) }
+        for i in 0..n { d.ins[k][i] = lanes.fma4(by, lanes.k4(i.to_f32()), x) }
+        return
+    }
+    let top = 0u64
+    for op in s.fast {
+        let ramp: [simd<f32, 4>; 16] = [lanes.k4(0.0); 16]
+        if op.code == .Ramp || op.code == .Scale || op.code == .Mix || op.code == .Under {
+            let piece = s.slows[op.n]
+            let x = slow_at(piece.ops, v, row.tempo, age, d.a.view_of(), row.k0[..], false)
+            let by = if piece.still { lanes.k4(0.0) } else { (slow_at(piece.ops, v, row.tempo, far, d.b.view_of(), row.k1[..], true) - x) * lanes.k4(row.part) }
+            for i in 0..n { ramp[i] = lanes.fma4(by, lanes.k4(i.to_f32()), x) }
+        }
+        if op.code == .Ramp {
+            d.stack[top] = ramp
+            top = top + 1
+        }
+        else if op.code == .Wire {
+            d.stack[top] = d.wires[op.n]
+            top = top + 1
+        }
+        else if op.code == .Scale { for i in 0..n { d.stack[top - 1][i] = d.stack[top - 1][i] * ramp[i] } }
+        else {
+            for i in 0..n {
+                let (a, b) = (d.stack[top - 2][i], d.stack[top - 1][i])
+                d.stack[top - 2][i] = if op.code == .Mix { lanes.fma4(b, ramp[i], a) } else if op.code == .Under { lanes.fma4(a, ramp[i], b) } else { two_of(op.code, a, b) }
+            }
+            top = top - 1
+        }
+    }
+    for i in 0..n { d.ins[k][i] = d.stack[0][i] }
+}
+
+// What steers a block, at both ends of the row, held between its own ends.
+@inline(always)
+priv fn steer(step: Step, k: u64, v: Pair, row: Row, d: Desk) -> (simd<f32, 4>, simd<f32, 4>) {
+    let s = step.inputs[k].slows[0]
+    let a = slow_at(s.ops, v, row.tempo, v.age, d.a.view_of(), row.k0[..], false)
+    let b = if s.still { a } else { slow_at(s.ops, v, row.tempo, v.age + lanes.k4(row.count.to_f32()), d.b.view_of(), row.k1[..], true) }
+    if step.ends[k] is .Some((low, high)) { (held(a, low, high), held(b, low, high)) } else { (a, b) }
+}
+/// Whether something that steers the block is itself a sound: then it is steered anew in each frame.
+pub fn is_shaken(step: Step) -> bool {
+    for k in 0..step.inputs.len() { if !is_sound(step.kind, k) && !step.inputs[k].fast.is_empty() { return true } }
+    false
+}
+
+/// Add a row of two notes to `d.mix`, by the description. Above 0 where a note
+/// still lasts at its end.
+priv fn note_row(s: Sound, mut v: Pair, row: Row, mut d: Desk) -> simd<f32, 4> {
+    let count = row.count
+    let lasts = lanes.k4(1.0)
+    let far = v.age + lanes.k4(count.to_f32())
+    let part = lanes.k4(row.part)
+    for i in 0..s.steps.len() {
+        let step = s.steps[i]
+        let shaken = is_shaken(step)
+        // Both ends of what steers; when shaken, one number a frame in `ins`.
+        let e: [(simd<f32, 4>, simd<f32, 4>); 6] = [(part, part); 6]
+        for k in 0..step.inputs.len() {
+            if is_sound(step.kind, k) || shaken {
+                sum_row(step.inputs[k], v, row, v.age, mut d, k)
+                if !is_sound(step.kind, k) { if step.ends[k] is .Some((low, high)) { for n in 0..count { d.ins[k][n] = held(d.ins[k][n], low, high) } } }
+            } else { e[k] = steer(step, k, v, row, d) }
+        }
+        let out: [simd<f32, 4>; 16] = [lanes.k4(0.0); 16]
+        let half = lanes.k4(0.5)
+        match step.kind {
+            .Gate => {
+                if s.glide.is_some() {
+                    d.a[i] = gate_stands(v.state[..], step.state)
+                    d.b[i] = gate_goes(mut v.state[..], step.state, v.age, v.gate, count.to_f32(), e[0].1, e[1].1, e[2].1)
+                    if i == s.ends { lasts = gate_left(v.state[..], step.state, far, v.gate, e[2].1) }
+                    d.wires[i] = out
+                    continue
+                }
+                d.a[i] = gate_at(v.age, v.gate, e[0].0, e[1].0, e[2].0, e[3].0, e[4].0)
+                d.b[i] = gate_at(far, v.gate, e[0].1, e[1].1, e[2].1, e[3].1, e[4].1)
+                if i == s.ends { lasts = gate_lasts(far, v.gate, e[1].1, e[2].1) }
+            },
+            .Value => {
+                d.a[i] = e[0].0
+                d.b[i] = e[0].1
+            },
+            .Fall => {
+                let (t, t1) = e[0]
+                d.a[i] = fall_at(v.age, t)
+                d.b[i] = fall_at(far, t1)
+                if i == s.ends { lasts = fall_lasts(far, t1) }
+            },
+            .Swing => {
+                let (h, h1) = e[0]
+                d.a[i] = swing_from(mut v.state[step.state], v.age, e[1].0)
+                d.b[i] = swing_to(mut v.state[step.state], h, h1, count.to_f32())
+            },
+            .Sine | .Saw | .Pulse => {
+                let last = step.inputs.len() - 1
+                let p = begun(v.words[step.word], v.age, if shaken { d.ins[last][0] } else { e[last].0 })
+                let t = turn_of((e[0].0 + e[0].1) * half, (e[1].0 + e[1].1) * half, (e[2].0 + e[2].1) * half)
+                let w = (e[3].0 + e[3].1) * half
+                let less = (e[4].0 + e[4].1) * half
+                for n in 0..count {
+                    if shaken {
+                        t = turn_of(d.ins[0][n], d.ins[1][n], d.ins[2][n])
+                        w = d.ins[3][n]
+                        less = d.ins[4][n]
+                    }
+                    out[n] = if step.kind == .Sine { sine_on(mut p, t, d.ins[3][n]) } else if step.kind == .Saw { saw_on(mut p, t, d.saws[..], t.high) } else { pulse_on(mut p, t, w, less, d.saws[..], t.high) }
+                }
+                v.words[step.word] = p
+            },
+            .Noise => { for n in 0..count { out[n] = noise_on(mut v.words[step.word]) } },
+            .Mild => {
+                let low = v.state[step.state]
+                let pace = pace_of(e[1].0)
+                let by = (pace_of(e[1].1) - pace) * part
+                for n in 0..count {
+                    out[n] = mild_on(mut low, if shaken { pace_of(d.ins[1][n]) } else { lanes.fma4(by, lanes.k4(n.to_f32()), pace) }, d.ins[0][n])
+                }
+                v.state[step.state] = fine(low)
+            },
+            .Low | .Band | .High => {
+                let band = v.state[step.state]
+                let low = v.state[step.state + 1]
+                let c = bend_of(e[1].0, e[1].1, e[2].0, e[2].1, part)
+                for n in 0..count {
+                    if shaken { c = bend_of(d.ins[1][n], d.ins[1][n], d.ins[2][n], d.ins[2][n], part) }
+                    out[n] = filter_on(step.kind, mut band, mut low, mut c, d.ins[0][n])
+                }
+                v.state[step.state] = fine(band)
+                v.state[step.state + 1] = fine(low)
+            },
+            .Drive => {
+                let at = step.state
+                let (x0, x1, x2, x3, x4) = (v.state[at], v.state[at + 1], v.state[at + 2], v.state[at + 3], v.state[at + 4])
+                let c = push_of(e[1].0, e[1].1, part)
+                for n in 0..count {
+                    if shaken { c = push_of(d.ins[1][n], d.ins[1][n], part) }
+                    out[n] = drive_on(mut x0, mut x1, mut x2, mut x3, mut x4, mut c, d.ins[0][n])
+                }
+                v.state[at] = fine(x0)
+                v.state[at + 1] = fine(x1)
+                v.state[at + 2] = fine(x2)
+                v.state[at + 3] = fine(x3)
+                v.state[at + 4] = fine(x4)
+            },
+            .Warm => {
+                let c = push_of(e[1].0, e[1].1, part)
+                for n in 0..count {
+                    if shaken { c = push_of(d.ins[1][n], d.ins[1][n], part) }
+                    out[n] = warm_at(c, lanes.k4(n.to_f32()), d.ins[0][n])
+                }
+            },
+            .WornTape | .Room | .Echo | .Space | .Center | .Cut | .BellEq | .Press | .Color | .Crush | .Fold | .Clip | .Ceiling | .Chorus | .Tamer | .Opening | .Doubles | .Retune | .Push | .Tone | .Lift | .Touch | .Tremble | .Hush | .WornEcho | .Speaker | .Highs | .Lows | .Squeeze => {},
+        }
+        d.wires[i] = out
+    }
+    sum_row(s.out, v, row, v.age, mut d, 0)
+    for n in 0..count { d.mix[n] = lanes.fma4(loudest(d.ins[0][n]), v.on, d.mix[n]) }
+    lasts
+}
+@inline(always)
+pub fn loudest(x: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.clamp(std.simd.f32x4.select(x == x, x, lanes.k4(0.0)), -LOUDEST, LOUDEST) }
+
+// Where a line is at a frame; `coming` when only what lies before it counts.
+fn line_at(points: [Point], mut spot: u64, f: u64, coming: bool) -> f32 {
+    while spot + 1 < points.len && (points[spot + 1].frame < f || (points[spot + 1].frame == f && !coming)) { spot = spot + 1 }
+    let a = points[spot]
+    if f <= a.frame || spot + 1 >= points.len || a.curve == .Hold { return a.place }
+    let b = points[spot + 1]
+    let u = (f - a.frame).to_f32() / (b.frame - a.frame).to_f32()
+    if a.curve == .Smooth { u = u * u * (3.0 - 2.0 * u) }
+    a.place + (b.place - a.place) * u
+}
+
+// The knobs of a part at both ends of a row: where the hand is, plus what moves.
+fn knob_ends(s: Sound, part: PartPlan, mut q: Part, frame: u64, moves: bool) {
+    let count = q.row.count
+    if q.settled {
+        q.row.goes_on = true
+        q.row.still = true
+        q.rests = false
+        return
+    }
+    if q.calm {
+        lines_only(s, part, mut q, frame, moves)
+        return
+    }
+    let (goes_on, still) = (true, true)
+    let own = s.knobs.len()
+    let many = if q.mix_stands { own } else { part.knobs.len() }
+    let mix_still = true
+    // Whether all but the lines stood through this whole row, and before it.
+    let calm = q.slides == 0
+    let moving: [bool; 52] = [false; 52]
+    let a: [f32; 52] = [0.0; 52]
+    let b: [f32; 52] = [0.0; 52]
+    for k in 0..many {
+        let left = q.left[k]
+        if left == 0 {
+            a[k] = q.now[k]
+            b[k] = q.now[k]
+            continue
+        }
+        moving[k] = true
+        calm = false
+        // Counted from the end, so that it does not matter where rows begin.
+        let far = q.goal[k] - q.from[k]
+        a[k] = q.goal[k] - far * left.to_f32() / EASE.to_f32()
+        q.left[k] = if left > count { left - count } else { 0 }
+        b[k] = q.goal[k] - far * q.left[k].to_f32() / EASE.to_f32()
+        q.now[k] = b[k]
+        if q.left[k] == 0 {
+            q.now[k] = q.goal[k]
+            q.still[k] = one_value(part.knobs[k], q.goal[k])
+        }
+    }
+    for l in 0..part.lanes.len() {
+        let k = part.lanes[l].knob
+        moving[k] = true
+        let points = part.lanes[l].points.view_of()
+        let base = part.lanes[l].base
+        if k == own + GAIN {
+            // A gain that is drawn is times the one that is set. A place is a quarter of it.
+            a[k] = a[k] * 4.0 * line_at(points, mut q.spot[l], frame, false)
+            b[k] = b[k] * 4.0 * line_at(points, mut q.spot[l], if moves { frame + count } else { frame }, moves)
+            continue
+        }
+        // How far the lane is from the start, times how far it may go.
+        let (much0, much1) = if part.lanes[l].depth is .Some(d) { (a[d] * 2.0, b[d] * 2.0) } else { (1.0f32, 1.0f32) }
+        a[k] = a[k] + much0 * (line_at(points, mut q.spot[l], frame, false) - base)
+        b[k] = b[k] + much1 * (line_at(points, mut q.spot[l], if moves { frame + count } else { frame }, moves) - base)
+    }
+    let then = if q.slides > count { q.slides - count } else { 0 }
+    for k in 0..many {
+        // A line that jumps with a change arrives in 4 ms, so that nothing
+        // sudden goes into an effect that remembers.
+        if q.joins { q.jump[k] = if q.rests { 0.0 } else { q.place[k] - a[k] } }
+        if q.slides > 0 && q.jump[k] != 0.0 {
+            moving[k] = true
+            a[k] = a[k] + q.jump[k] * q.slides.to_f32() / EASE.to_f32()
+            b[k] = b[k] + q.jump[k] * then.to_f32() / EASE.to_f32()
+        }
+        q.place[k] = b[k]
+        if moving[k] {
+            let (x, y) = two_values(part.knobs[k], a[k], b[k], mut q.last_at[k], mut q.last[k])
+            a[k] = x
+            b[k] = y
+        } else {
+            a[k] = q.still[k]
+            b[k] = q.still[k]
+            if a[k] != q.shown[k] { calm = false }
+        }
+        if k >= own {
+            // The voice does not hear these: what it keeps stays good.
+            if a[k] != b[k] || a[k] != q.shown[k] { mix_still = false }
+            q.shown[k] = b[k]
+            q.mix0[k - own] = a[k]
+            q.mix1[k - own] = b[k]
+            continue
+        }
+        if a[k] != q.shown[k] { goes_on = false }
+        if a[k] != b[k] { still = false }
+        q.shown[k] = b[k]
+        q.row.k0[k] = lanes.k4(a[k])
+        q.row.k1[k] = lanes.k4(b[k])
+    }
+    q.row.goes_on = goes_on
+    q.row.still = goes_on && still
+    // Nothing moves until a hand turns something.
+    q.settled = q.row.still && mix_still && part.lanes.is_empty() && q.slides == 0
+    for k in 0..many { if q.left[k] > 0 { q.settled = false } }
+    if !q.mix_stands && mix_still && q.slides == 0 {
+        q.mix_stands = true
+        for k in own..many { if moving[k] || q.left[k] > 0 { q.mix_stands = false } }
+    }
+    q.slides = then
+    q.calm = calm
+    if then == 0 && q.settled == false { for k in 0..q.jump.len() { q.jump[k] = 0.0 } }
+    q.joins = false
+    q.rests = false
+}
+
+// The same where only lines move: all other knobs stand in the row already.
+priv fn lines_only(s: Sound, part: PartPlan, mut q: Part, frame: u64, moves: bool) {
+    let count = q.row.count
+    let own = s.knobs.len()
+    let (a, b): ([f32; 52], [f32; 52]) = ([0.0; 52], [0.0; 52])
+    let done: [bool; 52] = [false; 52]
+    for lane in part.lanes {
+        a[lane.knob] = q.now[lane.knob]
+        b[lane.knob] = q.now[lane.knob]
+        if lane.depth is .Some(d) {
+            a[d] = q.now[d]
+            b[d] = q.now[d]
+        }
+    }
+    for l in 0..part.lanes.len() {
+        let lane = part.lanes[l]
+        let points = lane.points.view_of()
+        let x = line_at(points, mut q.spot[l], frame, false)
+        let y = line_at(points, mut q.spot[l], if moves { frame + count } else { frame }, moves)
+        let k = lane.knob
+        if k == own + GAIN {
+            a[k] = a[k] * 4.0 * x
+            b[k] = b[k] * 4.0 * y
+            continue
+        }
+        let (much0, much1) = if lane.depth is .Some(d) { (a[d] * 2.0, b[d] * 2.0) } else { (1.0f32, 1.0f32) }
+        a[k] = a[k] + much0 * (x - lane.base)
+        b[k] = b[k] + much1 * (y - lane.base)
+    }
+    let (goes_on, still) = (true, true)
+    for lane in part.lanes {
+        let k = lane.knob
+        if done[k] { continue }
+        done[k] = true
+        q.place[k] = b[k]
+        let (x, y) = two_values(part.knobs[k], a[k], b[k], mut q.last_at[k], mut q.last[k])
+        if k >= own {
+            q.shown[k] = y
+            q.mix0[k - own] = x
+            q.mix1[k - own] = y
+            continue
+        }
+        if x != q.shown[k] { goes_on = false }
+        if x != y { still = false }
+        q.shown[k] = y
+        q.row.k0[k] = lanes.k4(x)
+        q.row.k1[k] = lanes.k4(y)
+    }
+    q.row.goes_on = goes_on
+    q.row.still = goes_on && still
+    q.rests = false
+}

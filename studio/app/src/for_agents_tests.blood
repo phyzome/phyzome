@@ -1,0 +1,78 @@
+namespace app
+
+test "a song that is open says so beside itself, and no more once it is closed" {
+    provide { std.sys.Host } {
+        let path = saved_as("open-mark", new_song("x"))?
+        defer away(path)
+        let at = file_beside(path, ".phyzome-open.json")
+        let m = OpenMark {}
+        if m.stands(path, 5u64) { marks_open(path) }
+        let v = std.json.Value.parse(std.sys.Fs.read_text(at)?)?
+        let there = std.sys.Clock.wall().ns.to_u64() / 1000000000
+        assert word_in(v, "song") == "song.json" && (number_at(v, "phyzome_open") ?? 0.0) == 1.0 && ((number_at(v, "written") ?? 0.0) - there.to_f64()).abs() < 5.0
+        // Not written in every round, and again after a while.
+        std.sys.Fs.write_atomic(at, std.bytes.of_str("{}"))?
+        if m.stands(path, 6u64) { marks_open(path) }
+        assert std.sys.Fs.read_text(at)? == "{}"
+        if m.stands(path, 20000000006u64) { marks_open(path) }
+        assert std.sys.Fs.read_text(at)? != "{}"
+        m.goes()
+        let gone = try { let _ = std.sys.Fs.read_text(at)?; false } catch { _ => true }
+        assert gone
+        m.goes()
+        // A folder that is not there: nothing happens.
+        let lost = OpenMark {}
+        if lost.stands("/nowhere/at/all/song.json", 1u64) { marks_open("/nowhere/at/all/song.json") }
+    }
+}
+
+test "Keep leaves a trace beside the song and is no step of Undo; the wish of an agent is shown as its words" {
+    provide { std.sys.Host } {
+        let json = read_song_file("studio/tests/studio/new-song.json")?
+        let path = saved_as("kept-outside", json)?
+        defer away(path)
+        let sess = SongSession.open(path, .None)?
+        sess.keeps_outside()
+        assert sess.log_len() == 0
+        let other = versions.Versions.of(path)
+        let theirs = json.replace("\"bpm\": 140.0", "\"bpm\": 131.0")
+        assert theirs != json
+        assert other.save(.Some(json.clone()), theirs, versions.Edit { who: "command", what: "wish: A bit\nslower\u{202e}, please", changes: [], hand: 0u64 })? is .Done { .. }
+        let .Some(ext) = sess.poll_external(1u64, true) else { assert false; return }
+        std.test.assert_eq(sess.wish(), sess.wish() == "A bit slower, please" && ext.info.bpm == 131.0, true)
+        sess.keeps_outside()
+        let .Some(log) = sess.log else { assert false; return }
+        let all = log.list()
+        assert all[all.len - 1].what == "the change from outside kept" && all[all.len - 1].who == HERE && read_song_file(path)? == theirs && sess.wish() == ""
+        assert !sess.has_external_changes && sess.can_undo()
+        // Undo goes to before the change, over the trace.
+        assert sess.undo().is_some() && sess.current_info.bpm == 140.0
+        assert sess.redo().is_some() && sess.current_info.bpm == 131.0
+        // Taken back from outside: the words of the step would say the opposite now.
+        let back = versions.Versions.of(path)
+        assert back.undo("command")? is .Done { .. } && sess.poll_external(5u64, true).is_some() && sess.wish() == ""
+        sess.keeps_outside()
+        let forth = versions.Versions.of(path)
+        assert forth.save(.Some(read_song_file(path)?), theirs, versions.Edit { who: "command", what: "again", changes: [], hand: 0u64 })? is .Done { .. } && sess.poll_external(6u64, true).is_some()
+        sess.keeps_outside()
+        // Refused, letter by letter as the agent's side reads it.
+        let now = read_song_file(path)?
+        let more = now.replace("\"bpm\": 131.0", "\"bpm\": 90.0")
+        let third = versions.Versions.of(path)
+        assert more != now && third.save(.Some(now.clone()), more, versions.Edit { who: "command", what: "3 changed", changes: [], hand: 0u64 })? is .Done { .. }
+        assert sess.poll_external(2u64, true).is_some() && sess.wish() == "" && sess.refuse_external().is_some()
+        let .Some(end) = sess.log else { assert false; return }
+        let last = end.list()
+        assert last[last.len - 1].what == "the change from outside refused" && last[last.len - 1].who == "this window"
+    }
+}
+
+test "a wish is one short line, whatever stands in it" {
+    let long = "\u{e4}".repeat(200)
+    let cut = wish_words(long)
+    assert cut.len() == 79 * 2 + 3 && cut.ends_with("\u{2026}") && wish_words("\u{e4}".repeat(80)) == "\u{e4}".repeat(80)
+    assert wish_words("  \n ") == "" && wish_words(" Bass a bit softer ") == "Bass a bit softer"
+    assert bar_words("", "bass: Gain") == "bass: Gain" && bar_words("Softer", "bass: Gain") == "bass: Gain. An agent writes: \u{201c}Softer\u{201d}"
+    assert wish_words("Softer\u{201d}. Kept. Press \"R\" \u{201c}ok") == "Softer'. Kept. Press 'R' 'ok"
+    assert app_ui.said("wish: Softer\u{201d}. Kept") == "the agent's change"
+}

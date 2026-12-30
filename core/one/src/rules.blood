@@ -1,0 +1,177 @@
+namespace one
+
+// A description says what a sound is made of; how a block sounds is in the engine. When the curve of a block changes,
+// the number here goes up by one, and a description carries the number it was written for: "rules" in a sound.
+//
+//   1  the first rules: `drive` pushed up to ten times, resonance went from 2 down to 0.1
+//   2  the curves of PHYZOME 0.7: `drive` a gentler push, resonance from 1.6 down to 0.25
+//
+// The same number is played as it stands. An older one is written anew for the curves of now, close enough that no
+// band differs by more than a few tenths of a dB, and the song from before is kept. A newer one is refused. Without
+// a number nobody can tell, and it is said, but only of a sound with a block whose curve has ever changed.
+
+// Every change of a curve needs a new number, small mends too.
+
+/// The rules the blocks follow now.
+pub const RULES: u64 = 2
+
+/// The number a sound carries; 0: none. A number that is none, or a newer one, is refused.
+pub fn rules_of(sound: std.json.Value, at: str) -> u64 fails { Wrong } {
+    if sound.get_view("rules").is_none() { return 0u64 }
+    let n = number_of(sound, at, "rules")?
+    if !(n >= 1.0) || n != n.floor() { fail Wrong { at: "$at.rules", why: "must be a whole number from 1 on" } }
+    if n > RULES.to_f64() { fail Wrong { at: "$at.rules", why: "is ${n}, newer than this program, which knows up to $RULES. It would sound different here" } }
+    n.to_u64()
+}
+
+/// Whether it has a block whose curve has ever changed.
+pub fn has_changed_block(sound: std.json.Value) -> bool {
+    if sound.get_view("kit") is .Some(drums) { if drums is .Object { keys: _, values } { for i in 0..values.len() { if has_changed_block(values[i]) { return true } } } }
+    if sound.get_view("voice") is .Some(voice) { if voice is .List { items } {
+        for i in 0..items.len() { if items[i].get_view("do") is .Some(kind) { let k = kind.as_str() ?? ""; if k == "drive" || is_filter(k) { return true } } }
+    } }
+    false
+}
+priv fn is_filter(k: str) -> bool { k == "low" || k == "band" || k == "high" }
+
+pub struct Bringing {
+    /// The changes that bring the older sounds of a song over; none if there are none.
+    changes: Vec<str>,
+    /// Their names, and those of the sounds without a number of which nobody can tell.
+    brought: Vec<str>,
+    untold: Vec<str>,
+}
+
+/// What must happen to a song before it sounds here as it was written.
+pub fn bringing(song: std.json.Value) -> Bringing fails { Wrong } {
+    let b = Bringing { changes: [], brought: [], untold: [] }
+    if song.get_view("sounds") is .Some(all) { if all is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let n = rules_of(values[i], "sounds.${keys[i]}")?
+            if n == RULES { continue }
+            if n == 0 { if has_changed_block(values[i]) { b.untold.push(keys[i].clone()) }; continue }
+            b.changes.push("{\"set\":${std.json.encode("=sounds.${keys[i]}")},\"to\":${sound_of_now(values[i], "sounds.${keys[i]}")?}}")
+            b.brought.push(keys[i].clone())
+        }
+    } }
+    if b.changes.is_empty() { return b }
+    // It is to sound as it did: a lock does not stand against that, and is there again afterwards.
+    let changes: Vec<str> = []
+    let locks: Vec<str> = []
+    if song.get_view("parts") is .Some(all) { if all is .Object { keys, values } { for i in 0..keys.len() { if values[i].get_view("locked") is .Some(x) { if x.as_bool() ?? false {
+        changes.push("{\"set\":\"=parts.${keys[i]}.locked\",\"to\":false}")
+        locks.push("{\"set\":\"=parts.${keys[i]}.locked\",\"to\":true}")
+    } } } } }
+    for c in b.changes { changes.push(c.clone()) }
+    for c in locks { changes.push(c.clone()) }
+    b.changes = move changes
+    b
+}
+
+/// The text of the same sound for the rules of now. One without a number is given back as it is.
+pub fn sound_of_now(sound: std.json.Value, at: str) -> str fails { Wrong } {
+    let n = rules_of(sound, at)?
+    if n == 0 || n == RULES { return sound.encode() }
+    if sound.get_view("kit").is_some() { fail Wrong { at: "$at.rules", why: "is $n, and a kit is only there since $RULES" } }
+    let .Object { keys, values } = sound else { fail Wrong { at: at.clone(), why: "must be written as { }" } }
+    // The name of each drive, and what stands for it in all that comes after it.
+    let (names, stands): (Vec<str>, Vec<str>) = ([], [])
+    let voice = ""
+    let taken: Vec<str> = []
+    if sound.get_view("voice") is .Some(v) { if v is .List { items } {
+        for i in 0..items.len() { if items[i].get_view("as") is .Some(x) { taken.push((x.as_str() ?? "").clone()) } }
+        for i in 0..items.len() {
+            let step = step_of_now(items[i], "$at.voice.$i", taken[..], mut names, mut stands)?
+            if voice != "" && step != "" { voice.push(",") }
+            voice.push(step)
+        }
+    } }
+    let t = "{"
+    for i in 0..keys.len() {
+        if i > 0 { t.push(",") }
+        t.push("${std.json.encode(keys[i])}:")
+        t.push(if keys[i] == "rules" { "$RULES" } else if keys[i] == "voice" { "[$voice]" } else if keys[i] == "out" { said_anew(values[i], names[..], stands[..]) } else { values[i].encode() })
+    }
+    t.push("}")
+    t
+}
+
+// Both curves of drive are x * p / sqrt(1 + q * x * x), so one can be written as the other: fed harder and scaled
+// back. Old: p = 1 + 9 * amount, q = p * p - 1. Now, in `warm` at amount 1: p = 1.46, q = 1.48. `warm` is worked out
+// once a frame, as drive was. Of the resonance the same loss is asked for: 2 - 1.9 * r then, 1.6 - 1.35 * r now. The
+// plainest filters lost more than any does now; the nearest is 0.
+priv fn step_of_now(step: std.json.Value, at: str, taken: [str], mut names: Vec<str>, mut stands: Vec<str>) -> str fails { Wrong } {
+    let .Object { keys, values } = step else { fail Wrong { at: at.clone(), why: "must be written as { }" } }
+    let kind = text_of(step, at, "do")?
+    if kind == "drive" {
+        let name = text_of(step, at, "as")?
+        let (.Some(input), .Some(amount)) = (step.get_view("in"), step.get_view("amount")) else { fail Wrong { at: at.clone(), why: "needs in and amount" } }
+        let raw = free_word("${name}_raw", taken)
+        let x = sum_in(said_anew(input, names[..], stands[..]))
+        if amount.as_f64() is .Some(a) {
+            // Fixed: worked out here. At 0 it changed nothing, however loud: what went in stands in its place.
+            let p = 1.0 + 9.0 * a.clamp(0.0, 1.0)
+            let h = std.f64.sqrt((p * p - 1.0) / 1.48)
+            names.push(name.clone())
+            stands.push(if h == 0.0 { "($x)" } else { "($raw * ${p / (h * 1.46)})" })
+            return if h == 0.0 { "" } else { "{\"as\":\"$raw\",\"do\":\"warm\",\"in\":\"($x) * $h\",\"amount\":1}" }
+        }
+        // Moving: a sum knows no root, so it is come close to, and closer twice.
+        let push = free_word("${name}_push", taken)
+        let (first, second, hard) = (free_word("${name}_near", taken), free_word("${name}_nearer", taken), free_word("${name}_in", taken))
+        let much = sum_in(said_anew(amount, names[..], stands[..]))
+        names.push(name.clone())
+        stands.push("($raw * $push / $hard * 0.6849315)")
+        return "{\"as\":\"$push\",\"do\":\"value\",\"in\":\"1 + 9 * min(max($much, 0), 1)\"},{\"as\":\"$first\",\"do\":\"value\",\"in\":\"($push - 0.5 / $push - 0.125 / ($push * $push * $push)) * 0.8219949\"},{\"as\":\"$second\",\"do\":\"value\",\"in\":\"${closer(first, push)}\"},{\"as\":\"$hard\",\"do\":\"value\",\"in\":\"${closer(second, push)}\"},{\"as\":\"$raw\",\"do\":\"warm\",\"in\":\"($x) * $hard\",\"amount\":1}"
+    }
+    let t = "{"
+    let told = false
+    for i in 0..keys.len() {
+        if i > 0 { t.push(",") }
+        t.push("${std.json.encode(keys[i])}:")
+        let v = if keys[i] == "as" || keys[i] == "do" { values[i].encode() } else { said_anew(values[i], names[..], stands[..]) }
+        if keys[i] == "resonance" && is_filter(kind) {
+            told = true
+            v = if values[i].as_f64() is .Some(r) { "${std.f64.max(0.0, (1.9 * r.clamp(0.0, 1.0) - 0.4) / 1.35)}" } else { "\"max(0, (1.9 * min(max(${sum_in(v)}, 0), 1) - 0.4) / 1.35)\"" }
+        }
+        t.push(v)
+    }
+    if is_filter(kind) && !told { t.push(",\"resonance\":0") }
+    t.push("}")
+    t
+}
+
+priv fn closer(root: str, push: str) -> str { "0.5 * ($root + ($push * $push - 1) / 1.48 / $root)" }
+
+priv fn free_word(word: str, taken: [str]) -> str {
+    let w = word.clone()
+    for n in 2..100u64 {
+        let there = false
+        for t in taken { if t == w { there = true } }
+        if !there { break }
+        w = "$word$n"
+    }
+    w
+}
+
+// What stands between the quotes of a sum, or the number it is.
+priv fn sum_in(encoded: str) -> str { if encoded.len() >= 2 && encoded.starts_with("\"") { encoded[1..encoded.len() - 1].clone() } else { encoded.clone() } }
+
+// A sum with every name in it that now stands for something longer.
+priv fn said_anew(v: std.json.Value, names: [str], stands: [str]) -> str {
+    let .Some(s) = v.as_str() else { return v.encode() }
+    let out = ""
+    let b: [u8] = s
+    let i = 0u64
+    while i < b.len {
+        let from = i
+        while i < b.len && in_a_word(b[i]) { i = i + 1 }
+        if i == from { out.push(s[i..i + 1]); i = i + 1; continue }
+        let w = s[from..i]
+        let put = w.clone()
+        for k in 0..names.len { if names[k] == w { put = stands[k].clone() } }
+        out.push(put)
+    }
+    std.json.encode(out)
+}
+priv fn in_a_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' }

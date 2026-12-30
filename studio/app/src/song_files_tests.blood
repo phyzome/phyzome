@@ -1,0 +1,82 @@
+namespace app
+
+priv fn sf_is(r: Result<str, str>, want: str) -> bool { match r { .Ok(p) => p == want, .Err(_) => false } }
+
+test "a new song, a copy and a saved version: nothing that is there is written over, and every state stays" {
+    provide { std.sys.Host } {
+        let dir = ss_resolve_path(["../tmp", "../../tmp", "../../../tmp"])?
+        let root = "$dir/test_song_files"
+        let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => () }
+        assert sf_is(song_to_begin(.None, root), "$root/New Song/song.json")
+        // The Mac has forgotten the last one: it is found all the same, and none is made beside it.
+        assert sf_is(song_to_begin(.None, root), "$root/New Song/song.json") && sf_is(new_song_at("$root/New Song 2"), "$root/New Song 2/song.json")
+        assert sf_is(song_to_begin(.Some("$root/New Song/song.json"), root), "$root/New Song/song.json")
+        // The last one is gone: the one that was changed last. One that does not open is passed over, and left as it is.
+        std.sys.Clock.sleep(std.time.millis(20))
+        assert sf_is(new_song_at("$root/New Song 3"), "$root/New Song 3/song.json") && sf_is(song_to_begin(.Some("$root/no/song.json"), root), "$root/New Song 3/song.json")
+        std.sys.Clock.sleep(std.time.millis(20))
+        std.sys.Fs.write_atomic("$root/New Song/song.json", std.bytes.of_str(read_song_file("$root/New Song/song.json")?))?
+        assert sf_is(song_to_begin(.None, root), "$root/New Song/song.json")
+        std.sys.Clock.sleep(std.time.millis(20))
+        std.sys.Fs.write_atomic("$root/New Song 2/song.json", std.bytes.of_str("{ broken"))?
+        assert sf_is(song_to_begin(.None, root), "$root/New Song/song.json") && std.sys.Fs.read_text("$root/New Song 2/song.json")? == "{ broken"
+        // Only what does not open, or nothing: a new one.
+        std.sys.Fs.make_dir_all("$root/only/Old/deep")?
+        std.sys.Fs.write_atomic("$root/only/New Song.json", std.bytes.of_str("{}"))?
+        assert sf_is(song_to_begin(.None, "$root/only"), "$root/only/New Song/song.json")
+        let path = "$root/New Song/song.json"
+        let first = read_song_file(path)?
+        assert read_song(first)?.parts.is_empty() && no_song(path) == ""
+        assert new_song_at("$root/New Song") is .Err(_)
+        assert song_into("$root/New Song.json", "x", "") is .Err(_)
+        assert read_song_file(path)? == first
+        // A name with every kind of sign is a title, not a broken file.
+        let odd = "$root/A \"b\" \\ é"
+        assert sf_is(new_song_at(odd), "$odd/song.json") && no_song("$odd/song.json") == ""
+
+        let sess = SongSession.open(path, .None)?
+        let was = 1u64
+        assert sess.save_version(" good \n") == "Saved as version ${was + 1}: good"
+        assert sess.save_version("") == "Saved as version ${was + 2}"
+        assert read_song_file(path)? == first
+        assert sf_is(song_into("$root/copy", sess.history.current_json(), path), "$root/copy/song.json")
+        assert read_song_file("$root/copy/song.json")? == first
+        atomic_write_text("$root/bad.json", "{}")?
+        assert no_song("$root/bad.json") != "" && no_song(root) != "" && folder_name(path) == "New Song" && name_in("/x/y.json") == "y"
+        // A kept version is never opened as the song.
+        let whole = "${versions_folder(path)}/whole 1.json"
+        assert std.sys.Fs.exists(whole)? && no_song(whole).contains("kept version") && !kept_version(path)
+        std.sys.Fs.symlink(std.sys.Fs.resolve(whole)?, "$root/link.json")?
+        assert kept_version("$root/link.json") && no_song("$root/link.json") != ""
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a copy takes the recordings of the song along, or is not made" {
+    provide { std.sys.Host } {
+        let dir = ss_resolve_path(["../tmp", "../../tmp", "../../../tmp"])?
+        let root = "$dir/test_song_copies"
+        let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => () }
+        std.sys.Fs.make_dir_all("$root/a/song audio")?
+        let json = "{\"recordings\":{\"voice\":{\"file\":\"voice.wav\"},\"two\":{\"file\":\"two.wav\"}}}"
+        write_new("$root/a/song.json", json)?
+        write_new("$root/a/song audio/voice.wav", "made up")?
+        // One is missing: no copy, and no half of one.
+        assert song_into("$root/b", json, "$root/a/song.json") is .Err(why) && why.contains("two.wav is missing")
+        assert !std.sys.Fs.exists("$root/b")? && !std.sys.Fs.exists("$root/b (not finished)")?
+        // One that was cut off lies there, and stays.
+        std.sys.Fs.make_dir_all("$root/b (not finished)/song audio")?
+        write_new("$root/a/song audio/two.wav", "made up too")?
+        write_new("$root/a/song audio/not named.wav", "x")?
+        assert sf_is(song_into("$root/b", json, "$root/a/song.json"), "$root/b/song.json")
+        assert std.sys.Fs.read_text("$root/b/song audio/voice.wav")? == "made up" && std.sys.Fs.read_text("$root/b/song audio/two.wav")? == "made up too"
+        assert !std.sys.Fs.exists("$root/b/song audio/not named.wav")?
+        assert std.sys.Fs.exists("$root/b (not finished)/song audio")? && !std.sys.Fs.exists("$root/b (not finished 2)")?
+        // Never out of the folder.
+        assert song_into("$root/c", "{\"recordings\":{\"v\":{\"file\":\"../song.json\"}}}", "$root/a/song.json") is .Err(_)
+        std.sys.Fs.symlink("$root/a/song.json", "$root/a/song audio/link.wav")?
+        assert song_into("$root/c", "{\"recordings\":{\"v\":{\"file\":\"link.wav\"}}}", "$root/a/song.json") is .Err(_)
+        assert !std.sys.Fs.exists("$root/c")?
+        std.sys.Fs.remove_tree(root)?
+    }
+}

@@ -1,0 +1,134 @@
+namespace app
+
+// One picture of the window written to a file. No window opens.
+
+priv fn read_back_png(mut sh: ui.Window, out_path: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } fails { image.Error, std.sys.IoError } {
+    let sz = sh.pixel_size()
+    if sz.is_empty() {
+        return err_line("headless surface reported empty pixel size")
+    }
+    let total = sz.byte_len()
+    let bgra: buf<u8> = std.buf.filled<u8>(total, 0u8)
+    let got = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut bgra, 0u64, total)
+        sh.read_pixels(mut dst)
+    }
+    if got != total {
+        return err_line("read_pixels returned ${got} bytes, expected ${total}")
+    }
+    let rgba = Vec.with_capacity<u8>(total)
+    let i: u64 = 0u64
+    while i + 3u64 < total {
+        let b = bgra.get(i)
+        let g = bgra.get(i + 1u64)
+        let r = bgra.get(i + 2u64)
+        let a = bgra.get(i + 3u64)
+        rgba.push(r)
+        rgba.push(g)
+        rgba.push(b)
+        rgba.push(a)
+        i = i + 4u64
+    }
+    let png = image.png_encode(image.Image { w: sz.w, h: sz.h, pixels: move rgba })?
+    std.sys.Fs.write(out_path, png)?
+    out_line("wrote ${out_path} (${sz.w}x${sz.h}, ${png.len()} bytes)")?
+    0u8
+}
+
+// The beat where most parts play at once: a realistic place to take a picture or a measure.
+priv fn busiest_beat(app: app_ui.StudioState) -> f64 {
+    let best: u64 = 0u64
+    let best_d: f32 = -1.0
+    for k in 0..128u64 {
+        if app.density[k] > best_d {
+            best_d = app.density[k]
+            best = k
+        }
+    }
+    (best.to_f64() / 128.0) * app.total_beats()
+}
+
+priv fn run_picture(
+    out_path: str,
+    score_path: str,
+    json: str,
+    theme: ui.tokens.Theme,
+    win_w: f32,
+    win_h: f32,
+    part_name: Option<str>,
+    open_how: u8,
+    stage_name: Option<str>,
+    beside_stage: Option<str>,
+    beside_part: Option<str>,
+    seek_beat: Option<f64>,
+    t0: u64,
+) -> u8 needs { ui.WindowHost, player.Desk, Frame, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { live.LiveError, image.Error, std.sys.IoError } {
+    let t_a = std.perf.now_ns()
+    let info = read_song(json)?
+    let inspect_ms = ms_since(t_a)
+    let opened = open_state(info, theme, false, part_name, open_how, stage_name, beside_stage, beside_part)
+    let app = match move opened {
+        .Ok(v) => v,
+        .Err(why) => return err_line(why),
+    }
+
+    let sh = ui.Window.open(win_w, win_h, brand.NAME, theme, ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
+    if !sh.is_open() { return err_line("failed to open headless Metal window") }
+    defer sh.close()
+    load_ui_font(mut sh)
+    let w = ui.Scene.open<app_ui.StudioMsg>(4096u64, win_w, win_h)
+    w.prefer(.Instant)
+    let k1 = w.step_host(app, mut sh)
+    w.invalidate()
+    let k2 = w.step_host(app, mut sh)
+    let _ = sh.present_offscreen(mut w, k1.join(k2), w.wants_frame())
+    let first_picture_ms = ms_since(t0)
+
+    let t_b = std.perf.now_ns()
+    let eng = try { player.Player.open(json, app.song)? } catch { live.LiveError { why } => {
+        return silent_picture(mut app, mut w, mut sh, seek_beat, why, out_path)?
+    } }
+    defer eng.close()
+    let prepare_ms = ms_since(t_b)
+    let settings = live.SettingsBus.new()
+    let mixer = live.MixerBus.new()
+    let spec = visuals.SpectrumAnalyzer.new()
+    let side = UiSide { playing: false, clicks: false }
+    let sighting = sighting_new()
+    defer sighting.unmake()
+    let sight_tapes = tapes_new()
+    defer { let _ = tapes_close(move sight_tapes) }
+    let sighted = 0u64
+    apply_commands(mut app, mut eng, settings, mixer, mut spec, mut side)
+    advance(mut app, mut eng, mut spec, 256)
+    let playing_ms = ms_since(t0)
+
+    if seek_beat is .Some(b) {
+        app.seek_to(b)
+        apply_commands(mut app, mut eng, settings, mixer, mut spec, mut side)
+    } else {
+        // A realistic playing frame: seek to the busiest bar and run a few blocks into it.
+        app.seek_to(busiest_beat(app))
+        app.playing = true
+        apply_commands(mut app, mut eng, settings, mixer, mut spec, mut side)
+        for _ in 0..24u64 {
+            advance(mut app, mut eng, mut spec, 256)
+            sync_sound(mut app, mut eng, spec)
+            sighted = sighted + 5333333u64
+            if sighting.asks(mut app, json, "", "") is .Some(j) { sighting.comes(mut app, sight_make(move j, sight_tapes)) }; sighting.sees(mut app, sighted)
+        }
+    }
+    // The window opens paused, and so does its picture.
+    app.playing = false
+    sync_sound(mut app, mut eng, spec)
+
+    w.invalidate()
+    let k3 = w.step_host(app, mut sh)
+    w.invalidate()
+    let k4 = w.step_host(app, mut sh)
+    let _ = sh.present_offscreen(mut w, k3.join(k4), w.wants_frame())
+
+    out_line("startup_inspect_ms=${fmt_f64_1(inspect_ms)} startup_prepare_ms=${fmt_f64_1(prepare_ms)} first_picture_ms=${fmt_f64_1(first_picture_ms)} playing_ms=${fmt_f64_1(playing_ms)}")?
+    out_line("parts=${app.song.parts.len()} beats=${fmt_f64_1(app.song.beats)} theme=${if theme is .Dark { "dark" } else { "light" }} size=${win_w.to_u64()}x${win_h.to_u64()} selected=${picked_name(app)}")?
+    read_back_png(mut sh, out_path)?
+}

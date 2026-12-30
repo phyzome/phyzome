@@ -1,0 +1,167 @@
+namespace app_ui
+
+// What is done with a whole part: a new one, a copy, a name, away with it. Asked for here, written by the app, one Undo each.
+
+pub const PART_EDIT_KEY: str = "__part__"
+
+/// A name being typed. Until it is done the letters belong to it and no other key does anything.
+pub struct Naming { pub id: str, pub text: str }
+
+fn ask_part(mut s: StudioState, word: str, called: str) {
+    s.notes_next = false
+    let i = selected_index(s)
+    // What comes in hand is a part, except where one went away.
+    if word != "keep" { s.last_pick = if word == "delete" { .Nothing } else { .Part } }
+    // Only a new part needs no other to be there.
+    if i >= s.song.parts.len() && !(word.starts_with("new|") || word.starts_with("file|") || word.starts_with("paste|")) { return }
+    s.pending_commits.push(PendingFileEdit { part_idx: i, part_id: if i < s.song.parts.len() { s.song.parts[i].id.clone() } else { "" }, param_key: PART_EDIT_KEY, is_word: true, num_val: 0.0, word_val: word.clone(), off_mask: 0u32, called: called.clone() })
+}
+
+/// A hand somewhere in the window lets go first: its place may be another part's in a moment.
+fn hands_off(mut s: StudioState) -> bool {
+    if s.chain.on || s.block_held() || s.piece_held() || s.notes_held() || s.ruler_held() { return false }
+    cancel_all_inst_drags(mut s)
+    true
+}
+
+/// `sound`: one of NEW_SOUNDS, then a track for recordings, then READY_SOUNDS.
+fn new_part(mut s: StudioState, sound: u64) { if hands_off(mut s) && sound <= live.NEW_SOUNDS.len() + live.READY_SOUNDS.len() { ask_part(mut s, "new|${sound}", "New track") } }
+
+/// Whether the picked track plays notes with a sound that can be another.
+fn StudioState.takes_a_sound(s: StudioState) -> bool {
+    let i = selected_index(s)
+    i < s.song.parts.len() && !s.song.parts[i].is_group && !s.song.parts[i].records && s.song.parts[i].voice != "always"
+}
+
+fn other_sound(mut s: StudioState, ready: bool, sound: u64) {
+    if !s.takes_a_sound() || sound >= (if ready { live.READY_SOUNDS.len() } else { live.NEW_SOUNDS.len() }) || refuse_locked(mut s, selected_index(s)) || !hands_off(mut s) { return }
+    let name = if ready { live.READY_SOUNDS[sound].0 } else { live.NEW_SOUNDS[sound] }
+    ask_part(mut s, "sound|${if ready { "ready" } else { "new" }}|$sound", "Sound $name")
+}
+
+/// From a PHYZOME file that was read and tried: a sound becomes a new part, the others a card on the picked part. The names are a
+/// stranger's, and are only shown. Gives the line for the bar.
+pub fn StudioState.from_file(mut s: StudioState, kind: str, title: str, maker: str, word: str) -> str {
+    let name = if maker == "" { title.clone() } else { "$title by $maker" }
+    if s.rec.busy() { return "Not opened: a take is on. Open the file again afterwards" }
+    if !hands_off(mut s) { return "Not opened: let go first, then open the file again" }
+    if kind == "sound" { ask_part(mut s, word, "New track, $title"); return "New track: $name" }
+    let i = selected_index(s)
+    if i >= s.song.parts.len() || s.master_picked() { return "Pick a track first, then open $title again" }
+    if kind == "voice" && !s.song.parts[i].records { return "Pick an audio track first: $title is for a voice" }
+    if s.song.parts[i].locked { return "Not opened: ${s.song.parts[i].id} is locked" }
+    ask_chain(mut s, i, word, "${s.song.parts[i].id}: $name added")
+    "${s.song.parts[i].id}: $name added"
+}
+
+fn copy_part(mut s: StudioState) { if hands_off(mut s) { ask_part(mut s, "copy", "Copy track") } }
+
+fn delete_part(mut s: StudioState) {
+    let i = selected_index(s)
+    if i >= s.song.parts.len() || !hands_off(mut s) || refuse_locked(mut s, i) { return }
+    ask_part(mut s, "delete", "Delete track")
+}
+
+const NOTES_FIRST: str = "Open the notes of a track first, with P"
+
+// The track is in the hand now, and what was outlined before is not: Delete means one thing.
+fn picks_row(mut s: StudioState) {
+    let i = selected_index(s)
+    s.block_pick = .None
+    if !s.notes_held() { pick_none(mut s) }
+    s.row_pick = if i < s.song.parts.len() { s.song.parts[i].id.clone() } else { "" }
+}
+
+// What does not take the hand away from the picked track: the song is played, looked at or listened to, or a step taken back.
+fn keeps_row_pick(msg: StudioMsg) -> bool {
+    match msg {
+        .TogglePlay | .Stop | .ToggleLoop | .ToggleMetronome | .ToggleFollow | .ZoomIn | .ZoomOut | .ToggleAll | .ToggleTheme | .Look { .. } | .Undo | .Redo | .Wheel { .. } => true,
+        .CutTake | .ToggleMuteSelected | .ToggleSoloSelected | .PartDelete | .NotesDeleteSelected | .SelectPart { .. } | .SelectPrev | .SelectNext | .ClipCopy | .ClipCut | .Record { .. } | .ToggleLock { .. } => true,
+        // Keys that move the line, and switches: none of them points at anything else.
+        .StepBack | .StepForward | .StepPress { .. } | .Ruler { .. } | .Overview { .. } | .ShowChange | .HoldBefore { .. } | .KeepChanges | .RefuseChanges | .ToggleKeysSheet | .Saving { .. } => true,
+        .NotesSetSpan { .. } | .NotesStepSpan { .. } | .NotesSetStep { .. } | .NotesSetOctaves { .. } | .NotesShiftOctave { .. } | .NotesFitKeys | .NotesToolLetter => true,
+        .PullTempo { .. } | .TypeTempo | .Spot { .. } | .PullBelow { .. } | .Song { .. } => true,
+        // What is opened and closed about it, and how loud it is. Escape lets go of it when nothing is left to close.
+        .OpenInstrument { .. } | .OpenSelectedInstrument | .CloseInstrument | .PullWindow { .. } | .OpenMenu { .. } | .OpenCard { .. } | .InstSelectStage { .. } | .ToggleNotes | .HandleEscape => true,
+        .InstToggleBeside | .InstOpenBesideStage { .. } | .InstCloseStage { .. } => true,
+        .MixDrag { .. } | .MixReset { .. } | .SetGain { .. } | .SetGainCommit { .. } | .SetPan { .. } | .SetPanCommit { .. } | .ToggleMute { .. } | .ToggleSolo { .. } => true,
+        .Chain { step } => step is .Close || step is .Input || step is .Plus { .. },
+        .Panel { step } => match step { .Toggle | .Ends { .. } | .Fold { .. } => true, _ => false },
+        .LaneHand { name, phase, .. } => name || phase != 0u8,
+        _ => only_passes(msg),
+    }
+}
+
+/// The track that Cut, Copy and Delete are about, drawn with a line round its name: made or come back just now, or picked
+/// last by its name or with the arrows, and nothing else since. A note, a block, a take or an effect is never taken for one, and
+/// neither is a click beside the blocks, which is for the line.
+pub fn StudioState.picked_track(s: StudioState) -> Option<u64> {
+    let i = selected_index(s)
+    if !(s.last_pick is .Part) || i >= s.song.parts.len() || s.row_pick != s.song.parts[i].id { return .None }
+    .Some(i)
+}
+
+pub fn StudioState.picks_new_track(mut s: StudioState) { s.last_pick = .Part; s.piece_pick = .None; picks_row(mut s); notes_come(mut s) }
+
+fn delete_track(mut s: StudioState) {
+    if s.picked_track().is_some() {
+        let asked = s.pending_commits.len()
+        delete_part(mut s)
+        if s.pending_commits.len() > asked { s.row_pick = "" }
+        return
+    }
+    if s.pending_commits.is_empty() { s.notice_text = if s.song.parts.is_empty() { NO_PART_YET } else if s.last_pick is .Volume { "Cmd Delete removes the track" } else { "Nothing is picked. To delete a track, click its name first" } }
+}
+
+/// Its name in the row can be typed over.
+fn begin_name(mut s: StudioState) {
+    let i = selected_index(s)
+    if i >= s.song.parts.len() || !hands_off(mut s) || refuse_locked(mut s, i) { return }
+    s.show_keys_sheet = false
+    s.naming = .Some(Naming { id: s.song.parts[i].id.clone(), text: live.track_read(s.song.parts[i]) })
+    s.bring_row = 4u8
+}
+
+pub fn name_field_at(row: u64) -> ui.Id { ui.key("window").child("root").child("chassis").child("tracks").index(row).child("mix").child("two").child("one").child("label").child("names").child("idrow").child("typed") }
+
+/// What a pointer sends that only passes, with nothing held: it ends no name. A press has ended it before a pull begins.
+fn only_passes(msg: StudioMsg) -> bool {
+    match msg {
+        .NotesPianoOver { .. } | .NotesLeave { .. } => true,
+        .NotesPointer { phase, .. } | .NotesDot { phase, .. } | .Ruler { phase, .. } | .Overview { phase, .. } | .LaneHand { phase, .. } | .MixDrag { phase, .. } => phase == 1u8,
+        .InstKnobDrag { phase, .. } | .InstPeakPointer { phase, .. } | .InstSmallValDrag { phase, .. } => phase == 1u8,
+        .PullWindow { phase, .. } | .PullTempo { phase, .. } | .PullBelow { phase, .. } | .Master { phase, .. } => phase == 1u8,
+        .Chain { step } => match step { .Hand { phase, .. } => phase == 1u8, _ => false },
+        .Panel { step } => match step { .Row { phase, .. } => phase == 1u8, _ => false },
+        _ => false,
+    }
+}
+
+// Nothing was typed: it is what the field began with.
+priv fn is_read(s: StudioState, n: Naming) -> bool {
+    for p in s.song.parts { if p.id == n.id { return n.text.trim() == live.track_read(p) } }
+    false
+}
+
+fn end_name(mut s: StudioState, keep: bool) {
+    let .Some(at) = s.naming else { return }
+    let n = Naming { id: at.id.clone(), text: at.text.clone() }
+    s.naming = .None
+    if n.id == TEMPO_KEY { if keep { end_tempo(mut s, n.text) }; return }
+    if !keep || is_read(s, n) { return }
+    if n.text.trim() == "" { s.notice_text = "Not renamed: a name needs a letter"; return }
+    let i = selected_index(s)
+    // The song may have changed under the name.
+    if i < s.song.parts.len() && s.song.parts[i].id == n.id { ask_part(mut s, "name|${n.text}", "Rename track") }
+}
+
+fn draw_name_field(n: Naming, mut v: ui.View<StudioMsg>, wide: f32, th: ui.tokens.Theme) {
+    let st = v.style(ui.Style { bg: .Some(b3_card(th)), border_w: 1.0, border: .Some(b3_ink(th)), radius: 4.0, corners: .Rounded, pad: ui.Insets.xy(4.0, 1.0), color: .Some(b3_ink(th)), font: ui.Font.sized(14.0, ui.FACE_BOLD) })
+    v.field("typed", "Name of the track", n.text, ui.FieldSpec { w: .Fixed(wide), h: .Fixed(24.0), font: .Some(ui.Font.sized(14.0, ui.FACE_BOLD)), style: st }, |move text: str| -> StudioMsg { StudioMsg.PartTyped { text: text } })
+}
+
+/// After the app has written it: this part is the picked one, by its name.
+pub fn StudioState.show_part(mut s: StudioState, id: str) {
+    for i in 0..s.song.parts.len() { if s.song.parts[i].id == id && i != s.selected_part { select_part(mut s, i) } }
+    s.bring_row = 4u8
+}

@@ -1,0 +1,123 @@
+namespace versions
+
+// For whoever saves beside its window: one thread writes, in order, and the window is ahead of it. The window's `Versions` never touches the
+// disk; it is told each step at once and says what the log will say. What is really written is written by the thread that has a `Versions` of its own.
+
+/// What the log says once `next` is kept behind `was`; its number. Nothing is written.
+pub fn Versions.foresees(mut v: Versions, was: str, next: str, made: str, edit: Edit, to: u64, time: str) -> u64 {
+    // The first step of a song keeps the song as it was found before it.
+    if v.heads.is_empty() { v.foresees_line(was, "first", nobody("the song as it was found"), 0u64, time) }
+    v.foresees_line(next, made, edit, to, time)
+    v.top
+}
+priv fn Versions.foresees_line(mut v: Versions, text: str, made: str, edit: Edit, to: u64, time: str) {
+    let e = Version {
+        n: v.next(), time: time.clone(), who: edit.who.clone(), made: made.clone(), hand: edit.hand, to, never: v.owed.clone(), what: edit.what.clone(),
+        changes: edit.changes.clone(), size: text.len(), sum: std.hash.crc32c(text).to_u64(), whole: "", cuts: [],
+    }
+    v.owed.clear()
+    v.top = e.n
+    v.last = text.clone()
+    v.heads.push(e)
+}
+
+/// The number of the newest version; 0: there is none.
+pub fn Versions.newest(v: Versions) -> u64 { if v.heads.is_empty() { 0u64 } else { v.heads[v.heads.len() - 1u64].n } }
+
+/// `save` for a step whose kind is known: "edit", or "undo" and "redo", which led to version `to`. For a song that is there. Asked again after it was
+/// written, though nobody could say so, it says that it is there.
+pub fn Versions.save_as(mut v: Versions, was: str, next: str, made: str, edit: Edit, to: u64) -> Saved needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // Asked before the folder is made: beside a song that is gone nothing is left.
+    if !std.sys.Fs.exists(v.path)? { fail std.sys.IoError { kind: .NotFound, path: v.path.clone() } }
+    let fd = v.hold()?
+    defer std.sys.Fs.close_quiet(move fd)
+    v.save_held(fd, was, next, made, edit, to)?
+}
+/// Holds the versions until the answer is closed: nobody else changes the song so long. For whoever was slower time after time.
+pub fn Versions.keeps_out(mut v: Versions) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } { v.hold()? }
+/// `save_as` for whoever holds them already.
+pub fn Versions.save_held(mut v: Versions, fd: std.os.Fd, was: str, next: str, made: str, edit: Edit, to: u64) -> Saved needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !still_its_log(v.folder, fd)? { fail std.sys.IoError { kind: .WouldBlock, path: v.path.clone() } }
+    let now = song_at(v.path)?
+    if was != next && now == Option<str>.Some(next.clone()) {
+        v.settle(fd, now, .None)?
+        return .Done { song: next.clone(), passed: 0u64, unsure: !v.confirmed() }
+    }
+    v.settle(fd, now, .Some(was.clone()))?
+    if now != Option<str>.Some(was.clone()) { return .Stale { now } }
+    v.put(fd, now, next, made, edit, to)?
+}
+
+/// Why they are not in the song.
+priv const GAVE_WAY: str = "not saved: another program changed the song"
+/// Keeps steps that never reached the song: a person took them back before they were written, and then another program wrote the song. Each is a
+/// version that can be opened, and none is a step of Undo. The song stays as it is.
+pub fn Versions.aside(mut v: Versions, steps: Vec<(str, Edit)>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if steps.is_empty() { return }
+    let fd = v.hold()?
+    defer std.sys.Fs.close_quiet(move fd)
+    v.aside_held(fd, steps)?
+}
+/// `aside` for whoever holds them already.
+pub fn Versions.aside_held(mut v: Versions, fd: std.os.Fd, steps: Vec<(str, Edit)>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if steps.is_empty() { return }
+    let now = song_at(v.path)?
+    // The last try got as far as the step itself: only what comes behind it is missing.
+    if now is .Some(text) && v.known && v.last == steps[0].0 && v.last != text && v.is_step(v.heads.len(), steps[0]) { v.gives_way(fd, text)? }
+    v.settle(fd, now, .None)?
+    let .Some(text) = now else { return }
+    // One after the other, so that a stop in between leaves what a stop in a save leaves.
+    for (step, edit) in steps {
+        // Refused, and there all the same: nobody knew.
+        let n = v.heads.len()
+        if n > 1u64 && v.heads[n - 1u64].made == "put back" && v.heads[n - 1u64].never.contains(v.heads[n - 2u64].n) && v.is_step(n - 1u64, (step.clone(), edit.clone())) { continue }
+        v.append(fd, step, "edit", edit, 0u64)?
+        v.gives_way(fd, text)?
+    }
+}
+priv fn Versions.gives_way(mut v: Versions, fd: std.os.Fd, song: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    v.owe(v.top)
+    v.append(fd, song, "put back", nobody(GAVE_WAY), 0u64)?
+}
+// Whether the last of the first `n` versions is this step.
+priv fn Versions.is_step(v: Versions, n: u64, step: (str, Edit)) -> bool {
+    if n == 0u64 { return false }
+    let e = v.heads[n - 1u64]
+    e.made == "edit" && e.what == step.1.what && e.hand == step.1.hand && e.size == step.0.len() && e.sum == std.hash.crc32c(step.0).to_u64()
+}
+/// What the log says after `aside`, for the song as it stands.
+pub fn Versions.foresees_aside(mut v: Versions, steps: Vec<(str, Edit)>, song: str, time: str) {
+    for (step, edit) in steps {
+        v.foresees_line(step, "edit", edit, 0u64, time)
+        v.owe(v.top)
+        v.foresees_line(song, "put back", nobody(GAVE_WAY), 0u64, time)
+    }
+}
+
+/// So long a program that has only one thing to do waits for another one that is saving: on a slow disk that takes its time.
+const PATIENCE_NS: u64 = 20000000000
+fn patience_left(began: u64, now: u64) -> bool { now < began || now - began < PATIENCE_NS }
+/// `save`, for a program without a window.
+pub fn patient(mut v: Versions, was: Option<str>, next: str, edit: Edit) -> Saved needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let began = std.perf.now_ns()
+    loop {
+        let done: Option<Saved> = try { .Some(v.save(was, next, edit)?) } catch { std.sys.IoError { kind, path } => if kind is .WouldBlock && patience_left(began, std.perf.now_ns()) { .None } else { fail std.sys.IoError { kind, path } } }
+        if done is .Some(s) { return move s }
+    }
+}
+/// `step_over`, and with nothing to go over `undo` and `redo`, for the same programs.
+pub fn patient_step(mut v: Versions, who: str, back: bool, pass: [u64]) -> Saved needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let began = std.perf.now_ns()
+    loop {
+        let done: Option<Saved> = try { .Some(v.step_over(who, back, pass)?) } catch { std.sys.IoError { kind, path } => if kind is .WouldBlock && patience_left(began, std.perf.now_ns()) { .None } else { fail std.sys.IoError { kind, path } } }
+        if done is .Some(s) { return move s }
+    }
+}
+/// `Versions.open`, for the same.
+pub fn patient_open(song: str) -> Versions needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let began = std.perf.now_ns()
+    loop {
+        let there: Option<Versions> = try { .Some(Versions.open(song)?) } catch { std.sys.IoError { kind, path } => if kind is .WouldBlock && patience_left(began, std.perf.now_ns()) { .None } else { fail std.sys.IoError { kind, path } } }
+        if there is .Some(v) { return move v }
+    }
+}

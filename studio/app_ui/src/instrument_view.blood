@@ -1,0 +1,187 @@
+namespace app_ui
+
+// The opened instrument: its big picture's card, the row of what may stand beside it, and what
+// lies below the song.
+
+priv fn draw_inst_big_picture_card(
+    s: StudioState,
+    p: live.PartInfo,
+    stage_name: str,
+    close_side: Option<u8>,
+    key: str,
+    mut v: ui.View<StudioMsg>,
+    big_w: f32,
+    big_h: f32,
+    th: ui.tokens.Theme,
+) {
+    let dark_oled = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(screen(th), 1.0)),
+        border_w: 1.5,
+        border: .Some(b3_btn_border(th)),
+        radius: 8.0,
+        corners: .Rounded,
+        clip_children: true,
+    })
+    v.stack(key, ui.Box { style: dark_oled, w: .Fixed(big_w), h: .Fixed(big_h) }) { mut v =>
+        if line_in_picture(s, p, close_side) is .Some(li) {
+            draw_inst_movement(s, p, li, mut v, big_w, big_h, close_side, th)
+        } else {
+            draw_own_picture(s, mut v, p, if p.index < 32u64 { s.part_off[p.index] } else { 0u32 }, canon_stage_name(stage_name), close_side, big_w, big_h, th)
+        }
+    }
+}
+
+priv fn draw_inst_pictures_area(
+    s: StudioState,
+    p: live.PartInfo,
+    mut v: ui.View<StudioMsg>,
+    content_w: f32,
+    big_h: f32,
+    th: ui.tokens.Theme,
+) {
+    let sec = canon_stage_name(s.second_stage)
+    if sec != "" && sec != "Main" {
+        let gap: f32 = 16.0
+        let card_w = (content_w - gap) * 0.5
+        v.row("big_pictures", ui.Box { w: .Fixed(content_w), h: .Fixed(big_h), gap }) { mut v =>
+            draw_inst_big_picture_card(s, p, s.active_stage, .Some(0u8), "left_picture", mut v, card_w, big_h, th)
+            draw_inst_big_picture_card(s, p, sec, .Some(1u8), "right_picture", mut v, card_w, big_h, th)
+        }
+    } else {
+        draw_inst_big_picture_card(s, p, s.active_stage, .None, "big_picture", mut v, content_w, big_h, th)
+    }
+}
+
+priv fn draw_beside_picker_bar(
+    s: StudioState,
+    cards: Vec<StageCard>,
+    mut v: ui.View<StudioMsg>,
+    content_w: f32,
+    th: ui.tokens.Theme,
+) {
+    let act = canon_stage_name(s.active_stage)
+    let choices: Vec<str> = Vec.with_capacity(cards.len())
+    for c in cards {
+        if !c.flat && c.title != "Main" && c.title != act {
+            choices.push(c.title.clone())
+        }
+    }
+    let m = choices.len()
+    let bar_bg = b3_card(th)
+    let bar_border = b3_card_border(th)
+    let bar_st = v.style(ui.Style {
+        bg: .Some(bar_bg),
+        border_w: 1.0,
+        border: .Some(bar_border),
+        radius: 6.0,
+        corners: .Rounded,
+        pad: ui.Insets.xy(10.0, 2.0),
+    })
+    let gap: f32 = if content_w < 1050.0 { 4.0 } else { 6.0 }
+    let lbl_w: f32 = 86.0
+    let avail = std.f32.max(120.0, content_w - 20.0 - lbl_w - gap)
+    let pill_w: f32 = if m > 0u64 {
+        ((avail - gap * (m - 1u64).to_f32()) / m.to_f32()).clamp(44.0, 78.0)
+    } else {
+        68.0
+    }
+    // Each as wide as its word, where all of them fit; else all alike.
+    let own: f32 = gap * (std.num.max(m, 1u64) - 1u64).to_f32()
+    for c in choices { own = own + v.measure_text(c, ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center)).ceil() + 20.0 }
+    if own <= avail { pill_w = 0.0 }
+    // Too many for that: a narrower edge, each word whole.
+    let edge: f32 = if own <= avail { 20.0 } else { std.f32.max(4.0, 20.0 - (own - avail) / std.num.max(m, 1u64).to_f32()) }
+    let parts = related_parts_for_beside(s.song, selected_index(s))
+    // As many names as fit whole.
+    let (part_n, used) = (0u64, 0.0f32)
+    for index in parts {
+        used = used + v.measure_text(live.track_read(s.song.parts[index]), ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center)).ceil() + 20.0
+        if used > avail { break }
+        used = used + gap
+        part_n = part_n + 1u64
+    }
+    v.col("beside_bar", ui.Box { style: bar_st, w: .Fixed(content_w), h: .Fixed(58.0), gap: 2.0, justify: .Center }) { mut v =>
+        let lst = v.style(ui.Style {
+            font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+            color: .Some(b3_muted(th)),
+        })
+        v.row("sounds", ui.Box { w: .Fill, h: .Fixed(26.0), gap, align: .Center }) { mut v =>
+            v.text_box("lbl", "A sound:", .Fixed(lbl_w), .Fixed(18.0), lst)
+            for ci in 0..part_n {
+                let index = parts[ci]
+                word_key(mut v, "p_${ci}", live.track_read(s.song.parts[index]), .None, if s.second_part is .Some(o) && o == index { .On } else { .Pale }, 0.0, 24.0, 12.0, th, StudioMsg.InstOpenBesidePart { index })
+            }
+        }
+        // The sides are on the cards below the song, where these are.
+        if cards_height(s, v.vp().h) == 0.0 { v.row("stages", ui.Box { w: .Fill, h: .Fixed(26.0), gap, align: .Center }) { mut v =>
+            v.text_box("lbl", "A stage:", .Fixed(lbl_w), .Fixed(18.0), lst)
+            for ci in 0..m {
+                let title = choices[ci].clone()
+                let active = title == canon_stage_name(s.second_stage)
+                word_key(mut v, "b_${ci}", title.clone(), .None, if active { .On } else { .Pale }, if pill_w == 0.0 { 0.0 } else { v.measure_text(title, ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center)).ceil() + edge }, 24.0, 12.0, th, StudioMsg.InstOpenBesideStage { stage: title })
+            }
+        } }
+    }
+}
+
+// ---------------------------------------------------------------- the space below the song
+
+/// The song keeps its chosen row and `rows` others over a space below.
+priv fn song_above(s: StudioState, rows: f32) -> f32 {
+    banner_h(s) + HEAD_H + STRIP_H + RULER_H + ROW_H + rows * ROW_H + 8.0
+}
+
+/// Two pictures stand beside each other with their knobs below them; one has its knobs at its right.
+priv fn below_side(s: StudioState) -> bool {
+    let second = canon_stage_name(s.second_stage)
+    s.second_part.is_none() && (second == "" || second == "Main")
+}
+
+/// How high the notes below are: with the cards half the window, and six rows of the song over them, or as they were pulled.
+pub fn below_height(s: StudioState, vh: f32) -> f32 {
+    let room = vh - foot_height(s, vh)
+    let most = std.f32.max(304.0, room - song_above(s, 1.0))
+    let want = if s.below_h > 0.0 { s.below_h } else { std.f32.min(vh * 0.5 - foot_height(s, vh), room - song_above(s, 5.0)) }
+    want.clamp(304.0, most).round()
+}
+
+/// Where the parts of the open sound are.
+pub fn sound_body(_s: StudioState) -> ui.Id {
+    window_id().child("body")
+}
+
+/// Where the names of the sides are: on the cards below the song; without these in the head of the window, or under two sounds or two sides.
+pub fn names_at(s: StudioState, vh: f32) -> ui.Id {
+    if cards_height(s, vh) > 0.0 { return cards_id().child("row") }
+    (if below_side(s) { sound_body(s).child("part_header") } else { sound_body(s) }).child("names").child("stages_row")
+}
+
+pub fn picture_at(s: StudioState) -> ui.Id { if below_side(s) { sound_body(s).child("shown") } else { sound_body(s) } }
+
+pub fn knobs_at(s: StudioState) -> ui.Id { if !below_side(s) { sound_body(s) } else { sound_body(s).child("turn") } }
+
+priv fn draw_below_line(s_panel: f32, mut v: ui.View<StudioMsg>, chassis_w: f32, high: f32, foot: f32, th: ui.tokens.Theme) {
+    let clear = v.style(ui.Style { clip_children: true })
+    // Under the mouse it is lighter: so it is seen that it can be pulled, whatever the pointer looks like.
+    let lit = v.hover_within(ui.key("window").child("root").child("chassis").child("line"))
+    v.canvas_styled("line", ui.Size { w: chassis_w, h: 10.0 }, clear) { mut c, _t =>
+        if lit { fill_rect_seamless(mut c, 0.0, 1.0, c.bounds.w, c.bounds.h, ui.Color.from_rgb(GLASS_CREAM, if th is .Light { 0.75 } else { 0.16 })) }
+        c.line(ui.canvas.Pt.new(0.0, 0.5), ui.canvas.Pt.new(c.bounds.w, 0.5), ui.canvas.StrokeStyle { width: 1.0, ink: b3_ink(th) })
+        let m = (c.bounds.w + s_panel) * 0.5
+        c.line(ui.canvas.Pt.new(m - 16.0, 6.0), ui.canvas.Pt.new(m + 16.0, 6.0), ui.canvas.StrokeStyle {
+            width: if lit { 4.0 } else { 3.0 },
+            ink: b3_muted(th),
+            caps: ui.CAP_ROUND
+        })
+    }
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        let y = ev.rect.y + ev.y
+        match ev.kind {
+            .Down { button: _, clicks } => ui.Reply.Send(StudioMsg.PullBelow { phase: if clicks >= 2u32 { 4u8 } else { 0u8 }, y, foot, high }),
+            .Move => ui.Reply.Send(StudioMsg.PullBelow { phase: 1u8, y, foot, high }),
+            .Up { button: _ } => ui.Reply.Send(StudioMsg.PullBelow { phase: 2u8, y, foot, high }),
+            .Cancel => ui.Reply.Send(StudioMsg.PullBelow { phase: 3u8, y, foot, high }),
+            _ => ui.Reply.Pass,
+        }
+    })
+}

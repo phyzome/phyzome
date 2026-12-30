@@ -1,0 +1,30 @@
+namespace one
+
+// A song as a WAV file, for a program that writes it piece by piece.
+
+/// What stands before the sound: 48,000 a second, 24 bits, left and right.
+pub fn audio_head(frames: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(44)
+    let size = frames * 6
+    b.push_str("RIFF")
+    push_u32(mut b, 36 + size)
+    b.push_str("WAVEfmt ")
+    push_u32(mut b, 16); push_u16(mut b, 1); push_u16(mut b, 2); push_u32(mut b, 48000); push_u32(mut b, 288000); push_u16(mut b, 6); push_u16(mut b, 24)
+    b.push_str("data")
+    push_u32(mut b, size)
+    move b
+}
+
+/// Frames of sound. What is above full level is cut off there.
+pub fn audio_frames(mut b: std.bytes.Bytes, l: [f32], r: [f32]) {
+    for i in 0..l.len { push_sample(mut b, l[i]); push_sample(mut b, r[i]) }
+}
+
+fn push_u16(mut b: std.bytes.Bytes, x: u64) { b.push_byte((x & 255).to_u8()); b.push_byte(((x >> 8) & 255).to_u8()) }
+fn push_u32(mut b: std.bytes.Bytes, x: u64) { push_u16(mut b, x & 65535); push_u16(mut b, (x >> 16) & 65535) }
+fn push_sample(mut b: std.bytes.Bytes, x: f32) {
+    let whole = (std.f32.min(std.f32.max(x, -1.0), 1.0) * 8388607.0).round().to_i32()
+    let u = if whole < 0 { (whole + 16777216).to_u64() } else { whole.to_u64() }
+    push_u16(mut b, u & 65535)
+    b.push_byte((u >> 16).to_u8())
+}

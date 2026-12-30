@@ -1,0 +1,160 @@
+namespace one
+
+// The pedals of `amps/` in the engine: `tone`, `lift`, `touch`, `tremble`,
+// `hush`, `worn_echo`, `speaker`.
+priv fn pedals() -> [str; 7] {
+    ["{\"as\":\"p\",\"do\":\"tone\",\"low\":6,\"middle\":\"resonance * 20 - 10\",\"high\":-6,\"at\":900}", "{\"as\":\"p\",\"do\":\"lift\",\"db\":\"resonance * 20 - 10\"}",
+        "{\"as\":\"p\",\"do\":\"touch\",\"high\":3000,\"sense\":\"resonance\",\"mix\":\"drive\"}", "{\"as\":\"p\",\"do\":\"tremble\",\"hz\":\"tempo / 0.5\",\"depth\":\"drive\",\"square\":\"resonance\"}",
+        "{\"as\":\"p\",\"do\":\"hush\",\"below\":\"resonance * 20 - 34\",\"by\":\"drive * 60\",\"release\":20}", "{\"as\":\"p\",\"do\":\"worn_echo\",\"add\":\"drive\",\"seconds\":\"0.1 + 0.1 * resonance\",\"again\":0.2}", "{\"as\":\"p\",\"do\":\"speaker\",\"from\":\"60 + 200 * drive\",\"to\":\"2000 + 4000 * resonance\",\"bite\":\"resonance * 20 - 10\",\"middle\":\"drive * 6 - 6\"}"]
+}
+priv fn sets_after(list: str) -> str { "{\"set\":\"sounds.growl.after\",\"to\":[$list]}" }
+priv const MOVES: str = "{\"set\":\"bass.drawn.resonance\",\"to\":[[0,0.1],[1.5,0.9],[3,0.3]]}"
+priv const MOVES_TOO: str = "{\"set\":\"bass.drawn.drive\",\"to\":[[0,1],[2,0.2],[3,1]]}"
+
+test "a pedal: blocks of any size give the same samples while its knobs are drawn, and it is heard" {
+    let plain = heard(plan(after(bare_song()?, [sets_after(""), MOVES, MOVES_TOO])?)?, 256)
+    for item in pedals() {
+        let p = plan(after(bare_song()?, [sets_after(item), MOVES, MOVES_TOO])?)?
+        let a = player_new(p, false)
+        let x = play(mut a, p, 60000, 256)
+        assert(loudest_of(x) > 0.02 && far(x[..], plain[0..x.len()]) > 0.01)
+        for block in [1u64, 97, 1000] { let b = player_new(p, false); std.test.assert_eq("${item.clone()} $block", x == play(mut b, p, 60000, block), true) }
+    }
+}
+
+test "pedals of several kinds side by side, two of a kind, around a push: each keeps its own memory" {
+    let all = pedals()
+    let list = "${all[0].replace("\"p\"", "\"a\"")},${all[3].replace("\"p\"", "\"b\"")},{\"as\":\"g\",\"do\":\"push\",\"amount\":0.5},${all[1].replace("\"p\"", "\"c\"")},{\"as\":\"q\",\"do\":\"cut\",\"to\":5000},${all[0].replace("\"p\"", "\"d\"")},${all[2].replace("\"p\"", "\"e\"")},${all[4].replace("\"p\"", "\"h\"").replace("\"release\"", "\"hears\":\"b\",\"release\"")},${all[5].replace("\"p\"", "\"w\"")},${all[6].replace("\"p\"", "\"s\"")}"
+    let v = after(bare_song()?, [sets_after(list), MOVES, MOVES_TOO])?
+    let p = plan(v)?
+    let a = player_new(p, false)
+    let x = play(mut a, p, 60000, 256)
+    // Values only, the order and one that goes: what stays goes on from where it was.
+    for text in ["{\"set\":\"title\",\"to\":\"x\"}", "{\"set\":\"sounds.growl.after.c.db\",\"to\":-3}", "{\"drop\":\"sounds.growl.after.a\"}"] {
+        let (_, _, q) = changed(v, change(text))?
+        let runs: Vec<Vec<f32>> = []
+        for block in [256u64, 97] {
+            let c = player_new(p, false)
+            let out = play(mut c, p, 20000, block)
+            let d = player_bare(q, false)
+            take_over(mut d, q, mut c, p)
+            for y in play(mut d, q, 40000, block) { out.push(y) }
+            runs.push(move out)
+        }
+        std.test.assert_eq("$text", runs[0] == runs[1], true)
+        std.test.assert_eq("$text, before", runs[0][0..40000] == x[0..40000], true)
+        if text.contains("title") { std.test.assert_eq("only a title", runs[0] == x, true) }
+        std.test.assert_eq("$text: ${step(runs[0])} own ${step(x)}", step(runs[0]) < 1.6 * step(x) + 0.005, true)
+    }
+}
+
+test "a pedal takes no memory while it plays, comes to rest, and starts afresh after a hush" {
+    for item in pedals() {
+        let p = plan(after(bare_song()?, [sets_after(item)])?)?
+        let a = player_new(p, false)
+        let (l, r) = ([0.0f32; 256], [0.0f32; 256])
+        let took = std.perf.heap_allocs()
+        for _ in 0..160u64 { l = [0.0; 256]; r = [0.0; 256]; fill(mut a, p, mut l[0..256], mut r[0..256]) }
+        std.test.assert_eq("memory", std.perf.heap_allocs() - took, 0u64)
+        hush(mut a)
+        seek(mut a, p, 24000)
+        arrive(mut a, p)
+        let b = player_new(p, false)
+        seek(mut b, p, 24000)
+        std.test.assert_eq("${item.clone()} afresh", play(mut a, p, 30000, 256) == play(mut b, p, 30000, 256), true)
+        stand(mut a)
+        let rest = rings(mut a, p)
+        std.test.assert_eq("${item.clone()} rings $rest", rest < 400000, true)
+        std.test.assert_eq("${item.clone()} is over", nothing_sounds(a, p), true)
+    }
+}
+
+test "a pedal that comes, goes or jumps makes no click" {
+    let soft = after(bare_song()?, ["{\"set\":\"sounds.growl.out\",\"to\":\"sub * amp * level\"}", sets_after("")])?
+    for (item, turn) in [("{\"as\":\"p\",\"do\":\"tone\",\"low\":10,\"middle\":-8}", "{\"set\":\"sounds.growl.after.p.low\",\"to\":-10}"), ("{\"as\":\"p\",\"do\":\"lift\",\"db\":6}", "{\"set\":\"sounds.growl.after.p.db\",\"to\":-12}"),
+        ("{\"as\":\"p\",\"do\":\"touch\",\"high\":1500}", "{\"set\":\"sounds.growl.after.p.mix\",\"to\":0}"), ("{\"as\":\"p\",\"do\":\"tremble\",\"depth\":0.7}", "{\"set\":\"sounds.growl.after.p.depth\",\"to\":0}"),
+        ("{\"as\":\"p\",\"do\":\"hush\",\"below\":-60}", "{\"set\":\"sounds.growl.after.p.below\",\"to\":-10}"), ("{\"as\":\"p\",\"do\":\"speaker\"}", "{\"set\":\"sounds.growl.after.p.to\",\"to\":1200}"), ("{\"as\":\"p\",\"do\":\"worn_echo\",\"add\":0.6}", "{\"set\":\"sounds.growl.after.p.add\",\"to\":0}")] {
+        let adds = "{\"add\":\"sounds.growl.after\",\"item\":$item}"
+        let with_it = after(soft, [adds.clone()])?
+        for (first, text) in [(soft.clone(), adds.clone()), (with_it.clone(), "{\"drop\":\"sounds.growl.after.p\"}"), (with_it.clone(), turn.clone())] {
+            let p = plan(first)?
+            let calm = player_new(p, false)
+            let own = step(play(mut calm, p, 30000, 256))
+            let (_, _, q) = changed(first, change(text))?
+            let after_ = player_new(q, false)
+            let its = step(play(mut after_, q, 30000, 256))
+            let a = player_new(p, false)
+            let out = play(mut a, p, 9999, 256)
+            let b = player_bare(q, false)
+            take_over(mut b, q, mut a, p)
+            for x in play(mut b, q, 20001, 256) { out.push(x) }
+            std.test.assert_eq("$text: ${step(out)}, own $own and $its", step(out) < 1.5 * std.f32.max(own, its) + 0.005, true)
+        }
+    }
+}
+
+test "a pedal in a group, and one in a voice, which is refused" {
+    let v = grouped(["{\"set\":\"sounds.glue.after\",\"to\":[{\"as\":\"t\",\"do\":\"tremble\",\"hz\":\"tempo\",\"depth\":\"dirt\"},{\"as\":\"u\",\"do\":\"tone\",\"high\":4}]}", "{\"set\":\"both.drawn.dirt\",\"to\":[[0,0.1],[3,1]]}"])?
+    let p = plan(v)?
+    let a = player_new(p, false)
+    let x = play(mut a, p, 90000, 256)
+    let b = player_new(p, false)
+    assert(loudest_of(x) > 0.05 && x == play(mut b, p, 90000, 97))
+    std.test.assert_eq("in a voice", refused("{\"add\":\"sounds.growl.voice\",\"item\":{\"as\":\"g\",\"do\":\"lift\",\"db\":3}}") != "taken", true)
+    std.test.assert_eq("beyond its end", refused("{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"g\",\"do\":\"lift\",\"db\":30}}") != "taken", true)
+}
+
+// How loud it is, 1500 frames at a time.
+priv fn bins(x: Vec<f32>) -> Vec<f32> { let out: Vec<f32> = []; let n = 0u64; while n + 3000 <= x.len() { out.push(loudest_of(x[n..n + 3000])); n = n + 3000 }; out }
+test "a tremble stays in step with the song when it stands, goes on, jumps or goes round" {
+    let v = after(bare_song()?, ["{\"set\":\"lines.low\",\"to\":[[0,4,33,110]]}", sets_after("{\"as\":\"p\",\"do\":\"tremble\",\"hz\":\"tempo / 0.5\",\"depth\":1,\"square\":1}")])?
+    let p = plan(v)?
+    let whole = player_new(p, false)
+    let _ = play(mut whole, p, 30000, 256)
+    let want = bins(play(mut whole, p, 30000, 256))
+    for way in 0..3u64 {
+        let a = player_new(p, false)
+        if way == 0 { let _ = play(mut a, p, 26992, 256); stand(mut a); let _ = play(mut a, p, 6000, 256); go(mut a, p); let _ = play(mut a, p, 3008, 256) }
+        else if way == 1 { let _ = play(mut a, p, 31008, 256); seek(mut a, p, 24000); let _ = play(mut a, p, 6000, 256) }
+        else { assert(go_round(mut a, p, true, 24000, 31008)); let _ = play(mut a, p, 31008 + 160, 256); let _ = go_round(mut a, p, false, 0, 0); let _ = play(mut a, p, 6000 - 160, 256) }
+        std.test.assert_eq("way $way at ${place(a)}", place(a) == 30000, true)
+        let got = bins(play(mut a, p, 30000, 256))
+        let (apart, all) = (0.0f32, 0.0f32)
+        for n in 0..want.len() { apart = apart + (want[n] - got[n]).abs(); all = all + want[n] }
+        std.test.assert_eq("way $way: $apart of $all", apart < 0.2 * all, true)
+    }
+}
+
+test "a gate hears what it is told to: the dry sound, an earlier effect, or what comes in" {
+    // Behind a lift of -40 dB nothing is above -40 dB any more, but the dry sound is.
+    let quiet = "{\"as\":\"down\",\"do\":\"lift\",\"db\":-40}"
+    let loud: Vec<f32> = []
+    for hears in ["", ",\"hears\":\"down\"", ",\"hears\":\"dry\""] {
+        let p = plan(after(bare_song()?, [sets_after("$quiet,{\"as\":\"g\",\"do\":\"hush\",\"below\":-40$hears}")])?)?
+        let a = player_new(p, false)
+        loud.push(loudest_of(play(mut a, p, 30000, 256)))
+    }
+    std.test.assert_eq("${loud[0]} ${loud[1]} ${loud[2]}", loud[0] == 0.0 && loud[1] == 0.0 && loud[2] > 0.0005, true)
+    std.test.assert_eq("itself", refused("{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"g\",\"do\":\"hush\",\"below\":-40,\"hears\":\"g\"}}") != "taken", true)
+    std.test.assert_eq("a later one", refused(sets_after("{\"as\":\"g\",\"do\":\"hush\",\"below\":-40,\"hears\":\"down\"},$quiet")) != "taken", true)
+    std.test.assert_eq("an earlier one", refused(sets_after("$quiet,{\"as\":\"g\",\"do\":\"hush\",\"below\":-40,\"hears\":\"down\"}")), "taken")
+}
+
+test "a whole guitar amp plays in the engine, its speaker keeps to its ends and its defaults" {
+    let amp = "{\"as\":\"tight\",\"do\":\"cut\",\"from\":139,\"to\":14000},{\"as\":\"ahead\",\"do\":\"tone\",\"middle\":6,\"at\":900},{\"as\":\"first\",\"do\":\"push\",\"amount\":\"drive\"},{\"as\":\"stack\",\"do\":\"tone\",\"low\":3,\"middle\":-3},{\"as\":\"second\",\"do\":\"push\",\"amount\":0.35},{\"as\":\"quiet\",\"do\":\"hush\",\"hears\":\"dry\",\"below\":-52},{\"as\":\"box\",\"do\":\"speaker\",\"from\":75,\"to\":\"3000 + 2000 * resonance\"},{\"as\":\"out\",\"do\":\"lift\",\"db\":-4}"
+    let p = plan(after(bare_song()?, [sets_after(amp), MOVES, MOVES_TOO])?)?
+    let a = player_new(p, false)
+    let x = play(mut a, p, 60000, 256)
+    assert(loudest_of(x) > 0.02)
+    for block in [1u64, 64, 97] { let b = player_new(p, false); std.test.assert_eq("amp $block", x == play(mut b, p, 60000, block), true) }
+    std.test.assert_eq("beyond its end", refused("{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"s\",\"do\":\"speaker\",\"to\":500}}") != "taken", true)
+    std.test.assert_eq("within", refused("{\"add\":\"sounds.growl.after\",\"item\":{\"as\":\"s\",\"do\":\"speaker\",\"to\":1500}}"), "taken")
+    // What is not said is what the table in the form says.
+    let same: Vec<Vec<f32>> = []
+    for list in ["{\"as\":\"s\",\"do\":\"speaker\"}", "{\"as\":\"s\",\"do\":\"speaker\",\"from\":80,\"to\":5000,\"body\":3,\"bite\":4,\"middle\":-3}"] {
+        let p = plan(after(bare_song()?, [sets_after(list)])?)?
+        let a = player_new(p, false)
+        same.push(play(mut a, p, 20000, 256))
+    }
+    std.test.assert_eq("defaults", same[0] == same[1], true)
+}

@@ -1,0 +1,157 @@
+namespace app_ui
+
+// Every page has a picture. Where a page has none of its own, it shows the sound itself, played once more in silence: one
+// note of the part, as it is and without what this page adds (note_sight.blood in app plays it, beside the window), and
+// while the song plays, what sounds now. So a block nobody has drawn yet is seen by what it does.
+
+/// The note is let go after a second and heard for two and a half; so many bars stand for that.
+pub const NOTE_BARS: u64 = 160
+pub const NOTE_BAR: u64 = 768
+pub const NOTE_HELD: u64 = 48000
+/// A bar of a sound that is over at once.
+pub const NOTE_SHORT_BAR: u64 = 75
+
+/// What such a page shows: how loud over time, the wave, how strong each pitch is, or how loud against full.
+@derive(Copy, Eq)
+pub enum NoteForm { Time, Wave, Tones, Full }
+
+/// `own`: the page (or card) it is of. The first of each pair is the sound as it is, the second without what the page adds.
+pub struct NoteSeen {
+    pub part: str, pub own: str, pub mark: u64, pub bars: u64, pub pair: bool, pub form: NoteForm,
+    /// It is over in a quarter of a second, and that is all the bars stand for.
+    pub short: bool,
+    /// The loudest on the left and on the right.
+    pub left: f32, pub right: f32,
+    /// Of a kit: each drum, struck once.
+    pub drums: Vec<DrumSeen> = [],
+    pub loud: Vec<f32>, pub bare_loud: Vec<f32>, pub wave: Vec<f32>, pub bare_wave: Vec<f32>, pub tones: [f32; 40], pub bare_tones: [f32; 40],
+}
+/// How loud a drum is, from the stroke on.
+pub struct DrumSeen { pub key: i32, pub loud: Vec<f32> }
+/// So many bars, of so many blocks of 256 frames: half a second.
+pub const DRUM_BARS: u64 = 48
+pub const DRUM_BLOCKS: u64 = 2
+pub fn no_note(part: str, own: str) -> NoteSeen {
+    NoteSeen { part: part.clone(), own: own.clone(), mark: 0u64, bars: 0u64, pair: false, form: .Time, short: false, left: 0.0, right: 0.0, loud: [], bare_loud: [], wave: [], bare_wave: [], tones: [-120.0; 40], bare_tones: [-120.0; 40] }
+}
+
+/// A page whose picture comes from the sound itself: the part, the effect, and the name it goes by. A tab is "=Filter".
+pub struct NotePage { pub part: u64, pub effect: Option<u64>, pub own: str, pub tab: str }
+fn page_own(p: live.PartInfo, stage: str) -> str { match effect_on(p, stage) { .Some(i) => p.effects[i].id.clone(), .None => "=${if stage == "" { "Main" } else { stage }}" } }
+/// The open pages of this kind, the first and the second beside it.
+pub fn StudioState.note_pages(s: StudioState) -> Vec<NotePage> {
+    let out: Vec<NotePage> = []
+    let part = selected_index(s)
+    if !s.instrument_open || part >= s.song.parts.len() || part >= 32u64 { return out }
+    let p = s.song.parts[part]
+    for side in 0..2u64 {
+        let stage = canon_stage_name(if side == 0u64 { s.active_stage } else { s.second_stage })
+        if side == 1u64 && s.second_stage == "" { continue }
+        let effect = effect_on(p, stage)
+        if effect is .Some(i) { if p.effects[i].drawn || sight_kind(p.effects[i]) != .None { continue } }
+        if own_line_on(p, stage).is_some() { continue }
+        out.push(NotePage { part, effect, own: page_own(p, stage), tab: stage.clone() })
+    }
+    out
+}
+
+/// The knobs of a tab and where each adds nothing: a filter stands open, everything else is at zero or as near as it goes. Pages about how loud a
+/// note is have none, since nothing would be left of it.
+pub fn StudioState.note_rest(s: StudioState, part: u64, tab: str) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    if tab == "" || tab == "Main" || tab == "Level" || tab.starts_with("Envelope") { return out }
+    let p = s.song.parts[part]
+    if made_page(p, tab) { return out }
+    let high = match p.look { .Some(look) => look.filter == 3u8, .None => false }
+    for i in 0..p.knobs.len() {
+        let k = p.knobs[i]
+        if k.group != tab || is_fixed(k.id) { continue }
+        let opens = tab.starts_with("Filter") && k.unit == "Hz" && !high
+        out.push((i, (if opens { k.high } else { std.f64.max(k.low, std.f64.min(k.high, 0.0)) }).to_f32()))
+    }
+    out
+}
+/// The key the part plays most, a middle one if it plays none.
+pub fn StudioState.note_key(s: StudioState, part: u64) -> i32 {
+    let many: [u32; 128] = [0u32; 128]
+    let best = 57u64
+    for n in s.song.parts[part].notes { let k = std.num.min(127, std.num.max(0, n.key)).to_u64(); many[k] = many[k] + 1u32; if many[k] > many[best] || many[best] == 0u32 { best = k } }
+    // A kit is silent between its drums.
+    let drums = s.song.parts[part].drums
+    if !drums.is_empty() { let there = false; for d in drums { if d.key.to_u64() == best { there = true } }; if !there { best = drums[0].key.to_u64() } }
+    best.to_i32()
+}
+/// Where the knobs of the part stand, as one number: another one asks for another note.
+pub fn StudioState.note_mark(s: StudioState, part: u64) -> u64 {
+    let sum: u64 = 1469598103934665603u64
+    let p = s.song.parts[part]
+    for i in 0..p.knobs.len() {
+        let x = if has_edit(s, part, i) { s.part_edit[part * SLOT_COUNT + i] } else { p.knobs[i].now.to_f32() }
+        sum = (sum ^ x.to_bits().to_u64()).wrapping_mul(1099511628211)
+    }
+    std.num.max(1u64, sum)
+}
+
+/// The two waves and the two sets of bars are there: how strong each pitch is, and which of the three shows the most.
+/// `before`: what the open page showed, so that a turn does not change the kind of picture.
+pub fn NoteSeen.done(mut n: NoteSeen, tab: str, before: Option<NoteForm>) {
+    if !n.wave.is_empty() { tones_heard(n.wave, mut n.tones) }
+    if !n.bare_wave.is_empty() { tones_heard(n.bare_wave, mut n.bare_tones) }
+    if before is .Some(form) { n.form = form; return }
+    if tab != "" { n.form = tab_form(tab); return }
+    if !n.pair { return }
+    let (last, bare) = (loudest_from(n.loud, n.bars), loudest_from(n.bare_loud, n.bars))
+    if loud_db(last) - loud_db(bare) > 9.0 && last > 0.0003 { n.form = .Time; return }
+    let (sum, square, all) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0..40u64 { if std.f32.max(n.tones[i], n.bare_tones[i]) > -72.0 { let d = std.f32.max(n.tones[i], -78.0) - std.f32.max(n.bare_tones[i], -78.0); sum = sum + d; square = square + d * d; all = all + 1.0 } }
+    if all > 0.0 && std.f32.sqrt(std.f32.max(0.0, square / all - sum * sum / (all * all))) > 1.5 { n.form = .Tones; return }
+    // How loud over time only when it is another way through the note, not just louder or softer.
+    let (up, twice, bars) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0..n.bars { if n.loud[i] > 0.001 && n.bare_loud[i] > 0.001 { let d = loud_db(n.loud[i]) - loud_db(n.bare_loud[i]); up = up + d; twice = twice + d * d; bars = bars + 1.0 } }
+    n.form = if waves_alike(n.wave, n.bare_wave) >= 0.995 && bars > 0.0 && std.f32.sqrt(std.f32.max(0.0, twice / bars - up * up / (bars * bars))) > 1.0 { .Time } else { .Wave }
+}
+/// What an effect of a known kind is about, however little it does as it stands.
+pub fn note_leans(e: live.EffectInfo) -> Option<NoteForm> {
+    let (tones, wave): (Vec<str>, Vec<str>) = (["cut", "bell_eq", "tamer", "highs", "lows", "tone", "low", "band", "high"], ["fold", "clip", "color", "push", "worn_tape", "drive", "warm", "mild", "ceiling"])
+    for b in e.blocks { if b.does == "room" || b.does == "space" || b.does == "echo" || b.does == "worn_echo" { return .Some(.Time) } }
+    let (all_tones, all_wave) = (!e.blocks.is_empty(), !e.blocks.is_empty())
+    for b in e.blocks { if !tones.contains(b.does) { all_tones = false }; if !wave.contains(b.does) { all_wave = false } }
+    if all_tones { .Some(.Tones) } else if all_wave { .Some(.Wave) } else { .None }
+}
+/// Each tab shows what it is about.
+fn tab_form(tab: str) -> NoteForm {
+    if tab == "Level" { return .Full }
+    if tab.starts_with("Drive") || tab.starts_with("FM") { return .Wave }
+    if tab.starts_with("Tone") || tab.starts_with("Filter") || tab.starts_with("Noise") || tab == "EQ" { .Tones } else { .Time }
+}
+fn loudest_from(x: Vec<f32>, bars: u64) -> f32 { let m: f32 = 0.0; for i in bars * 3u64 / 4u64..std.num.min(bars, x.len()) { m = std.f32.max(m, x[i]) }; m }
+/// How much two waves are the same, however loud: 1 is all.
+fn waves_alike(a: Vec<f32>, b: Vec<f32>) -> f32 {
+    let (aa, bb, ab) = (0.0f64, 0.0f64, 0.0f64)
+    for k in 0..std.num.min(a.len(), b.len()) { let (x, y) = (a[k].to_f64(), b[k].to_f64()); aa = aa + x * x; bb = bb + y * y; ab = ab + x * y }
+    if aa <= 1.0e-12 || bb <= 1.0e-12 { 1.0 } else { (ab.abs() / std.f64.sqrt(aa * bb)).to_f32() }
+}
+
+/// Whether a page is open whose note is not there yet as the knobs stand.
+pub fn StudioState.note_wanted(s: StudioState) -> bool {
+    for page in s.note_pages() {
+        let (mark, made) = (s.note_mark(page.part), false)
+        for n in s.notes_seen { if n.part == s.song.parts[page.part].id && n.own == page.own && n.mark == mark { made = true } }
+        if !made { return true }
+    }
+    false
+}
+/// A note was played: it takes the place of the one before it, and what no open page shows is let go.
+pub fn StudioState.note_comes(mut s: StudioState, move note: NoteSeen) {
+    let kept: Vec<NoteSeen> = []
+    let pages = s.note_pages()
+    let old = std.mem.replace(mut s.notes_seen, [])
+    for n in move old {
+        if n.part == note.part && n.own == note.own { continue }
+        let open = false
+        for page in pages { if n.own == page.own && n.part == s.song.parts[page.part].id { open = true } }
+        if open { kept.push(move n) }
+    }
+    kept.push(move note)
+    s.notes_seen = move kept
+}

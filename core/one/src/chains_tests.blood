@@ -1,0 +1,252 @@
+namespace one
+
+// What stands ready behind the plus: read, put in, taken out, turned while it plays. All sounds here are made up.
+priv fn n_song(voice: str, line: str) -> std.json.Value {
+    let sum = "a".repeat(64)
+    h_json("{\"one\":1,\"title\":\"t\",\"bpm\":90,\"beats\":8,\"sounds\":{\"mine\":{\"title\":\"Mine\",\"knobs\":{}$voice}},\"recordings\":{\"memo\":{\"file\":\"memo.wav\",\"sha256\":\"$sum\",\"rate\":48000,\"channels\":1,\"frames\":192000,\"peak\":0}},\"lines\":{\"riff\":$line},\"parts\":{\"lead\":{\"sound\":\"mine\",\"line\":\"riff\"}}}")
+}
+priv fn n_recorded() -> std.json.Value { n_song(",\"after\":[]", "[{\"as\":\"a\",\"at\":0,\"of\":\"memo\",\"from\":0,\"to\":4,\"fades\":[0,0]}]") }
+priv const N_DRUM: str = ",\"rules\":2,\"voice\":[{\"as\":\"amp_fall\",\"do\":\"fall\",\"time\":170},{\"as\":\"drop\",\"do\":\"fall\",\"time\":22},{\"as\":\"body\",\"do\":\"sine\",\"pitch\":\"key + 36 * drop\"}],\"out\":\"body * amp_fall * vel * 0.5\",\"ends\":\"amp_fall\""
+priv const N_STRING: str = ",\"rules\":2,\"voice\":[{\"as\":\"open\",\"do\":\"gate\",\"attack\":2,\"release\":80},{\"as\":\"wire\",\"do\":\"saw\"}],\"out\":\"wire * open * vel * 0.3\",\"ends\":\"open\""
+priv const N_NOTES: str = "[[0,0.5,36,120],[1,0.5,36,100],[2,0.5,43,120],[3,0.5,36,127]]"
+priv fn n_put(song: std.json.Value, id: str) -> (std.json.Value, Vec<str>, str) fails { Wrong } {
+    let (changes, name) = ready_put(song, "lead", id, "")?
+    let (next, back, _) = changed_back(song, changes)?
+    (move next, move back, move name)
+}
+priv fn n_refused(song: std.json.Value, part: str, id: str) -> str { try { let _ = ready_put(song, part, id, "")?; "" } catch { Wrong { at, why } => "$at $why" } }
+
+test "fifteen stand ready: every one with its words, its knobs and at most three of them main" {
+    let all = ready_all()?
+    let (text, ids): (str, Vec<str>) = ("", [])
+    for r in all {
+        ids.push(r.id.clone())
+        let main = 0u64
+        for k in r.knobs {
+            if k.main { main = main + 1 }
+            if k.name == "" || !(k.low < k.high && k.start >= k.low && k.start <= k.high) || (k.log && k.low <= 0.0) { text = "$text ${r.id}.${k.key};" }
+        }
+        if r.name == "" || !r.says.ends_with(".") || main < 1 || main > 3 || r.knobs.len() > 9 || r.recorded != (r.kind == "voice") || r.twice != (r.kind == "pedal") { text = "$text ${r.id};" }
+    }
+    std.test.assert_eq(text, text == "", true)
+    std.test.assert_eq("ids", listed(ids), listed(["gate", "compressor", "auto_wah", "boost", "drive", "no_amp", "clean", "crunch", "heavy", "bass_amp", "tremolo", "tape_echo", "near", "wide", "raw"]))
+}
+test "each goes in with one step and out with one Undo, to the last byte, on a recording, a synth and a drum" {
+    let text = ""
+    for (what, song) in [("recording", n_recorded()), ("synth", n_song(N_STRING, N_NOTES)), ("drum", n_song(N_DRUM, N_NOTES))] {
+        for r in ready_all()? {
+            if r.recorded && what != "recording" { if !n_refused(song, "lead", r.id).contains("plays no recording") { text = "$text ${r.id} on a $what is not refused;" }; continue }
+            let (next, back, name) = n_put(song, r.id)?
+            let (was, _) = changed_all(next, back)?
+            if was.encode() != song.encode() { text = "$text ${r.id} on a $what does not go back;" }
+            let v = h_sound(next)
+            if cards_of(v).len() != 1 || c_text(c_piece(v, name), "title") != r.name || c_text(c_piece(v, name), "kind") != r.kind { text = "$text ${r.id} on a $what is another card;" }
+        }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+priv fn n_played(song: std.json.Value) -> Vec<f32> fails { Wrong } {
+    let p = plan_of(song)?
+    let a = player_new(p, false)
+    let shelf = on_shelf([])
+    let x = hear(mut a, p, shelf, 144000, 64)
+    off(move shelf)
+    move x
+}
+test "every pedal and amp is heard on a synth and on a drum, and leaves nothing wild" {
+    let text = ""
+    for (what, song) in [("synth", n_song(N_STRING, N_NOTES)), ("drum", n_song(N_DRUM, N_NOTES))] {
+        let x = n_played(song)?
+        for r in ready_all()? {
+            if r.recorded { continue }
+            let (next, _, _) = n_put(song, r.id)?
+            let y = n_played(next)?
+            let (top, apart, wild) = (0.0f32, 0.0f32, false)
+            for i in 0..y.len() { top = std.f32.max(top, y[i].abs()); apart = std.f32.max(apart, (y[i] - x[i]).abs()); if !(y[i].abs() < 4.0) { wild = true } }
+            // No amp with its knobs in the middle is the sound itself.
+            if wild || top < 0.02 || (apart < 0.001 && r.id != "no_amp") { text = "$text ${r.id} on a $what: top $top, $apart from the bare sound;" }
+        }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "a second amp and a second voice chain take the place of the first in one step, a pedal stands twice" {
+    let bare = n_recorded()
+    let (a, _, _) = n_put(bare, "gate")?
+    let (b, _, _) = n_put(a, "near")?
+    let (c, _, _) = n_put(b, "tape_echo")?
+    let (d, back, name) = n_put(c, "wide")?
+    std.test.assert_eq("the new one stands where the old one stood", h_row(d), "gate wide tape_echo")
+    std.test.assert_eq("its name", name, "wide")
+    let (was, _) = changed_all(d, back)?
+    std.test.assert_eq("back", was.encode(), c.encode())
+    let (e, _, _) = n_put(d, "clean")?
+    let (f, _, _) = n_put(e, "heavy")?
+    std.test.assert_eq("one amp", h_row(f), "gate wide tape_echo amp")
+    let (g, _, _) = n_put(f, "gate")?
+    std.test.assert_eq("two gates", h_row(g), "gate wide tape_echo amp gate2")
+    let (h, _, _) = n_put(c, "near")?
+    std.test.assert_eq("the same again", h_row(h), "gate near tape_echo")
+    let _ = plan_of(g)?
+}
+priv fn n_ear(song: std.json.Value, ear: str) -> std.json.Value { h_json(song.encode().replace("\"as\":\"hall\",", "\"as\":\"hall\",\"hears\":\"$ear\",")) }
+priv fn n_before(song: std.json.Value, part: str, id: str, before: str) -> std.json.Value needs { std.test.Asserts } fails { Wrong } {
+    let (changes, _) = ready_put(song, part, id, before)?
+    let (next, back, _) = changed_back(song, changes)?
+    let (was, _) = changed_all(next, back)?
+    std.test.assert_eq("$id before '$before' and back", was.encode() == song.encode(), true)
+    move next
+}
+test "of two voice chains that are there already both go for the new one" {
+    let song = n_recorded()
+    for i in [12u64, 13] { let r = ready_all()?[i].clone(); let (c, _) = card_added(song, "mine", h_json(r.recipe), r.id, "voice", "")?; let (next, _) = changed_all(song, c)?; song = move next }
+    std.test.assert_eq("two", h_row(song), "near wide")
+    std.test.assert_eq("one", h_row(n_before(song, "lead", "raw", "")?), "raw")
+    std.test.assert_eq("one, by name", h_row(n_before(song, "lead", "raw", "near")?), "raw")
+}
+test "a room that hears the voice chain or the amp hears the one that comes for it, also past another card" {
+    let bare = n_song(",\"after\":[{\"as\":\"hall\",\"do\":\"room\",\"add\":0.3,\"time\":1}]", "[{\"as\":\"a\",\"at\":0,\"of\":\"memo\",\"from\":0,\"to\":4,\"fades\":[0,0]}]")
+    for (old, new, card, after) in [("near", "wide", "near", "wide"), ("clean", "heavy", "amp", "amp")] {
+        let a = n_before(n_before(bare, "lead", old, "hall")?, "lead", "tape_echo", "hall")?
+        let b = n_before(n_ear(a, card), "lead", new, "")?
+        let _ = plan_of(b)?
+        let ears = ""
+        for x in c_items(h_sound(b)) { if c_text(x, "as") == "hall" { ears = c_text(x, "hears") } }
+        std.test.assert_eq("$new: ${h_row(b)}", ears, after)
+    }
+}
+test "it goes before the card that is named, an unknown one is refused, and what other parts set of the old one goes too" {
+    let song = n_recorded()
+    for id in ["gate", "near", "clean", "tape_echo"] { song = n_before(song, "lead", id, "")? }
+    for (id, before, row) in [("wide", "near", "gate wide amp tape_echo"), ("wide", "gate", "wide gate amp tape_echo"), ("heavy", "amp", "gate near amp tape_echo"), ("heavy", "gate", "amp gate near tape_echo"), ("boost", "amp", "gate near boost amp tape_echo")] {
+        std.test.assert_eq("$id before $before", h_row(n_before(song, "lead", id, before)?), row)
+    }
+    let said = try { let _ = ready_put(song, "lead", "boost", "nobody")?; "" } catch { Wrong { at, why } => "$at $why" }
+    std.test.assert_eq("unknown: $said", said.contains("nobody"), true)
+    let two = h_json(song.encode().replace("\"line\":\"riff\"}", "\"line\":\"riff\",\"set\":{\"near_cut\":99,\"gate_below\":-40},\"off\":[\"near\"],\"drawn\":{\"near_space\":[[0,0.1],[4,0.5]]}},\"twin\":{\"sound\":\"mine\",\"line\":\"riff\",\"set\":{\"near_cut\":80}}"))
+    let _ = plan_of(two)?
+    let next = n_before(two, "lead", "wide", "")?
+    let _ = plan_of(next)?
+    std.test.assert_eq("nothing of near is left", next.encode().contains("near_"), false)
+    std.test.assert_eq("the gate stays as set", next.encode().contains("\"gate_below\":-40"), true)
+}
+test "a full chain is refused in words, and an amp in it can still be exchanged" {
+    let (song, said) = (n_before(n_recorded(), "lead", "clean", "")?, "")
+    for _ in 0..40u64 {
+        if said != "" { break }
+        try { let (next, _, _) = n_put(song, "drive")?; song = move next } catch { Wrong { at, why } => { said = "$at $why" } }
+    }
+    std.test.assert_eq("refused: $said", said.contains("40") || said.contains("32"), true)
+    let _ = plan_of(n_before(song, "lead", "crunch", "")?)?
+}
+test "the voice level is the one the chains were set for" {
+    let all = ready_all()?
+    for (i, under) in [(12u64, 20.0f64), (13, 22.0), (14, 18.0)] {
+        for k in all[i].knobs { if k.key == "tame" { std.test.assert_eq("${all[i].id}: ${k.start}", (k.start + under - READY_VOICE).abs() < 0.01, true) } }
+    }
+}
+test "every voice chain is heard in a song on a recording" {
+    let song = h_json(n_recorded().encode())
+    for id in ["near", "wide", "raw"] {
+        let p = plan_of(n_before(song, "lead", id, "")?)?
+        let shelf = h_tone()
+        let a = player_with(p, shelf, false)
+        let x = hear(mut a, p, shelf, 96000, 64)
+        off(move shelf)
+        let (top, sane) = (0.0f32, true)
+        for y in x { top = std.f32.max(top, y.abs()); if !(y.abs() < 4.0) { sane = false } }
+        std.test.assert_eq("$id: top $top", sane && top > 0.02, true)
+    }
+}
+test "the Master, an unknown part and an unknown chain are refused in words" {
+    let song = n_recorded()
+    std.test.assert_eq("master", n_refused(song, "master", "gate"), "parts.master is the Master; amps, pedals and voice chains go on single parts")
+    let plain = h_json(song.encode().replace("\"lead\":", "\"master\":"))
+    let _ = plan_of(plain)?
+    std.test.assert_eq("a part only called so", n_refused(plain, "master", "gate"), "")
+    std.test.assert_eq("part", n_refused(song, "nobody", "gate"), "parts.nobody is not a part of this song")
+    std.test.assert_eq("chain", n_refused(song, "lead", "fuzz").starts_with("chain fuzz is not one of those that stand ready"), true)
+}
+
+// ---- turned while it plays
+// The sharpest bend of the sound, by its fourth difference: a tone hardly has one, a jump by 0.002, what
+// the test of the cards allows too, gives 0.006.
+priv fn n_run(mut s: Strip, hz: f64, loud: f64, mut at: u64, rows: u64) -> f32 {
+    let (step, a, b): (f32, [f32; 4], [f32; 4]) = (0.0, [0.0; 4], [0.0; 4])
+    for row in 0..rows {
+        let (y, l, r) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
+        for n in 0..16u64 { y[n] = (loud * std.f64.sin(6.283185307179586 * std.f64.fract((at + n).to_f64() * hz / 48000.0))).to_f32() }
+        strip_row(mut s, y, .Some(at), mut l, mut r)
+        for n in 0..16u64 {
+            let (x, z) = (l[n], r[n])
+            if row > 0 || n > 3 { step = std.f32.max(step, std.f32.max((x - 4.0 * a[0] + 6.0 * a[1] - 4.0 * a[2] + a[3]).abs(), (z - 4.0 * b[0] + 6.0 * b[1] - 4.0 * b[2] + b[3]).abs())) }
+            a = [x, a[0], a[1], a[2]]; b = [z, b[0], b[1], b[2]]
+        }
+        at = at + 16
+    }
+    step
+}
+test "no knob clicks when it is turned all the way at once while a tone plays, but for those the table names" {
+    let text = ""
+    for r in ready_all()? {
+        for k in r.knobs {
+            let (rough, most) = ("", 0.0f32)
+            for (hz, loud) in [(110.0f64, 0.2f64), (440.0, 0.2), (440.0, 0.004), (7000.0, 0.2), (7000.0, 0.004)] {
+                let s = h_strip(h_json(r.recipe))?
+                let .Some(knob) = strip_knob(s, k.key) else { text = "$text ${r.id}.${k.key} is no knob;"; continue }
+                let at = 0u64
+                let _ = n_run(mut s, hz, loud, mut at, 1500)
+                let was = n_run(mut s, hz, loud, mut at, 1500)
+                for to in [k.low, k.high, k.low, k.start] {
+                    strip_turn(mut s, knob, to.to_f32())?
+                    let turn = n_run(mut s, hz, loud, mut at, 300)
+                    let _ = n_run(mut s, hz, loud, mut at, 1200)
+                    let now = n_run(mut s, hz, loud, mut at, 1500)
+                    if turn > 1.5 * std.f32.max(was, now) + 0.006 && (rough == "" || turn > most) { most = turn; rough = "$hz to $to: ${(1000.0 * was).round()}, ${(1000.0 * turn).round()}, ${(1000.0 * now).round()};" }
+                    was = now
+                }
+            }
+            if (rough == "") != k.smooth { text = "$text ${r.id}.${k.key} ${if k.smooth { "clicks" } else { "is smooth" }} $rough" }
+        }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "each comes out as late as the table says" {
+    let text = ""
+    for r in ready_all()? {
+        let s = h_strip(h_json(r.recipe))?
+        if s.late != r.late || !s.without.is_empty() { text = "$text ${r.id}: the strip says ${s.late}, the table ${r.late};" }
+        // A soft tap: where it first comes to a tenth of its top.
+        let (top, where, came): (f32, u64, Vec<f32>) = (0.0, 0, [])
+        for row in 0..600u64 {
+            let (y, l, q) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
+            if row == 300 { y[0] = 0.05 }
+            strip_row(mut s, y, .Some(16 * row), mut l, mut q)
+            if row >= 300 { for v in l { came.push(v.abs()); top = std.f32.max(top, v.abs()) } }
+        }
+        while where < came.len() && came[where] < 0.1 * top { where = where + 1 }
+        if where + 8 < r.late || where > r.late + 24 { text = "$text ${r.id}: the tap comes after $where, the table says ${r.late};" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "the two knobs that click when thrown do not when a hand turns them through in a third of a second" {
+    let (text, seen) = ("", 0u64)
+    for r in ready_all()? {
+        for k in r.knobs {
+            if k.smooth { continue }
+            seen = seen + 1
+            for (hz, loud) in [(110.0f64, 0.2f64), (440.0, 0.2)] {
+                let s = h_strip(h_json(r.recipe))?
+                let knob = strip_knob(s, k.key) ?? 0
+                strip_turn(mut s, knob, k.low.to_f32())?
+                let at = 0u64
+                let _ = n_run(mut s, hz, loud, mut at, 3000)
+                let (was, most) = (n_run(mut s, hz, loud, mut at, 1500), 0.0f32)
+                for i in 1..33u64 { strip_turn(mut s, knob, (k.low + (k.high - k.low) * i.to_f64() / 32.0).to_f32())?; most = std.f32.max(most, n_run(mut s, hz, loud, mut at, 30)) }
+                let _ = n_run(mut s, hz, loud, mut at, 1500)
+                let now = n_run(mut s, hz, loud, mut at, 1500)
+                if most > 1.5 * std.f32.max(was, now) + 0.006 { text = "$text ${r.id}.${k.key} $hz: $was, $most, $now;" }
+            }
+        }
+    }
+    std.test.assert_eq(text, text == "" && seen == 2, true)
+}

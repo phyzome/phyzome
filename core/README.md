@@ -1,0 +1,66 @@
+# PHYZOME
+
+This folder holds the engine of PHYZOME and its command line. The engine, `one`, reads a song that is kept as text and plays it. The command line, `phyzome`, is a program made for AI agents and usable by hand. You give it notes, sounds and knobs; it plays the song silently into a WAV file and answers in numbers what came out: how loud, what is cut off, what hides what.
+
+```sh
+phyzome new night --tempo 96 --bars 4
+phyzome add night round_bass --track bass --notes '[[0,1.5,33,100],[2,1,40,85],[4,1.5,29,100],[6,1,36,85]]'
+phyzome add night wood_kick --track kick --notes '[[0,0.5,36,110],[1,0.5,36,100],[2,0.5,36,110],[3,0.5,36,100]]'
+phyzome copy-bars night kick --bars 1 --to 2-4
+phyzome copy-bars night bass --bars 1-2 --to 3-4
+phyzome change night '{"set":"bass.tone","to":900}' --wish "Bass brighter"
+phyzome finish night night.wav --loudness normal --fade 2
+```
+
+The last line writes `night.wav`, about ten seconds. A note is `[beat, length, key, strength]`; key 60 is middle C. `phyzome undo night` takes the last step back, and every version is kept.
+
+**If you are an agent:** `phyzome version` has to say 1 or higher; an older program, 0.x, has the same name and other commands. Then run `phyzome guide song` and work from that page. `phyzome help "far away"` finds how to get what somebody wants to hear. `--json` after any command gives the answer in one line. You cannot hear, so do not say that something sounds good.
+
+## What is in it
+
+- 29 ready sounds, among them three drum kits. All are calculated; there is no recording in the program.
+- Sounds of your own, described in text: waves, filters, envelopes, knobs, and sums between them.
+- Effects: rooms, echoes, drives, a speaker, a touch filter, tremolo, a compressor, and blocks for a voice.
+- Your own WAV recordings as tracks.
+- A finished file at a chosen length and loudness.
+
+## What it is not
+
+- Only for Macs with an Apple chip and macOS 15 or newer. No Linux, no Windows.
+- The command line has no window and plays nothing aloud: it writes WAV files. The window is [Studio](../studio/README.md).
+- No MIDI files, no plug-ins, no network.
+- It does not read songs of the PHYZOME command line 0.7 and earlier: this is a new program.
+
+## Install
+
+From `ADDRESS-OF-THE-DOWNLOAD` you get a folder with the program, its licences and `install.sh`.
+
+```sh
+sh install.sh ~/tools                      # ~/tools/bin/phyzome and ~/tools/share/phyzome, nothing else
+sh install.sh --replace-old ~/.local       # where the older phyzome, 0.x, is: it stays beside it as phyzome-0.x
+sh ~/tools/share/phyzome/remove.sh         # takes it away again; your songs stay
+```
+
+## Build
+
+You need a Mac with an Apple chip and the compiler Blood, version 0.0.19 and no other: <https://github.com/anomalyco/blood>. Nothing else is fetched.
+
+```sh
+cd core
+scripts/build.sh                 # build/phyzome
+scripts/test.sh                  # the tests of all packages
+scripts/test.sh --program        # every example of the help and the guide, with the finished program; needs python3, node and cc
+command/pack.sh NEW_FOLDER       # a folder to hand over, with install.sh
+```
+
+`BLOOD=/path/to/blood` names the compiler if it is not in your PATH. The same source gives the same bytes when `build/` was empty before. How the source is laid out: [docs/HOW-IT-IS-BUILT.md](docs/HOW-IT-IS-BUILT.md).
+
+The scripts set `BLOOD_QUERY_V2_COLD=1` for every build; set it too when you call `blood` yourself. Without it Blood 0.0.19 can put an older piece of the code into a new program and says nothing (its issue 2519, mended in 0.0.23).
+
+## If something is wrong
+
+Open an issue with the command you typed, its whole answer with `--json`, your Mac and its system. If a song is needed to see it, add the smallest one that shows it. For anything that could harm somebody, see [SECURITY.md](../SECURITY.md).
+
+## Licence
+
+PHYZOME is under the [Apache License 2.0](../LICENSE). The name PHYZOME and the flower with the smile are not part of it: [TRADEMARKS.md](../TRADEMARKS.md). The [ready sounds](../sounds/README.md) are CC0 1.0. What you make with it is yours. What is from others: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

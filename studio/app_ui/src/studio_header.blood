@@ -1,0 +1,137 @@
+namespace app_ui
+
+// The bar at the top: the sign, the name of the song, play, the place in the song, the tempo.
+
+/// The play button says what a click will do.
+pub fn play_word(s: StudioState) -> str { if s.playing { "Pause" } else { "Play" } }
+
+pub fn StudioState.set_window_buttons(mut s: StudioState, at: [f32; 10], marked: bool) {
+    s.window_buttons = at
+    s.marks_buttons = marked
+}
+
+/// The sign of the program in the bar; false leaves it out, and what follows moves up.
+pub const LOGO: bool = true
+
+/// How far the bar's first thing stands from `x`: right of the Mac's three buttons, and at the edge where there are none.
+pub fn StudioState.after_buttons(s: StudioState, x: f32) -> f32 {
+    if s.window_buttons[8] > 0.0 { std.f32.max(0.0, s.window_buttons[6] + s.window_buttons[8] + 12.0 - x) } else { 0.0 }
+}
+
+priv fn bar_logo(s: StudioState, mut v: ui.View<StudioMsg>, x: f32, name: bool, th: ui.tokens.Theme) {
+    v.row("logo", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.rect("mac", ui.Box { w: .Fixed(s.after_buttons(x)), h: .Fixed(1.0) })
+        if !LOGO { return }
+        let bare = v.style(ui.Style { clip_children: false })
+        v.canvas_styled("sign", ui.Size { w: 20.0, h: 20.0 }, bare) { mut c, _t => draw_brand(mut c, th) }
+        if name { txt(mut v, "brand", s.called, 12.0, ui.FACE_BOLD, PRINT, th) }
+    }
+}
+
+/// A button for a bar that is held: it runs on.
+pub struct StepHold {
+    on: ui.Id = ui.Id.none()
+    next: u64 = 0
+    pub ran: bool = false
+}
+
+const STEP_FIRST_NS: u64 = 400000000
+const STEP_EVERY_NS: u64 = 120000000
+
+/// Asked with every picture: a bar more while one of the two is held and the pointer is on it.
+pub fn StudioState.steps_in_time(mut s: StudioState, pressed: ui.Id, over: ui.Id, now_ns: u64) {
+    let bar = ui.key("window").child("root").child("chassis").child("header")
+    let (back, on) = (bar.child("bar_back").child("key"), bar.child("bar_on").child("key"))
+    if pressed != s.step_hold.on {
+        // The message of the letting go has been heard by now.
+        s.step_hold.ran = false
+        s.step_hold.on = pressed
+        s.step_hold.next = now_ns + STEP_FIRST_NS
+        return
+    }
+    if (pressed != back && pressed != on) || over != pressed || s.show_keys_sheet || now_ns < s.step_hold.next { return }
+    s.step_hold.ran = true
+    s.step_hold.next = now_ns + STEP_EVERY_NS
+    step_bar(mut s, if pressed == on { 1.0 } else { -1.0 })
+}
+
+fn fmt_bpm(bpm: f64) -> str {
+    let tenths = (bpm * 10.0).round().to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    if frac == 0u64 { "${whole}" } else { "${whole}.${frac}" }
+}
+
+/// The song's name, and behind it the earlier version that is open.
+pub fn StudioState.title_line(s: StudioState) -> str {
+    let name = if s.file_name != "" { s.file_name.clone() } else { s.song.title.clone() }
+    if s.version_open == 0u64 { name } else { "${s.version_called} \u{b7} $name" }
+}
+
+priv fn draw_header(s: StudioState, mut v: ui.View<StudioMsg>, narrow: bool, tight: bool) {
+    let th = s.theme
+    let bg = v.style(ui.Style {
+        bg: .Some(col_of(ENAMEL, th)),
+        pad: ui.Insets { left: 22.0, top: 0.0, right: 22.0, bottom: 0.0 },
+    })
+    v.row("header", ui.Box { style: bg, w: .Fill, h: .Fixed(HEAD_H), gap: if narrow { 5.0 } else { 8.0 }, align: .Center }) { mut v =>
+        let left_w = if narrow { 118.0 } else if tight { 224.0 } else { BAR_LEFT_W - 12.0 }
+        v.row("brandbox", ui.Box { w: .Fixed(left_w), h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            bar_logo(s, mut v, 20.0, !tight, th)
+            if !tight {
+                if LOGO { hair(mut v, "div", .Fixed(1.0), .Fixed(24.0), SEAM, th) }
+                txt_fixed(mut v, "title", s.title_line(), 160.0, 13.0, ui.FACE_MEDIUM, .Left, PRINT_SOFT, th)
+            }
+            if !narrow {
+                bare_key(mut v, "undo", "Undo", .Undo, if tight { 34.0 } else { 46.0 }, 32.0, !s.may_undo(), th, StudioMsg.Undo)
+                bare_key(mut v, "redo", "Redo", .Redo, if tight { 34.0 } else { 46.0 }, 32.0, !s.may_redo(), th, StudioMsg.Redo)
+            }
+        }
+        round_key(mut v, "stop", if s.playing { "Stop" } else { "To the start" }, if s.playing { .Stop } else { .ToStart }, .Pale, 36.0, th, StudioMsg.Stop)
+        round_key(mut v, "play", play_word(s), if s.playing { .Pause } else { .Play }, .Dark, 40.0, th, StudioMsg.TogglePlay)
+        draw_record_key(s, mut v, narrow, th)
+        loop_key(s, mut v, th)
+        beat_key(s, mut v, th)
+        let lcd_st = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(GLASS_CLOCK, 1.0)),
+            radius: 6.0,
+            corners: .Rounded,
+            pad: ui.Insets { left: 10.0, top: 4.0, right: 5.0, bottom: 4.0 },
+        })
+        v.row("lcd", ui.Box { style: lcd_st, w: .Fixed(220.0), h: .Fixed(36.0), gap: 5.0, align: .Center }) { mut v =>
+            let big = v.style(ui.Style {
+                font: ui.Font.sized(18.0, ui.FACE_TABULAR_MONO),
+                color: .Some(ui.Color.from_rgb(GLASS_CREAM, 1.0)),
+            })
+            v.text("place", format_place(s.head_beat), big)
+            let small = v.style(ui.Style {
+                font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+                color: .Some(ui.Color.from_rgb(GLASS_CREAM, 0.72)),
+            })
+            tempo_key(s, mut v)
+            v.text_box("section", live.song_section_at_beat(s.song, s.head_beat + 1.0e-3), .Fill, .Fixed(16.0), small)
+        }
+        v.space()
+        v.row("controls", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            // In a narrow bar it takes the place of two that are in the menus too.
+            draw_heard_sign(s, mut v, tight)
+            draw_panel_key(s, mut v, th)
+            if !(narrow && s.hears_a_person()) {
+                draw_sight_key(mut v, "follow", "Follow", "the song moves along with the line (F)", s.view.follow, true, th, StudioMsg.ToggleFollow)
+                draw_sight_key(mut v, "zall", "All", "the whole song, or zoomed (Z)", s.view.shows_all(), false, th, StudioMsg.ToggleAll)
+            }
+            word_key(mut v, "keys", "?", .None, if s.show_keys_sheet { .Pale } else { .Clear }, 32.0, 32.0, 15.0, th, StudioMsg.ToggleKeysSheet)
+            v.describe(0u8, "keys and mouse")
+            let badge = v.style(ui.Style {
+                bg: .Some(col_of(BUTTON_HOVER, th)),
+                radius: 5.0,
+                corners: .Rounded,
+                pad: ui.Insets.xy(8.0, 4.0),
+                font: ui.Font.aligned(10.5, ui.FACE_BOLD, .Center),
+                color: .Some(col_of(PRINT_FAINT, th)),
+            })
+            // With sound there is nothing to say.
+            if !s.listening { v.text_box("audio", "SILENT", .Fixed(58.0), .Hug, badge) }
+        }
+    }
+}

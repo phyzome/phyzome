@@ -1,0 +1,203 @@
+namespace one
+
+// How loud a song is, by the standard that streaming services and broadcasters go by: ITU-R BS.1770-4. And its
+// highest point, also between the samples, where a player or a compressed file can go over although no sample does.
+// It is for a song played silently from its start to its end, beside the one that is heard: it takes memory.
+
+// The two filters of the standard at 48 kHz, for how an ear hears: a high shelf, then a high pass.
+priv const SHELF_B: [f64; 3] = [1.53512485958697, -2.69169618940638, 1.19839281085285]
+priv const SHELF_A: [f64; 2] = [-1.69065929318241, 0.73248077421585]
+priv const PASS_A: [f64; 2] = [-1.99004745483398, 0.99007225036621]
+/// It measures in steps of 100 ms; a block is four of them.
+pub const LOUD_STEP: u64 = 4800
+priv const LOUD_BLOCK: u64 = 4
+// The highest point is looked for at eight places for each sample, so the top lies at most a sixteenth of a sample
+// beside one: it reads at most 0.01 dB too low at 6 kHz, 0.04 at 12, 0.11 at 19.2 and 0.15 at 22.5; four places, as the
+// standard has at least, up to 0.60 there. Above 22.5 kHz 48 samples to each side are too few to tell: 0.3 at 23, some
+// dB at 23.5 and up. In the one whole song where it was worked out exactly it reads 0.18 too low, with four places as with eight.
+priv const POINTS: u64 = 8
+// So many samples to each side does a point between two of them reach, and so many frames are looked at in one go.
+priv const REACH: u64 = 48
+priv const LOOK: u64 = 256
+
+@derive(Copy)
+priv struct Weighs { a: f64, b: f64, c: f64, d: f64 }
+priv fn weighed(mut s: Weighs, x: f64) -> f64 {
+    let y = SHELF_B[0] * x + s.a
+    s.a = SHELF_B[1] * x - SHELF_A[0] * y + s.b
+    s.b = SHELF_B[2] * x - SHELF_A[1] * y
+    let z = y + s.c
+    s.c = -2.0 * y - PASS_A[0] * z + s.d
+    s.d = y - PASS_A[1] * z
+    z
+}
+
+pub struct Loudness {
+    priv l: Weighs, priv r: Weighs, priv sum: f64, priv inside: u64, priv steps: Vec<f64>,
+    // The last frames of both sides, with what is before them; where the first new one is; the points between.
+    priv wait_l: Vec<f64>, priv wait_r: Vec<f64>, priv filled: u64, priv from: u64, priv taps: Vec<f64>,
+    priv peak: f64, priv peak_at: u64, priv ended: bool, priv broken: u64,
+}
+pub fn loudness_new() -> Loudness {
+    // Seven points between two samples.
+    let taps: Vec<f64> = []
+    for phase in 1..POINTS { for i in 0..2 * REACH {
+        let x = i.to_f64() + 1.0 - REACH.to_f64() - phase.to_f64() / POINTS.to_f64()
+        let a = std.f64.PI * x / REACH.to_f64()
+        taps.push(std.f64.sin(std.f64.PI * x) / (std.f64.PI * x) * (0.42 + 0.5 * std.f64.cos(a) + 0.08 * std.f64.cos(2.0 * a)))
+    } }
+    let none = Weighs { a: 0.0, b: 0.0, c: 0.0, d: 0.0 }
+    let room = 2 * REACH + LOOK
+    Loudness { l: none, r: none, sum: 0.0, inside: 0, steps: [], wait_l: Vec.filled(room, 0.0f64), wait_r: Vec.filled(room, 0.0f64), filled: 2 * REACH - 1, from: 0, taps: move taps, peak: 0.0, peak_at: 0, ended: false, broken: 0 }
+}
+
+/// The next frames of the song, in blocks of any size. What is over full level counts for the loudness as it stands in
+/// a file, cut off; for the highest point as it was before, so that one sees how far over it is. What is no number at
+/// all is counted: then the song is broken, and no loudness is told.
+pub fn loudness_hears(mut m: Loudness, left: [f32], right: [f32]) {
+    for n in 0..left.len {
+        if left[n] != left[n] || right[n] != right[n] { m.broken = m.broken + 1 }
+        let (l, r) = (loud_usable(left[n]), loud_usable(right[n]))
+        let (a, b) = (weighed(mut m.l, std.num.clamp(l, -1.0, 1.0)), weighed(mut m.r, std.num.clamp(r, -1.0, 1.0)))
+        m.sum = m.sum + a * a + b * b
+        m.inside = m.inside + 1
+        if m.inside == LOUD_STEP { m.steps.push(m.sum); m.sum = 0.0; m.inside = 0 }
+        waits(mut m, l, r)
+    }
+}
+/// The same without the highest point, which takes most of the time: for how loud it is along its way.
+pub fn loudness_weighs(mut m: Loudness, left: [f32], right: [f32]) {
+    for n in 0..left.len {
+        if left[n] != left[n] || right[n] != right[n] { m.broken = m.broken + 1 }
+        let (a, b) = (weighed(mut m.l, std.num.clamp(loud_usable(left[n]), -1.0, 1.0)), weighed(mut m.r, std.num.clamp(loud_usable(right[n]), -1.0, 1.0)))
+        m.sum = m.sum + a * a + b * b
+        m.inside = m.inside + 1
+        if m.inside == LOUD_STEP { m.steps.push(m.sum); m.sum = 0.0; m.inside = 0 }
+    }
+}
+/// The weighed energy of every `LOUD_STEP` frames, both sides together.
+pub fn loudness_steps(m: Loudness) -> Vec<f64> { let out: Vec<f64> = []; for x in m.steps { out.push(x / LOUD_STEP.to_f64()) }; out }
+/// The song is over: the points around its last samples are looked at too. Nothing may come after it.
+pub fn loudness_ends(mut m: Loudness) {
+    if m.ended { return }
+    m.ended = true
+    // As much silence as a point reaches over, and what is missing to a whole look.
+    for _ in 0..REACH { waits(mut m, 0.0, 0.0) }
+    while m.filled != 2 * REACH - 1 { waits(mut m, 0.0, 0.0) }
+}
+priv fn loud_usable(x: f32) -> f64 { if x != x { 0.0 } else { std.num.clamp(x.to_f64(), -HUGE, HUGE) } }
+// What is infinite counts as the largest number there is.
+priv const HUGE: f64 = 3.4e38
+/// How many frames had something in them that is no number.
+pub fn loudness_broken(m: Loudness) -> u64 { m.broken }
+priv fn waits(mut m: Loudness, l: f64, r: f64) {
+    m.wait_l[m.filled] = l
+    m.wait_r[m.filled] = r
+    m.filled = m.filled + 1
+    if m.filled < 2 * REACH + LOOK { return }
+    let (peak, at) = (m.peak, m.peak_at)
+    look_at(m.wait_l[..], m.taps[..], m.from, mut peak, mut at)
+    look_at(m.wait_r[..], m.taps[..], m.from, mut peak, mut at)
+    m.peak = peak
+    m.peak_at = at
+    for n in 0..2 * REACH - 1 { m.wait_l[n] = m.wait_l[n + LOOK + 1]; m.wait_r[n] = m.wait_r[n + LOOK + 1] }
+    m.filled = 2 * REACH - 1
+    m.from = m.from + LOOK + 1
+}
+// The points from the sample at REACH - 1 on, and the three behind each. That sample is frame `from` less REACH.
+priv fn look_at(x: [f64], taps: [f64], from: u64, mut peak: f64, mut at: u64) {
+    // Between two samples a point lies at most so far over them as the curve bends nearby: most places need no closer look.
+    let (high, bends) = (0.0f64, 0.0f64)
+    for n in 0..x.len { high = std.f64.max(high, x[n].abs()) }
+    for n in 1..x.len - 1 { bends = std.f64.max(bends, (x[n - 1] - 2.0 * x[n] + x[n + 1]).abs()) }
+    if 1.0000007 * high + 0.608 * bends <= peak { return }
+    for n in 0..LOOK + 1 {
+        let c = REACH - 1 + n
+        let there = less(from + n, REACH)
+        if x[c].abs() > peak { peak = x[c].abs(); at = there }
+        for phase in 0..POINTS - 1 {
+            let y = 0.0f64
+            for i in 0..2 * REACH { y = y + taps[phase * 2 * REACH + i] * x[n + i] }
+            if y.abs() > peak { peak = y.abs(); at = there }
+        }
+    }
+}
+
+/// The loudness of the whole song in LUFS; none where all of it is under -70, shorter than 0.4 s, or broken.
+pub fn loudness_all(m: Loudness) -> Option<f64> { loudness_in(m, 0, m.steps.len() * LOUD_STEP) }
+/// The same for a stretch, from one frame to another, by whole steps of 100 ms inside it.
+pub fn loudness_in(m: Loudness, from: u64, to: u64) -> Option<f64> {
+    if m.broken > 0 { return .None }
+    let first = (from + LOUD_STEP - 1) / LOUD_STEP
+    let last = std.num.min(to / LOUD_STEP, m.steps.len())
+    // What is under -70 does not count, nor what is 10 under the mean of the rest.
+    let gate = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    for round in 0..2u64 {
+        let (sum, many) = (0.0f64, 0u64)
+        let at = first
+        while at + LOUD_BLOCK <= last {
+            let e = 0.0f64
+            for k in 0..LOUD_BLOCK { e = e + m.steps[at + k] }
+            e = e / (LOUD_BLOCK * LOUD_STEP).to_f64()
+            if e > gate { sum = sum + e; many = many + 1 }
+            at = at + 1
+        }
+        if many == 0 { return .None }
+        if round == 1 { return .Some(-0.691 + 10.0 * std.f64.log10(sum / many.to_f64())) }
+        gate = std.f64.max(gate, 0.1 * sum / many.to_f64())
+    }
+    .None
+}
+/// The highest point in dB over full level, also between samples, and the frame at or just before it. After `loudness_ends`.
+pub fn highest_point(m: Loudness) -> Option<(f64, u64)> { if m.peak > 0.0 { .Some((20.0 * std.f64.log10(m.peak), m.peak_at)) } else { .None } }
+
+// ---- a whole song
+
+/// A song on its way through the measure, played silently as its file would be. In pieces, so that it can be left at any time.
+pub struct Measures { priv player: Player, pub meter: Loudness, priv at: u64, priv l: Vec<f32>, priv r: Vec<f32>, priv overs: u64, priv over_at: u64,
+    // For `measure`: the whole song as it was heard.
+    priv keeps: bool, priv all_l: Vec<f32>, priv all_r: Vec<f32> }
+pub fn measures(p: Plan, shelf: takes.Shelf) -> Measures { Measures { player: player_with(p, shelf, true), meter: loudness_new(), at: 0, l: Vec.filled(256, 0.0f32), r: Vec.filled(256, 0.0f32), overs: 0, over_at: 0, keeps: false, all_l: [], all_r: [] } }
+/// Hears at most `frames` more; says whether the song is over.
+pub fn measures_on(mut m: Measures, p: Plan, shelf: takes.Shelf, frames: u64) -> bool {
+    let left = std.num.min(frames, p.frames - m.at)
+    while left > 0 {
+        let n = std.num.min(left, 256)
+        fill_with(mut m.player, p, shelf, mut m.l[0..n], mut m.r[0..n])
+        for i in 0..n { if cut_off(m.l[i]) || cut_off(m.r[i]) { if m.overs == 0 { m.over_at = m.at + i }; m.overs = m.overs + 1 } }
+        loudness_hears(mut m.meter, m.l[0..n], m.r[0..n])
+        if m.keeps { for i in 0..n { m.all_l.push(m.l[i]); m.all_r.push(m.r[i]) } }
+        m.at = m.at + n
+        left = left - n
+    }
+    if m.at < p.frames { return false }
+    loudness_ends(mut m.meter)
+    true
+}
+/// What was found, as text to read by a program: of the whole song, and of each of its sections. Places are beats.
+/// `lufs` is null where there is no telling: a song that is silent or too short.
+pub fn measures_say(m: Measures, p: Plan, song: std.json.Value) -> str fails { Wrong } {
+    let t = "{\"lufs\":${lufs_text(loudness_all(m.meter))}"
+    if highest_point(m.meter) is .Some((db, at)) { t.push(",\"peak_db\":${hundredths(db)},\"peak_at\":${beat_at(at, p.bpm)}") } else { t.push(",\"peak_db\":null") }
+    t.push(",\"cut_off\":${m.overs}")
+    if m.meter.broken > 0 { t.push(",\"broken\":${m.meter.broken}") }
+    if m.overs > 0 { t.push(",\"cut_off_at\":${beat_at(m.over_at, p.bpm)}") }
+    t.push(",\"sections\":[")
+    let all = sections_of(song, number_of(song, "", "beats")?)?
+    for i in 0..all.len() {
+        let (from, to) = (((all[i].first - 1) * BAR).to_f64(), (all[i].last * BAR).to_f64())
+        if i > 0 { t.push(",") }
+        t.push("{\"id\":${std.json.encode(all[i].id)},\"lufs\":${lufs_text(loudness_in(m.meter, frame_of(from, p.bpm), frame_of(to, p.bpm)))}}")
+    }
+    t.push("]}")
+    t
+}
+priv fn beat_at(frame: u64, bpm: f64) -> f64 { (frame.to_f64() * bpm / 2880.0).round() / 1000.0 }
+priv fn hundredths(x: f64) -> f64 { let y = (x * 100.0).round() / 100.0; if y == 0.0 { 0.0 } else { y } }
+priv fn lufs_text(x: Option<f64>) -> str { match x { .Some(v) => "${hundredths(v)}", .None => "null" } }
+
+/// For whoever makes a file of a song that is too loud for one: what happens, where, and what helps.
+pub fn too_loud_said(loud: Loud, bpm: f64) -> str {
+    let over = if loud.most > 1.0 { ", at most by ${(20.0 * std.f64.log10(loud.most.to_f64()) * 10.0).ceil() / 10.0} dB" } else { "" }
+    "The song is too loud for a file: ${loud.overs} samples were cut off$over, the first on beat ${beat_at(loud.at, bpm)}. Turn the Master down, or give it a ceiling as its last effect.\n"
+}

@@ -1,0 +1,50 @@
+namespace record
+
+// The card's side. Everything else in this package knows a card only by what stands here: a `Card` that says what it is,
+// and a call for every block, which gives what was heard to `Queue.hears`, with the card's own count of its frames.
+// There is no real card yet; `MadeCard` is made up. A real one has to do these two things and nothing more.
+//
+// Rules for the real one, from the first evening with a singer:
+// - No input is ever chosen by itself, also not after the one in use has gone. `choose` refuses an empty name.
+// - A missing permission or a missing card is a `Trouble`, and is said before anybody sings.
+// - Whoever hears themselves through PHYZOME begins low each time, comes up slowly, and has a ceiling of their own that no
+//   slider moves. Here nobody does: only the card itself may send the voice back.
+
+/// Something a person has to be told: no take begins before it is dealt with, so nothing is lost.
+pub struct Trouble { pub why: str }
+fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
+
+/// `late`: how many ms after a frame was handed to the card what is sung to it comes back, as far as the system knows:
+/// the delays and safeties of both directions, and two blocks.
+pub struct Card { pub name: str, pub inputs: Vec<str>, pub rate: u64, pub channels: u64, pub late: Option<f64>, pub allowed: bool }
+
+/// The card a person named, with an input they named.
+pub fn choose(cards: [Card], name: str, input: str) -> Card fails { Trouble } {
+    if cards.len == 0 { fail trouble("No microphone and no card with an input is connected.") }
+    let there = ""
+    for c in cards { for i in c.inputs { there.push("${if there.is_empty() { "" } else { ", " }}${c.name}: $i") } }
+    if name == "" || input == "" { fail trouble("No input is chosen. There are: $there.") }
+    for c in cards {
+        if c.name != name { continue }
+        if !c.allowed { fail trouble("${brand.NAME} may not listen to $name. Allow it in the system's settings, under Privacy, Microphone.") }
+        if !takes.can_play(c.rate) || (c.channels != 1 && c.channels != 2) { fail trouble("$name runs at ${c.rate} Hz with ${c.channels} channels. ${brand.NAME} cannot record that; 48000 Hz is best.") }
+        for i in c.inputs { if i == input { return c.clone() } }
+        fail trouble("$name has no input $input. There are: $there.")
+    }
+    fail trouble("$name is not connected any more. There are: $there.")
+}
+
+/// Gives back what it got, `late` frames later, from `gone` on nothing any more.
+pub struct MadeCard { priv way: Vec<f32>, pub frame: u64, pub gone: u64 }
+pub fn MadeCard.new(late: u64) -> MadeCard requires late > 0 { MadeCard { way: Vec.filled(late, 0.0f32), frame: 0, gone: 18446744073709551615 } }
+/// What comes in with this block, which is no longer than `late`. False: the card is gone, and does not call any more.
+pub fn MadeCard.gives(c: MadeCard, mut heard: [f32]) -> bool {
+    if c.frame >= c.gone { return false }
+    for i in 0..heard.len { heard[i] = c.way[(c.frame + i) % c.way.len()] }
+    true
+}
+/// What goes out with it.
+pub fn MadeCard.takes(mut c: MadeCard, out: [f32]) {
+    for i in 0..out.len { c.way[(c.frame + i) % c.way.len()] = out[i] }
+    c.frame = c.frame + out.len
+}

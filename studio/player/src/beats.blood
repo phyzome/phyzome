@@ -1,0 +1,105 @@
+namespace player
+
+// The metronome: a click on each beat, the first of a bar higher and a little
+// louder. It comes after the song and its limit, so it never turns the music
+// down, and it is in no picture, no file and no export.
+
+/// Of full scale at the loudspeaker, where the loudest song reaches 0.25.
+const BAR_CLICK: f32 = 0.20
+const BEAT_CLICK: f32 = 0.13
+const BAR_HZ: f32 = 1760.0
+const BEAT_HZ: f32 = 1174.7
+/// 40 ms each.
+const CLICK: u64 = 1920
+/// While the line is dragged: no click sooner than this after the last, and the same beat not again for half a beat.
+const APART: u64 = 5760
+/// Jumps this close to each other are a drag; one alone always clicks on the beat it lands on.
+const DRAGS: u64 = 9600
+const NO_BEAT: u64 = 0xFFFFFFFFFFFFFFFF
+
+struct Beats {
+    on: bool,
+    bar: Vec<f32>,
+    beat: Vec<f32>,
+    // The click that sounds, and how far it is; CLICK: none.
+    at: u64,
+    high: bool,
+    // The last one: which beat, and how many frames ago.
+    last: u64,
+    ago: u64,
+    // The hand drags the line, and frames since it moved it last.
+    drags: bool,
+    moved: u64,
+}
+
+fn beats_new() -> Beats {
+    Beats { on: false, bar: click(BAR_HZ, BAR_CLICK), beat: click(BEAT_HZ, BEAT_CLICK), at: CLICK, high: false, last: NO_BEAT, ago: APART, drags: false, moved: DRAGS }
+}
+
+priv fn click(hz: f32, loud: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(CLICK)
+    for i in 0..CLICK {
+        let t = i.to_f32() / 48000.0
+        // Half a millisecond up, then down to nothing at the end.
+        let up = std.f32.min(1.0, (i + 1).to_f32() / 24.0)
+        let down = 1.0 - i.to_f32() / CLICK.to_f32()
+        v.push(loud * up * down * down * (-t * 90.0).exp() * (2.0 * 3.14159265 * hz * t).cos())
+    }
+    move v
+}
+
+/// The clicks of the block just made, which began at the frame of `l` and has `count` frames.
+/// The way through the song is walked as the engine walks it: a loop turns at its end.
+fn add_clicks(mut b: Beats, l: Road, count: u64, plays: bool, mut out: [f32]) {
+    let (per, end, from) = (l.per, l.end, l.frame)
+    let done = 0u64
+    let pos = from
+    while done < count {
+        let run = count - done
+        if l.loops {
+            if pos >= l.loop_to { pos = l.loop_from }
+            run = std.num.min(run, l.loop_to - pos)
+        }
+        let next = NO_BEAT
+        let to = pos + run
+        if b.on && plays && per > 0.0 {
+            let k = (pos.to_f64() / per).floor().to_u64()
+            while frame_of(k, per) < pos { k = k + 1 }
+            // A beat is longer than a block of 256 frames, so there is one at most.
+            let f = frame_of(k, per)
+            if f < to && f < end {
+                let soon = b.ago + (f - pos)
+                let again = b.drags && (soon < APART || (k == b.last && soon.to_f64() < 0.5 * per))
+                if !again { next = f - pos; b.last = k; b.drags = false }
+            }
+        }
+        for i in 0..run {
+            if i == next { b.at = 0; b.high = b.last % 4 == 0; b.ago = 0 }
+            if b.at < CLICK {
+                let x = if b.high { b.bar[b.at] } else { b.beat[b.at] }
+                out[2 * (done + i)] = out[2 * (done + i)] + x
+                out[2 * (done + i) + 1] = out[2 * (done + i) + 1] + x
+                b.at = b.at + 1
+            }
+            if b.ago < 48000000 { b.ago = b.ago + 1 }
+            if b.moved < DRAGS { b.moved = b.moved + 1 }
+        }
+        pos = to
+        done = done + run
+    }
+}
+
+/// A song at another tempo takes over between two blocks: from which frame its clicks are looked for now. A beat that has clicked does not again, one that was still to come is not lost.
+fn beats_over(mut b: Beats, old: Road, now: Road) -> u64 {
+    if old.per == now.per { return now.frame }
+    let k = (now.frame.to_f64() / now.per).round().to_u64()
+    let f = frame_of(k, now.per)
+    let to_come = frame_of(k, old.per) >= old.frame
+    if to_come && f < now.frame { return f }
+    if !to_come && f >= now.frame { b.drags = true }
+    now.frame
+}
+
+fn beats_jump(mut b: Beats) { b.drags = b.moved < DRAGS; b.moved = 0 }
+
+priv fn frame_of(k: u64, per: f64) -> u64 { (k.to_f64() * per).round().to_u64() }

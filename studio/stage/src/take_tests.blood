@@ -1,0 +1,328 @@
+namespace stage
+
+// A take beside the engine: what goes out is what the engine plays, and the card gives it back.
+
+layer PlainDrive: record.Drive {
+    fn free(_folder: str) -> u64 { 1000000000000 }
+    fn forget(_fd: std.os.Fd, _size: u64) {}
+}
+
+// 800 blocks of a take from beat 2, four clicks before it; with `agent`, another tempo, a jump and a loop come in the
+// middle. What went out, and the song as it is saved afterwards.
+fn taken(agent: bool) -> (Vec<f32>, str) needs { std.sys.Fs, std.sys.Clock, record.Drive, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("/music")?
+    std.sys.Fs.write("/music/song.json", std.bytes.of_str(sung_song(120)))?
+    let (door, side, b) = (Door.new(), side_new(false), takes.Library.new())
+    b.keep(tape(1, SUNG))
+    if planned_text(sung_song(120)) is .Some(p) { assert send(door, ready(b, move p)) }
+    let (q, card) = (record.Queue.new(48000, 1), record.MadeCard.new(777))
+    let (heard, l, r): (Vec<f32>, Vec<f32>, Vec<f32>) = (Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32))
+    let (count, beat) = record.count_in(2.0, 4, 120.0, 48000)
+    let w = record.Want { name: "sung", part: "lead", line: "words", start: 2.0, beat, bpm: 120.0, session: "s", title: "", late_ms: 777.0 / 48.0, late_from: "card" }
+    let out: Vec<f32> = Vec.with_capacity(300000)
+    let (memory, note) = (0u64, "")
+    let begun: Option<record.Run> = try { let x = record.begin("/music/song.json", w, 48000, 1, [])?; .Some(move x) } catch { _ => .None }
+    match move begun {
+        .None => { note = "no take" },
+        .Some(x) => {
+            let run = move x
+            for k in 0..900u64 {
+                // Something plays before.
+                if k == 20 { run.n = start(door, q, 48000, count, 120.0) }
+                if agent && k == 500 {
+                    if planned_text(sung_song(100)) is .Some(p) { let _ = send(door, ready(b, move p)) }
+                    seek(door, 1234)
+                    go_round(door, true, 0, 5000)
+                }
+                if k == 820 { q.stop() }
+                let _ = card.gives(mut heard[..])
+                let before = std.perf.heap_allocs() + std.perf.buffer_copies()
+                let _ = fill_and_hear(side, door, q, heard[..], heard[..], card.frame, mut l[..], mut r[..])
+                memory = memory + std.perf.heap_allocs() + std.perf.buffer_copies() - before
+                card.takes(l[..])
+                if k >= 20 && k < 820 { for x in l { out.push(x) } }
+                if k % 9 == 0 && k > 20 { let _ = run.turn(q, (k * 5333333).to_i64()) }
+                while fetch(door) {}
+            }
+            while run.turn(q, 0) {}
+            match run.finish() { .Ok(d) => { note = d.into_song("/music/song.json").note }, .Err(u) => { note = u.lies() } }
+        },
+    }
+    let c = close(side, door) ?? Count { songs: 0, waited: 0, kept: 0, lost: 1 }
+    b.unmake(door.watch)
+    std.test.assert_eq("agent $agent: '$note', memory $memory, ${c.songs} songs", note == "" && memory == 0 && c.songs == (if agent { 2u64 } else { 1 }) && door.songs_inside.load(.Relaxed) == 0, true)
+    (move out, std.sys.Fs.read_text("/music/song.json")?)
+}
+
+test "while somebody sings the song stands still, and the take lies on the frames it was sung to" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, PlainDrive } {
+        let (calm, text) = taken(false)?
+        let (out, _) = taken(true)?
+        // Not a sample of what the singer hears has changed.
+        assert out.len() == 204800 && out == calm
+        assert loudest(out[0..960]) > 0.2 && loudest(out[960..24000]) == 0.0 && loudest(out[24000..24960]) > 0.2 && loudest(out[96300..97000]) > 0.05
+        // What went out is the song from beat 2 on and nothing else, once the notes from before are over.
+        let (door, side, b) = (Door.new(), side_new(false), takes.Library.new())
+        b.keep(tape(1, SUNG))
+        if planned_text(sung_song(120)) is .Some(p) { assert send(door, ready(b, move p)) }
+        seek(door, 48000)
+        let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(100000, 0.0f32), Vec.filled(100000, 0.0f32))
+        assert fill(side, door, mut l[..], mut r[..])
+        let other = 0.0f32
+        for f in 9600..100000u64 { other = std.f32.max(other, (l[f] - out[96000 + f]).abs()) }
+        let _ = close(side, door)
+        b.unmake(door.watch)
+        std.test.assert_eq("$other from the song", other < 0.000001, true)
+        let (far, loud) = apart("/music/song.json", text, 48000, out[96000..196000])?
+        std.test.assert_eq("$far apart, $loud", far <= 1.0 / 16777216.0 && loud > 0.05, true)
+    }
+}
+
+// A song of tones far below what any card can play, sung to from beat 3 on, with a card of this rate that is `late`
+// frames late: how far the take lies from the song itself, at 48 kHz, 1 s after its beginning and 2.5 s later; and calls
+// that took memory. `block`: how many frames a call has. `with`: the late effects of the song.
+fn at_rate(rate: u64, late: u64, block: u64, with: str, jump: (u64, u64)) -> (f32, f32, u64) needs { std.sys.Fs, std.sys.Clock, record.Drive, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad, one.Wrong, folder.TooMuch } {
+    std.sys.Fs.make_dir_all("/music")?
+    let text = sung_song(120).replace("wave * amp * 0.1", "wave * amp * 0").replace("\"frames\":$SUNG", "\"frames\":360000").replace("\"to\":60", "\"to\":7.5")
+    text = with_late(text, with)
+    std.sys.Fs.write("/music/song.json", std.bytes.of_str(text))?
+    let l: Vec<f32> = Vec.with_capacity(360000)
+    for i in 0..360000u64 { let t = i.to_f64() / 48000.0; l.push((0.2 * std.f64.sin(6.283185307179586 * 997.0 * t) + 0.1 * std.f64.sin(6.283185307179586 * (151.3 * t + 3.0 * t * t))).to_f32()) }
+    let (door, side, b) = (Door.new(), side_new(false), takes.Library.new())
+    b.keep(takes.Tape { sum: sum(1), of: takes.Facts.none(), l: move l, r: [] })
+    if planned_text(text) is .Some(p) { assert send(door, ready(b, move p)) }
+    let (q, card) = (record.Queue.new(rate, 1), record.MadeCard.new(late))
+    let (heard, x, y): (Vec<f32>, Vec<f32>, Vec<f32>) = (Vec.filled(block, 0.0f32), Vec.filled(block, 0.0f32), Vec.filled(block, 0.0f32))
+    let (count, beat) = record.count_in(3.0, 4, 120.0, rate)
+    let w = record.Want { name: "sung", part: "lead", line: "words", start: 3.0, beat, bpm: 120.0, session: "s", title: "", late_ms: late.to_f64() * 1000.0 / rate.to_f64(), late_from: "card" }
+    let (memory, note) = (0u64, "")
+    let clicks: Vec<f32> = Vec.with_capacity(count + rate)
+    let begun: Option<record.Run> = try { let r = record.begin("/music/song.json", w, rate, 1, [])?; .Some(move r) } catch { _ => .None }
+    match move begun {
+        .None => { note = "no take" },
+        .Some(z) => {
+            let run = move z
+            let blocks = 13 * rate / 2 / block
+            for k in 0..blocks + 30 {
+                // Somebody jumps so many blocks before.
+                if jump.0 > 0 && k + jump.0 == 20 { seek(door, jump.1) }
+                if k == 20 { run.n = start(door, q, 72000, count, 120.0) }
+                if k == blocks + 20 { q.stop() }
+                let _ = card.gives(mut heard[..])
+                let before = std.perf.heap_allocs() + std.perf.buffer_copies()
+                let _ = fill_and_hear(side, door, q, heard[..], heard[..], card.frame, mut x[..], mut y[..])
+                memory = memory + std.perf.heap_allocs() + std.perf.buffer_copies() - before
+                if k >= 20 && clicks.len() + block <= count + rate { for v in x { clicks.push(v) } }
+                card.takes(x[..])
+                if k % 9 == 0 && k > 20 { let _ = run.turn(q, (card.frame * 1000000000 / rate).to_i64()) }
+            }
+            while run.turn(q, 0) {}
+            match run.finish() { .Ok(d) => { note = d.into_song("/music/song.json").note }, .Err(u) => { note = u.lies() } }
+        },
+    }
+    let _ = close(side, door)
+    b.unmake(door.watch)
+    std.test.assert_eq("$rate: '$note'", note, "")
+    // Before the first click it is quiet; its first sample is 0. Without late parts there is nothing to wait for.
+    let begins = 0u64
+    while begins + 1 < clicks.len() && clicks[begins + 1] == 0.0 { begins = begins + 1 }
+    std.test.assert_eq("$rate: the clicks begin after $begins", if with == "" { begins == 0 } else { begins < rate / 4 && begins % block == 0 }, true)
+    // Four clicks of 20 ms, on the beats of the card.
+    for n in 0..4u64 {
+        let at = n * rate / 2
+        std.test.assert_eq("$rate: click $n", loudest(clicks[begins + at..begins + at + rate / 100]) > 0.15 && loudest(clicks[begins + at + rate / 49..begins + at + rate / 2]) == 0.0, true)
+    }
+    let now = std.sys.Fs.read_text("/music/song.json")?
+    // The song without the take, played from its beginning.
+    let song = straight(text, 252000)
+    let (near, _) = apart("/music/song.json", now, 120000, song[120000..132000])?
+    let (far, _) = apart("/music/song.json", now, 240000, song[240000..252000])?
+    (near, far, memory)
+}
+fn lies_right(cards: [(u64, u64, u64)], with: str) needs { std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad, one.Wrong, folder.TooMuch } {
+    let (all, good) = ("", true)
+    for (rate, late, block) in cards {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, PlainDrive } {
+            let (near, far, memory) = at_rate(rate, late, block, with, (0, 0))?
+            // A hundredth of a frame at 48 kHz off would be 0.0003. The delays here are whole frames at 48 kHz too; the song
+            // rounds any other one to a whole frame.
+            all.push("$with, $rate Hz, blocks of $block: $near and $far off, memory $memory; ")
+            if !(near < 0.0003 && far < 0.0003 && memory == 0) { good = false }
+        }
+    }
+    std.test.assert_eq(all, good, true)
+}
+test "a card at 44.1 or 48 kHz: the take lies where it was sung, after 1 s and after 3.5" { lies_right([(44100, 735, 256), (48000, 777, 256), (48000, 777, 251)], "")? }
+test "a card at 88.2 or 96 kHz: the take lies where it was sung" { lies_right([(88200, 1470, 512), (96000, 1500, 512)], "")? }
+test "a card at 32 or 192 kHz, and one with an odd block: the take lies where it was sung" { lies_right([(44100, 735, 37), (32000, 600, 480), (192000, 4096, 1024)], "")? }
+test "what goes out at the rate of a card is the same whatever the blocks are" {
+    let one: Vec<f32> = []
+    for block in [512u64, 37, 4096] {
+        let (door, side, b) = (Door.new(), side_new(false), takes.Library.new())
+        b.keep(tape(1, SUNG))
+        if planned_text(sung_song(120)) is .Some(p) { assert send(door, ready(b, move p)) }
+        let q = record.Queue.new(44100, 1)
+        let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(40960, 0.0f32), Vec.filled(40960, 0.0f32))
+        let at = 0u64
+        while at < 40960 { let to = std.num.min(at + block, 40960); assert fill_and_hear(side, door, q, [], [], 0, mut l[at..to], mut r[at..to]); at = to }
+        provide { std.sys.Clock.Live } { let _ = close(side, door) }
+        b.unmake(door.watch)
+        if one.is_empty() { one = move l; assert loudest(one[0..40960]) > 0.2 } else {
+            let far = 0.0f32
+            for i in 0..40960u64 { far = std.f32.max(far, (l[i] - one[i]).abs()) }
+            std.test.assert_eq("blocks of $block: $far", far < 0.000001, true)
+        }
+    }
+}
+test "without a song in the player, or with the player closed, the run ends at once and says why" {
+    for gone in [false, true] {
+        let (door, side, q) = (Door.new(), side_new(false), record.Queue.new(48000, 1))
+        let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32))
+        let n = start(door, q, 0, 0, 120.0)
+        provide { std.sys.Clock.Live } { if gone { let _ = close(side, door) } }
+        let _ = fill_and_hear(side, door, q, [0.0f32; 256][..], [], 0, mut l[..], mut r[..])
+        std.test.assert_eq("$gone", record.why_of(q.end_of(n)), if gone { "the player was closed" } else { "there was no song to sing to" })
+        if !gone { provide { std.sys.Clock.Live } { let _ = close(side, door) } }
+    }
+}
+
+// Songs with late parts. push and retune: on the tone; voice: on what is sung to; more: on five parts, and in a group.
+fn with_late(text: str, which: str) -> str {
+    let (push, tune) = ("{\"as\":\"p\",\"do\":\"push\",\"amount\":0}", "{\"as\":\"t\",\"do\":\"retune\",\"to\":0}")
+    let tone = "\"ends\":\"amp\"}"
+    match which {
+        "push" => text.replace(tone, "\"ends\":\"amp\",\"after\":[$push]}"),
+        "retune" => text.replace(tone, "\"ends\":\"amp\",\"after\":[$tune]}"),
+        "voice" => text.replace(tone, "$tone,\"late\":{\"title\":\"Late\",\"knobs\":{},\"after\":[$push]}").replace("\"back\":{\"sound\":\"near\"", "\"back\":{\"sound\":\"late\""),
+        "more" => text.replace(tone, "\"ends\":\"amp\",\"after\":[$push,$tune]},\"late\":{\"title\":\"Late\",\"knobs\":{},\"after\":[$push]}").replace("\"back\":{\"sound\":\"near\"", "\"b\":{\"sound\":\"tone\",\"line\":\"notes\"},\"c\":{\"sound\":\"tone\",\"line\":\"notes\"},\"d\":{\"sound\":\"tone\",\"line\":\"notes\"},\"back\":{\"sound\":\"late\""),
+        // So many that a jump takes more than 20 ms, and the next one has to wait for it.
+        "many" => {
+            let more = ""
+            for n in 0..40u64 { more = "$more\"x$n\":{\"sound\":\"tone\",\"line\":\"notes\"}," }
+            with_late(text, "more").replace("\"b\":{\"sound\"", "$more\"b\":{\"sound\"")
+        },
+        "ceiling" => with_top(text),
+        "ceiling and push" => with_top(with_late(text, "push")),
+        _ => text.clone(),
+    }
+}
+priv fn with_top(text: str) -> str { text.replace("\"parts\":{", "\"parts\":{\"master\":{\"sum\":true,\"sound\":\"end\"},").replace("\"sounds\":{", "\"sounds\":{\"end\":{\"title\":\"End\",\"knobs\":{},\"after\":[{\"as\":\"top\",\"do\":\"ceiling\"}]},") }
+fn wave() -> takes.Tape {
+    let l: Vec<f32> = Vec.with_capacity(360000)
+    for i in 0..360000u64 { let t = i.to_f64() / 48000.0; l.push((0.2 * std.f64.sin(6.283185307179586 * 997.0 * t) + 0.1 * std.f64.sin(6.283185307179586 * (151.3 * t + 3.0 * t * t))).to_f32()) }
+    takes.Tape { sum: sum(1), of: takes.Facts.none(), l: move l, r: [] }
+}
+// The song as it is without any jump.
+fn straight(text: str, frames: u64) -> Vec<f32> {
+    let (watch, b) = (takes.Watch.new(), takes.Library.new())
+    b.keep(wave())
+    let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(frames, 0.0f32), Vec.filled(frames, 0.0f32))
+    if planned_text(text) is .Some(p) { let song = ready(b, move p); song.fill(mut l[..], mut r[..]); song.unmake(watch) }
+    b.unmake(watch)
+    l
+}
+test "a song with late parts, at 48 kHz: the take lies where it was sung" { for with in ["push", "retune", "voice", "more"] { lies_right([(48000, 777, 256)], with)? } }
+test "a song with late parts, at 44.1 kHz: the take lies where it was sung" { for with in ["push", "retune", "voice", "more"] { lies_right([(44100, 735, 256)], with)? } }
+
+// The tone is not heard here, only what is sung to: so every sample says where the song is.
+fn song_with(which: str) -> str { with_late(sung_song(120).replace("wave * amp * 0.1", "wave * amp * 0").replace("\"frames\":$SUNG", "\"frames\":360000").replace("\"to\":60", "\"to\":7.5"), which) }
+// What `push` still remembers from before a jump. One frame off would be 0.026.
+priv const SETTLES: f32 = 0.003
+test "the first frame of a take is the one that was asked for, wherever the song was before" {
+    for which in ["", "push", "retune", "voice", "more"] {
+        let text = song_with(which)
+        let song = straight(text, 110000)
+        // Frames played before, and where the take begins: from silence, right before, on, and right behind it, and far away.
+        for (before, from) in [(0u64, 0u64), (0, 5), (0, 48000), (100, 0), (100, 5), (100, 96), (96, 96), (103, 100), (96, 100), (9000, 9000), (9000, 8999), (9001, 9020), (9000, 9300), (30000, 0), (30000, 90001)] {
+            let (door, side, b, q) = (Door.new(), side_new(false), takes.Library.new(), record.Queue.new(48000, 1))
+            b.keep(wave())
+            if planned_text(text) is .Some(p) { assert send(door, ready(b, move p)) }
+            let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(before, 0.0f32), Vec.filled(before, 0.0f32))
+            if before > 0 { assert fill(side, door, mut l[..], mut r[..]) }
+            let n = start(door, q, from, 0, 120.0)
+            let (x, y, heard) = ([0.0f32; 64], [0.0f32; 64], [0.0f32; 64])
+            let (out, calls, sounds): (Vec<f32>, u64, bool) = ([], 0, false)
+            while out.len() < 9600 && calls < 2000 {
+                let _ = fill_and_hear(side, door, q, heard[..], [], 64 * calls, mut x[..], mut y[..])
+                if q.has_begun(n) { for v in x { out.push(v) } } else { sounds = sounds || loudest(x[..]) > 0.0 }
+                calls = calls + 1
+            }
+            let far = 0.0f32
+            for f in 1200u64..std.num.min(9600, out.len()) { far = std.f32.max(far, (out[f] - song[from + f]).abs()) }
+            std.test.assert_eq("'$which' $before to $from: $far, ${out.len()} after $calls calls", out.len() == 9600 && far < (if which == "voice" || which == "more" { SETTLES } else { 0.00001 }) && !sounds && (which != "" || calls == 150) && q.frames() == 9600, true)
+            provide { std.sys.Clock.Live } { let _ = close(side, door) }
+            b.unmake(door.watch)
+        }
+    }
+}
+test "a jump by hand still on its way, and a place behind the end: the take begins all the same" {
+    // With 15 pulls and more the first jump arrives before the last one, so the take finds one on its way that is not its own.
+    let all: Vec<(u64, u64, u64)> = [(48000, 48000, 20), (3000, 5000000, 20)]
+    for pulls in 12..24u64 { all.push((20000, 48000, pulls)) }
+    for (hand, from, pulls) in all {
+        let (door, side, b, q) = (Door.new(), side_new(false), takes.Library.new(), record.Queue.new(48000, 1))
+        let text = song_with("more")
+        b.keep(wave())
+        if planned_text(text) is .Some(p) { assert send(door, ready(b, move p)) }
+        let (x, y, heard) = ([0.0f32; 64], [0.0f32; 64], [0.0f32; 64])
+        for _ in 0..50u64 { assert fill(side, door, mut x[..], mut y[..]) }
+        // Pulled on and on.
+        for k in 0..pulls { seek(door, hand + k); assert fill(side, door, mut x[..], mut y[..]) }
+        let n = start(door, q, from, 0, 120.0)
+        let calls = 0u64
+        let out: Vec<f32> = []
+        while out.len() < 4800 && calls < 2000 { let _ = fill_and_hear(side, door, q, heard[..], [], 64 * calls, mut x[..], mut y[..]); if q.has_begun(n) { for v in x { out.push(v) } }; calls = calls + 1 }
+        let far = 0.0f32
+        if from < 360000 { let song = straight(text, 60000); for f in 1200u64..std.num.min(4800, out.len()) { far = std.f32.max(far, (out[f] - song[from + f]).abs()) } }
+        std.test.assert_eq("$hand, $from, $pulls pulls: $far, ${out.len()} after $calls calls", out.len() == 4800 && far < SETTLES && calls < 700, true)
+        provide { std.sys.Clock.Live } { let _ = close(side, door) }
+        b.unmake(door.watch)
+    }
+}
+test "stopped before the song was there: nothing was recorded, and the next take begins on its frame" {
+    let (door, side, b, q) = (Door.new(), side_new(false), takes.Library.new(), record.Queue.new(48000, 1))
+    let text = song_with("more")
+    b.keep(wave())
+    if planned_text(text) is .Some(p) { assert send(door, ready(b, move p)) }
+    let (x, y, heard) = ([0.0f32; 64], [0.0f32; 64], [0.0f32; 64])
+    for _ in 0..50u64 { assert fill(side, door, mut x[..], mut y[..]) }
+    let first = start(door, q, 48000, 0, 120.0)
+    assert fill_and_hear(side, door, q, heard[..], [], 0, mut x[..], mut y[..]) && !q.has_begun(first)
+    q.stop()
+    for k in 1..3u64 { assert fill_and_hear(side, door, q, heard[..], [], 64 * k, mut x[..], mut y[..]) }
+    assert q.frames() == 0
+    let n = start(door, q, 72000, 0, 120.0)
+    let out: Vec<f32> = []
+    for k in 3..1500u64 { let _ = fill_and_hear(side, door, q, heard[..], [], 64 * k, mut x[..], mut y[..]); if q.has_begun(n) && out.len() < 4800 { for v in x { out.push(v) } } }
+    let song = straight(text, 80000)
+    let far = 0.0f32
+    for f in 1200..4800u64 { far = std.f32.max(far, (out[f] - song[72000 + f]).abs()) }
+    std.test.assert_eq("$far", far < SETTLES, true)
+    provide { std.sys.Clock.Live } { let _ = close(side, door) }
+    b.unmake(door.watch)
+}
+test "a song with a ceiling, at 48 and 44.1 kHz, also with late parts: the take lies where it was sung" { for with in ["ceiling", "ceiling and push"] { lies_right([(48000, 777, 256), (48000, 777, 251), (44100, 735, 256)], with)? } }
+test "a take begun right after a jump lies where it was sung, with and without a ceiling, also when the jump went to the same place" {
+    let (all, good) = ("", true)
+    for (with, block) in [("ceiling", 32u64), ("ceiling", 64), ("", 32), ("ceiling and push", 32)] {
+        for (gap, to) in [(1u64, 30000u64), (2, 30000), (3, 200000), (1, 72000), (3, 72000)] {
+            if with != "ceiling" && gap != 2 && to != 72000 { continue }
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, PlainDrive } {
+                let (near, far, memory) = at_rate(48000, 777, block, with, (gap, to))?
+                if !(near < 0.0003 && far < 0.0003 && memory == 0) { good = false; all.push("$with, blocks of $block, $gap before to $to: $near and $far off, memory $memory; ") }
+            }
+        }
+    }
+    std.test.assert_eq(all, good, true)
+}
+test "a take begun while a jump to the same place is on its way, in a song with very many late parts" {
+    let (all, good) = ("", true)
+    for gap in [3u64, 4, 5, 6, 7, 8] { for to in [72000u64, 200000] {
+        if to == 200000 && gap != 5 { continue }
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, PlainDrive } {
+            let (near, far, memory) = at_rate(48000, 777, 256, "many", (gap, to))?
+            if !(near < 0.0003 && far < 0.0003 && memory == 0) { good = false; all.push("$gap before to $to: $near and $far off, memory $memory; ") }
+        }
+    } }
+    std.test.assert_eq(all, good, true)
+}

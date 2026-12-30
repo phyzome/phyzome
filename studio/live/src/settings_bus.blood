@@ -1,0 +1,51 @@
+namespace live
+
+/// How many knobs a sound can have, those of the mix with them.
+pub const PARAM_COUNT: u64 = 80
+
+/// What the hand turns, on its way to the sound: 32 tracks with a slot for each knob. The window writes it and the player reads it;
+/// nobody waits. A slot has a number that grows with each new value: so the reader knows what is new to it.
+pub struct SettingsBus {
+    priv values: Vec<std.sync.Atomic<u32>>,
+    priv seqs: Vec<std.sync.Atomic<u64>>,
+    priv dirty_parts: std.sync.Atomic<u32>,
+}
+
+pub fn SettingsBus.new() -> SettingsBus {
+    let total = MAX_PARTS * PARAM_COUNT
+    SettingsBus { values: Vec.zeroed_atomic_u32(total), seqs: Vec.zeroed_atomic_u64(total), dirty_parts: std.sync.Atomic.new<u32>(0u32) }
+}
+
+/// `slot` is the place of the knob in the part's list, `value` is in its own unit.
+/// Nothing is clamped here, for the slot means another knob in every part. Only a finite number is taken.
+pub fn SettingsBus.set_slot(bus: SettingsBus, part_idx: u64, slot: u64, value: f32) {
+    if part_idx >= MAX_PARTS || slot >= PARAM_COUNT || !std.f32.is_finite(value) { return }
+    let at = part_idx * PARAM_COUNT + slot
+    let vs = bus.values.view_of()
+    let ss = bus.seqs.view_of()
+    vs[at].store(std.f32.to_bits(value), .Relaxed)
+    let _ = ss[at].fetch_add(1u64, .Release)
+    let _ = bus.dirty_parts.fetch_or(1u32 << part_idx.to_u32(), .Release)
+}
+
+/// What was last put there with `set_slot`; None while nothing was.
+pub fn SettingsBus.get_slot(bus: SettingsBus, part_idx: u64, slot: u64) -> Option<f32> {
+    match bus.poll_param(part_idx, slot, 0u64) { .Some(got) => .Some(got.0), .None => .None }
+}
+
+/// The tracks with something new since the last call, one bit each.
+pub fn SettingsBus.take_dirty_parts(bus: SettingsBus) -> u32 {
+    bus.dirty_parts.swap(0u32, .AcqRel)
+}
+
+/// The value and its number, if that is another than `last_seq`.
+pub fn SettingsBus.poll_param(bus: SettingsBus, part_idx: u64, slot: u64, last_seq: u64) -> Option<(f32, u64)> {
+    if part_idx >= MAX_PARTS || slot >= PARAM_COUNT { return .None }
+    let at = part_idx * PARAM_COUNT + slot
+    let ss = bus.seqs.view_of()
+    let cur = ss[at].load(.Acquire)
+    if cur == last_seq { return .None }
+    let vs = bus.values.view_of()
+    let bits = vs[at].load(.Relaxed)
+    .Some((std.f32.from_bits(bits), cur))
+}

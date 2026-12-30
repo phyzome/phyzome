@@ -1,0 +1,124 @@
+namespace app
+
+// Before a sound goes into a file for others it is played with its main knobs at every mixture of their ends and at places in between, and on keys from
+// low to high. It gets a guard where it would be too loud, and its track's volume goes along only as far as there is room.
+
+// Through another piece an effect can be up to 2 dB louder than through this one (measured).
+priv const EFFECT_MORE: f64 = 2.0
+
+/// The keys that are played: five from the lowest to the highest the sound is meant for, softly and hard, and one held.
+priv fn site_keys(preset: std.json.Value) -> str {
+    let (low, high) = (36.0f64, 84.0f64)
+    if preset.get_view("about") is .Some(a) { let k = items_of(a, "keys"); if k.len() == 2u64 { low = k[0].as_f64() ?? low; high = k[1].as_f64() ?? high } }
+    let text = "["
+    for i in 0..5u64 {
+        let key = (low + (high - low) * i.to_f64() / 4.0).round().to_u64()
+        text = "$text[$i,0.4,$key,1],[$i.5,0.4,$key,127],"
+    }
+    "$text[5,8,${((low + high) / 2.0).floor().to_u64()},127]]"
+}
+
+/// A main knob: where it stands, and its ends.
+struct SiteKnob { id: str, at: f64, low: f64, high: f64, ratio: bool }
+/// At `q` quarters of its way, turned by ratio where the knob says so.
+fn SiteKnob.place(k: SiteKnob, q: u64) -> f64 {
+    let way = q.to_f64() / 4.0
+    if k.ratio && k.low > 0.0 { k.low * std.f64.pow(k.high / k.low, way) } else { k.low + (k.high - k.low) * way }
+}
+
+/// The places that are tried, each knob at a quarter of its way: the mixtures of the ends and 24 between, always the same. For one knob
+/// or two it is all there are.
+fn site_places(knobs: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    if knobs <= 2 {
+        for c in 0..(if knobs == 0 { 0u64 } else if knobs == 1 { 5u64 } else { 25u64 }) { out.push(if knobs == 1 { [c] } else { [c % 5, c / 5] }) }
+        return out
+    }
+    for c in 0..(1u64 << knobs) { let p: Vec<u64> = []; for i in 0..knobs { p.push(if (c >> i) & 1u64 == 1u64 { 4u64 } else { 0u64 }) }; out.push(move p) }
+    // In doubles, which lose the last digits of the product: the places are written down so in the tests.
+    let (z, all) = (99.0f64, 2147483648.0f64)
+    for c in 0..24u64 {
+        let p: Vec<u64> = []
+        for _ in 0..knobs {
+            if c < 3 { p.push(c + 1); continue }
+            let x = z * 1103515245.0 + 12345.0
+            z = x - (x / all).floor() * all
+            p.push((z / all * 5.0).floor().to_u64())
+        }
+        out.push(move p)
+    }
+    out
+}
+
+/// How loud a file gets there: with no knob turned, and at each place.
+struct SiteTop { still: f64, plays: bool, knobs: Vec<SiteKnob>, places: Vec<(Vec<u64>, f64)> }
+fn SiteTop.top(q: SiteTop) -> f64 { let top = q.still; for (_, x) in q.places { top = std.f64.max(top, x) }; top }
+
+fn site_top(text: str) -> SiteTop fails { live.LiveError } {
+    let (it, preset, song, name) = read_sound_file(text)?
+    let plays = it.kind == "sound"
+    let nothing: std.json.Value = .Null
+    let sound = if plays { (preset.get_view("sound") ?? nothing).to_owned() } else { preset.clone() }
+    let stands = if plays { (preset.get_view("set") ?? nothing).to_owned() } else { nothing.clone() }
+    let hard = hard_ones(sound)
+    let knobs: Vec<SiteKnob> = []
+    if sound.get_view("knobs") is .Some(all) { for m in items_of(sound, "main") {
+        let id = (m.as_str() ?? "").clone()
+        let .Some(k) = all.get_view(id) else { continue }
+        let (low, high) = (number_at(k, "low") ?? 0.0, number_at(k, "high") ?? 1.0)
+        if knobs.len() < 6u64 { knobs.push(SiteKnob { id: id.clone(), at: number_at(stands, id) ?? number_at(k, "start") ?? low, low, high, ratio: word_in(k, "scale") == "log" }) }
+    } }
+    let places: Vec<(Vec<u64>, f64)> = []
+    let (worst, top) = (0u64, -120.0f64)
+    for p in site_places(knobs.len()) {
+        let x = top_at(song, name, hard, set_with(stands, turned_to(knobs, p)))?
+        if x > top { top = x; worst = places.len() }
+        places.push((p.clone(), x))
+    }
+    // On its keys: with the knobs at rest, and at the loudest place.
+    let keys = if plays && one.pads_of(sound).is_empty() { (site_keys(preset), 14.0f64) } else { hard }
+    let still = top_at(song, name, keys, "")?
+    if plays && !places.is_empty() {
+        let p = places[worst].0.clone()
+        let x = top_at(song, name, keys, set_with(stands, turned_to(knobs, p)))?
+        if x > top { places[worst] = (move p, x) }
+    }
+    SiteTop { still, plays, knobs: move knobs, places: move places }
+}
+fn turned_to(knobs: Vec<SiteKnob>, p: Vec<u64>) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    for i in 0..knobs.len() { out.push((knobs[i].id.clone(), knobs[i].place(p[i]))) }
+    out
+}
+
+/// What a guard takes back; nothing where nothing is too loud. None: too loud on some key with no knob turned, where no guard helps,
+/// only softer. A guard is the last thing and only turns down, so what it does at every place is known without playing it again.
+fn site_terms(text: str) -> Option<Vec<str>> fails { live.LiveError } {
+    let q = site_top(text)?
+    if q.still > (if q.plays { SOUND_TOP } else { SOUND_TOP - EFFECT_MORE }) { return .None }
+    // A guard only holds what the knobs add: not what is there without them.
+    let allowed = std.f64.max(if q.plays { GUARD_TOP } else { GUARD_TOP - EFFECT_MORE }, q.still)
+    let (out, left): (Vec<str>, Vec<f64>) = ([], [])
+    for (_, x) in q.places { left.push(x - allowed) }
+    for _ in 0..12u64 {
+        let w = 0u64
+        for i in 0..left.len() { if left[i] > left[w] { w = i } }
+        if left.is_empty() || left[w] <= 0.05 { break }
+        let turned: Vec<u64> = []
+        for i in 0..q.knobs.len() { let k = q.knobs[i]; if (k.place(q.places[w].0[i]) - k.at).abs() > 0.02 * (k.high - k.low).abs() { turned.push(i) } }
+        if turned.is_empty() { break }
+        let db = left[w] / turned.len().to_f64()
+        for i in turned {
+            let k = q.knobs[i]
+            let end = k.place(q.places[w].0[i])
+            out.push(taken_back(k.id, k.at, end, 0.5, 1.0, db))
+            for n in 0..left.len() { left[n] = left[n] - db * part_of_way(k.at, end, k.place(q.places[n].0[i])) }
+        }
+    }
+    .Some(out)
+}
+/// How much of a guard is there at `x`: nothing up to half the way from `at` to `end`, all of it from the end on.
+fn part_of_way(at: f64, end: f64, x: f64) -> f64 { std.f64.min(1.0, std.f64.max(0.0, ((x - at) / (end - at) - 0.5) * 2.0)) }
+
+/// How much louder this file may get.
+fn room_above(text: str) -> f64 fails { live.LiveError } { std.f64.max(1.0, std.f64.pow(10.0, (GUARD_TOP - site_top(text)?.top()) / 20.0)) }

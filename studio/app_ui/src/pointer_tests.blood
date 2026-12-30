@@ -1,0 +1,119 @@
+namespace app_ui
+
+test "over every knob and number of an open sound the pointer says which way it is pulled, and so on the line above" {
+    provide { std.sys.Host } {
+        let bad = ""
+        let (knobs, smalls) = (0u64, 0u64)
+        for name in ["growl", "arp", "hat"] { for stage in ["Main", "Filter", "Dirt", "Space", "Level"] { for notes in [false, true] {
+            let app = new_window(.Light)?
+            app.set_selected_part_by_name(name)
+            app.instrument_open = true
+            app.notes.open = notes
+            app.active_stage = stage.clone()
+            app.settling = false
+            let sh = ui.Window.headless(.Light)
+            let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+            w.prefer(.Instant)
+            let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+            for c in control_lines(app, w) {
+                let f: Vec<str> = c.text.split("\t")
+                let (x, y) = (std.num.parse_f64(f[4])?.to_f32(), std.num.parse_f64(f[5])?.to_f32())
+                w.input(mut app, ui.Input.Move { x, y })
+                w.invalidate()
+                let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+                let shape = hand_word(app.pointer_shape(w))
+                let want = if f[9] == "off" || f[0] == "switch" { "arrow" } else if f[0] == "knob" { "updown" } else { "sideways" }
+                if shape != want { bad = "$bad$name $stage ${f[0]} ${f[3]}: $shape, not $want; " }
+                if want == "updown" { knobs = knobs + 1 }
+                if want == "sideways" { smalls = smalls + 1 }
+            }
+            if notes {
+                let .Some(r) = w.rect_of(ui.key("window").child("root").child("chassis").child("line")) else { assert false; return }
+                w.input(mut app, ui.Input.Move { x: r.x + 300.0, y: r.y + 5.0 })
+                assert app.pointer_shape(w) is .UpDown
+                w.input(mut app, ui.Input.Move { x: r.x + 300.0, y: r.y - 60.0 })
+                // There lies the row of a part, with its level.
+                assert !(app.pointer_shape(w) is .UpDown)
+            }
+        } } }
+        assert bad == ""
+        assert knobs >= 8 && smalls >= 2
+    }
+}
+
+test "pan, level and the bars of a part say how they are pulled, on the line there are at least eight points to hold" {
+    provide { std.sys.Host } {
+        let app = new_open("growl", .Light)?
+        app.instrument_open = false
+        app.notes.open = true
+        app.settling = false
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+        let chassis = ui.key("window").child("root").child("chassis")
+        // One whose row can be seen without scrolling.
+        let part = 1u64
+        let row = chassis.child("tracks").index(part)
+        app.selected_part = part
+        app.panel.wish = .Some(true)
+        w.invalidate()
+        let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+        for name in ["pan", "fader"] {
+            let .Some(r) = w.rect_of(if name == "pan" { panel_part("level", "pan").child("slider") } else { head_part(row, name) }) else { assert false; return }
+            app.keys_down = 0
+            w.input(mut app, ui.Input.Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 })
+            assert app.pointer_shape(w) is .Sideways
+            app.keys_down = KEY_OPTION
+            assert app.pointer_shape(w) is .Arrow
+            app.keys_down = 0
+        }
+        let (on, off) = (0u64, 0u64)
+        for i in 0..4u64 {
+            let .Some(r) = w.rect_of(chassis.child("tracks").index(i).child("lanebox").child("lane")) else { assert false; return }
+            for k in 0..200u64 {
+                let u = (k.to_f32() + 0.5) / 200.0
+                w.input(mut app, ui.Input.Move { x: r.x + u * r.w, y: r.y + r.h * 0.5 })
+                let shape = app.pointer_shape(w)
+                let there = app.block_at(i, app.view.from_beat + u.to_f64() * app.view.span_beats).is_some() && !note_part_readonly(app.song.parts[i])
+                assert if there { shape is .Open } else { shape is .Arrow }
+                for (keys, want) in [(KEY_SHIFT, HandShape.Arrow), (KEY_CMD, HandShape.Arrow), (KEY_OPTION, HandShape.Plus), (KEY_OPTION | KEY_SHIFT, HandShape.Arrow)] {
+                    app.keys_down = keys
+                    assert app.pointer_shape(w) == if there { want } else { HandShape.Arrow }
+                }
+                app.keys_down = 0
+                if there { on = on + 1 } else { off = off + 1 }
+            }
+        }
+        assert on > 10 && off > 10
+        for i in 0..4u64 { app.song.parts[i].locked = true }
+        assert app.pointer_shape(w) is .Arrow
+        for i in 0..4u64 { app.song.parts[i].locked = false }
+        let .Some(l) = w.rect_of(chassis.child("line")) else { assert false; return }
+        let held = 0u64
+        for k in 0..60u64 {
+            w.input(mut app, ui.Input.Move { x: l.x + 700.0, y: l.y - 20.0 + k.to_f32() })
+            if app.pointer_shape(w) is .UpDown { held = held + 1 }
+        }
+        assert held >= 8
+    }
+}
+
+test "over the two ends of the loop the pointer says that they are pulled sideways, between them and below it does not" {
+    provide { std.sys.Host } {
+        let app = new_open("growl", .Light)?
+        app.settling = false
+        app.loop_start_beat = 8.0
+        app.loop_end_beat = 24.0
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<StudioMsg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        let _ = w.step(app, mut sh, ui.OutlineText { advance: 7.5 })
+        let .Some(r) = w.rect_of(ui.key("window").child("root").child("chassis").child("ruler").child("bars").child("ticks")) else { assert false; return }
+        let spots: [(f64, f32, HandShape); 4] = [(8.0, 3.0, HandShape.Sideways), (24.0, 3.0, HandShape.Sideways), (16.0, 3.0, HandShape.Arrow), (8.0, LOOP_H + 2.0, HandShape.Arrow)]
+        for (beat, y, want) in spots {
+            w.input(mut app, ui.Input.Move { x: r.x + app.view.beat_to_x(beat, r.w), y: r.y + y })
+            assert app.pointer_shape(w) == want
+        }
+    }
+}

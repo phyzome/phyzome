@@ -1,0 +1,80 @@
+namespace command
+
+// What was typed, taken apart by the table.
+
+struct Asked { of: Command, plain: Vec<str>, options: Vec<(str, str)> }
+fn Asked.option(a: Asked, name: str) -> Option<str> { for (n, v) in a.options { if n == name { return .Some(v.clone()) } }; .None }
+fn Asked.has(a: Asked, name: str) -> bool { a.option(name).is_some() }
+/// The word at this place, "" if there is none.
+fn Asked.word(a: Asked, i: u64) -> str { if i < a.plain.len() { a.plain[i].clone() } else { "" } }
+
+/// Whether --json was said. It may stand anywhere, and is known before anything else is, so that a refusal has that form too.
+fn wants_json(args: Vec<str>) -> bool { args.contains("--json") }
+
+fn asked(args: Vec<str>) -> Asked fails { No } {
+    let word = ""
+    let rest: Vec<str> = []
+    for a in args { if a == "--json" { continue }; if word == "" { word = a.clone() } else { rest.push(a.clone()) } }
+    if word == "" || word == "--help" || word == "-h" { word = "help" }
+    if word == "--version" || word == "-V" || word == "-v" { word = "version" }
+    let of = command_of(word) ?? { fail no(word, "is no command", "there are ${std.text.join(command_names(), ", ")}", if nearest(word, command_names()) is .Some(x) { "did you mean phyzome $x? phyzome help $x shows how it is used; phyzome help lists them all" } else { "take one of these; phyzome help shows what each does" }) }
+    let q = Asked { of: move of, plain: [], options: [] }
+    let i = 0u64
+    while i < rest.len() {
+        let a = rest[i].clone()
+        i = i + 1
+        if a == "--help" || a == "-h" { return Asked { of: command_of("help") ?? { fail no("help", "is not there", "", "") }, plain: [q.of.id.clone()], options: [] } }
+        if !a.starts_with("--") || a.len() == 2 { q.plain.push(a); continue }
+        let (name, value) = (a[2..a.len()].clone(), Option<str>.None)
+        if cut_at(name, "=") is .Some((n, v)) { name = n; value = .Some(v) }
+        name = other_name(name)
+        let (known, names): (bool, Vec<str>) = (false, [])
+        // One track or several: either word will do.
+        for o in q.of.options { if o.name == "${name}s" || "${o.name}s" == name { name = o.name.clone() } }
+        for o in q.of.options {
+            names.push("--${o.name}")
+            if o.name != name { continue }
+            known = true
+            if o.value == "" { value = .Some("") } else if value.is_none() {
+                if i >= rest.len() || rest[i].starts_with("--") { fail no("--$name", "needs something behind it", "${o.value}: ${o.about}", "for example: phyzome ${q.of.example}") }
+                value = .Some(rest[i].clone())
+                i = i + 1
+            }
+        }
+        if !known { fail no("--$name", "is no option of ${q.of.id}", if names.is_empty() { "${q.of.id} has none" } else { "there are ${std.text.join(names, ", ")}, --json" }, if nearest("--$name", names) is .Some(x) { "did you mean $x?" } else { "phyzome help ${q.of.id} shows what each does" }) }
+        if q.has(name) { fail no("--$name", "is there twice", "once", "say it once") }
+        q.options.push((name, value ?? ""))
+    }
+    if q.plain.len() < q.of.least || q.plain.len() > q.of.most {
+        fail no(q.of.id, if q.plain.len() < q.of.least { "needs more: something is missing" } else { "has too much behind it: \"${q.plain[q.of.most]}\"" }, "phyzome ${q.of.form}", "for example: phyzome ${q.of.example}")
+    }
+    move q
+}
+priv fn other_name(n: str) -> str {
+    for (other, own) in [("part", "track"), ("parts", "tracks"), ("bpm", "tempo"), ("name", "track"), ("note", "notes"), ("bar", "bars"), ("seconds", "length"), ("duration", "length"), ("fade-out", "fade"), ("without_missing", "without-missing")] { if n == other { return own.clone() } }
+    n.clone()
+}
+/// One name is taken for both: `--track bass` where several may stand, and the other way round.
+fn Asked.names(a: Asked, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.option(name) is .Some(t) { for x in t.split(",") { if x.trim() != "" { out.push(x.trim()) } } }
+    out
+}
+/// The two bars of --bars, or none.
+fn Asked.bars(a: Asked, name: str, most: u64) -> Option<(u64, u64)> fails { No } {
+    let .Some(t) = a.option(name) else { return .None }
+    .Some(bars_of(t, name, most)?)
+}
+fn bars_of(t: str, name: str, most: u64) -> (u64, u64) fails { No } {
+    let (x, y) = cut_at(t, "-") ?? (t.clone(), t.clone())
+    let (from, to) = (whole(x) ?? 0, whole(y) ?? 0)
+    if from < 1 || to < from || to > most { fail no("--$name", "is $t", "bars 1 to $most, the first one first", "for example --$name ${if most > 1 { "1-${std.num.min(most, 4)}" } else { "1" }}") }
+    (from, to)
+}
+fn whole(t: str) -> Option<u64> { .Some(std.num.parse_u64(t.trim()) catch { _ => return .None }) }
+fn Asked.number(a: Asked, name: str, low: f64, high: f64) -> Option<f64> fails { No } {
+    let .Some(t) = a.option(name) else { return .None }
+    let x = std.num.parse_f64(t.trim()) catch { _ => fail no("--$name", "is $t, and that is no number", "${short_number("$low")} to ${short_number("$high")}", "write it like --$name ${short_number("${std.f64.max(low, std.f64.min(high, 10.0))}")}") }
+    if !(x >= low && x <= high) { fail no("--$name", "is $t, and that is outside its limits", "${short_number("$low")} to ${short_number("$high")}", "choose a number from ${short_number("$low")} to ${short_number("$high")}") }
+    .Some(x)
+}

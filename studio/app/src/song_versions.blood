@@ -1,0 +1,211 @@
+namespace app
+
+// The earlier versions of a song by the command line: `--versions` lists them, `--version N --out` writes one to a new file.
+// Those of a song of now are told by the package `versions`. Those of a song from an early PHYZOME are only read here:
+// song.json has "song versions/", and versions.jsonl in it has one line for each version: when, who, what, and either the pieces
+// that changed or the name of a whole copy beside it. A line carries its own length and checksum; one that does not check out
+// is passed by. Nothing writes them any more.
+
+@derive(std.Json)
+pub struct Version {
+    pub n: u64,
+    pub time: str,
+    pub who: str,
+    /// first, edit, undo, redo, outside, put back
+    pub made: str,
+    /// One Undo step with the version before it: one movement of the hand made both.
+    pub join: bool,
+    /// Versions before this one that were kept but never reached the song.
+    pub never: Vec<u64>,
+    /// The words Undo says for it.
+    pub label: str,
+    pub what: str,
+    /// Of the whole song as it was then.
+    pub size: u64,
+    pub sum: u64,
+    pub whole: str,
+    /// Each is "SKIP CUT TEXT": SKIP bytes past the end of the last one stay, CUT bytes go, TEXT comes in.
+    pub cuts: Vec<str>,
+}
+
+priv const MARK: str = ",\"check\":\""
+priv const LOG: str = "versions.jsonl"
+
+/// The file a link leads to: it is the song, and its versions stand beside it.
+pub fn real_song(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+pub fn versions_folder(song: str) -> str {
+    if song.ends_with(".json") { "${song[0..song.len() - 5u64]} versions" } else { "${song} versions" }
+}
+
+priv fn version_of(line: str) -> Option<Version> {
+    let at = try { std.text.rfind(line, MARK)? } catch { std.NotFound { .. } => return .None }
+    let body: view str = line[0..at]
+    if !(line[at..line.len()] == "${MARK}${body.len()} ${std.hash.crc32c(body)}\"}") { return .None }
+    let json = "${body}}"
+    try { .Some(std.json.decode<Version>(json)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// The versions in this piece of a log, after those with numbers up to `before`, and how many lines do not check out.
+priv fn lines_in(text: str, before: u64) -> (Vec<Version>, u64) {
+    let out: Vec<Version> = Vec.new()
+    let (bad, last, at) = (0u64, before, 0u64)
+    while at < text.len() {
+        let end = versions.line_stop(text, at)
+        if end > at {
+            let e = if end - at > versions.LINE_MOST { Option<Version>.None } else { version_of(text[at..end]) }
+            let good = if e is .Some(x) { versions.number_fits(x.n, last) } else { false }
+            if good { if move e is .Some(x) { last = std.num.max(last, x.n); out.push(move x) } } else { bad = bad + 1u64 }
+        }
+        at = end + 1u64
+    }
+    (move out, bad)
+}
+
+priv fn number_of(t: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(t)?) } catch { _ => .None }
+}
+
+priv fn cut_of(c: str) -> Option<(u64, u64, str)> {
+    let a = try { std.text.find(c, " ")? } catch { std.NotFound { .. } => return .None }
+    let b = try { std.text.find_from(c, " ", a + 1u64)? } catch { std.NotFound { .. } => return .None }
+    let (first, second) = (number_of(c[0..a]), number_of(c[a + 1u64..b]))
+    let .Some(skip) = first else { return .None }
+    let .Some(cut) = second else { return .None }
+    let put = c[b + 1u64..c.len()].clone()
+    .Some((skip, cut, move put))
+}
+
+/// The song as it was at `v`, from the one before it. None when it cannot be told truly.
+priv fn rebuild(folder: str, before: str, known: bool, v: Version) -> Option<str> needs { std.sys.Fs } {
+    let next = if v.whole != "" {
+        let .Some(copy) = versions.kept_copy(folder, v.whole, v.size) else { return .None }
+        move copy
+    } else {
+        if !known { return .None }
+        // Not the size the line claims: it may be any number.
+        let out = std.bytes.Bytes.with_capacity(before.len())
+        let old = std.bytes.of_str(before)
+        let at: u64 = 0u64
+        for c in v.cuts {
+            let .Some((skip, cut, put)) = cut_of(c) else { return .None }
+            if at > old.len() || skip > old.len() - at || cut > old.len() - at - skip { return .None }
+            out.push_bytes(old[at..at + skip])
+            out.push_str(put)
+            at = at + skip + cut
+        }
+        out.push_bytes(old[at..old.len()])
+        try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+    }
+    if next.len() != v.size || std.hash.crc32c(next).to_u64() != v.sum { return .None }
+    .Some(move next)
+}
+
+fn write_new(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+/// The lines of versions.jsonl that check out, and how many do not.
+pub fn versions_list(folder: str) -> (Vec<Version>, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = versions.open_kept(folder, LOG, false)?
+    defer std.sys.Fs.close_quiet(move fd)
+    lines_in(versions.read_log(fd, 0u64)?, 0u64)
+}
+
+/// Version `n` as it was.
+pub fn version_text(folder: str, n: u64) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (all, _) = versions_list(folder)?
+    let want: u64 = 0u64
+    while want < all.len() && all[want].n != n { want = want + 1u64 }
+    if want == all.len() { return .None }
+    let from = want
+    while from > 0u64 && all[from].whole == "" { from = from - 1u64 }
+    let text = ""
+    let known = false
+    for i in from..want + 1u64 {
+        match rebuild(folder, text, known, all[i]) { .Some(t) => { text = move t; known = true }, .None => { known = false } }
+    }
+    if known { .Some(move text) } else { .None }
+}
+
+/// `--versions SONG` and `--version N --out FILE SONG`: no window, no sound. None: not one of these.
+pub fn versions_command(args: Vec<str>) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio } {
+    let list = false
+    let number: Option<str> = .None
+    let out: Option<str> = .None
+    let song: Option<str> = .None
+    let asked = false
+    for a in args { if a == "--versions" || a == "--version" { asked = true } }
+    if !asked { return .None }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        let more = i + 1u64 < args.len()
+        if a == "--versions" { list = true }
+        else if a == "--version" && more { number = .Some(args[i + 1u64].clone()); i = i + 1u64 }
+        else if a == "--out" && more { out = .Some(args[i + 1u64].clone()); i = i + 1u64 }
+        else if song.is_none() && !a.starts_with("-") { song = .Some(a.clone()) }
+        else { return .Some(say_error("not understood: ${a}")) }
+        i = i + 1u64
+    }
+    let .Some(song_path) = song else { return .Some(say_error("which song? --versions SONG")) }
+    let folder = versions_folder(real_song(song_path))
+    let code = try {
+        if list && number.is_none() {
+            let (all, bad) = versions_list(folder)?
+            // A song: its versions are told by the package that keeps them.
+            if all.is_empty() && bad > 0u64 {
+                let (told, still) = versions.versions_list(folder)?
+                if !told.is_empty() { bad = still }
+                let missed: Vec<u64> = Vec.new()
+                for e in told { for n in e.never { missed.push(n) } }
+                let hand = 0u64
+                for e in told {
+                    let joined = if e.join || (e.hand != 0u64 && e.hand == hand) { " (one Undo with the one before)" } else { "" }
+                    let lost = if missed.contains(e.n) { " (never reached the song)" } else { "" }
+                    std.sys.Stdio.write_out("${e.n}\t${e.time}\t${one.on_a_line(e.who)}\t${one.on_a_line(e.what)}${joined}${lost}\n")?
+                    hand = e.hand
+                }
+            }
+            let never: Vec<u64> = Vec.new()
+            for e in all { for n in e.never { never.push(n) } }
+            for e in all {
+                let joined = if e.join { " (one Undo with the one before)" } else { "" }
+                let lost = if never.contains(e.n) { " (never reached the song)" } else { "" }
+                std.sys.Stdio.write_out("${e.n}\t${e.time}\t${e.who}\t${e.what}${joined}${lost}\n")?
+            }
+            if bad > 0u64 { let _ = say_error("${bad} unfinished or damaged lines were passed by") }
+            0u8
+        } else {
+            match (number, out) {
+                (.Some(word), .Some(to)) => {
+                    let n = std.num.parse_u64(word) ?? 0u64
+                    let text = version_text(folder, n)?
+                    if text.is_none() { text = versions.version_text(folder, n)? }
+                    match move text {
+                        .Some(text) => {
+                            // Never over a file that is there, so never over the song.
+                            write_new(to, text)?
+                            0u8
+                        },
+                        .None => say_error("version ${word} is not there, or cannot be read"),
+                    }
+                },
+                _ => say_error("--version N --out FILE SONG"),
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => say_error(if kind is .Exists { "that file is there already, and is left alone: ${path}" } else { "cannot read or write: ${path}" }),
+    }
+    .Some(code)
+}
+
+priv fn say_error(why: str) -> u8 needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_err_bytes("${why}\n")? } catch { std.sys.IoError { .. } => () }
+    2u8
+}

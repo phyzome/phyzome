@@ -1,0 +1,249 @@
+namespace push_drive
+
+// A drive for a chain of effects: guitar, bass, voice, whole groups. Dirt adds
+// tones above every tone; what would lie above 24 kHz comes back down as tones
+// nobody played. So the bend works at four times the rate, and gives the mean of
+// its curve between two samples instead of the curve at one of them, which takes
+// off most of what is still too high there.
+//
+// Everything is done frame by frame, so rows of any length give the same samples.
+
+/// So many frames later than it came in does the sound come out, the part that
+/// is not driven too: both can be mixed.
+pub const PUSH_LATE: u64 = 31
+/// The peak at which loudness is kept, -12 dB: a take that is played firmly.
+pub const FIRM: f32 = 0.25
+
+// What lies between two samples, from the last 32: four numbers for each.
+priv const UP: [f32; 128] = [
+    -6.66870399e-05, 0.0, 0.0, 0.0, 0.000262846482, 0.000139951649, 7.78983828e-19, -7.15810879e-05,
+    -0.000671213132, -0.000384078514, -7.43597806e-19, 0.000241036656, 0.00141323764, 0.000840395348, -1.94414926e-18, -0.000579782533,
+    -0.0026461369, -0.00161350764, -2.87596563e-18, 0.00117978178, 0.00456697222, 0.0028353812, 1.71814295e-17, -0.00215893995,
+    -0.00741941341, -0.00466942217, -7.17567935e-18, 0.00366426149, 0.0115079554, 0.00731874947, 1.02360658e-17, -0.00587753844,
+    -0.0172293414, -0.0110444094, -1.38479654e-17, 0.00902759534, 0.0251422687, 0.0162057283, 1.78885377e-17, -0.0134173928,
+    -0.0361257066, -0.0233511084, -2.21721664e-17, 0.0194843158, 0.051763431, 0.0334338337, 2.64621924e-17, -0.0279387718,
+    -0.0754038999, -0.0483845426, -3.04904308e-17, 0.04010946, 0.115778025, 0.0729433988, 3.39824477e-17, -0.0589373832,
+    -0.20509329, -0.122780138, -3.66855645e-17, 0.0926296941, 0.634212694, 0.29756057, 3.83959868e-17, -0.175852231,
+    0.634212694, 0.899458889, 0.999992087, 0.899458889, -0.20509329, -0.175852231, 3.83959868e-17, 0.29756057,
+    0.115778025, 0.0926296941, -3.66855645e-17, -0.122780138, -0.0754038999, -0.0589373832, 3.39824477e-17, 0.0729433988,
+    0.051763431, 0.04010946, -3.04904308e-17, -0.0483845426, -0.0361257066, -0.0279387718, 2.64621924e-17, 0.0334338337,
+    0.0251422687, 0.0194843158, -2.21721664e-17, -0.0233511084, -0.0172293414, -0.0134173928, 1.78885377e-17, 0.0162057283,
+    0.0115079554, 0.00902759534, -1.38479654e-17, -0.0110444094, -0.00741941341, -0.00587753844, 1.02360658e-17, 0.00731874947,
+    0.00456697222, 0.00366426149, -7.17567935e-18, -0.00466942217, -0.0026461369, -0.00215893995, 1.71814295e-17, 0.0028353812,
+    0.00141323764, 0.00117978178, -2.87596563e-18, -0.00161350764, -0.000671213132, -0.000579782533, -1.94414926e-18, 0.000840395348,
+    0.000262846482, 0.000241036656, -7.43597806e-19, -0.000384078514, -6.66870399e-05, -7.15810879e-05, 7.78983828e-19, 0.000139951649,
+]
+// And back: flat to 20 kHz, 84 dB down from 28 kHz.
+priv const DOWN: [f32; 128] = [
+    -1.667176e-05, -1.7895272e-05, 1.94745957e-19, 3.49879121e-05, 6.57116205e-05, 6.02591639e-05, -1.85899451e-19, -9.60196286e-05,
+    -0.000167803283, -0.000144945633, -4.86037314e-19, 0.000210098837, 0.000353309411, 0.000294945445, -7.18991407e-19, -0.000403376911,
+    -0.000661534226, -0.000539734988, 4.29535737e-18, 0.000708845299, 0.00114174306, 0.000916065374, -1.79391984e-18, -0.00116735554,
+    -0.00185485335, -0.00146938461, 2.55901646e-18, 0.00182968737, 0.00287698884, 0.00225689884, -3.46199134e-18, -0.00276110235,
+    -0.00430733534, -0.00335434819, 4.47213442e-18, 0.00405143208, 0.00628556718, 0.00487107896, -5.54304161e-18, -0.0058377771,
+    -0.00903142665, -0.00698469296, 6.61554809e-18, 0.00835845843, 0.0129408577, 0.010027365, -7.62260771e-18, -0.0120961356,
+    -0.018850975, -0.0147343458, 8.49561192e-18, 0.0182358497, 0.0289445063, 0.0231574235, -9.17139113e-18, -0.0306950346,
+    -0.0512733226, -0.0439630577, 9.59899671e-18, 0.0743901424, 0.158553174, 0.224864722, 0.249998022, 0.224864722,
+    0.158553174, 0.0743901424, 9.59899671e-18, -0.0439630577, -0.0512733226, -0.0306950346, -9.17139113e-18, 0.0231574235,
+    0.0289445063, 0.0182358497, 8.49561192e-18, -0.0147343458, -0.018850975, -0.0120961356, -7.62260771e-18, 0.010027365,
+    0.0129408577, 0.00835845843, 6.61554809e-18, -0.00698469296, -0.00903142665, -0.0058377771, -5.54304161e-18, 0.00487107896,
+    0.00628556718, 0.00405143208, 4.47213442e-18, -0.00335434819, -0.00430733534, -0.00276110235, -3.46199134e-18, 0.00225689884,
+    0.00287698884, 0.00182968737, 2.55901646e-18, -0.00146938461, -0.00185485335, -0.00116735554, -1.79391984e-18, 0.000916065374,
+    0.00114174306, 0.000708845299, 4.29535737e-18, -0.000539734988, -0.000661534226, -0.000403376911, -7.18991407e-19, 0.000294945445,
+    0.000353309411, 0.000210098837, -4.86037314e-19, -0.000144945633, -0.000167803283, -9.60196286e-05, -1.85899451e-19, 6.02591639e-05,
+    6.57116205e-05, 3.49879121e-05, 1.94745957e-19, -1.7895272e-05, -1.667176e-05, 0.0, 0.0, 0.0,
+]
+
+priv const SINE: [f32; 32] = [
+    0.0980171403, 0.290284677, 0.471396737, 0.634393284, 0.773010453, 0.881921264, 0.956940336, 0.995184727,
+    0.995184727, 0.956940336, 0.881921264, 0.773010453, 0.634393284, 0.471396737, 0.290284677, 0.0980171403,
+    -0.0980171403, -0.290284677, -0.471396737, -0.634393284, -0.773010453, -0.881921264, -0.956940336, -0.995184727,
+    -0.995184727, -0.956940336, -0.881921264, -0.773010453, -0.634393284, -0.471396737, -0.290284677, -0.0980171403,
+]
+/// What the drive remembers.
+pub struct Push {
+    up_l: [f32; 64], up_r: [f32; 64], down_l: [f32; 256], down_r: [f32; 256],
+    at: u64, turn: u64, fresh: bool, quiet: u64,
+    // The last sample before the bend, and its root.
+    last_l: f32, root_l: f32, last_r: f32, root_r: f32,
+    // How loud it is, and how far the supply has sunk under it.
+    env: f32, sunk: f32,
+    dc_l: f32, dc_r: f32, mix: f32,
+    // Whether both sides have been the same so far. Then only the left one is worked
+    // out, and what the right one remembers is out of date.
+    alike: bool,
+    // amount, hardness, lean and give, where they are on their way.
+    asked: [f32; 4],
+    // gain, level, hardness, lean, give: now, in a frame more, and where they go.
+    now: [f32; 5], by: [f32; 5], goal: [f32; 5],
+}
+
+pub fn push_new() -> Push {
+    Push { up_l: [0.0; 64], up_r: [0.0; 64], down_l: [0.0; 256], down_r: [0.0; 256], at: 0, turn: 0, fresh: true, quiet: 64,
+        last_l: 0.0, root_l: 1.0, last_r: 0.0, root_r: 1.0, env: 0.0, sunk: 0.0, dc_l: 0.0, dc_r: 0.0, mix: 1.0, alike: true,
+        asked: [-1.0; 4], now: [0.0; 5], by: [0.0; 5], goal: [0.0; 5] }
+}
+/// Whether nothing is left in it.
+pub fn push_rests(q: Push) -> bool { q.quiet >= 64 && q.env == 0.0 && q.sunk == 0.0 && q.dc_l == 0.0 && q.dc_r == 0.0 }
+/// As if it had never been played.
+pub fn push_fresh(mut q: Push) { q = push_new() }
+
+/// How much louder it goes into the bend: -6 to 42 dB.
+priv fn gain_of(amount: f32) -> f32 { std.f64.exp2((8.0 * amount - 1.0).to_f64()).to_f32() }
+// How far the supply sinks under a load, 0 to 1, and what is left of it then.
+priv fn load_of(driven: f32) -> f32 { driven / (1.0 + driven) }
+priv fn left_of(give: f32, sunk: f32) -> f32 { 1.0 - 0.55 * give * sunk }
+// How far off its middle the bend works: further when it is pushed.
+priv fn off_of(lean: f32, sunk: f32) -> f32 { lean * (0.35 + 0.45 * sunk) }
+priv fn bent(x: f32, hard: f32) -> f32 { (1.0 - hard) * x / (1.0 + x * x).sqrt() + hard * std.f32.min(std.f32.max(x, -1.0), 1.0) }
+
+/// What brings a firm tone back to the level it came in with: one turn of a
+/// sine goes through the bend.
+priv fn level_of(gain: f32, hard: f32, lean: f32, give: f32) -> f32 {
+    let sunk = load_of(gain * FIRM)
+    let (left, off) = (left_of(give, sunk), off_of(lean, sunk))
+    let (sum, power) = (0.0f32, 0.0f32)
+    for n in 0..32u64 {
+        let y = left * bent(SINE[n] * FIRM * gain / left + off, hard)
+        sum = sum + y
+        power = power + y * y
+    }
+    let mean = sum / 32.0
+    FIRM * 0.70710678 / std.f32.max(power / 32.0 - mean * mean, 0.0000000001).sqrt()
+}
+
+priv fn push_asked(mut q: Push, asked: [f32; 4]) {
+    // A knob that jumps goes all the way in 10 ms at the soonest, or at once where nothing sounds.
+    let still = q.fresh || push_rests(q)
+    let next = asked
+    if !still { for i in 0..4 { next[i] = q.asked[i] + std.f32.min(std.f32.max(asked[i] - q.asked[i], -0.034), 0.034) } }
+    if q.fresh || next != q.asked {
+        q.asked = next
+        let asked = next
+        let gain = gain_of(asked[0])
+        q.goal = [gain, level_of(gain, asked[1], asked[2], asked[3]), asked[1], asked[2], asked[3]]
+    }
+    if still { q.now = q.goal; q.fresh = false }
+    for i in 0..5 { q.by[i] = (q.goal[i] - q.now[i]) / 16.0 }
+}
+
+@inline(always)
+priv fn k4(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+@inline(always)
+priv fn fine(x: f32) -> f32 { if x.abs() < 1000000.0 { x } else { 0.0 } }
+
+/// The mean of |x| on the way from `p` to `q`.
+@inline(always)
+priv fn mean_size(p: simd<f32, 4>, q: simd<f32, 4>) -> simd<f32, 4> {
+    let s = std.simd.f32x4.abs(p) + std.simd.f32x4.abs(q)
+    std.simd.f32x4.select(p * q >= k4(0.0), s * k4(0.5), k4(0.5) * (p * p + q * q) / s)
+}
+
+/// Four samples out of one frame, through the bend, and one frame back.
+@inline(always)
+priv fn push_side(mut up: [f32; 64], mut down: [f32; 256], at: u64, mut last: f32, mut root: f32, x: f32, gain: f32, hard: f32, off: f32, rest: f32) -> f32 {
+    up[at] = x
+    up[at + 32] = x
+    let (a, b, c, d) = (k4(0.0), k4(0.0), k4(0.0), k4(0.0))
+    let j = 0u64
+    while j < 32 {
+        a = a + std.simd.f32x4.load_slice(UP[..], 4 * j) * k4(up[at + 1 + j])
+        b = b + std.simd.f32x4.load_slice(UP[..], 4 * j + 4) * k4(up[at + 2 + j])
+        c = c + std.simd.f32x4.load_slice(UP[..], 4 * j + 8) * k4(up[at + 3 + j])
+        d = d + std.simd.f32x4.load_slice(UP[..], 4 * j + 12) * k4(up[at + 4 + j])
+        j = j + 4
+    }
+    let now = std.simd.f32x4.min(std.simd.f32x4.max(((a + b) + (c + d)) * k4(gain) + k4(off), k4(-512.0)), k4(512.0))
+    let roots = std.simd.f32x4.sqrt(k4(1.0) + now * now)
+    let (n, r) = (now.to_array(), roots.to_array())
+    let before = std.simd.f32x4.from_array([last, n[0], n[1], n[2]])
+    let round = (before + now) / (std.simd.f32x4.from_array([root, r[0], r[1], r[2]]) + roots)
+    let sharp = k4(0.5) * (mean_size(before + k4(1.0), now + k4(1.0)) - mean_size(before - k4(1.0), now - k4(1.0)))
+    last = n[3]
+    root = r[3]
+    let y = round + k4(hard) * (sharp - round) - k4(rest)
+    std.simd.f32x4.store_slice(y, mut down[..], 4 * at)
+    std.simd.f32x4.store_slice(y, mut down[..], 4 * at + 128)
+    let (e, f) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0))
+    let i = 0u64
+    while i < 128 {
+        e = e + std.simd.f32x8.load_slice(DOWN[..], i) * std.simd.f32x8.load_slice(down[..], 4 * at + 4 + i)
+        f = f + std.simd.f32x8.load_slice(DOWN[..], i + 8) * std.simd.f32x8.load_slice(down[..], 4 * at + 12 + i)
+        i = i + 16
+    }
+    let s = std.simd.f32x8.to_array(e + f)
+    ((s[0] + s[4]) + (s[1] + s[5])) + ((s[2] + s[6]) + (s[3] + s[7]))
+}
+
+// The sides go apart: the right one takes over what both had in common.
+@inline(never)
+priv fn parts(mut q: Push) {
+    q.alike = false
+    q.up_r = q.up_l
+    q.down_r = q.down_l
+    q.last_r = q.last_l
+    q.root_r = q.root_l
+    q.dc_r = q.dc_l
+}
+
+/// One row through the drive. `k` holds its knobs, frame by frame:
+///   amount    0 to 1, from as good as clean to 48 dB more
+///   hardness  0 to 1, how suddenly the bend sets in
+///   lean      0 to 1, how lopsided it is: from a row of odd tones to all of them
+///   give      0 to 1, how far it gives way to loud notes, and comes back after
+///   mix       0 to 1, how much of it is heard beside the sound as it came
+/// A firm tone keeps its level within 0.2 dB up to 2 kHz (mixed half and half,
+/// 0.3 dB in the lowest octave); higher up its own
+/// overtones leave the hearing range and it loses up to 1.1 dB. The loudest tone
+/// that does not belong stays 66 dB down for tones up to 1 kHz at full drive, some
+/// 50 dB from 4 kHz on, 41 dB at 19 kHz.
+/// It costs 12 microseconds for 256 frames of both sides.
+@inline(never)
+pub fn push_row(mut q: Push, k: [[f32; 16]], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    for n in 0..count {
+        if q.turn == 0 { q.now = q.goal; push_asked(mut q, [k[0][n], k[1][n], k[2][n], k[3][n]]) }
+        q.turn = (q.turn + 1) % 16
+        for i in 0..5 { q.now[i] = q.now[i] + q.by[i] }
+        let (x, z) = (fine(left[n]), fine(right[n]))
+        let loud = std.f32.max(x.abs(), z.abs())
+        let wakes = loud > 0.0 && q.quiet >= 64
+        if loud > 0.0 { q.quiet = 0 } else if push_rests(q) { left[n] = 0.0; right[n] = 0.0; continue } else { q.quiet = q.quiet + 1 }
+        // Up in a millisecond, down in 40; the supply sinks in 12 and is back in 160.
+        q.env = q.env + (if loud > q.env { 0.0206 } else { 0.00052 }) * (loud - q.env)
+        if q.env < 0.00001 { q.env = 0.0 }
+        let load = load_of(q.now[0] * q.env)
+        q.sunk = q.sunk + (if load > q.sunk { 0.001735 } else { 0.0001302 }) * (load - q.sunk)
+        if q.sunk < 0.00001 { q.sunk = 0.0 }
+        let there = left_of(q.now[4], q.sunk)
+        let off = off_of(q.now[3], q.sunk)
+        let rest = bent(off, q.now[2])
+        let gain = q.now[0] / there
+        if wakes { q.last_l = off; q.last_r = off; q.root_l = (1.0 + off * off).sqrt(); q.root_r = q.root_l }
+        if q.alike && x.to_bits() != z.to_bits() { parts(mut q) }
+        if q.alike {
+            // As below, for a sound that is the same on both sides, to the last bit.
+            let l = push_side(mut q.up_l, mut q.down_l, q.at, mut q.last_l, mut q.root_l, x, gain, q.now[2], off, rest) * there * q.now[1]
+            q.dc_l = q.dc_l + 0.000654 * (l - q.dc_l)
+            if q.dc_l.abs() < 0.0000001 { q.dc_l = 0.0 }
+            q.mix = if wakes { k[4][n] } else { q.mix + 0.0104 * (k[4][n] - q.mix) }
+            let dry = q.up_l[q.at + 1]
+            left[n] = dry + q.mix * (l - q.dc_l - dry)
+            right[n] = left[n]
+            q.at = (q.at + 1) % 32
+            continue
+        }
+        let l = push_side(mut q.up_l, mut q.down_l, q.at, mut q.last_l, mut q.root_l, x, gain, q.now[2], off, rest) * there * q.now[1]
+        let r = push_side(mut q.up_r, mut q.down_r, q.at, mut q.last_r, mut q.root_r, z, gain, q.now[2], off, rest) * there * q.now[1]
+        // A lopsided bend moves the middle: below 5 Hz nothing is let through.
+        q.dc_l = q.dc_l + 0.000654 * (l - q.dc_l)
+        q.dc_r = q.dc_r + 0.000654 * (r - q.dc_r)
+        if q.dc_l.abs() < 0.0000001 { q.dc_l = 0.0 }
+        if q.dc_r.abs() < 0.0000001 { q.dc_r = 0.0 }
+        // At once where nothing sounded, else within some 10 ms.
+        q.mix = if wakes { k[4][n] } else { q.mix + 0.0104 * (k[4][n] - q.mix) }
+        let mix = q.mix
+        let (dry_l, dry_r) = (q.up_l[q.at + 1], q.up_r[q.at + 1])
+        left[n] = dry_l + mix * (l - q.dc_l - dry_l)
+        right[n] = dry_r + mix * (r - q.dc_r - dry_r)
+        q.at = (q.at + 1) % 32
+    }
+}

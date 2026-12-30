@@ -1,0 +1,31 @@
+namespace app
+
+test "between two repeats of an echo playing goes on: as long as the slowest echo of the song waits" {
+    provide { std.sys.Host } {
+        for (block, seconds) in [("{\"as\":\"e\",\"do\":\"echo\",\"beats\":4}", 4.0f64), ("{\"as\":\"e\",\"do\":\"echo\"}", 0.75), ("{\"as\":\"e\",\"do\":\"echo\",\"beats\":\"far\"}", 3.0),
+            ("{\"as\":\"e\",\"do\":\"echo\",\"beats\":\"far * 2\"}", 8.0), ("{\"as\":\"e\",\"do\":\"worn_echo\",\"seconds\":2.5}", 2.5), ("{\"as\":\"e\",\"do\":\"room\"}", 0.0)] {
+            let song = std.json.Value.parse("{\"sounds\":{\"a\":{\"knobs\":{\"far\":{\"low\":1,\"high\":3}},\"after\":[$block]},\"b\":{\"voice\":[]}}}")?
+            std.test.assert_eq(block, echo_apart(song, 60.0), seconds)
+        }
+    }
+}
+
+test "playing ends early exactly where the file does: not in a copy, nor where a step of the menu has set the end" {
+    provide { std.sys.Host } {
+        let dir = sa_folder("test_playing_ends")?
+        let path = "$dir/song.json"
+        std.sys.Fs.write(path, std.bytes.of_str(new_song("x")))?
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        std.test.assert_eq("the revision", sess.tells_the_end(mut d.app), sess.history.current_revision())
+        std.test.assert_eq("as New made it", d.app.end_open, sess.end_is_open())
+        // The same song elsewhere, where nobody can say who set its end.
+        let there = "$dir/copy.json"
+        let text = new_song("x").replace("256", "128")
+        std.sys.Fs.write(there, std.bytes.of_str(text))?
+        let copy = SongSession.open(there, .None)?
+        let _ = copy.tells_the_end(mut d.app)
+        std.test.assert_eq("a copy", d.app.end_open, false)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

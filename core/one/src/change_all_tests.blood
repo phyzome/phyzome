@@ -1,0 +1,18 @@
+namespace one
+
+priv const SMALL: str = "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":8,\"sounds\":{\"tone\":{\"glide\":60,\"knobs\":{\"level\":{\"name\":\"Level\",\"low\":0,\"high\":1,\"start\":0.5}},\"voice\":[{\"as\":\"w\",\"do\":\"sine\",\"times\":1,\"pitch\":\"key\",\"start\":\"0.25\"},{\"as\":\"g\",\"do\":\"gate\",\"attack\":5,\"release\":50}],\"out\":\"w * g * level\",\"ends\":\"g\"}},\"lines\":{\"bass\":[[0,1,40,100],[1,1,41,100]]},\"parts\":{\"low\":{\"sound\":\"tone\",\"line\":\"bass\"}}}"
+
+test "changes that belong together may cross; the last song counts, and a wrong one is refused" {
+    let song = std.json.Value.parse(SMALL)?
+    // Two notes on one beat are refused in a sound with glide: alone the first of these would be.
+    let cross: [str] = ["{\"set\":\"=lines.bass.0.0\",\"to\":1}", "{\"set\":\"=lines.bass.1.0\",\"to\":2}"]
+    let alone = try { let _ = changed(song, std.json.Value.parse(cross[0])?)?; true } catch { _ => false }
+    assert !alone
+    let (next, plan) = changed_all(song, cross)?
+    assert next.encode().contains("[[1,1,40,100],[2,1,41,100]]")
+    assert plan.parts[0].hits.len() == 2
+    let one_only = try { let _ = changed_all(song, cross[0..1])?; true } catch { Wrong { .. } => false }
+    assert !one_only
+    let (same, _) = changed_all(song, [])?
+    assert same.encode() == song.encode()
+}

@@ -1,0 +1,42 @@
+namespace live
+
+// A block of the song: whole bars of a track. Nothing about blocks is stored: a block is what lies between two bars.
+
+/// The bars `from` to `to` of a part, in beats.
+pub struct BlockAt { pub part: str, pub from: f64, pub to: f64 }
+
+/// The smallest step in time a song knows, in beats.
+const TICK: f64 = 1.0 / 480.0
+
+/// What would give way: how many notes begin where the blocks land and are not moved themselves, and how many ring in and are cut short.
+pub fn notes_in_the_way(info: SongInfo, blocks: Vec<BlockAt>, by: f64, copy: bool) -> (u64, u64) {
+    let (n, cut) = (0u64, 0u64)
+    for p in info.parts {
+        let (outs, ins) = places_of(blocks, p.id, .Some(by), copy)
+        for q in p.notes {
+            let b = q.beat.to_f64()
+            if within_any(b, outs) { continue }
+            if within_any(b, ins) { n = n + 1; continue }
+            for e in ins { if b < e.0 && b + q.len.to_f64() > e.0 + TICK { cut = cut + 1; break } }
+        }
+    }
+    (n, cut)
+}
+
+/// Where this part's blocks leave a gap, and where they land.
+priv fn places_of(blocks: Vec<BlockAt>, part: str, by: Option<f64>, copy: bool) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
+    let outs: Vec<(f64, f64)> = []
+    let ins: Vec<(f64, f64)> = []
+    for b in blocks {
+        if b.part != part { continue }
+        if !copy { outs.push((b.from, b.to)) }
+        if by is .Some(d) { ins.push((b.from + d, b.to + d)) }
+    }
+    (move outs, move ins)
+}
+
+priv fn within_any(b: f64, places: Vec<(f64, f64)>) -> bool {
+    // Less than half a tick before a bar is on the bar.
+    for q in places { if b >= q.0 - TICK * 0.5 && b < q.1 - TICK * 0.5 { return true } }
+    false
+}

@@ -1,0 +1,102 @@
+namespace visuals
+
+priv const TAU_F64_T: f64 = 6.28318530717958647692
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_update(mut s: SpectrumAnalyzer, samples: [f32]) {
+    s.update(samples)
+}
+
+test "an update allocates nothing" {
+    let s = SpectrumAnalyzer.new()
+    let samples: [f32; 512] = [0.0; 512]
+    run_zero_alloc_update(mut s, samples)
+    assert s.band(0) >= 0.0
+}
+
+test "1000 Hz sine wave peaks at expected band and silence decays cleanly" {
+    let s = SpectrumAnalyzer.new()
+    let sine: [f32; 512] = [0.0; 512]
+    for i in 0..FFT_SIZE {
+        let phase = TAU_F64_T * 1000.0 * i.to_f64() / SAMPLE_RATE.to_f64()
+        sine[i] = std.f64.sin(phase).to_f32()
+    }
+
+    s.update(sine)
+    let peak_band: u64 = 0
+    let peak_val: f32 = -1.0
+    for b in 0..SPECTRUM_BANDS {
+        let v = s.band(b)
+        if v > peak_val {
+            peak_val = v
+            peak_band = b
+        }
+    }
+
+    let expected = norm_at_freq(1000.0) * 63.0
+    let diff = (peak_band.to_f32() - expected).abs()
+    assert peak_val > 0.5
+    assert diff <= 1.0
+
+    let silence: [f32; 512] = [0.0; 512]
+    for _ in 0..24u64 {
+        s.update(silence)
+    }
+    assert s.band(peak_band) < 0.05
+
+    s.reset()
+    for b in 0..SPECTRUM_BANDS {
+        assert s.band(b) == 0.0
+    }
+}
+
+test "low-pass filter response matches SVF characteristics" {
+    let low_db = filter_response_db(100.0, 1000.0, 0.5, .Low)
+    assert low_db.abs() < 0.2
+
+    let peak_db = filter_response_db(1000.0, 1000.0, 0.85, .Low)
+    assert peak_db > 4.0
+
+    let high_db = filter_response_db(10000.0, 1000.0, 0.5, .Low)
+    assert high_db < -30.0
+}
+
+test "band-pass and high-pass filter responses match SVF characteristics" {
+    let bp_at_cut = filter_response_db(1000.0, 1000.0, 0.5, .Band)
+    let bp_low = filter_response_db(100.0, 1000.0, 0.5, .Band)
+    let bp_high = filter_response_db(10000.0, 1000.0, 0.5, .Band)
+    assert bp_at_cut.abs() < 0.2
+    assert bp_low < -15.0
+    assert bp_high < -15.0
+
+    let hp_high = filter_response_db(10000.0, 1000.0, 0.5, .High)
+    let hp_low = filter_response_db(100.0, 1000.0, 0.5, .High)
+    assert hp_high.abs() < 0.2
+    assert hp_low < -30.0
+}
+
+test "freq_at_norm and norm_at_freq round-trip accurately" {
+    let freqs: [f32; 7] = [30.0, 100.0, 440.0, 1000.0, 3500.0, 10000.0, 20000.0]
+    for i in 0..7u64 {
+        let f = freqs[i]
+        let rt = freq_at_norm(norm_at_freq(f))
+        let rel_err = ((rt - f) / f).abs()
+        assert rel_err < 0.001
+    }
+    assert norm_at_freq(10.0) == 0.0
+    assert norm_at_freq(30000.0) == 1.0
+    assert (freq_at_norm(0.0) - MIN_HZ).abs() < 0.01
+    assert (freq_at_norm(1.0) - MAX_HZ).abs() < 0.01
+}
+
+test "what is no number is handled safely" {
+    let nan: f32 = 0.0 / 0.0
+    let f = freq_at_norm(nan)
+    assert f >= MIN_HZ && f <= MAX_HZ
+    assert (f - MIN_HZ).abs() < 0.01
+
+    assert norm_at_freq(nan) == 0.0
+
+    let db = filter_response_db(nan, nan, nan, .Low)
+    assert db >= -36.0 && db <= 18.0
+}

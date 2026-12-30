@@ -1,0 +1,97 @@
+namespace versions
+
+/// The log read once, for whoever looks at many versions one after the other to find one that is good for something.
+/// It gives them one by one and keeps those it had to make on the way, so that neighbours are not made again and again.
+/// It ends by itself: a folder may name more than anybody can wait for.
+pub struct Ahead {
+    folder: str,
+    all: Vec<Version>,
+    /// The places in `all`, sorted by the number there; of two with the same number the first is meant, as in `version_text`.
+    places: Vec<u64>,
+    /// The versions from one whole copy on that were made on the way, and their places in `all`.
+    made: Vec<(u64, str)>,
+    /// The whole copy that was begun with last.
+    group: Option<u64>,
+    /// Sizes and sums of those that were no good: the same text again is no better.
+    bad: std.Set<str>,
+    /// Bytes put together and bytes given out since `again`, and how many were given.
+    built: u64,
+    given: u64,
+    /// How many versions were put together in all, also on the way to another: the work done.
+    steps: u64,
+    pub tried: u64,
+}
+
+pub enum Next {
+    /// The version, to be looked at.
+    Text { text: str },
+    /// Damaged, or the same as one that was no good.
+    Not,
+    /// Enough tried.
+    Enough,
+}
+
+const BUILT_MOST: u64 = 268435456
+const GIVEN_MOST: u64 = 134217728
+const TRIED_MOST: u64 = 1000
+const MADE_MOST: u64 = 67108864
+
+pub fn Ahead.of(folder: str) -> Ahead needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (all, _) = versions_list(folder)?
+    let places: Vec<u64> = []
+    for i in 0..all.len() { places.push(i) }
+    places.sort_by_key(|i| all[i].n)
+    Ahead { places: move places, folder: folder.clone(), all: move all, made: [], group: .None, bad: std.Set.new(), built: 0u64, given: 0u64, steps: 0u64, tried: 0u64 }
+}
+
+/// Another search begins, with all its tries.
+pub fn Ahead.again(mut a: Ahead) { a.built = 0u64; a.given = 0u64; a.tried = 0u64 }
+
+/// Version `n`. The first is given whatever it costs.
+pub fn Ahead.text(mut a: Ahead, n: u64) -> Next needs { std.sys.Fs } {
+    let .Some(at) = a.place_of(n) else { return .Not }
+    if a.bad.contains(mark_of(a.all[at])) { return .Not }
+    if a.tried >= TRIED_MOST || a.given >= GIVEN_MOST || a.built >= BUILT_MOST { return .Enough }
+    a.tried = a.tried + 1u64
+    let .Some(text) = a.make(at) else { return .Not }
+    a.given = a.given + text.len()
+    .Text { text }
+}
+/// That one was no good.
+pub fn Ahead.no_good(mut a: Ahead, n: u64) { if a.place_of(n) is .Some(at) { let _ = a.bad.insert(mark_of(a.all[at])) } }
+
+priv fn Ahead.place_of(a: Ahead, n: u64) -> Option<u64> {
+    let (from, to) = (0u64, a.places.len())
+    while from < to {
+        let mid = from + (to - from) / 2u64
+        if a.all[a.places[mid]].n < n { from = mid + 1u64 } else { to = mid }
+    }
+    if from < a.places.len() && a.all[a.places[from]].n == n { .Some(a.places[from]) } else { .None }
+}
+priv fn mark_of(e: Version) -> str { "${e.size} ${e.sum}" }
+
+priv fn Ahead.make(mut a: Ahead, at: u64) -> Option<str> needs { std.sys.Fs } {
+    for m in a.made { if m.0 == at { return .Some(m.1.clone()) } }
+    let from = at
+    while from > 0u64 && a.all[from].whole == "" { from = from - 1u64 }
+    // The first of a group is made alone, as nearly always it is the one. From the second on its neighbours are kept.
+    let keep = a.group == Option<u64>.Some(from)
+    a.group = .Some(from)
+    let (text, known) = ("", false)
+    let old = move a.made
+    a.made = []
+    // Going forwards it goes on from the last one kept.
+    if !old.is_empty() { let last = old[old.len() - 1u64]; if last.0 >= from && last.0 < at { from = last.0 + 1u64; text = last.1.clone(); known = true } }
+    let held = 0u64
+    for i in from..at + 1u64 {
+        a.built = a.built + std.num.min(a.all[i].size, SONG_MOST) + 4096u64
+        a.steps = a.steps + 1u64
+        match rebuild(a.folder, text, known, a.all[i]) { .Some(t) => { text = move t; known = true }, .None => { known = false } }
+        if keep && known {
+            if held + text.len() > MADE_MOST { a.made.clear(); held = 0u64 }
+            held = held + text.len()
+            a.made.push((i, text.clone()))
+        }
+    }
+    if known { .Some(move text) } else { .None }
+}

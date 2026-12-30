@@ -1,0 +1,141 @@
+namespace app_ui
+
+// The song most tests of the window open: "A Plain Test Song", 29 tracks in 3 groups.
+// The real reader of songs lives in `app`, which this package cannot call. What it makes of the knobs and effects stands in
+// tests/studio/new-song-read.txt, and a test in `app` holds that file to it. Names, groups, notes and drawn lines are read here.
+
+priv fn ns_word(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => (x.as_str() ?? "").clone(), .None => "" } }
+priv fn ns_num(v: std.json.Value, key: str, none: f64) -> f64 { match v.get_view(key) { .Some(x) => x.as_f64() ?? none, .None => none } }
+
+priv fn ns_place(k: live.KnobInfo, value: f64) -> f64 {
+    if k.log { std.f64.log2(value / k.low) / std.f64.log2(k.high / k.low) } else { (value - k.low) / (k.high - k.low) }
+}
+
+priv fn ns_f64(word: str) -> f64 fails { std.Malformed } { std.num.parse_f64(word)? }
+
+// The knobs and effects of a track, as the app's own reader wrote them down.
+priv fn ns_knobs(told: str, part: str) -> Vec<live.KnobInfo> fails { std.Malformed } {
+    let out: Vec<live.KnobInfo> = []
+    for line in told.split("\n") {
+        let f: Vec<str> = line.split("\t")
+        if f.len() != 15 || f[0] != "knob" || f[1] != part { continue }
+        out.push(live.KnobInfo { id: f[2].clone(), name: f[3].clone(), unit: f[4].clone(), low: ns_f64(f[5])?, high: ns_f64(f[6])?, log: f[7] == "true", start: ns_f64(f[8])?, now: ns_f64(f[9])?,
+            main: ns_f64(f[10])?.to_u64(), group: f[11].clone(), ends: (f[12].clone(), f[13].clone()), hand: f[14] == "true" })
+    }
+    move out
+}
+
+priv fn ns_lines(part: std.json.Value, knobs: Vec<live.KnobInfo>) -> Vec<live.LaneInfo> {
+    let out: Vec<live.LaneInfo> = []
+    let .Some(all) = part.get_view("drawn") else { return move out }
+    for k in 0..knobs.len() {
+        let .Some(list) = all.get_view(knobs[k].id) else { continue }
+        let times = knobs[k].id == "mix.gain"
+        let (points, ways): (Vec<live.LanePointInfo>, Vec<f64>) = ([], [])
+        if list is .List { items } { for n in 0..items.len() { if items[n] is .List { items: row } {
+            let value = row[1].as_f64() ?? 0.0
+            let how = if row.len() > 2 { row[2].as_str() ?? "" } else { "" }
+            points.push(live.LanePointInfo { beat: row[0].as_f64() ?? 0.0, value, curve: if how == "hold" { 1u8 } else if how == "smooth" { 2u8 } else { 0u8 } })
+            ways.push(if times { value } else { ns_place(knobs[k], value) - ns_place(knobs[k], knobs[k].now) })
+        } } }
+        out.push(live.LaneInfo { param: knobs[k].id.clone(), points: move points, min_val: 0.0, max_val: 0.0, is_moving: false,
+            line: .Some(live.KnobLine { knob: k, depth: .None, log: knobs[k].log, times, ways: move ways }) })
+    }
+    move out
+}
+
+priv fn ns_effects(told: str, part: str) -> Vec<live.EffectInfo> {
+    let out: Vec<live.EffectInfo> = []
+    for line in told.split("\n") {
+        let f: Vec<str> = line.split("\t")
+        if f.len() != 11 || f[0] != "effect" || f[1] != part { continue }
+        let knobs: Vec<str> = []
+        for id in f[7].split(" ") { if id != "" { knobs.push(id.clone()) } }
+        out.push(live.EffectInfo { id: f[2].clone(), tab: f[3].clone(), title: f[4].clone(), short: f[5].clone(), side: f[6].clone(), knobs: move knobs, value: f[8].clone(), kind: f[9].clone(), piece: f[10].clone(), look: live.no_look() })
+    }
+    move out
+}
+
+/// A track with nothing in it.
+fn blank_part(index: u64, id: str) -> live.PartInfo {
+    live.PartInfo {
+        index, id: id.clone(), voice: "", is_group: false, group: .None, gain: 1.0, pan: 0.0,
+        mute_in_song: false, locked: false, key_min: 127, key_max: 0, notes: [], duck_layer: .None, off_mask: 0u32, lanes: [],
+    }
+}
+
+priv fn ns_part(v: std.json.Value, told: str, index: u64, id: str, part: std.json.Value) -> live.PartInfo fails { std.Malformed } {
+    let p = blank_part(index, id)
+    if v.get_view("sounds") is .Some(all) && all.get_view(ns_word(part, "sound")) is .Some(sound) {
+        p.knobs = ns_knobs(told, id)?
+        p.effects = ns_effects(told, id)
+        p.sums = live.sums_of(sound, p.knobs)
+        p.called = ns_word(sound, "title")
+    }
+    for k in p.knobs { if k.id == "mix.gain" { p.gain = k.now.to_f32() } else if k.id == "mix.pan" { p.pan = k.now.to_f32() } }
+    p.lanes = ns_lines(part, p.knobs)
+    // As in the program: how far a line goes, and whether it moves at all.
+    let now: Vec<f64> = []
+    for k in p.knobs { now.push(k.now) }
+    p.put_lines(now[..])
+    p.line = ns_word(part, "line")
+    if v.get_view("lines") is .Some(all) && all.get_view(p.line) is .Some(list) && list is .List { items } { for n in 0..items.len() { if items[n] is .List { items: row } {
+        let key = (row[2].as_f64() ?? 60.0).round().to_i32()
+        p.notes.push(live.NoteInfo { beat: (row[0].as_f64() ?? 0.0).to_f32(), len: (row[1].as_f64() ?? 0.0).to_f32(), key, vel: (row[3].as_f64() ?? 100.0).to_u8() })
+        p.key_min = std.num.min(p.key_min, key)
+        p.key_max = std.num.max(p.key_max, key)
+    } } }
+    let into = ns_word(part, "into")
+    if into != "" { p.group = .Some(into.clone()) }
+    if part.get_view("duck") is .Some(d) { p.duck_layer = .Some(ns_word(d, "by")) }
+    p
+}
+
+/// The song as the window has it.
+fn new_song() -> live.SongInfo needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let text = read_candidate(["studio/tests/studio/new-song.json"])?
+    let told = read_candidate(["studio/tests/studio/new-song-read.txt"])?
+    let v = std.json.Value.parse(text) catch { _ => fail live.LiveError { why: "the song of the tests cannot be read" } }
+    let (bpm, beats) = (ns_num(v, "bpm", 120.0), ns_num(v, "beats", 0.0))
+    let parts: Vec<live.PartInfo> = []
+    if v.get_view("parts") is .Some(all) && all is .Object { keys, values } { for i in 0..keys.len() { parts.push(ns_part(v, told, i, keys[i], values[i])?) } }
+    for g in 0..parts.len() {
+        let members = 0u64
+        for p in parts { if p.group == .Some(parts[g].id.clone()) { members = members + 1u64 } }
+        if members > 0u64 { parts[g].is_group = true }
+    }
+    let sections: Vec<live.SectionInfo> = []
+    if v.get_view("sections") is .Some(all) && all is .Object { keys, values } { for i in 0..keys.len() { if values[i] is .List { items } {
+        sections.push(live.SectionInfo { id: keys[i].clone(), start_beat: ((items[0].as_f64() ?? 1.0) - 1.0) * 4.0, end_beat: (items[1].as_f64() ?? 1.0) * 4.0 })
+    } } }
+    let frames = (beats * 60.0 / bpm * 48000.0).round().to_u64()
+    live.SongInfo { title: ns_word(v, "title"), bpm, beats, score_frames: frames, sections: move sections, parts: move parts, master_gain: .Some(1.0) }
+}
+
+/// The window with that song.
+fn new_window(theme: ui.tokens.Theme) -> StudioState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError } { StudioState.new(new_song()?, theme, false) }
+
+/// And with this track picked.
+fn new_open(name: str, theme: ui.tokens.Theme) -> StudioState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, live.LiveError } {
+    let app = new_window(theme)?
+    assert app.set_selected_part_by_name(name)
+    app
+}
+
+test "the song of the window tests is whole: tracks, groups, notes, knobs, lines and effects" {
+    provide { std.sys.Host } {
+        let song = new_song()?
+        assert song.parts.len() == 29 && song.sections.len() == 9 && song.beats == 360.0
+        let (groups, within, notes) = (0u64, 0u64, 0u64)
+        for i in 0..song.parts.len() {
+            let p = song.parts[i]
+            assert p.is_group || p.knobs.len() > 3
+            notes = notes + p.notes.len()
+            if p.group.is_some() { within = within + 1u64 }
+            if p.is_group { groups = groups + 1u64 }
+        }
+        assert groups == 3 && within == 14 && notes == 2581 && song.sections[2].start_beat == 80.0
+        let growl = song.parts[iv_find_part(song, "growl")]
+        assert growl.knobs[0].main == 1 && growl.lanes.len() > 0 && !growl.effects.is_empty() && growl.sums.is_some()
+    }
+}

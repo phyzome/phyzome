@@ -1,0 +1,61 @@
+namespace app
+
+priv fn tn_song() -> str { "{\"one\":1,\"bpm\":120,\"beats\":16,\"sounds\":{\"low\":{\"title\":\"Low\",\"rules\":${one.RULES},\"knobs\":{},\"after\":[],\"look\":{\"hue\":3}}},\"lines\":{\"a_line\":[]},\"parts\":{\"a\":{\"sound\":\"low\",\"line\":\"a_line\"},\"b\":{\"sound\":\"low\",\"line\":\"a_line\"}}}" }
+priv fn tn_named(json: str, id: str, typed: str) -> str needs { std.test.Asserts } fails { live.LiveError } {
+    let (song, out) = (read_value(json), NewEdit { json: "", changes: [], part: id.clone(), also: "" })
+    name_changes(song, id, typed, mut out)?
+    let (next, _) = one.changed_all(song, out.changes[..]) catch { one.Wrong { at, why } => { std.test.assert_eq("$at $why", "refused", ""); fail live.LiveError { why: "$at $why" } } }
+    next.encode()
+}
+
+test "what is typed stands in the look of the sound, beside what stood there, and goes along with the short name" {
+    let one_ = read_value(tn_named(tn_song(), "a", "  Sub B2 ")?)
+    assert typed_in(one_, "sub_b2") == "Sub B2" && word_at(one_, ["parts", "a"]) == "" && typed_in(one_, "b") == ""
+    std.test.assert_eq("the look", word_at(one_, ["sounds", "low", "look"]), "{\"hue\":3,\"names\":{\"sub_b2\":\"Sub B2\"}}")
+    // The other track of this sound has one of its own; the same name twice gets another short one.
+    let two = read_value(tn_named(one_.encode(), "b", "Sub B2")?)
+    assert typed_in(two, "sub_b2") == "Sub B2" && typed_in(two, "sub_b2_2") == "Sub B2"
+    // Again another name: the short one goes along, and nothing of the old one is left.
+    let three = tn_named(two.encode(), "sub_b2", "Low")?
+    assert !three.contains("\"sub_b2\"") && typed_in(read_value(three), "low") == "Low"
+    // Small letters say no more than the short name does.
+    std.test.assert_eq("small", word_at(read_value(tn_named(tn_named(tn_song(), "a", "Sub B2")?, "sub_b2", "deep")?), ["sounds", "low", "look"]), "{\"hue\":3}")
+}
+
+test "a name without a letter, one of signs and a very long one have a short name that a song can keep" {
+    let long = ""
+    for _ in 0..40 { long.push("Ünd ") }
+    for (typed, id) in [("808", "track_808"), ("🔥", "track"), ("„Bass“ \"2\"", "bass_2"), ("Parts", "parts_2")] {
+        std.test.assert_eq(typed, id_for(typed), if id == "parts_2" { "parts" } else { id })
+        let json = tn_named(tn_song(), "a", typed)?
+        assert typed_in(read_value(json), free_id(read_value(tn_song()), id_for(typed), "a")?) == typed
+    }
+    let kept = typed_kept(long)
+    assert kept.char_count() <= TYPED_MOST && kept.ends_with("Ünd") && id_for(long).len() <= NAME_MOST && !id_for(long).ends_with("_")
+    assert typed_kept("a\nb\u{202e}c").contains("\n") == false && !typed_kept("a\u{202e}c").contains("\u{202e}")
+    let refused = try { let _ = tn_named(tn_song(), "a", " \n ")?; "" } catch { live.LiveError { why } => why.clone() }
+    assert refused == "a name needs a letter"
+    // Signs that nobody sees are no name, and with letters they stay: an emoji may be held together by one.
+    for none in ["\u{200b}", " \u{200b}\u{2060} ", "\u{feff}"] { std.test.assert_eq("nothing to see", typed_kept(none), "") }
+    assert typed_kept("👩\u{200d}🎤") == "👩\u{200d}🎤"
+}
+
+test "a copy counts on from the name it is made of, and a file keeps its own number" {
+    let song = read_value(tn_named(tn_named(tn_song(), "a", "Sub B2")?, "b", "Voice 3")?)
+    assert next_typed(song, "Sub B2") == "Sub B2 2" && next_typed(song, "Voice 3") == "Voice 4" && next_typed(song, "Voice 3", true) == "Voice 3 2" && next_typed(song, "Deep") == "Deep"
+}
+
+test "a sound for others carries no name of a track, and one from others brings none" {
+    let v = read_value("{\"name\":\"x\",\"sound\":{\"title\":\"T\",\"look\":{\"names\":{\"x\":\"Evil\"}}}}")
+    assert preset_unnamed(v).encode() == "{\"name\":\"x\",\"sound\":{\"title\":\"T\"}}"
+    let w = read_value("{\"sound\":{\"look\":{\"hue\":1,\"names\":{}}}}")
+    assert preset_unnamed(w).encode() == "{\"sound\":{\"look\":{\"hue\":1}}}"
+}
+
+test "a sound whose look is full has no room for a name, and that is said in plain words" {
+    let full = "x".repeat(one.LOOK_MOST - 30u64)
+    let song = read_value(tn_song().replace("\"hue\":3", "\"t\":\"$full\""))
+    let out = NewEdit { json: "", changes: [], part: "a", also: "" }
+    let why = try { name_changes(song, "a", "Sub B2 of the evening", mut out)?; "" } catch { live.LiveError { why } => why.clone() }
+    assert why == "this sound has no room left for the name"
+}

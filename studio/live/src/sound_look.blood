@@ -1,0 +1,56 @@
+namespace live
+
+// What a small picture of a sound needs: a few numbers out of its description.
+
+/// A number of a description: it stands there itself, or a knob of the part has it.
+@derive(Copy)
+pub struct Place { pub knob: Option<u64>, pub at: f32 }
+
+pub fn still(at: f32) -> Place { Place { knob: .None, at } }
+
+@derive(Copy)
+pub enum Turn { None, Sine, Triangle, Saw, Pulse }
+
+/// What plays the notes: voices put together from blocks, or drums.
+@derive(Copy, Eq)
+pub enum Made { Voices, Kit }
+/// The page of a kit.
+pub const TAB_DRUMS: str = "Drums"
+/// One drum of a kit: the key that strikes it, and what it is called.
+pub struct DrumInfo { pub key: i32, pub name: str }
+
+@derive(Copy)
+pub struct SoundLook {
+    /// What its first voice turns like, and how many there are.
+    pub turn: Turn, pub voices: u64,
+    pub has_envelope: bool, pub attack: Place, pub decay: Place, pub sustain: Place, pub release: Place,
+    /// 1 low, 2 band, 3 high; 0: no filter.
+    pub filter: u8, pub cutoff: Place, pub resonance: Place,
+    pub has_drive: bool, pub drive: Place, pub color: Place, pub fold: Place, pub clip: Place,
+    /// The ends that are cut off, and one hill or valley.
+    pub has_eq: bool, pub low_cut: Place, pub high_cut: Place, pub hill_hz: Place, pub hill_db: Place, pub hill_q: Place,
+    pub has_press: bool, pub over: Place, pub ratio: Place,
+    /// A kit has a page and a picture of its own.
+    pub made: Made,
+}
+
+pub fn no_look() -> SoundLook {
+    SoundLook {
+        turn: .None, voices: 0u64, has_envelope: false, attack: still(1.0), decay: still(1.0), sustain: still(1.0), release: still(1.0),
+        filter: 0u8, cutoff: still(20000.0), resonance: still(0.0), has_drive: false, drive: still(0.0), color: still(0.0), fold: still(0.0), clip: still(0.0),
+        has_eq: false, low_cut: still(20.0), high_cut: still(20000.0), hill_hz: still(1000.0), hill_db: still(0.0), hill_q: still(1.0),
+        has_press: false, over: still(0.0), ratio: still(1.0), made: .Voices,
+    }
+}
+
+/// What the bell of the EQ does at `hz`, in dB: the filter of the engine, worked out for one tone.
+pub fn eq_bell_db(hz: f32, db: f32, at_hz: f32, q: f32) -> f32 {
+    let pi: f64 = 3.141592653589793
+    let a = std.f64.pow(10.0, db.to_f64() / 40.0)
+    let r = std.f64.tan(pi * std.f64.min(hz.to_f64(), 23000.0) / 48000.0) / std.f64.tan(pi * std.f64.min(at_hz.to_f64(), 23000.0) / 48000.0)
+    let quality = std.f64.max(0.05, q.to_f64())
+    let flat = (1.0 - r * r) * (1.0 - r * r)
+    let up = r * a / quality
+    let down = r / (a * quality)
+    (10.0 * std.f64.log10((flat + up * up) / (flat + down * down))).to_f32()
+}

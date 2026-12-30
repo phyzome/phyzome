@@ -1,0 +1,911 @@
+namespace app
+
+// The window while it runs: what the Mac says, one picture after the other, and what plays.
+
+priv fn theme_eq(a: ui.tokens.Theme, b: ui.tokens.Theme) -> bool {
+    match (a, b) {
+        (.Dark, .Dark) => true,
+        (.Light, .Light) => true,
+        _ => false,
+    }
+}
+
+priv fn handle_host_event(
+    mut sh: ui.Window,
+    ev: ui.engine.HostEvent,
+    mut w: ui.Scene<app_ui.StudioMsg>,
+    mut app: app_ui.StudioState,
+) -> bool needs { ui.WindowHost } {
+    if ev.kind == ui.engine.EV_QUIT {
+        return false
+    }
+    if ev.kind == ui.engine.EV_RESIZE {
+        let rw = ui.nonneg_f32(ev.a.to_f32() / 16.0)
+        let rh = ui.nonneg_f32(ev.b.to_f32() / 16.0)
+        w.input(mut app, ui.Input.Resize { width: rw, height: rh })
+        return !w.quit && !app.quit
+    }
+    // A key that goes down or up alone is told as such; a press and a key say it again. Behind another window none is known.
+    if ev.kind == ui.engine.EV_MODS || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP {
+        let was = app.keys_down
+        app.keys_down = ev.mods & 15u32
+        if app.keys_down != was { app.keys_changed() }; if ev.kind == ui.engine.EV_KEY { app.hand_was(.None) }
+    }
+    if ev.kind == ui.engine.EV_BLUR { app.keys_down = 0u32 }
+    if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP { app.hand_was(.Some((w.eph.pointer_x, w.eph.pointer_y)))
+        if !app.hears_press(ev.kind == ui.engine.EV_DOWN, ui.engine.button_from_mods(ev.mods), ev.mods & 8u32 != 0u32) { return !w.quit && !app.quit }
+    }
+    // The pointer goes with the keys that are held: Shift and Option are part of a pull.
+    if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_UP {
+        // The Mac tells the held keys with the press only: they hold until the hand lets go.
+        if ev.kind == ui.engine.EV_DOWN { app.held_mods = ev.mods }
+        let with = ev
+        with.mods = app.held_mods
+        if ev.kind == ui.engine.EV_UP { app.held_mods = 0u32 }
+        let _ = sh.route_event(with, mut w, mut app)
+        return !w.quit && !app.quit
+    }
+    // A key for typed text goes the way that knows the Mac's clipboard.
+    if ev.kind == ui.engine.EV_KEY && app.naming.is_some() { let _ = sh.route_event(ev, mut w, mut app) }
+    else if sh.event_input(ev, w.eph.pointer_x, w.eph.pointer_y) is .Some(inp) { w.input(mut app, inp) }
+    !w.quit && !app.quit
+}
+
+// The window. Without a sound card it plays the song to itself, and a written hand passes 16 ms a step.
+priv fn run_interactive(
+    sound: SoundTo,
+    score_path: str,
+    cli_path: Option<str>,
+    theme: ui.tokens.Theme,
+    win_w: f32,
+    win_h: f32,
+    part_name: Option<str>,
+    open_how: u8,
+    stage_name: Option<str>,
+    beside_stage: Option<str>,
+    beside_part: Option<str>,
+    seek_beat: Option<f64>,
+    by_hand: bool,
+    mut going: Going,
+    mut menu: MacMenu,
+    mut audio: AudioDesk,
+    audio_jobs: std.sync.Channel<AudioJob>,
+    audio_news: std.sync.Channel<AudioNews>,
+    way: AudioWay,
+    mut bring: BringDesk,
+    bring_jobs: std.sync.Channel<SoundJob>,
+    bring_news: std.sync.Channel<SoundNews>,
+) -> u8 needs { ui.WindowHost, player.Desk, Frame, input.Input, Mic, std.sys.Fs, record.Drive, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, live.LiveError, image.Error } {
+    going.next = ""
+    let sess = SongSession.open(score_path, cli_path)?
+    // The pointer is kept right for this window; where the Mac shows another, it is written beside the song.
+    let on_window: u64 = 0
+    let pointer_file = file_beside(sess.path, "pointer.txt")
+    let info = clone_song_info(sess.current_info)
+    let missing = ""
+    // Let go after the player, which still sounds from them.
+    let tapes = tapes_new()
+    defer { let _ = tapes_close(move tapes) }
+    let eng = open_whole(sess.history.current_json(), info, tapes, sess.path, mut missing)?
+    defer eng.close()
+    if going.case.starts_with("card ") { let _ = player.made_up_card(going.case[5..going.case.len()]) }
+    // 64 frames: 1.3 ms.
+    let (runs, own) = (!(sound is .Nowhere), CardDesk {})
+    if runs && !eng.start(64u32, sound is .Silence) { let _ = err_line("warning: could not open the sound card; continuing silently") }
+    defer Frame.awake(0u64)
+    let opened = open_state(info, theme, eng.runs(), part_name, open_how, stage_name, beside_stage, beside_part)
+    let app = match move opened {
+        .Ok(v) => { let made = move v; made.look = going.look; made },
+        .Err(why) => return err_line(why),
+    }
+    let inks_last = inks_open(mut app, sess.path)
+    app.panel.by_width = true
+    if std.sys.Env.var_non_empty("PHYZOME_CALLED") is .Some(word) { app.called = move word }
+    let folded = if by_hand { going.panel } else { Frame.folded_kept() }
+    app.panel.takes(folded)
+    let silent = eng.not_played()
+    // Of a link it is said first where the changes go; a recording that is missing is what is not played.
+    let (linked, unplayed) = (sess.adds.starts_with("A link: "), missing == "" && silent != "")
+    let (first, rest) = opening_lines([going.says.clone(), missing.clone(), if unplayed && !linked { "Not played yet: $silent" } else { "" }, sess.adds.clone(), sess.later.clone(), if unplayed && linked { "not played yet: $silent" } else { "" }])
+    if first != "" { app.notice_text = if is_from_early(first) { first.clone() } else { fits(first, NOTICE_MOST) } }
+    sess.later = move rest
+    going.says = ""
+    let names = going.named_here(mut app, mut sess)
+    let made_up = Pretend {
+        on: going.pretend || !(going.card is .None),
+        case: going.case.clone(),
+        home: going.home.clone(),
+        card: OpenInput { kind: going.card, case: going.case.clone(), traces: going.traces.clone() }
+    }
+    defer made_up.close()
+    // Takes sung with two devices before a song could say how much longer they are than it.
+    let right = takes_right(sess.history.current_json(), sess.path)
+    if right != "" { for i in 0..app.song.parts.len() { if app.song.parts[i].records {
+        app.pending_commits.push(app_ui.PendingFileEdit {
+            part_idx: i,
+            part_id: app.song.parts[i].id.clone(),
+            param_key: app_ui.TAKE_EDIT_KEY,
+            is_word: true,
+            num_val: 0.0,
+            word_val: right.clone(),
+            off_mask: 0u32,
+            called: "Long take set to the song",
+            tells: "A long take was set to the song's time. Undo takes it back"
+        })
+        break
+    } } }
+    let waves_wait = waves_missing(mut app, sess.history.current_json())
+    app.can_undo = sess.can_undo()
+    app.can_redo = sess.can_redo()
+    if seek_beat is .Some(b) {
+        app.seek_to(b)
+    }
+    let settings = live.SettingsBus.new()
+    let mixer = live.MixerBus.new()
+    let spec = visuals.SpectrumAnalyzer.new()
+    let side = UiSide { playing: false, clicks: false }
+    let (sighting, sight_jobs, sights_back) = (sighting_new(), std.sync.Channel.new<SightJob>(1u64), std.sync.Channel.new<SightMade>(1u64))
+    defer { sighting.unmake(); sights_end(move sight_jobs, move sights_back) }
+
+    let sh = ui.Window.open(
+        win_w,
+        win_h,
+        brand.NAME,
+        theme,
+        if by_hand { ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x } }
+            else { ui.SurfaceMode.Standard { min_w_pt: app_ui.STUDIO_MIN_W, min_h_pt: app_ui.STUDIO_MIN_H, unified_toolbar: true } },
+    )
+    if !sh.is_open() { return err_line("failed to open native window") }
+    defer sh.close()
+    load_ui_font(mut sh)
+    if !by_hand { window_is_of(sess.path, going.times > 0u64) }
+    going.times = going.times + 1u64
+
+    let w = ui.Scene.open<app_ui.StudioMsg>(4096u64, win_w, win_h)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        32u64,
+        ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+    )
+    let text = ui.OutlineText { advance: 7.5 }
+    let jobs = std.sync.Channel.new<player.Job>(2u64)
+    let made = std.sync.Channel.new<player.Made>(2u64)
+    let key_jobs = std.sync.Channel.new<player.KeyJob>(2u64)
+    let keys_made = std.sync.Channel.new<player.KeyMade>(2u64)
+
+    // How loud a part is with a new chain is worked out beside the window.
+    let even_jobs = std.sync.Channel.new<EvenJob>(1u64)
+    let evens_back = std.sync.Channel.new<EvenBack>(1u64)
+    let evening = false
+    // Steps that were made before Undo or Redo was pressed go first.
+    let steps_first: Option<u64> = .None
+    // A part that may be louder with its cards than without: asked beside the window, said when the line has been read.
+    let (louder_ask, louder_word, louder_line, louder_at) = ("", "", "", 0u64)
+
+    // How loud the song is, and Calm, Normal and Loud, are worked out beside the window too.
+    let loud_jobs = std.sync.Channel.new<LoudJob>(1u64)
+    let louds_back = std.sync.Channel.new<LoudBack>(2u64)
+    let (loud, loud_way) = (loud_desk(), audio_way()); let held = HeldDesk {}
+    // How loud it is along its way, for the strip at the top.
+    let (over_jobs, overs_back) = (std.sync.Channel.new<OverJob>(1u64), std.sync.Channel.new<OverBack>(2u64))
+    let (over, over_way) = (over_desk(), audio_way())
+
+    // The cards one hears oneself through are made beside the window as well.
+    let chain_jobs = std.sync.Channel.new<input.ChainJob>(1u64)
+    let chains_made = std.sync.Channel.new<input.ChainMade>(2u64)
+
+    // The picture of a recording is read beside the window.
+    let wave_jobs = std.sync.Channel.new<takes.Recording>(1u64)
+    let waves = std.sync.Channel.new<live.WaveInfo>(1u64)
+    let reading = false
+
+    // A take is brought to its end beside the window: reading ten minutes back from the disk takes a while.
+    let take_jobs = std.sync.Channel.new<TakeJob>(2u64)
+    let takes_back = std.sync.Channel.new<TakeBack>(2u64)
+    let takes_out = 0u64
+
+    // The song is written beside the window, by one alone. See keeper.blood.
+    let (keep_jobs, kept_back) = (std.sync.Channel.new<KeepJob>(0u64), std.sync.Channel.new<KeepBack>(0u64))
+
+    let round_worst = 0u64
+    let rounds = 0u64
+    let took: Vec<u64> = Vec.new()
+
+    let song_path = sess.path.clone()
+    scope {
+        // Makes changed songs beside the window, so that neither the picture nor the sound waits for one.
+        let maker = fork {
+            let more = true
+            while more {
+                match try { Result<player.Job, bool>.Ok(jobs.recv()?) } catch { _ => Result<player.Job, bool>.Err(false) } {
+                    .Ok(job) => {
+                        let m = make_whole(job, tapes, song_path)
+                        if made.try_send(move m) is .Err(.Closed { item }) { player.unmake(item) }
+                    },
+                    .Err(_) => { more = false },
+                }
+            }
+        }
+
+        // Keys have a maker of their own: they do not wait for a song that is being made.
+        let key_maker = fork {
+            let more = true
+            while more {
+                match try { Result<player.KeyJob, bool>.Ok(key_jobs.recv()?) } catch { _ => Result<player.KeyJob, bool>.Err(false) } {
+                    .Ok(job) => {
+                        let m = player.make_key(job)
+                        if keys_made.try_send(move m) is .Err(.Closed { item }) { player.unmake_key(item) }
+                    },
+                    .Err(_) => { more = false },
+                }
+            }
+        }
+
+        let even_maker = fork { evens_are_made(even_jobs, evens_back) }
+        let sight_maker = fork { sights_are_made(sight_jobs, sights_back, tapes) }
+
+        let chain_maker = fork {
+            let more = true
+            while more {
+                match try { Result<input.ChainJob, bool>.Ok(chain_jobs.recv()?) } catch { _ => Result<input.ChainJob, bool>.Err(false) } {
+                    .Ok(j) => match chains_made.try_send(input.make_chain(j)) { .Ok(_) => {}, .Err(.Full { item }) => input.unmake_chain(move item), .Err(.Closed { item }) => input.unmake_chain(move item) },
+                    .Err(_) => { more = false },
+                }
+            }
+        }
+
+        let loud_maker = fork {
+            let more = true
+            while more {
+                match try { Result<LoudJob, bool>.Ok(loud_jobs.recv()?) } catch { _ => Result<LoudJob, bool>.Err(false) } {
+                    .Ok(j) => { let _ = louds_back.try_send(loud_beside(j, loud_way)) },
+                    .Err(_) => { more = false },
+                }
+            }
+        }
+
+        let over_maker = fork { over_works(over_jobs, overs_back, over_way) }
+
+        let wave_maker = fork {
+            let more = true
+            while more {
+                match try { Result<takes.Recording, bool>.Ok(wave_jobs.recv()?) } catch { _ => Result<takes.Recording, bool>.Err(false) } {
+                    .Ok(r) => { let _ = waves.try_send(wave_of(r, song_path)) },
+                    .Err(_) => { more = false },
+                }
+            }
+        }
+
+        let take_maker = fork {
+            let more = true
+            while more {
+                match try { Result<TakeJob, bool>.Ok(take_jobs.recv()?) } catch { _ => Result<TakeJob, bool>.Err(false) } {
+                    .Ok(j) => match takes_back.try_send(does(move j)) { .Ok(_) => {}, .Err(.Full { item }) => let_lie_back(move item), .Err(.Closed { item }) => let_lie_back(move item) },
+                    .Err(_) => { more = false },
+                }
+            }
+        }
+        made_up.beside = true
+        made_up.looks_round(mut app, sess)
+        sess.begins_beside()
+        let keeper = fork { keeps(keep_jobs, kept_back) }
+
+        let cur_theme = theme
+        app.target_dirty = true
+        let init_kind = w.step_host(app, mut sh)
+        if by_hand {
+            let _ = sh.present_offscreen(mut w, init_kind, w.wants_frame())
+        } else if !(init_kind is .Idle) {
+            let _ = sh.present(mut w, init_kind, true)
+        }
+        // Another song that was chosen: this one is left as soon as all of it is saved.
+        let leave_for = ""
+        let copy_to = ""
+        let leaves = false
+        let (audio_to, share) = ("", ShareDesk {})
+        let save_as: Option<str> = .None
+        let hand_ns = 1000000000u64
+        let hand_keys = 0u32
+        let together = false
+        // What the bar said last, for a report.
+        let said_kinds = SaidKinds {}
+        let open_mark = OpenMark {}
+        // PHYZOME files that were read and are still to be tried, one after the other.
+        let sounds_wait: Vec<str> = []
+        // The song the sound has or is about to have.
+        let heard = sess.history.current_revision()
+        let making = false
+        let making_key = false
+        let last = std.perf.now_ns()
+        // One picture for each turn of the screen. A second one would wait for the screen, and the hand behind it.
+        let due = true
+        let drawn = last
+        // The screen holds three pictures. When they are all waiting, drawing waits too; one turn left out empties a place.
+        let leave_out = false
+
+        let open = true
+        // Closing, or leaving for another song: what it would cost, and whether that was read.
+        let closing = Closing {}
+        // It ends only below, where it is asked what would be lost.
+        while open {
+            let n = if by_hand { 0u64 } else {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+                sh.poll_window(8u64, mut into, mut w, text)
+            }
+            let now = std.perf.now_ns()
+            if by_hand && !going.hurry { let new = sess.waits_for_it(mut app, keep_jobs, kept_back); if new != "" { leave_for = new } }
+            while kept_back.try_recv() is .Ok(b) { let new = sess.hears(mut app, move b, now); if new != "" { leave_for = new } }
+            if by_hand {
+                if going.at >= going.steps.len() { break }
+                // With a real sound card time is real too.
+                if runs && now - last < 16000000u64 { std.time.sleep(std.time.nanos(16000000u64 - (now - last))) }
+                last = std.perf.now_ns()
+                eng.hand_moved(0u64)
+                let st = going.steps[going.at]
+                going.at = going.at + 1u64
+                hand_ns = hand_ns + 16000000u64
+                w.input(mut app, ui.Input.Tick { now_ns: hand_ns })
+                match st {
+                    .Keys { mods } => {
+                        hand_keys = mods
+                        let _ = handle_host_event(mut sh, ui.engine.HostEvent { kind: ui.engine.EV_MODS, mods, a: 0, b: 0, t_ns: hand_ns }, mut w, mut app)
+                    },
+                    .Event { input } => {
+                        let (kind, x, y) = match input { .Down { x, y } => (ui.engine.EV_DOWN, x, y), .Up { x, y } => (ui.engine.EV_UP, x, y), .Move { x, y } => (ui.engine.EV_MOVE, x, y), _ => (0u32, 0.0f32, 0.0f32) }
+                        // As the Mac: only the press says which keys are held.
+                        if kind == 0u32 || (hand_keys == 0u32 && app.held_mods == 0u32) { w.input(mut app, clone_input(input)) }
+                        else {
+                            let _ = handle_host_event(mut sh, ui.engine.HostEvent {
+                                kind,
+                                mods: if kind == ui.engine.EV_DOWN { hand_keys } else { 0u32 },
+                                a: (x * 16.0).round().to_i32(),
+                                b: (y * 16.0).round().to_i32(),
+                                t_ns: hand_ns
+                            }, mut w, mut app)
+                        }
+                    },
+                    .Rest => {},
+                    .Side { down, x, y, mods } => { let _ = handle_host_event(mut sh, ui.engine.HostEvent {
+                        kind: if down { ui.engine.EV_DOWN } else { ui.engine.EV_UP },
+                        mods,
+                        a: (x * 16.0).round().to_i32(),
+                        b: (y * 16.0).round().to_i32(),
+                        t_ns: hand_ns
+                    }, mut w, mut app) },
+                    // As Cmd Q and the red button of the Mac's window.
+                    .Quit => { open = false },
+                    .Together { on } => { together = on },
+                    .Hurry => { going.hurry = true },
+                    .Sight { sight } => { going.sight = sight },
+                    // The window does nothing while the sound goes on, as under a menu that stays open: the card of memory is called on as a real one is.
+                    .Hang { ms, tracks } => { made_up.card.held(ms, tracks) },
+                    // Until whoever checks has put this file there.
+                    .Until { path } => {
+                        let left = 6000u64
+                        while left > 0u64 && !folder.is_there(path) {
+                            std.time.sleep(std.time.millis(10)); left = left - 1u64
+                        }
+                        now = std.perf.now_ns() // the check's own time is no work of the window
+                    },
+                    .Card { what } => { let _ = player.made_up_card(what) },
+                    .Whole => app.shows_whole(),
+                    .Still => { w.prefer(.Reduced); app.calm = true },
+                    .Menu { name, answer } => {
+                        app.note_turns() // "?": the table itself, as it goes to the Mac
+                        if name == "?" {
+                            let _ = try { out_line(app_ui.menu_text(table_of(app, sess)))?; true } catch { _ => false }
+                            continue
+                        }
+                        let row = menu.find(app, name)
+                        let _ = try {
+                            out_line("menu\t${name}\t${match row { .Some(r) => if r.on { "done" } else { "grey" }, .None => "not there" }}")?
+                            true
+                        } catch { _ => false }
+                        if row is .Some(r) && r.on { menu.picked(r.id, answer, sess.path) }
+                    },
+                    .Late => {
+                        hand_ns = hand_ns + 900000000u64
+                        w.input(mut app, ui.Input.Tick { now_ns: hand_ns })
+                    },
+                    .Picture { path } => {
+                        w.invalidate()
+                        let k = w.step_host(app, mut sh)
+                        let _ = sh.present_offscreen(mut w, k, w.wants_frame())
+                        let ok = try { read_back_png(mut sh, path)? == 0u8 } catch { _ => false }
+                        if !ok {
+                            let _ = err_line("--hand: no picture: ${path}")
+                            open = false
+                        }
+                        continue
+                    },
+                    .Press { name } => {
+                        if button_called(app, mut w, name) is .Some((x, y)) { clicks_next(mut going, x, y) }
+                        else {
+                            let _ = err_line("--hand: no button is called $name")
+                            going.missed = true
+                            open = false
+                        }
+                    },
+                    .State { name } => {
+                        let ok = try {
+                            print_hand_state(name, app, mut w, eng, settings, sess.history.current_json())?
+                            true
+                        } catch { _ => false }
+                        if !ok { open = false }
+                        continue
+                    },
+                }
+                if together && open { continue }
+            }
+            let host_now = if n > 0u64 { ui.WindowHost.now_ns() } else { 0u64 }
+            for i in 0..n {
+                let e = ev.get(i)
+                if e.kind == ui.engine.EV_TICK {
+                    if leave_out { leave_out = false; drawn = std.perf.now_ns() } else { due = true }
+                    w.input(mut app, ui.Input.Tick { now_ns: e.t_ns })
+                } else {
+                    // The way to the loudspeaker counts from the moment macOS saw the hand.
+                    if e.t_ns != 0u64 && e.t_ns <= host_now { eng.hand_moved(host_now - e.t_ns) }
+                    if !handle_host_event(mut sh, e, mut w, mut app) {
+                        open = false
+                        break
+                    }
+                }
+            }
+            let (at, seen) = (if by_hand { hand_ns } else { now }, is_seen(by_hand, going.sight))
+            if !open || w.quit || app.quit {
+                // A name that is being typed is finished, as before another song opens, and what the hand did last is written.
+                if app.naming.is_some() { ui.App.on(mut app, app_ui.StudioMsg.PartNamed { keep: true }, mut ui.Cmds.new<app_ui.StudioMsg>()) }
+                open = true
+                w.quit = false
+                app.quit = false
+                closing.wants("Close", mut sess, mut made_up, mut app, seen, at, now)
+            }
+            closing.out = takes_out; sess.desk.copy_wanted = copy_to != ""
+            let goes = closing.turn(mut sess, mut made_up, mut app, closing.looks() && (menu.waits(by_hand, app) || save_as.is_some() && !made_up.saves()), seen, at, now)
+            if std.mem.replace(mut closing.calls, false) { comes_forward(by_hand, mut going.sight) }
+            match goes {
+                .Waits => {},
+                // Kept for now, and the bar says why.
+                .Stays => { if leave_for != "" && leaves { leave_for = ""; names.to = "" }; leaves = false },
+                .AtOnce => Frame.ends(0u64),
+                _ => {
+                    if closing.again == "Close" { break }
+                    leaves = false
+                    if leave_for != "" && !app.hand_holds() {
+                        made_up.says_later()
+                        going.next = leave_for.clone()
+                        if names.to != "" && leave_for == sess.path { going.place = names.to.clone(); going.stood = .Some(stood(app, sess)) }
+                        going.theme = app.theme; going.look = app.look
+                        if !by_hand { Frame.place(0u64) }
+                        break
+                    }
+                },
+            }
+            if !theme_eq(app.theme, cur_theme) {
+                cur_theme = app.theme
+                let _ = sh.set_theme(cur_theme)
+            }
+            said_kinds.sees(app.notice_text)
+            if app.panel.kept() != folded { folded = app.panel.kept(); going.panel = folded; if !by_hand { Frame.folded_keep(folded) } }
+            if app.panel.exports { app.panel.exports = false; if app_ui.menu_find(app_ui.menu_rows(app, "", ""), "Export Song").is_some() { menu.picked(app_ui.MENU_AUDIO, "", sess.path) } }
+            // What was picked in the Mac's menus, as if it were a button or a key of the window.
+            while menu.take(by_hand, app) is .Some(p) {
+                if p.id >= BESIDE { menu.does_beside(mut app, p.id - BESIDE, p.about); continue }
+                if does_in_field(p.id, mut sh, mut w, mut app, by_hand) || share.heard(p, mut app, sess, mut menu, by_hand) || names.heard(p, mut app, sess, mut menu, audio, bring, going.home, by_hand) { continue }
+                if app_ui.menu_step(app, p.id) is .Some(msg) {
+                    ui.App.on(mut app, msg, mut ui.Cmds.new<app_ui.StudioMsg>())
+                    continue
+                }
+                if (p.id == FROM_PANEL_NEW || p.id == FROM_PANEL_COPY || p.id == OPEN_THIS && !is_sound_file(p.text)) && going.home != "" && p.text != sess.path && !lies_in(going.home, p.text) {
+                    app.notice_text = ONLY_HERE
+                    continue
+                }
+                match p.id {
+                    app_ui.MENU_NEW => menu.ask(FROM_PANEL_NEW, "New Song", sess.path),
+                    app_ui.MENU_OPEN => menu.ask(1u64, "", sess.path),
+                    app_ui.MENU_SAVE_NAME => menu.ask(FROM_PANEL_NAME, "", sess.path),
+                    app_ui.MENU_BRING => menu.ask(app_ui.MENU_BRING, "", sess.path),
+                    FROM_PANEL_BRING | DROPPED => bring.asks(bring_jobs, mut app, w, sess, p),
+                    app_ui.MENU_COPY => menu.ask(FROM_PANEL_COPY, "${folder_name(sess.path)} copy", sess.path),
+                    FROM_PANEL_NEW => sess.desk.out.push(KeepJob.Copy { to: p.text.clone(), json: new_song(name_in(p.text)), from: "", inks: "", opens: true }),
+                    FROM_PANEL_COPY => { if p.about == sess.path { copy_to = p.text.clone() } else { app.notice_text = "Not copied: another song is open now" } },
+                    app_ui.MENU_AUDIO => {
+                        let none = nothing_yet(app)
+                        if !none { audio.opens(audio_jobs, way, app, sess) }
+                        if !by_hand { menu.ask(if none { NOTHING_YET } else { FROM_PANEL_AUDIO }, if none { "" } else { audio.panel() }, sess.path) }
+                        else { let _ = try { out_line("panel\t${if none { "nothing yet" } else { audio.panel().replace("\n", "\t") }}")?; true } catch { _ => false } }
+                    },
+                    FROM_PANEL_AUDIO | FROM_PANEL_SOLO | FROM_PANEL_SHORT | FROM_PANEL_SOLO_SHORT | FROM_PANEL_LOOP | FROM_PANEL_LOOP_RINGS => { if audio.answered(p, mut app, sess) { audio_to = p.text.clone() } },
+                    app_ui.MENU_REPORT => menu.ask(FROM_PANEL_REPORT, report_text(app, said_kinds, machine_lines()), sess.path),
+                    FROM_PANEL_REPORT => { app.notice_text = "The report is copied. Paste it into a message of your own" },
+                    SIDE_CLICK => side_click_at(p.text, mut app, mut w),
+                    app_ui.MENU_SHOW => { if !by_hand { Frame.menu_show(std.bytes.of_str(sess.path)) } },
+                    app_ui.MENU_SAVE => { save_as = .Some("") },
+                    FROM_PANEL_NAME => { if p.about == sess.path { save_as = .Some(p.text.clone()) } else { app.notice_text = "Not saved: another song is open now" } },
+                    OPEN_THIS if is_sound_file(p.text) => opens_sound(p.text, mut sounds_wait, mut app),
+                    OPEN_THIS => {
+                        let why = no_song(p.text)
+                        if p.text == sess.path {
+                            app.notice_text = "This song is open"
+                        } else if why != "" {
+                            app.notice_text = "Not opened: ${why}"
+                        } else {
+                            leave_for = p.text.clone()
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if closing.closes() { leave_for = ""; names.to = "" } // Studio closes: no other song is opened, and none is renamed.
+            menu.side_click(mut app, w, sess, by_hand)
+            // First the sound, then everything that can wait.
+            app.keys_in_time(if by_hand { hand_ns } else { now })
+            apply_commands(mut app, mut eng, settings, mixer, mut spec, mut side)
+            if takes_back.try_recv() is .Ok(b) {
+                takes_out = takes_out - 1u64
+                let says = made_up.comes_back(move b, mut app, sess)
+                if says != "" { made_up.word = says }
+            }
+            // Meanwhile the song on the disk stands still: what the hand did waits.
+            let still = made_up.saves()
+            let later: Vec<app_ui.PendingFileEdit> = []
+            let asks_back = !by_hand && (app.undo_requested || app.redo_requested)
+            if !asks_back {
+                steps_first = .None
+            } else if steps_first.is_none() && !app.pending_commits.is_empty() {
+                steps_first = .Some(app.pending_commits.len())
+            }
+            let back: Option<EvenBack> = .None
+            if evens_back.try_recv() is .Ok(b) {
+                evening = false
+                if b.saved != "" { app.notice_text = fits(b.saved, NOTICE_MOST) }
+                else if b.opened is .Some(it) {
+                    sound_comes_from(mut app, it, sess.path)
+                } else if b.says {
+                    if b.json == sess.history.current_json() {
+                        louder_word = b.evens.clone()
+                        louder_line = app.notice_text.clone()
+                        louder_at = now
+                    }
+                } else {
+                    back = .Some(move b)
+                }
+            }
+            if louder_word != "" && (app.notice_text != louder_line || now > louder_at + 4000000000u64) && !app.rec.busy() {
+                app.notice_text = louder_word.clone()
+                louder_word = ""
+            }
+            if louder_ask != "" && !still && !evening && app.pending_commits.is_empty() {
+                let e = app_ui.PendingFileEdit {
+                    part_idx: 0u64,
+                    part_id: louder_ask.clone(),
+                    param_key: "",
+                    is_word: true,
+                    num_val: 0.0,
+                    word_val: "",
+                    off_mask: 0u32
+                }
+                if even_jobs.try_send(EvenJob { json: sess.history.current_json(), edit: move e, says: true }) is .Ok(_) {
+                    evening = true
+                    louder_ask = ""
+                }
+            }
+            if !sounds_wait.is_empty() && !still && !evening && app.pending_commits.is_empty() {
+                let sound_text = sounds_wait[0].clone()
+                if by_hand {
+                    if opens_beside(sound_text).opened is .Some(it) { sound_comes_from(mut app, it, sess.path) }
+                    let _ = try { sounds_wait.remove(0u64)? } catch { std.NotFound { .. } => "" }
+                }
+                else {
+                    let e = app_ui.PendingFileEdit { part_idx: 0u64, part_id: "", param_key: "", is_word: true, num_val: 0.0, word_val: "", off_mask: 0u32 }
+                    if even_jobs.try_send(EvenJob { json: "", edit: move e, file: sound_text.clone() }) is .Ok(_) {
+                        evening = true
+                        let _ = try { sounds_wait.remove(0u64)? } catch { std.NotFound { .. } => "" }
+                    }
+                }
+            }
+            if !still && !by_hand && !app.pending_commits.is_empty() {
+                let (ready, job) = evening_round(sess.current_info, sess.history.current_json(), mut app.pending_commits, back, evening)
+                let go = if steps_first is .Some(n) { std.num.min(ready, n) } else { ready }
+                if job is .Some(j) { if even_jobs.try_send(move j) is .Ok(_) { evening = true } }
+                while app.pending_commits.len() > go { later.insert(0u64, app.pending_commits.pop() ?? break) catch { _ => {} } }
+                if steps_first is .Some(n) {
+                    let left = n - std.num.min(n, app.pending_commits.len())
+                    steps_first = if left == 0u64 { Option<u64>.None } else { .Some(left) }
+                }
+                let louder = may_be_louder(sess.current_info, app.pending_commits)
+                if louder != "" {
+                    louder_ask = move louder
+                    louder_word = ""
+                }
+            }
+            let nothing = DrainCommitOutcome { force_poll: false, needs_engine_rebuild: false, failed_parts: Vec.new() }
+            let dc = if still { move nothing } else { drain_pending_commits(mut sess, mut app) }
+            for e in move later { app.pending_commits.push(move e) }
+            made_up.got_in(mut app, sess)
+            still = made_up.saves()
+            bring.look(bring_news, mut app, sess)
+            if app.pending_commits.is_empty() && !still {
+                if save_as is .Some(name) {
+                    app.notice_text = sess.save_version(name)
+                    save_as = .None
+                }
+                if names.version != 0u64 { names.opens_version(mut app, mut sess, mut settings, mut eng) }
+                if copy_to != "" {
+                    sess.desk.out.push(KeepJob.Copy { to: copy_to.clone(), json: sess.history.current_json(), from: sess.path.clone(), inks: inks_told(app), opens: false })
+                    copy_to = ""
+                }
+                share.saves(mut app, sess, even_jobs, mut evening, by_hand)
+                if audio_to != "" {
+                    audio.goes(audio_jobs, way, sess, app, audio_to, by_hand)
+                    audio_to = ""
+                }
+                if names.to != "" { leave_for = names.leaves(mut app, sess, audio, bring, leave_for) }
+            }
+            // Not while the hand holds something. What is owed to this song is asked in the next round, see closing.blood.
+            if leave_for != "" && !leaves && !app.hand_holds() {
+                if app.naming.is_some() { ui.App.on(mut app, app_ui.StudioMsg.PartNamed { keep: true }, mut ui.Cmds.new<app_ui.StudioMsg>()) }
+                leaves = true
+                closing.wants(if names.to != "" { "Rename" } else { "Open" }, mut sess, mut made_up, mut app, seen, at, now)
+            }
+            for pidx in dc.failed_parts {
+                revert_part_on_failed_commit(sess, mut app, settings, pidx)
+            }
+            if dc.needs_engine_rebuild && dc.failed_parts.is_empty() { fresh_bus(mut settings, mut eng) }
+            // The step it was meant for could not be made.
+            if asks_back && !dc.failed_parts.is_empty() {
+                app.undo_requested = false
+                app.redo_requested = false
+                steps_first = .None
+            }
+            if app.undo_requested && !still && steps_first.is_none() && !sess.fetches(true) {
+                app.undo_requested = false
+                if sess.undo() is .Some(outcome) {
+                    bus_after(mut settings, mut eng)
+                    let (back, take) = (follow_parts(mut app, outcome.info), piece_back(app.song, outcome.info)); let place = place_undone(app.song, outcome.info, outcome.diff.changed_parts, app_ui.picked_id(app))
+                    apply_session_reload_to_app(mut app, sess, move outcome.info, [false; 32], Vec.new(), Vec.new(), "", told("Undid ${app_ui.said(outcome.label)}", sess.adds))
+                    came_back(mut app, back, take, place, true)
+                } else { no_step(mut app, sess, "Cannot undo (file changed externally)") }
+            }
+            if app.redo_requested && !still && steps_first.is_none() && !sess.fetches(false) {
+                app.redo_requested = false
+                if sess.redo() is .Some(outcome) {
+                    bus_after(mut settings, mut eng)
+                    let (back, take) = (follow_parts(mut app, outcome.info), piece_back(app.song, outcome.info)); let place = place_undone(app.song, outcome.info, outcome.diff.changed_parts, app_ui.picked_id(app))
+                    apply_session_reload_to_app(mut app, sess, move outcome.info, [false; 32], Vec.new(), Vec.new(), "", told("Redid ${app_ui.said(outcome.label)}", sess.adds))
+                    came_back(mut app, back, take, place, false)
+                } else { no_step(mut app, sess, "Cannot redo (file changed externally)") }
+            }
+            if !still && takes_keep(mut app) {
+                sess.keeps_outside()
+                apply_session_reload_to_app(mut app, sess, clone_song_info(sess.current_info), [false; 32], Vec.new(), Vec.new(), "", "Kept external changes")
+            }
+            if app.refuse_changes_requested && !still {
+                app.refuse_changes_requested = false
+                if sess.file_broken {
+                    app.notice_text = sess.put_back()
+                } else if sess.refuse_external() is .Some(outcome) {
+                    bus_after(mut settings, mut eng)
+                    apply_session_reload_to_app(mut app, sess, move outcome.info, [false; 32], Vec.new(), Vec.new(), "", "Restored previous version")
+                } else {
+                    app.notice_text = if sess.not_written != "" { sess.not_written.clone() } else { "Not refused (file changed externally)" }
+                }
+            }
+            sess.tells_versions(mut app)
+            still_asked(mut app, mut sess)
+            sess.brings_in(mut app, mut settings, mut eng)
+            if open_mark.stands(sess.path, std.perf.now_ns()) { sess.desk.out.push(KeepJob.Open) }
+            let inks = inks_new(app, mut inks_last)
+            if inks != "" { sess.desk.out.push(KeepJob.Inks { text: inks }) }
+            sess.sends(keep_jobs)
+            let revision = sess.tells_the_end(mut app)
+            let loud_now = if by_hand { hand_ns } else { now }
+            let found: Option<LoudBack> = .None
+            if louds_back.try_recv() is .Ok(b) { found = .Some(move b) }
+            if loud.round(mut app, sess.history.current_json(), revision, sess.path, found, loud_way, loud_now) is .Some(j) {
+                // By a written hand it is done here: its clock does not wait.
+                if by_hand {
+                    let _ = loud.round(mut app, sess.history.current_json(), revision, sess.path, .Some(loud_beside(j, loud_way)), loud_way, loud_now)
+                } else {
+                    let _ = loud_jobs.try_send(move j)
+                }
+            }
+            let over_found: Option<OverBack> = .None
+            if overs_back.try_recv() is .Ok(b) { over_found = .Some(move b) }
+            if over.round(mut app, sess.history.current_json(), revision, sess.path, over_found, over_way, loud_now, loud.running) is .Some(j) {
+                let _ = over_jobs.try_send(OverJob { eases: !by_hand, ..j })
+            }
+            // A changed song brings its loudness along. Else softer at once, and louder by and by, when the newest song is there.
+            held.round(mut app, sess); let by = app.before_gain()
+            let changes = revision != heard || app.loudness.before != loud.before || app.held_before.on != held.on
+            if by < loud.by && !changes { loud.by = by; eng.louder(by) }
+            // With other parts the numbers on the bus belong to the new song already.
+            let other = (revision != heard || held.on || app.held_before.on) && !eng.has_parts(sess.current_info)
+            if !other { eng.follow(settings, mixer) }
+            if changes {
+                // The highest point of the one is not that of the other.
+                if revision == heard || loud.before { app.master.forgets = true }
+                heard = revision.clone()
+                let (sounds, players) = held.heard(mut loud, mut app, sess, revision)
+                loud.before = app.loudness.before
+                waves_wait = waves_missing(mut app, sess.history.current_json())
+                if app.held_before.first { eng.louder(app.held_before.after) }
+                eng.song_at(sounds, players, by); loud.by = by
+                // The hand still holds the tempo: the song that is made now has it already.
+                if app.tempo.held { eng.tempo(app.song.bpm) }
+            }
+            // Not saved: what the hand turned goes back to the song.
+            if !dc.failed_parts.is_empty() { eng.let_all_go() }
+            if !runs {
+                make_here(mut app, mut eng, tapes, sess.path)
+                // By hand 16 ms pass a step; in a window without sound as much as really did.
+                let passed = if by_hand { 768u64 } else { std.num.min(4096u64, (now - last) * 48u64 / 1000000u64) }
+                last = now
+                eng.pull(passed)
+            } else {
+                if made.try_recv() is .Ok(m) {
+                    making = false
+                    take_song(mut app, mut eng, m)
+                }
+                if !making { if eng.job() is .Some(job) { if jobs.try_send(move job) is .Ok(_) { making = true } } }
+                if keys_made.try_recv() is .Ok(m) {
+                    making_key = false
+                    take_key(mut app, mut eng, m)
+                }
+                if !making_key { if eng.key_job() is .Some(job) { if key_jobs.try_send(move job) is .Ok(_) { making_key = true } } }
+                rounds = rounds + 1u64
+                let took = std.perf.now_ns() - now
+                if rounds > 10u64 && took > round_worst { round_worst = took }
+            }
+            if by > loud.by && !making && eng.has_newest() {
+                loud.by = std.f32.min(by, loud.by * 1.06)
+                eng.louder(loud.by)
+            }
+            say_trouble(mut app, mut sess)
+            hear(mut app, mut eng, mut spec, mut side)
+            audio.look(audio_news, way, mut app, !by_hand)
+            sync_sound(mut app, mut eng, spec)
+            sighting.turns(mut app, sight_jobs, sights_back, sess.history.current_json(), revision, tapes, sess.path, by_hand, if by_hand { hand_ns } else { now })
+            if !runs { while waves_wait.try_pop() is .Some(r) { app.waves.push(wave_of(r, sess.path)) } }
+            else {
+                if waves.try_recv() is .Ok(w) {
+                    reading = false
+                    put_wave(mut app, move w)
+                }
+                if !reading { if waves_wait.try_pop() is .Some(r) { if wave_jobs.try_send(move r) is .Ok(_) { reading = true } } }
+            }
+            made_up.card.cards(app, settings, sess.history.current_json(), revision, made_up.phase is .Rests)
+            if !dc.failed_parts.is_empty() { made_up.card.chain.lets_go() }
+            if chains_made.try_recv() is .Ok(m) { made_up.card.chain.comes(move m) }
+            // One at a time: the next is asked for when this one came.
+            if made_up.card.chain.job() is .Some(j) {
+                if by_hand { made_up.card.chain.comes(input.make_chain(j)) } else { let _ = chain_jobs.try_send(move j) }
+            }
+            made_up.turn(mut app, mut eng, mut side, sess, sound is .Silence, if by_hand { hand_ns } else { now })
+            own.round(mut app, mut eng, made_up, sound, now)
+            // At most two are on their way: one that looks round, and a take.
+            if takes_out < 2u64 { if std.mem.replace(mut made_up.job, .None) is .Some(j) {
+                match take_jobs.try_send(move j) { .Ok(_) => { takes_out = takes_out + 1u64 }, .Err(.Full { item }) => match std.mem.replace(mut made_up.job, .Some(move item)) { .Some(old) => lets_lie(move old), .None => {} }, .Err(.Closed { item }) => lets_lie(move item) }
+            } }
+            // Without a tick (nothing moved until now) the screen is asked every 25 ms: longer than a turn at 60 Hz, or it would draw twice in one.
+            if !by_hand && !due && std.perf.now_ns() - drawn < 25000000u64 { continue }
+            due = false
+            drawn = std.perf.now_ns()
+            see_window_buttons(mut app, !by_hand)
+            if !by_hand { heed_the_mac(mut w, mut app) }
+            app.lit_in_time(if by_hand { hand_ns } else { drawn }); app.said_in_time(w, if by_hand { hand_ns } else { drawn })
+            app.bring_chosen_row(mut w, if by_hand { hand_ns } else { drawn })
+            app.steps_in_time(w.pressed(), w.hovered(), if by_hand { hand_ns } else { drawn })
+            let _ = app.pointer_rests(w, if by_hand { hand_ns } else { drawn })
+            w.invalidate()
+            let from = std.perf.now_ns()
+            let kind = w.step_host(app, mut sh)
+            if !by_hand {
+                app.note_turns(); menu.tell(app_ui.menu_text(table_of(app, sess)))
+                tell_places(mut w, app)
+                show_pointer(mut on_window, app.pointer_shape(w), pointer_file)
+            }
+            if by_hand {
+                let _ = sh.present_offscreen(mut w, kind, w.wants_frame())
+                took.push(std.perf.now_ns() - from)
+            } else if !(kind is .Idle) || sh.has_pending_submit() {
+                let from = std.perf.now_ns()
+                let _ = sh.present(mut w, kind, w.wants_frame() || app.playing)
+                if std.perf.now_ns() - from > 3000000u64 { leave_out = true }
+            }
+            menu.side_opens(mut app, mut w)
+        }
+        // The last steps are written. A disk that does not answer is not waited for: nothing that nobody was told of is owed.
+        let over = audio_way()
+        let most = if going.next == "" { END_NS } else { NEXT_NS }
+        let late = fork { ends_late(over, most) }
+        if !sess.ends_writing(mut app, keep_jobs, kept_back) { Frame.ends(0u64) }
+        std.tasks.Task.join_ok(move keeper)
+        sess.ends_beside()
+        // Closed or left in the middle of a take: it goes into the song first.
+        // From here on nobody is beside the window: what is on its way comes back first.
+        made_up.ends_beside(mut app, mut eng, sess)
+        made_up.beside = false
+        let from = std.perf.now_ns()
+        while takes_out > 0u64 {
+            // A look at the folder and the like loses nothing.
+            if made_up.hangs() || made_up.away == .Nothing && std.perf.now_ns() - from > SLOW_NS { Frame.ends(0u64) }
+            if takes_back.try_recv() is .Ok(b) {
+                takes_out = takes_out - 1u64
+                let says = made_up.comes_back(move b, mut app, sess)
+                if says != "" { made_up.word = says }
+            } else {
+                std.time.sleep(std.time.millis(1))
+            }
+        }
+        if std.mem.replace(mut made_up.job, .None) is .Some(j) {
+            let says = made_up.comes_back(does(move j), mut app, sess)
+            if says != "" { made_up.word = says }
+        }
+        let last_words = made_up.last_turn(mut app, mut eng, mut sess)
+        if last_words != "" {
+            going.says = last_words.clone()
+            let _ = err_line(last_words)
+        }
+        open_mark.goes()
+        // Nothing calls the song any more once its player goes.
+        made_up.card.shuts()
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(key_jobs)
+        std.tasks.Task.join_ok(move maker)
+        std.tasks.Task.join_ok(move key_maker)
+        loud_way.stopped.store(std.u64.MAX, .Release)
+        std.sync.Channel.close(loud_jobs)
+        std.tasks.Task.join_ok(move loud_maker)
+        over_way.stopped.store(std.u64.MAX, .Release)
+        std.sync.Channel.close(over_jobs)
+        std.tasks.Task.join_ok(move over_maker)
+        std.sync.Channel.close(chain_jobs)
+        std.tasks.Task.join_ok(move chain_maker)
+        std.sync.Channel.close(even_jobs)
+        std.tasks.Task.join_ok(move even_maker)
+        std.sync.Channel.close(wave_jobs)
+        std.tasks.Task.join_ok(move wave_maker)
+        std.sync.Channel.close(take_jobs)
+        std.tasks.Task.join_ok(move take_maker)
+        std.sync.Channel.close(sight_jobs)
+        std.tasks.Task.join_ok(move sight_maker)
+        over.stopped.store(1u64, .Release)
+        std.tasks.Task.join_ok(move late)
+    }
+    std.sync.Channel.close_drain(move take_jobs) { move j => lets_lie(move j) }
+    std.sync.Channel.close_drain(move takes_back) { move b => let_lie_back(move b) }
+    std.sync.Channel.release(move keep_jobs)
+    std.sync.Channel.release(move kept_back)
+    std.sync.Channel.release(move loud_jobs)
+    std.sync.Channel.release(move louds_back)
+    std.sync.Channel.release(move over_jobs)
+    std.sync.Channel.release(move overs_back)
+    std.sync.Channel.release(move chain_jobs)
+    std.sync.Channel.close_drain(move chains_made) { move m => input.unmake_chain(move m) }
+    std.sync.Channel.release(move even_jobs)
+    std.sync.Channel.release(move evens_back)
+    std.sync.Channel.release(move wave_jobs)
+    std.sync.Channel.release(move waves)
+    while made.try_recv() is .Ok(m) { player.unmake(m) }
+    while keys_made.try_recv() is .Ok(m) { player.unmake_key(m) }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move made)
+    std.sync.Channel.release(move key_jobs)
+    std.sync.Channel.release(move keys_made)
+    if by_hand && !took.is_empty() {
+        took.sort_by { a, b => if a < b { std.Ordering.Less } else { std.Ordering.Greater } }
+        let _ = out_line("pictures: ${took.len()}, half within ${took[took.len() / 2] / 1000} us, 99 of 100 within ${took[took.len() * 99 / 100] / 1000} us, the longest ${took[took.len() - 1] / 1000} us")?
+        if sighting.took_words() is .Some(said) { let _ = out_line(said)? }
+    }
+    if sound is .Silence {
+        let c = eng.counts()
+        let mean = if c.turns > 0u64 { c.turn_sum_ns / c.turns } else { 0u64 }
+        out_line("sound: blocks ${c.blocks} of ${c.frames} frames, with sound ${c.loud}, late ${c.late}, gaps ${c.gaps}, overloads ${c.overloads}, worst ${c.worst_ns / 1000} us, half within ${c.half / 10}%, 999 of 1000 within ${c.nearly_all / 10}% of their time")?
+        if c.jumps > 0u64 {
+            out_line("sound: jumps ${c.jumps}, from the line to the first sound of the new place ${c.jump_sum_ns / c.jumps / 1000u64} us on average, ${c.jump_worst_ns / 1000u64} at most")?
+        }
+        out_line("sound: turns ${c.turns}, from the hand to the loudspeaker ${mean / 1000} us on average, ${c.turn_worst_ns / 1000} at most; the window's work beside the picture at most ${round_worst / 1000} us in ${rounds} rounds")?
+    }
+    if going.missed { 2u8 } else { 0u8 }
+}

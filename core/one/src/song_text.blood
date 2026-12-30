@@ -1,0 +1,55 @@
+namespace one
+
+// The one place that writes a song as text. Every program that writes a song writes song.json with it, so the same song has the same bytes
+// whoever wrote it, and a small change is a small difference between two files.
+//
+// A song is read by people too: each sound, track, knob, setting, effect and note stands on a line of its own. What goes on one line
+// is told by what a thing is made of, never by how long it is: a number that gets longer moves no other line.
+
+/// The song as its file holds it, with a line end behind the last bracket.
+pub fn song_text(song: std.json.Value) -> str {
+    let out = ""
+    laid(song, 0, mut out)
+    out.push("\n")
+    out
+}
+
+priv fn holds_nothing_deep(v: std.json.Value) -> bool {
+    if v is .List { items } { for i in 0..items.len() { if items[i] is .List { .. } || items[i] is .Object { .. } { return false } } }
+    true
+}
+// Down to `parts.bass.set` every name has its line. Below, a block or a knob is one line as long as it holds nothing but plain things.
+priv fn on_one_line(v: std.json.Value, deep: u64) -> bool {
+    if v is .Object { keys, values } {
+        if keys.len() == 0 { return true }
+        if deep <= 3 { return false }
+        for i in 0..keys.len() { if values[i] is .Object { .. } || !holds_nothing_deep(values[i]) { return false } }
+        return true
+    }
+    holds_nothing_deep(v)
+}
+priv fn new_line(deep: u64, mut out: str) { out.push("\n"); for _ in 0..deep { out.push("  ") } }
+priv fn laid(v: std.json.Value, deep: u64, mut out: str) {
+    if on_one_line(v, deep) { out.push(v.encode()); return }
+    if v is .Object { keys, values } {
+        out.push("{")
+        for i in 0..keys.len() {
+            if i > 0 { out.push(",") }
+            new_line(deep + 1, mut out)
+            out.push(std.json.encode(keys[i]))
+            out.push(": ")
+            laid(values[i], deep + 1, mut out)
+        }
+        new_line(deep, mut out)
+        out.push("}")
+    } else if v is .List { items } {
+        out.push("[")
+        for i in 0..items.len() {
+            if i > 0 { out.push(",") }
+            new_line(deep + 1, mut out)
+            laid(items[i], deep + 1, mut out)
+        }
+        new_line(deep, mut out)
+        out.push("]")
+    }
+}

@@ -1,0 +1,50 @@
+namespace app_ui
+
+// What stands at the end of the Master, in the order it is heard: a small picture and a name for each. It cannot be
+// turned here yet, but it is seen as it is.
+
+const MASTER_PLATE: f32 = 50.0
+const MASTER_PLATE_H: f32 = 20.0
+
+/// A gain says how much, the others what they are.
+fn master_effect_words(s: StudioState, m: live.PartInfo, e: live.EffectInfo) -> str {
+    if e.blocks.len() == 1u64 && e.blocks[0].does == "lift" { let x = block_at(s, m, e.blocks[0], "db"); return "${if x >= 0.0 { "+" } else { "\u{2212}" }}${fmt_tenths((x.abs().to_f64() * 10.0).round())} dB" }
+    if e.blocks.len() == 1u64 { if e.blocks[0].does == "ceiling" { return "Limiter" }; if e.blocks[0].does == "squeeze" { return "Studio compressor" } }
+    e.title.clone()
+}
+
+/// `wide`: the room there is. The names go first when it is too little, then the last pictures.
+fn draw_master_effects(s: StudioState, mut v: ui.View<StudioMsg>, wide: f32, tall: f32, th: ui.tokens.Theme) {
+    v.row("effects", ui.Box { w: .Fixed(wide), h: .Fixed(tall), gap: 0.0, align: .Center }) { mut v =>
+        let .Some(m) = s.song.master else { return }
+        let font = ui.Font.aligned(11.0, ui.FACE_REGULAR, .Left)
+        let need: f32 = 0.0
+        for e in m.effects { need = need + MASTER_PLATE + 6.0 + v.measure_text(master_effect_words(s, m, e), font).ceil() + 18.0 }
+        let (names, used) = (need <= wide, 0.0f32)
+        for i in 0..m.effects.len() {
+            let e = m.effects[i]
+            let words = if names { master_effect_words(s, m, e) } else { "" }
+            let w = if names { v.measure_text(words, font).ceil() + 2.0 } else { 0.0 }
+            used = used + MASTER_PLATE + 6.0
+            if used > wide { return }
+            let off = i < 32u64 && m.off_mask & (1u32 << i.to_u32()) != 0u32
+            v.stack("m$i", ui.Box { w: .Fixed(MASTER_PLATE), h: .Fixed(MASTER_PLATE_H) }) { mut v => draw_small_plate(s, m, e, MASTER_PLATE, MASTER_PLATE_H, if th is .Dark { PAPER } else { INK }, if off { 0.35 } else { 1.0 }, mut v) }
+            v.rect("a$i", ui.Box { w: .Fixed(6.0), h: .Fixed(1.0) })
+            if names {
+                v.text_box("n$i", words, .Fixed(w), .Fixed(16.0), v.style(ui.Style { font, color: .Some(col_of(PRINT_SOFT, th)) }))
+                v.rect("b$i", ui.Box { w: .Fixed(16.0), h: .Fixed(1.0) })
+            }
+        }
+    }
+}
+
+/// For checks: where each of them stands and what it is.
+pub fn master_effect_lines(s: StudioState, w: ui.Scene<StudioMsg>) -> str {
+    let out = ""
+    let .Some(m) = s.song.master else { return out }
+    let row = master_foot_id().child("effects")
+    for i in 0..m.effects.len() { if w.rect_of(row.child("m$i")) is .Some(r) {
+        out.push("${if out == "" { "" } else { "\n" }}master_effect\t${master_effect_words(s, m, m.effects[i])}\t${fmt_f64_6(r.x.to_f64())}\t${fmt_f64_6(r.y.to_f64())}\t${fmt_f64_6(r.w.to_f64())}\t${fmt_f64_6(r.h.to_f64())}")
+    } }
+    out
+}

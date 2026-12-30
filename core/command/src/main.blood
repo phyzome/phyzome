@@ -1,0 +1,45 @@
+namespace command
+
+// phyzome: the way in. Every command gives one Answer or one No, and here they are written, each in its one form.
+
+fn done(q: Asked, mut brought: Vec<takes.Recording>) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
+    let id = q.of.id
+    if id == "help" { help_for(q.plain)? } else if id == "guide" { guide(q.word(0))? }
+    else if id == "new" { new_song(q)? } else if id == "sounds" { ready_said(q)? } else if id == "add" { add(q, mut brought)? }
+    else if id == "show" { show(q)? } else if id == "change" { change(q)? } else if id == "copy-bars" { copy_bars(q)? }
+    else if id == "undo" { step(q, true)? } else if id == "redo" { step(q, false)? } else if id == "versions" { history(q)? } else if id == "restore" { restore(q)? }
+    else if id == "render" { render(q)? } else if id == "check" { check(q)? } else if id == "measure" { measure(q)? } else if id == "hidden" { hidden(q)? }
+    else if id == "compare" { compare(q)? } else if id == "finish" { finish(q)? } else if id == "save-sound" { save_sound(q)? }
+    else if id == "version" { version_said() } else if id == "cues" { cues(q)? } else if id == "renew" { renew(q)? }
+    else { fail no(id, "is in the table and not in the program", "", "phyzome help") }
+}
+priv fn song_named(args: Vec<str>) -> str { try { asked(args)?.word(0) } catch { _ => "" } }
+fn answered(args: Vec<str>) -> Result<Answer, No> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let brought: Vec<takes.Recording> = []
+    let last = no("", "", "", "")
+    let begins = 1u64
+    // Whoever is slower at the same moment works it out again from what the other one left.
+    for _ in 0..200u64 {
+        try { return .Ok(done(asked(args)?, mut brought)?) } catch { err => {
+            if err.at == HELD && begins < BEGINS_MOST { begins = begins + 1; continue }
+            if err.at != AGAIN { never_brought(song_named(args), brought); return .Err(err) }; last = err
+        } }
+    }
+    never_brought(song_named(args), brought)
+    .Err(last)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let json = wants_json(args)
+        let said = answered(args)
+        let _ = try {
+            match said {
+                .Ok(a) => std.sys.Stdio.write_out(std.bytes.of_str(if json { a.as_json() } else { a.as_text() }))?,
+                .Err(n) => { if json { std.sys.Stdio.write_out(std.bytes.of_str(n.as_json()))? } else { std.sys.Stdio.write_err_bytes(std.bytes.of_str(n.as_text()))? } },
+            }
+        } catch { std.sys.IoError { .. } => {} }
+        if said is .Ok(_) { 0 } else { 1 }
+    }
+}

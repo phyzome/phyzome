@@ -1,0 +1,184 @@
+namespace one
+
+// Faults that were there once, each seen here before it was mended.
+priv const H_SAW: str = "\"s\":{\"title\":\"S\",\"knobs\":{},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\",\"attack\":1,\"release\":5},{\"as\":\"tone\",\"do\":\"saw\"}],\"out\":\"tone * amp\",\"ends\":\"amp\"}"
+
+test "a strip that follows another while the song stands keeps its drawn knobs where the line was" {
+    let sound = "{\"title\":\"C\",\"knobs\":{\"up\":{\"name\":\"Up\",\"low\":-36,\"high\":0,\"start\":0}},\"after\":[{\"as\":\"vol\",\"do\":\"lift\",\"db\":\"up\"}]}"
+    let text = "{\"bpm\":120,\"beats\":16,\"sound\":$sound,\"drawn\":{\"up\":[[0,0],[1,-36],[16,-36]]}}"
+    let (a, b) = try { (strip_of(json(text))?, strip_of(json(text))?) } catch { Wrong { at, why } => { std.test.assert_eq("strip", "$at $why", ""); return } }
+    let (l, r, x) = ([0.0f32; 16], [0.0f32; 16], [0.25f32; 16])
+    for row in 0..3000u64 { strip_row(mut a, x, .Some(row * 16), mut l, mut r) }
+    for _ in 0..100u64 { strip_row(mut a, x, .None, mut l, mut r) }
+    let before = l[15]
+    strip_follows(mut b, a)
+    let most = 0.0f32
+    for _ in 0..100u64 { strip_row(mut b, x, .None, mut l, mut r); for v in l { most = std.f32.max(most, v.abs()) } }
+    std.test.assert_eq("$before before, up to $most after", before > 0.0 && most < before * 1.01, true)
+}
+
+test "a key can be played in a part or a group that is called key" {
+    let song = json("{\"one\":1,\"title\":\"T\",\"bpm\":120,\"beats\":8,\"lines\":{\"l\":[[0,1,50,100]]},\"sounds\":{$H_SAW,\"g\":{\"title\":\"G\",\"knobs\":{},\"after\":[]}},\"parts\":{\"key\":{\"sound\":\"s\",\"line\":\"l\"},\"key2\":{\"sound\":\"g\"},\"low\":{\"sound\":\"s\",\"line\":\"l\",\"into\":\"key2\"}}}")
+    for part in ["key", "low"] {
+        let said = try { let _ = plan_of(json(one_note(song, part, 0.0, 1.0, 50.0, 100.0)?))?; "" } catch { Wrong { at, why } => "$at $why" }
+        std.test.assert_eq(part, said, "")
+    }
+}
+
+test "the effects of a Master come into another song as those of its Master" {
+    let from = m_song(true, M_LOW, "")
+    let preset = json(preset_of(from, MASTER)?)
+    let sounds = "\"sounds\":{$H_SAW}"
+    for master in ["", ",\"master\":{\"sum\":true}", ",\"master\":{\"sum\":true,\"mix\":{\"gain\":0.5}}"] {
+        let song = json("{\"one\":1,\"title\":\"T\",\"bpm\":120,\"beats\":8,\"lines\":{\"l\":[[0,1,50,100]]},$sounds,\"parts\":{\"a\":{\"sound\":\"s\",\"line\":\"l\"}$master}}")
+        for c in taken(song, preset, MASTER, "")? { let (next, _, _) = changed(song, json(c))?; song = move next }
+        let p = plan_of(song)?
+        std.test.assert_eq("effects on the Master $master", p.sounds[p.parts[p.sum].sound].after.len(), 1)
+        if master.contains("gain") { assert(song.encode().contains("\"gain\":0.5")) }
+        let again = try { let _ = taken(song, preset, MASTER, "")?; "" } catch { Wrong { at, why } => "$at $why" }
+        std.test.assert_eq("twice", again, "parts.master is there already")
+    }
+    let other = try { let _ = taken(from, preset, "low", "")?; "" } catch { Wrong { at, .. } => at.clone() }
+    std.test.assert_eq("another name", other, "parts.low")
+    std.test.assert_eq("of a part", preset_of(from, "lead")?.contains("sum"), false)
+}
+
+test "a part whose drawn volume is 0 all along is not audible, one that rises is" {
+    for (points, set, heard) in [("[[0,0],[4,0]]", "0.8", "false"), ("[[0,0],[4,1]]", "0.8", "true"), ("[[0,1]]", "0", "false"), ("[[0,1]]", "0.8", "true")] {
+        let song = json("{\"one\":1,\"title\":\"T\",\"bpm\":120,\"beats\":8,\"lines\":{\"l\":[[0,1,50,100]]},\"sounds\":{$H_SAW},\"parts\":{\"a\":{\"sound\":\"s\",\"line\":\"l\",\"mix\":{\"gain\":$set},\"drawn\":{\"mix.gain\":$points}}}}")
+        std.test.assert_eq("$points at $set", cues_of(song, 4)?.contains("\"audible\":$heard"), true)
+    }
+}
+
+test "a place on a beat stays on it, however often the tempo is pulled" {
+    let wrong = 0u64
+    for beat in [4.0f64, 8.0, 9.5, 13.25, 40.0, 64.0] {
+        let (bpm, frame) = (120.0f64, frame_of(beat, 120.0))
+        for step in 1..200u64 {
+            let next = 120.0 + (step * 37 % 101).to_f64() * 0.37
+            frame = same_beat(frame, bpm, next); bpm = next
+            if frame != frame_of(beat, bpm) { wrong = wrong + 1 }
+        }
+    }
+    std.test.assert_eq("beside the beat", wrong, 0)
+}
+
+test "a window is told where a tremble is in its swing, also after its speed was turned" {
+    let q = amps.tremble_new()
+    let (l, r) = ([0.5f32; 16], [0.5f32; 16])
+    let k: [[f32; 16]; 3] = [[4.0; 16], [1.0; 16], [0.0; 16]]
+    let (far, was) = (0.0f64, 0.0f32)
+    for row in 0..4000u64 {
+        if row == 1500 { k[0] = [7.3; 16] }
+        l = [0.5; 16]; r = [0.5; 16]
+        amps.tremble_row(mut q, k[..], row * 16, 16, mut l, mut r)
+        for n in 0..16u64 { far = far + k[0][n].to_f64() / 48000.0 }
+        let (phase, much) = amps.tremble_tells(q)
+        let apart = (phase.to_f64() - (far - far.floor())).abs()
+        if std.f64.min(apart, 1.0 - apart) > 0.001 { was = std.f32.max(was, apart.to_f32()) }
+        assert((l[15] - 0.5 * much).abs() < 0.0001)
+    }
+    std.test.assert_eq("off by $was", was, 0.0f32)
+    std.test.assert_eq("told", tells_of("tremble").len(), 2)
+}
+
+test "a knob moved by a word is shown where it plays, also when how far it moves is drawn" {
+    let first = plan_of(json("{\"one\":1,\"title\":\"T\",\"bpm\":120,\"beats\":8,\"lines\":{\"l\":[[0,4,33,110,\"a\"]]},\"sounds\":{\"s\":{\"title\":\"S\",\"knobs\":{\"bright\":{\"name\":\"Bright\",\"low\":100,\"high\":9000,\"start\":300}},\"words\":{\"wow\":{\"knobs\":{\"bright\":{\"o\":240,\"a\":5200}},\"each\":\"o@0 *@0.42 o@1-0.012\"}},\"voice\":[{\"as\":\"amp\",\"do\":\"gate\",\"attack\":1,\"release\":5},{\"as\":\"tone\",\"do\":\"saw\"}],\"out\":\"tone * amp\",\"ends\":\"amp\",\"after\":[{\"as\":\"low\",\"do\":\"cut\",\"to\":\"bright\"}]}},\"parts\":{\"a\":{\"sound\":\"s\",\"line\":\"l\",\"drawn\":{\"wow\":[[0,0],[3,1]]}}}}"))?
+    let (seen, off) = (0u64, "")
+    for i in 0..first.parts.len() {
+        for lane in first.parts[i].lanes {
+            if lane.depth is .None { continue }
+            let p = first
+            let a = player_new(p, false)
+            let _ = play(mut a, p, 36000 / 16 * 16, 256)
+            let asked: Vec<f32> = Vec.filled(400, 0.0)
+            let _ = ask(mut a, mut asked[..])
+            let at = 2u64
+            for j in 0..i { at = at + 2 + p.parts[j].knobs.len() }
+            for k in 0..p.parts[i].knobs.len() {
+                let (plays, shows) = (asked[at + k], knob_here(a, p, i, k))
+                if (plays - shows).abs() > 0.002 * (1.0 + plays.abs()) { off = "$off ${p.parts[i].knobs[k].id}: plays $plays, shows $shows;" }
+            }
+            seen = seen + 1
+        }
+    }
+    std.test.assert_eq("$seen movements", off, "")
+    assert(seen > 0)
+}
+
+test "a name from a stranger's file cannot steer the terminal it is printed in" {
+    let bad = json("\"a\\u001b[31mb\\u0007\\u009bc\\u202e\\u061cd\\u2066e\\u007f\"").as_str() ?? ""
+    std.test.assert_eq("left", only_seen(bad), "a[31mbcde")
+    std.test.assert_eq("one line", on_a_line("a\nok: fake\tb"), "a ok: fake b")
+    let change = "{\"set\":\"title\",\n\t\"to\":\"a\u{9b}31mb\u{202e}c\u{61c}d é\"}"
+    let printed = change_on_a_line(change)
+    std.test.assert_eq("written out", printed, "{\"set\":\"title\",  \"to\":\"a\\u009b31mb\\u202ec\\u061cd é\"}")
+    std.test.assert_eq("the same change", json(printed).encode(), json(change).encode())
+    let windows = change_on_a_line("{\"set\":\"title\",\r\n \"to\":\"ab\"}")
+    std.test.assert_eq("an end of line of Windows", windows, "{\"set\":\"title\",   \"to\":\"ab\"}")
+    let good = "refused: parts.Glühwürmchen 日本 – “x” 🎹\n\tis fine\n"
+    std.test.assert_eq("whole", only_seen(good), good)
+}
+
+test "a strip at another tempo that follows while the song stands keeps its drawn knobs on the beat" {
+    let text = "{\"bpm\":120,\"beats\":16,\"sound\":{\"title\":\"C\",\"knobs\":{\"up\":{\"name\":\"Up\",\"low\":-36,\"high\":0,\"start\":0}},\"after\":[{\"as\":\"vol\",\"do\":\"lift\",\"db\":\"up\"}]},\"drawn\":{\"up\":[[0,0],[4,-36]]}}"
+    let (a, b) = (strip_of(json(text))?, strip_of(json(text.replace("120", "60")))?)
+    let (l, r, x) = ([0.0f32; 16], [0.0f32; 16], [0.25f32; 16])
+    for row in 0..3000u64 { strip_row(mut a, x, .Some(row * 16), mut l, mut r) }
+    for _ in 0..100u64 { strip_row(mut a, x, .None, mut l, mut r) }
+    let before = l[15]
+    strip_follows(mut b, a)
+    for _ in 0..100u64 { strip_row(mut b, x, .None, mut l, mut r) }
+    std.test.assert_eq("$before before, ${l[15]} after", before > 0.0 && (l[15] / before - 1.0).abs() < 0.01, true)
+}
+
+// The least and the most frames it is late, over a second.
+priv fn tape_sways(wobble: f32) -> (u64, u64) {
+    let s = worn_tape.new()
+    let (least, most) = (4096u64, 0u64)
+    for _ in 0..48000u64 {
+        let (l, r) = ([0.1f32; 1], [0.1f32; 1])
+        worn_tape.play(mut s, [wobble; 1], [5.0f32; 1], [0.0f32; 1], [1.0f32; 1], mut l, mut r)
+        least = std.num.min(least, worn_tape.late(s))
+        most = std.num.max(most, worn_tape.late(s))
+    }
+    (least, most)
+}
+test "a worn tape at wobble 0 stands still, and from 0.02 on it sways as it always did" {
+    let (a, b) = tape_sways(0.0)
+    std.test.assert_eq("at 0: $a to $b", a == 4 && b == 4, true)
+    // 4 frames and 0 to 2 times 40 + 900 * wobble.
+    let (c, d) = tape_sways(0.02)
+    std.test.assert_eq("at 0.02: $c to $d", c == 4 && d >= 119 && d <= 120, true)
+    let (e, f) = tape_sways(0.4)
+    std.test.assert_eq("at 0.4: $e to $f", e == 4 && f >= 803 && f <= 804, true)
+}
+
+// A tone of 220 Hz through a tape whose knob goes from one place to another within 4 ms, after a second: the sharpest bend.
+priv fn tape_bends(from: f32, to: f32) -> f32 {
+    let worst = 0.0f32
+    for place in 0..60u64 {
+        let s = worn_tape.new()
+        let (a, b, bend) = (0.0f32, 0.0f32, 0.0f32)
+        let turns = 9600 + 337 * place
+        for n in 0..turns + 6000 {
+            let w = if n < turns { from } else { from + (to - from) * std.f32.min(1.0, (n - turns).to_f32() / 192.0) }
+            let x = (0.5 * std.f64.sin(6.283185307179586 * 220.0 * n.to_f64() / 48000.0)).to_f32()
+            let (l, r) = ([x; 1], [x; 1])
+            worn_tape.play(mut s, [w; 1], [5.0f32; 1], [0.0f32; 1], [1.0f32; 1], mut l, mut r)
+            if n > turns { bend = std.f32.max(bend, (l[0] - 2.0 * b + a).abs()) }
+            a = b
+            b = l[0]
+        }
+        worst = std.f32.max(worst, bend)
+    }
+    worst
+}
+test "a worn tape does not click when its wobble is turned to 0 or up from it" {
+    // Measured the same way on the tape from before it could stand still. A quarter more is let through: where in its
+    // sway the worst place lies is another one now. Without the 100 ms it is about three times as much.
+    for (from, to, was) in [(0.0f32, 0.02f32, 0.0032f32), (0.0, 0.1, 0.0149), (0.0, 0.2, 0.0275), (0.0, 0.4, 0.0581), (0.02, 0.0, 0.0038), (0.1, 0.0, 0.0160), (0.2, 0.0, 0.0307), (0.4, 0.0, 0.0581)] {
+        let bend = tape_bends(from, to)
+        std.test.assert_eq("$from to $to: $bend, was $was", bend < was * 1.25, true)
+    }
+}

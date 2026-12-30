@@ -1,0 +1,363 @@
+namespace app
+
+priv const NEW_SONG: str = "studio/tests/studio/new-song.json"
+
+// One hand in a window with the new song, and the buses it writes to.
+struct NewDesk { app: app_ui.StudioState, bus: live.SettingsBus, mixer: live.MixerBus }
+
+fn new_desk(info: live.SongInfo) -> NewDesk {
+    NewDesk { app: app_ui.StudioState.new(clone_song_info(info), .Light, false), bus: live.SettingsBus.new(), mixer: live.MixerBus.new() }
+}
+
+fn NewDesk.does(mut d: NewDesk, msg: app_ui.StudioMsg) {
+    let cm = ui.Cmds.new<app_ui.StudioMsg>()
+    ui.App.on(mut d.app, msg, mut cm)
+}
+
+// Hands on to the buses; how many slots have something, and that it is only this one.
+fn NewDesk.only(mut d: NewDesk, part: u64, slot: u64) -> bool needs { std.sys.Stdio } {
+    d.app.flush_settings(d.bus, d.mixer)
+    for i in 0..live.MAX_PARTS { for k in 0..live.PARAM_COUNT {
+        let is_it = i == part && k == slot
+        if d.bus.get_slot(i, k).is_some() != is_it { std.sys.Stdio.eprintln("part $i slot $k, wanted $part $slot"); return false }
+    } }
+    true
+}
+
+test "the new song in the window: parts and knobs in the order of the plan" {
+    provide { std.sys.Host } {
+        let json = read_song_file(NEW_SONG)?
+        assert is_new_song(json)
+        let info = read_song(json)?
+        let plan = { let v = std.json.Value.parse(json)?; one.plan_of(v)? }
+        assert info.title == "A Plain Test Song" && info.bpm == 140.0 && info.beats == 360.0
+        // The plan has the Master as one more.
+        assert info.parts.len() == 29u64 && plan.parts.len() == 30u64
+        let (knobs, lines, notes) = (0u64, 0u64, 0u64)
+        for i in 0..29u64 {
+            let p = info.parts[i]
+            let q = plan.parts[i]
+            // Behind those of the sound stand the window's own, for the fixed numbers of its effects.
+            let n = q.knobs.len()
+            for k in n..p.knobs.len() { assert p.knobs[k].id.starts_with(FIXED) && p.knobs[k].group != "" }
+            assert p.index == i && p.id == q.id && p.knobs.len() >= n && p.is_group == q.group && p.notes.len() == q.hits.len() && p.lanes.len() == q.lanes.len()
+            let row = "${p.id}:"
+            for k in 0..n {
+                let x = p.knobs[k]
+                assert x.id == q.knobs[k].id && x.group != "" && x.now >= x.low && x.now <= x.high && x.main <= 6u64
+                row.push(" ${x.id}=${x.group}${if x.main > 0u64 { "*${x.main}" } else { "" }}")
+            }
+            // The four of the mix stand last among them.
+            assert p.knobs[n - 4u64].id == "mix.gain" && p.knobs[n - 3u64].id == "mix.pan" && p.knobs[n - 2u64].id == "mix.width" && p.knobs[n - 1u64].id == "mix.bigger"
+            assert (p.gain.to_f64() - p.knobs[n - 4u64].now).abs() < 1.0e-6
+            for l in 0..p.lanes.len() {
+                assert p.lanes[l].points.len() == q.lanes[l].points.len()
+                // Unturned, the line says what the song has at its points.
+                for m in 0..p.lanes[l].points.len() {
+                    let (a, b) = (p.lanes[l].points[m].value, q.lanes[l].points[m].value.to_f64())
+                    if p.knobs[q.lanes[l].knob].id == "mix.gain" { assert (a - b * p.gain.to_f64()).abs() <= 1.0e-4 * (1.0 + a.abs()) }
+                    else { assert (a - b).abs() <= 1.0e-3 * (1.0 + b.abs()) }
+                }
+            }
+            std.sys.Stdio.eprintln(row)
+            knobs = knobs + n
+            lines = lines + p.lanes.len()
+            notes = notes + p.notes.len()
+        }
+        // Found from where a knob is used, not from its name.
+        for (part, id, tab) in [("growl", "fm", "FM"), ("growl", "cutoff", "Filter"), ("growl", "detune", "Tone"), ("growl", "drive", "Drive"), ("kick", "length", "Envelope"), ("riser", "from", "Filter"), ("drums", "from", "Low and high cut")] {
+            let p = info.parts[ss_find_part(info, part)]
+            let .Some(slot) = p.knob_slot(id) else { assert false; return }
+            assert p.knobs[slot].group == tab
+        }
+        std.sys.Stdio.eprintln("29 parts, $knobs knobs, $lines lines, $notes notes")
+        // The sections stand over their beats under their names, also after a copy for the window.
+        let shown = clone_song_info(info)
+        assert info.sections.len() == 9u64 && shown.sections.len() == 9u64
+        for i in 0..9u64 {
+            let a = shown.sections[i]
+            let b = info.sections[i]
+            assert a.id == b.id && a.start_beat == b.start_beat && a.end_beat == b.end_beat && a.end_beat > a.start_beat
+            assert live.song_section_at_beat(shown, a.start_beat) == a.id.replace("_", " ")
+        }
+    }
+}
+
+test "every knob of every tab turns its own slot, and no other" {
+    provide { std.sys.Host } {
+        let info = read_song(read_song_file(NEW_SONG)?)?
+        let (turned, fixed) = (0u64, 0u64)
+        for i in 0..info.parts.len() {
+            let p = info.parts[i]
+            let seen: Vec<bool> = Vec.filled(p.knobs.len(), false)
+            for card in app_ui.own_cards(p, 6u64) {
+                let set = app_ui.stage_controls_for_part(p, card.title)
+                // A tab has knobs, or at least an effect to switch.
+                assert !set.knobs.is_empty() || app_ui.own_effects(p, card.title) != 0u32
+                assert set.knobs.len() <= 6u64 && set.small_vals.len() <= 6u64
+                for n in 0..set.knobs.len() + set.small_vals.len() {
+                    let small = n >= set.knobs.len()
+                    let key = if small { set.small_vals[n - set.knobs.len()].param_key.clone() } else { set.knobs[n].param_key.clone() }
+                    let .Some(slot) = p.knob_slot(app_ui.sound_param_name(key)) else { assert false; return }
+                    if card.title != "Main" { assert !seen[slot] && p.knobs[slot].group == card.title; seen[slot] = true }
+                    let d = new_desk(info)
+                    d.does(app_ui.StudioMsg.OpenInstrument { index: i })
+                    d.does(app_ui.StudioMsg.InstSelectStage { stage: card.title.clone() })
+                    if small {
+                        let at = n - set.knobs.len()
+                        let to: f32 = if p.knobs[slot].place(p.knobs[slot].now) > 0.5 { 70.0 } else { 130.0 }
+                        d.does(app_ui.StudioMsg.InstSmallValDrag { idx: at, phase: 0u8, x: 100.0, fine: false })
+                        d.does(app_ui.StudioMsg.InstSmallValDrag { idx: at, phase: 1u8, x: to, fine: false })
+                        d.does(app_ui.StudioMsg.InstSmallValDrag { idx: at, phase: 2u8, x: to, fine: false })
+                    } else {
+                        d.does(app_ui.StudioMsg.InstPickKnob { slot: n })
+                        d.does(app_ui.StudioMsg.InstStepKnob { dir: if p.knobs[slot].place(p.knobs[slot].now) > 0.5 { -1i32 } else { 1i32 }, fine: false })
+                    }
+                    // Not in the sound yet: nothing goes to the engine, the file hears of it.
+                    if p.knobs[slot].id.starts_with(FIXED) { assert d.only(live.MAX_PARTS, 0u64) && !d.app.pending_commits.is_empty(); turned = turned + 1u64; continue }
+                    if !p.knobs[slot].hand { assert d.only(live.MAX_PARTS, 0u64); fixed = fixed + 1u64; continue }
+                    if !d.only(i, slot) { std.sys.Stdio.eprintln("${p.id} ${card.title} $key"); assert false }
+                    let .Some(v) = d.bus.get_slot(i, slot) else { assert false; return }
+                    let k = p.knobs[slot]
+                    if v.to_f64() == k.now && k.id != "mix.pan" { std.sys.Stdio.eprintln("${p.id} ${card.title} $key stays at $v small $small") }
+                    assert v >= k.low.to_f32() && v <= k.high.to_f32()
+                    // The middle of a pan holds one step of the arrow keys, as in an old song.
+                    assert k.id == "mix.pan" || (v.to_f64() - k.now).abs() > 0.0
+                    assert !d.app.pending_commits.is_empty()
+                    for c in d.app.pending_commits { assert c.param_key == key && c.part_id == p.id }
+                    turned = turned + 1u64
+                }
+            }
+            for k in 0..seen.len() { assert seen[k] }
+        }
+        std.sys.Stdio.eprintln("$turned turns, each only in its own slot; $fixed knobs no hand may turn")
+    }
+}
+
+test "the row's fader and pan are the knobs of the mix; mute is written, solo is not; what cannot be done says so" {
+    provide { std.sys.Host } {
+        let info = read_song(read_song_file(NEW_SONG)?)?
+        for i in 0..info.parts.len() {
+            let p = info.parts[i]
+            let .Some(gain) = p.knob_slot("mix.gain") else { assert false; return }
+            let d = new_desk(info)
+            d.does(app_ui.StudioMsg.SetGainCommit { index: i, gain: 0.25 })
+            assert d.only(i, gain) && d.bus.get_slot(i, gain) == Option<f32>.Some(0.25)
+            assert d.app.pending_commits.len() == 1u64
+            let e = new_desk(info)
+            e.does(app_ui.StudioMsg.SetPanCommit { index: i, pan: -0.5 })
+            assert e.only(i, gain + 1u64) && e.bus.get_slot(i, gain + 1u64) == Option<f32>.Some(-0.5)
+            assert e.app.pending_commits.len() == 1u64
+            // A double click brings the level to 0 dB, and the pan to the middle.
+            e = new_desk(info)
+            e.app.song.parts[i].knobs[gain].now = 3.5
+            e.app.song.parts[i].knobs[gain + 1u64].now = 0.04
+            e.does(app_ui.StudioMsg.SetGainCommit { index: i, gain: 0.25 })
+            e.does(app_ui.StudioMsg.SetPanCommit { index: i, pan: -0.5 })
+            e.does(app_ui.StudioMsg.MixReset { index: i, is_pan: false })
+            e.does(app_ui.StudioMsg.MixReset { index: i, is_pan: true })
+            e.app.flush_settings(e.bus, e.mixer)
+            assert e.bus.get_slot(i, gain) == Option<f32>.Some(1.0) && e.bus.get_slot(i, gain + 1u64) == Option<f32>.Some(0.0)
+            assert e.app.pending_commits.len() == 4u64
+        }
+        let d = new_desk(info)
+        d.does(app_ui.StudioMsg.ToggleMute { index: 2u64 })
+        d.does(app_ui.StudioMsg.ToggleSolo { index: 5u64 })
+        assert d.only(live.MAX_PARTS, 0u64)
+        assert d.mixer.get_mute(2u64) && !d.mixer.get_mute(3u64) && d.mixer.get_solo(5u64)
+        assert d.app.pending_commits.len() == 1u64 && d.app.pending_commits[0].param_key == "mute" && d.app.pending_commits[0].num_val == 1.0
+        d.app.pending_commits.clear()
+        d.does(app_ui.StudioMsg.OpenInstrument { index: 3u64 })
+        // What Main shows is set in the sound itself.
+        d.app.notice_text = ""
+        d.does(app_ui.StudioMsg.InstToggleMain { slot: 0u64 })
+        assert d.app.notice_text != "" && d.only(live.MAX_PARTS, 0u64) && d.app.pending_commits.is_empty()
+        assert !d.app.undo_requested && !d.app.redo_requested && d.app.tempo_asked.is_none() && d.app.naming.is_none()
+        assert d.app.song.parts.len() == info.parts.len()
+        for i in 0..info.parts.len() { assert d.app.song.parts[i].notes.len() == info.parts[i].notes.len() && d.app.song.parts[i].off_mask == 0u32 }
+    }
+}
+
+// Every file under a folder with all it holds.
+priv fn all_of(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    for f in std.sys.Fs.list(folder)? {
+        let whole = "$folder/${f.name}"
+        out.push("${f.name}\n")
+        let text = try { std.sys.Fs.read_text(whole)? } catch { _ => all_of(whole)? }
+        out.push(text)
+    }
+    out
+}
+
+test "a new song is opened, looked at everywhere and closed: file and folder stay byte for byte" {
+    provide { std.sys.Host } {
+        let dir = "${ss_resolve_path(["../tmp", "../../tmp"])?}/new-song-untouched"
+        // What a run that was cut off left there.
+        let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () } }
+        let path = "$dir/song.json"
+        let json = read_song_file(NEW_SONG)?
+        atomic_write_text(path, json)?
+        let sess = SongSession.open(path, .None)?
+        let d = new_desk(sess.current_info)
+        let text = ui.OutlineText { advance: 7.5 }
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<app_ui.StudioMsg>(4096u64, app_ui.STUDIO_W, app_ui.STUDIO_H)
+        w.prefer(.Instant)
+        for i in 0..d.app.song.parts.len() {
+            d.does(app_ui.StudioMsg.OpenInstrument { index: i })
+            d.does(app_ui.StudioMsg.ToggleNotes)
+            d.does(app_ui.StudioMsg.ToggleSolo { index: i })
+            let _ = w.step(d.app, mut sh, text)
+            d.does(app_ui.StudioMsg.Undo)
+            let dc = drain_pending_commits(mut sess, mut d.app)
+            assert dc.failed_parts.is_empty() && !dc.needs_engine_rebuild
+            for f in std.sys.Fs.list(dir)? { if f.name != "song.json" { std.sys.Stdio.eprintln("after ${d.app.song.parts[i].id}: ${f.name}, ${d.app.notice_text}, ${sess.says.undo}"); assert false } }
+        }
+        // Nothing to take back, and what the window cannot do is refused where the file is written too.
+        assert sess.undo().is_none() && sess.not_written == "Nothing to undo"
+        assert sess.redo().is_none()
+        for key in ["main", "__add_plate__", "filter_mode"] {
+            let said = try { let _ = sess.commit_edit(ss_make_edit(3u64, "kick", key, 0.5))?; "" } catch { live.LiveError { why } => why, _ => "" }
+            assert said == NOT_YET
+        }
+        assert sess.poll_external(1u64, true).is_none()
+        for f in std.sys.Fs.list(dir)? { if f.name != "song.json" { std.sys.Stdio.eprintln("${f.name} is there") } }
+        assert all_of(dir)? == "song.json\n$json"
+    }
+}
+
+test "a click on a block of a new song shows its notes, and one on a group says why not" {
+    provide { std.sys.Host } {
+        let info = read_song(read_song_file(NEW_SONG)?)?
+        let shown = 0u64
+        for i in 0..info.parts.len() {
+            let d = new_desk(info)
+            d.app.view.from_beat = 0.0
+            d.app.view.span_beats = info.beats
+            let p = info.parts[i]
+            let beat = if p.notes.is_empty() { 1.0 } else { p.notes[0].beat.to_f64() + 0.01 }
+            let ratio = (beat / info.beats).to_f32()
+            d.does(app_ui.StudioMsg.LaneHand { index: i, phase: 0u8, x: 600.0, y: 300.0, ratio })
+            d.does(app_ui.StudioMsg.LaneHand { index: i, phase: 2u8, x: 600.0, y: 300.0, ratio })
+            if p.is_group { assert !d.app.notes.open && d.app.notice_text.contains("is a group"); continue }
+            if p.voice == "always" { assert !d.app.notes.open && d.app.notice_text.contains("no notes"); continue }
+            if d.app.notice_text != "" { std.sys.Stdio.eprintln("${p.id}: ${d.app.notice_text}") }
+            assert d.app.notes.open && d.app.selected_part == i && d.app.notice_text == ""
+            shown = shown + 1u64
+        }
+        assert shown > 20u64
+    }
+}
+
+test "a turned knob takes its line along, and a double click brings both back" {
+    provide { std.sys.Host } {
+        let info = read_song(read_song_file(NEW_SONG)?)?
+        let found = 0u64
+        for i in 0..info.parts.len() { for l in 0..info.parts[i].lanes.len() {
+            let p = info.parts[i]
+            let .Some(way) = p.lanes[l].line else { assert false; return }
+            let k = p.knobs[way.knob]
+            if !p.lanes[l].is_moving || !k.hand { continue }
+            let d = new_desk(info)
+            d.does(app_ui.StudioMsg.OpenInstrument { index: i })
+            d.does(app_ui.StudioMsg.InstSelectStage { stage: k.group.clone() })
+            let set = app_ui.stage_controls_for_part(p, k.group)
+            for n in 0..set.knobs.len() {
+                if set.knobs[n].param_key != "one.${k.id}" { continue }
+                d.does(app_ui.StudioMsg.InstPickKnob { slot: n })
+                d.does(app_ui.StudioMsg.InstStepKnob { dir: if k.place(k.now) > 0.5 { -1i32 } else { 1i32 }, fine: false })
+                let moved = 0u64
+                for m in 0..p.lanes[l].points.len() { if d.app.song.parts[i].lanes[l].points[m].value != p.lanes[l].points[m].value { moved = moved + 1u64 } }
+                assert moved > 0u64
+                d.does(app_ui.StudioMsg.InstKnobReset { slot: n })
+                for m in 0..p.lanes[l].points.len() { assert (d.app.song.parts[i].lanes[l].points[m].value - p.lanes[l].points[m].value).abs() <= 1.0e-4 * (1.0 + p.lanes[l].points[m].value.abs()) }
+                assert d.app.pending_commits.len() == 2u64
+                found = found + 1u64
+            }
+        } }
+        std.sys.Stdio.eprintln("$found lines moved with their knob and came back")
+        assert found > 0u64
+    }
+}
+
+test "a song that is refused says where and why; one with too many parts too" {
+    provide { std.sys.Host } {
+        let json = read_song_file(NEW_SONG)?
+        let wrong = json.replace("\"bpm\": 140", "\"bpm\": 9000").replace("\"bpm\":140", "\"bpm\":9000")
+        assert wrong != json
+        let why = try { let _ = read_song(wrong)?; "" } catch { live.LiveError { why } => why }
+        std.sys.Stdio.eprintln(why)
+        assert why.contains("bpm")
+        let sound = "{\"title\":\"a\",\"knobs\":{},\"voice\":[{\"as\":\"g\",\"do\":\"gate\"},{\"as\":\"s\",\"do\":\"sine\"}],\"out\":\"s * g\",\"ends\":\"g\"}"
+        let many = "{\"one\":1,\"title\":\"many\",\"bpm\":120,\"beats\":8,\"sounds\":{\"a\":$sound},\"lines\":{\"l\":[[0,1,60,100]]},\"parts\":{"
+        for i in 0..33u64 { many.push("${if i > 0u64 { "," } else { "" }}\"p$i\":{\"sound\":\"a\",\"line\":\"l\"}") }
+        many.push("}}")
+        let more = try { let _ = read_song(many)?; "" } catch { live.LiveError { why } => why }
+        std.sys.Stdio.eprintln(more)
+        assert more.contains("33") && more.contains("32")
+        // Without a list for Main it shows a sensible few.
+        let few = read_song(many.replace(",\"p32\":{\"sound\":\"a\",\"line\":\"l\"}", ""))?
+        assert few.parts.len() == 32u64
+        let main = app_ui.own_main(few.parts[0])
+        assert main.len() >= 1u64 && main.len() <= 6u64 && main[0].param_key == "one.mix.gain"
+    }
+}
+
+test "two sides beside each other: a peak pulled on the left leaves the right picture as it is, and both can be closed" {
+    provide { std.sys.Host } {
+        let info = read_song(read_song_file(NEW_SONG)?)?
+        let d = new_desk(info)
+        for i in 0..info.parts.len() { if info.parts[i].id == "growl" { d.does(app_ui.StudioMsg.OpenInstrument { index: i }) } }
+        let part = d.app.selected_part
+        assert d.app.song.parts[part].id == "growl" && d.app.set_active_stage("Filter") && d.app.set_beside_stage("FM")
+        d.app.seek_to(84.0)
+        let (w, h) = (532.0f32, 176.0f32)
+        for x in 14..100u64 { for y in 10..28u64 { if !d.app.peak_drag_on { d.does(app_ui.StudioMsg.InstPeakPointer { phase: 0u8, x: x.to_f32() * 5.0, y: y.to_f32() * 5.0, w, h }) } } }
+        assert d.app.peak_drag_on
+        let (held, n) = (d.app.peak_drag_lane_idx, d.app.peak_drag_point_idx)
+        let other = held
+        for l in 0..d.app.song.parts[part].lanes.len() { if d.app.song.parts[part].lanes[l].param == "fm" { other = l } }
+        assert other != held
+        d.does(app_ui.StudioMsg.InstPeakPointer { phase: 1u8, x: 300.0, y: 90.0, w, h })
+        assert d.app.peak_drag_moved && app_ui.is_handle(d.app, part, d.app.song.parts[part].lanes[held], n)
+        let lane = d.app.song.parts[part].lanes[other]
+        assert app_ui.lane_axis(d.app, lane) == (lane.min_val, lane.max_val)
+        // A point of the other line with the same number is no peak because of that.
+        d.app.peak_drag_point_idx = 0u64
+        assert !app_ui.is_handle(d.app, part, lane, 0u64)
+        d.app.peak_drag_point_idx = n
+        let sh = ui.Window.headless(.Light)
+        let scene = ui.Scene.open<app_ui.StudioMsg>(4096u64, app_ui.STUDIO_W, app_ui.STUDIO_H)
+        scene.prefer(.Instant)
+        let _ = scene.step(d.app, mut sh, ui.OutlineText { advance: 7.5 })
+        let closes = 0u64
+        for t in app_ui.button_lines(scene) { if t.contains("Close this side") { closes = closes + 1u64 } }
+        std.test.assert_eq("signs to close a side: $closes", closes, 2u64)
+    }
+}
+
+priv fn turned_words(was: live.PartInfo, now: live.PartInfo, n: u64) -> str { "${was.knobs[n].name} ${app_ui.own_words(was.knobs[n], was.knobs[n].now)} to ${app_ui.own_words(now.knobs[n], now.knobs[n].now)}" }
+
+test "the bar for a change from outside names everything that is another one, track by track" {
+    provide { std.sys.Host } {
+        let was = read_song(read_song_file(NEW_SONG)?)?
+        let now = clone_song_info(was)
+        std.test.assert_eq("nothing", format_diff_summary(new_song_diff(was, now)), "External file change")
+        now.title = "Rain"
+        std.test.assert_eq("title", format_diff_summary(new_song_diff(was, now)), "Title: Rain")
+        now.title = was.title.clone()
+        now.parts[3].knobs[0].now = now.parts[3].knobs[0].now + 0.1
+        now.parts[3].knobs[1].now = now.parts[3].knobs[1].now + 0.1
+        now.parts[3].mute_in_song = !was.parts[3].mute_in_song
+        let two = "${was.parts[3].id}: ${turned_words(was.parts[3], now.parts[3], 0u64)}, ${turned_words(was.parts[3], now.parts[3], 1u64)}, ${if now.parts[3].mute_in_song { "muted" } else { "not muted" }}"
+        std.test.assert_eq("two knobs and a mute", format_diff_summary(new_song_diff(was, now)), two)
+        now.parts[4].locked = !was.parts[4].locked
+        std.test.assert_eq("two tracks", format_diff_summary(new_song_diff(was, now)), "$two · ${was.parts[4].id}: ${if now.parts[4].locked { "locked" } else { "unlocked" }}")
+        // More than the bar is wide: it says how many are left.
+        for i in 5..25u64 { now.parts[i].locked = !was.parts[i].locked }
+        assert format_diff_summary(new_song_diff(was, now)).ends_with(" more)")
+    }
+}

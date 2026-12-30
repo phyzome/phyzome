@@ -1,0 +1,165 @@
+namespace live
+
+// How a track of the new sounds is read: "Soaked Reel 2", where the song file says soaked_reel2. The file keeps its names,
+// so that every Studio opens it; what a person reads goes through here, a name alone or a whole line with names in it.
+
+/// From this one on the sounds of READY_SOUNDS are read by their own name. Of those before it only the ones of two words: "swarm" and
+/// "rust" are words that may stand in any line.
+priv const READ_FROM: u64 = 10
+
+priv fn in_a_name(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' }
+
+pub fn names_read(text: str) -> str {
+    let out = text.clone()
+    for i in 0..READY_SOUNDS.len() { if (i >= READ_FROM || READY_SOUNDS[i].1.contains("_")) && text.contains(READY_SOUNDS[i].1) { out = one_read(out, READY_SOUNDS[i].1, READY_SOUNDS[i].0) } }
+    out
+}
+
+/// Stands before the title of a sound whose instrument this version does not have.
+pub const NOT_HERE: str = "Not in this version: "
+
+/// How a track is read: by the name that was typed for it. One that is called as its sound, as a sound from a file is ("warm_lamp"), by the title of the sound: "Warm Lamp".
+pub fn track_read(p: PartInfo) -> str {
+    if p.typed != "" { return p.typed.clone() }
+    let own = names_read(p.id)
+    let called = if p.called.starts_with(NOT_HERE) { p.called[NOT_HERE.len()..p.called.len()].clone() } else { p.called.clone() }
+    if own != p.id || called == "" { return own }
+    let b: [u8] = p.id
+    let stem = b.len
+    while stem > 1u64 && b[stem - 1u64] >= '0' && b[stem - 1u64] <= '9' { stem = stem - 1u64 }
+    if !all_known(called) { return own }
+    let most = letters_end(called, TITLE_MOST)
+    let title = if most < called.len() && stem >= TITLE_MOST - 1u64 { called[0..most].trim().clone() } else { called.trim().clone() }
+    if part_name_of(title) == p.id { return title }
+    if stem < b.len && part_name_of(title) == p.id[0..stem] { "$title ${p.id[stem..b.len]}" } else { own }
+}
+/// A name of a track from a file has this many letters at most.
+priv const TITLE_MOST: u64 = 24
+
+// What this window has letters for: also those with accents, U+00C0 to U+017F. A title of a stranger may have others.
+priv fn all_known(t: str) -> bool {
+    let b: [u8] = t
+    let i = 0u64
+    while i < b.len {
+        if b[i] >= 0xc3u8 && b[i] <= 0xc5u8 { i = i + 2; continue }
+        if b[i] < 32u8 || b[i] > 126u8 { return false }
+        i = i + 1
+    }
+    true
+}
+// Where the first `many` letters end.
+priv fn letters_end(t: str, many: u64) -> u64 {
+    let b: [u8] = t
+    let (i, n) = (0u64, 0u64)
+    while i < b.len && n < many { i = i + 1u64; while i < b.len && b[i] >= 128u8 && b[i] < 192u8 { i = i + 1u64 }; n = n + 1 }
+    i
+}
+
+/// A whole line with names of tracks in it.
+pub fn line_read(text: str, parts: Vec<PartInfo>) -> str {
+    let out = names_read(typed_read(text, parts))
+    for p in parts {
+        if p.typed != "" || p.called == "" || !out.contains(p.id) { continue }
+        let name = track_read(p)
+        // Of one word it may stand in any line.
+        if name != p.id && p.id.contains("_") { out = one_read(out, p.id, name) }
+    }
+    out
+}
+
+/// The same by its short name, which reads itself where there is no such track.
+pub fn read_by(parts: Vec<PartInfo>, id: str) -> str {
+    for p in parts { if p.id == id { return track_read(p) } }
+    names_read(id)
+}
+
+/// How a sentence calls a track: a long name is cut, so that what is said of it has room.
+pub fn said_name(p: PartInfo) -> str { if p.typed != "" { cut_name(p.typed) } else { p.id.clone() } }
+pub fn cut_name(name: str) -> str { if name.char_count() <= TITLE_MOST { name.clone() } else { "${name[0..letters_end(name, TITLE_MOST - 1u64)].trim()}\u{2026}" } }
+
+// What stands before or behind the short name of a track in the sentences of Studio and of what others write into the versions. A short name of
+// one word may stand in any line: only there it is a track.
+priv const BEFORE: [str; 6] = ["track ", "tracks ", "its own: ", "New track: ", "take to ", "notes to "]
+priv const BEHIND: [str; 7] = [": ", " is ", " has ", " plays ", " holds ", " may ", " gets "]
+
+/// The line with every short name of a track that has a typed one read by that.
+pub fn typed_read(text: str, parts: Vec<PartInfo>) -> str {
+    let any = false
+    for p in parts { if p.typed != "" { any = true } }
+    if !any { return text.clone() }
+    let b: [u8] = text
+    let (out, from, i) = ("", 0u64, 0u64)
+    while i < b.len {
+        let end = i
+        while end < b.len && in_a_name(b[end]) { end = end + 1u64 }
+        if end == i { i = i + 1u64; while i < b.len && b[i] >= 128u8 && b[i] < 192u8 { i = i + 1u64 }; continue }
+        for p in parts {
+            if p.typed == "" || p.id.len() != end - i || !stands_at(b, i, p.id) { continue }
+            let (head, rest, name) = (text[0..i].clone(), text[end..b.len].clone(), said_name(p))
+            // It is read already, and only begins like the short name.
+            if text[i..b.len].starts_with(name) { break }
+            let (lead, tail) = (head.len == 0u64 || head.ends_with(": "), false)
+            for w in BEHIND { if rest.starts_with(w) { tail = true } }
+            let is_track = p.id.contains("_") || lead && tail || head.len == 0u64 && rest.starts_with(" ") || rest.starts_with(", bar ")
+            for w in BEFORE { if head.ends_with(w) { is_track = true } }
+            if is_track { out.push(text[from..i]); out.push(name); from = end }
+            break
+        }
+        i = end
+    }
+    out.push(text[from..b.len])
+    out
+}
+
+// By its bytes: a slice of the text may end inside an arrow or an umlaut.
+priv fn stands_at(b: [u8], at: u64, id: str) -> bool {
+    let c: [u8] = id
+    for k in 0..c.len { if b[at + k] != c[k] { return false } }
+    true
+}
+
+priv fn one_read(text: str, id: str, name: str) -> str {
+    let b: [u8] = text
+    let (out, from, i) = ("", 0u64, 0u64)
+    while i + id.len() <= b.len {
+        if (i > 0u64 && in_a_name(b[i - 1u64])) || !stands_at(b, i, id) { i = i + 1u64; while i < b.len && b[i] >= 128u8 && b[i] < 192u8 { i = i + 1u64 }; continue }
+        let end = i + id.len()
+        // A number behind it, with or without a line between.
+        let n = if end < b.len && b[end] == '_' { end + 1u64 } else { end }
+        let last = n
+        while last < b.len && b[last] >= '0' && b[last] <= '9' { last = last + 1u64 }
+        let stop = if last > n { last } else { end }
+        if stop < b.len && in_a_name(b[stop]) { i = stop; continue }
+        out.push(text[from..i])
+        out.push(name)
+        if stop > end { out.push(" "); out.push(text[n..stop]) }
+        from = stop
+        i = stop
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// "soaked_reel_2", as it comes from what a person typed, is the same as soaked_reel2.
+fn number_joined(name: str) -> str {
+    for i in READ_FROM..READY_SOUNDS.len() {
+        let stem = "${READY_SOUNDS[i].1}_"
+        if !name.starts_with(stem) || name.len() == stem.len() { continue }
+        let digits = true
+        let b: [u8] = name
+        for k in stem.len()..b.len { if b[k] < '0' || b[k] > '9' { digits = false } }
+        if digits { return "${READY_SOUNDS[i].1}${name[stem.len()..name.len()]}" }
+    }
+    name.clone()
+}
+
+test "a track of a new sound is read by its name, alone and in a line, and typed again it is the same track" {
+    for (is, reads) in [("soaked_reel", "Soaked Reel"), ("soaked_reel2", "Soaked Reel 2"), ("soaked_reel_12", "Soaked Reel 12"), ("warm_lap is locked", "Warm Lap is locked"),
+        ("Changed: deep_kit, kick and soaked_reel3", "Changed: Deep Kit, kick and Soaked Reel 3"), ("Rename track: warm_lap", "Rename track: Warm Lap"), ("my_warm_lap", "my_warm_lap"),
+        ("warm_laps", "warm_laps"), ("soaked_reel_bass", "soaked_reel_bass"), ("evening_keys", "Evening keys"), ("rust", "rust"), ("\u{201c}punch_kit\u{201d}", "\u{201c}Punch Kit\u{201d}"), ("", "")] {
+        let got = names_read(is)
+        std.test.assert_eq("$is is read $got", got, reads)
+        std.test.assert_eq("read twice it stays", names_read(got), reads)
+    }
+    for (typed, id) in [("Soaked Reel", "soaked_reel"), ("Soaked Reel 2", "soaked_reel2"), ("Warm Lap 10", "warm_lap10"), ("Warm Lap low", "warm_lap_low"), ("Take 2", "take_2")] { std.test.assert_eq(typed, part_name_of(typed), id) }
+}

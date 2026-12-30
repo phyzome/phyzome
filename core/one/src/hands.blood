@@ -1,0 +1,447 @@
+namespace one
+
+// Playing by hand, and moving about in the song. Nothing here takes memory, so
+// all of it may be called between two blocks of sound. A key is heard from the
+// next row on: at once, or at most 15 frames later, since what waits in `ahead`
+// is worked out already.
+
+/// A key goes down: a note whose end is not known yet. `strength` 1 to 127, as
+/// in a line. When the part has 16 notes already, the oldest goes for it within
+/// 4 ms, first one that was let go. False when all 16 have only just begun: the
+/// new one then stays silent. A key pressed twice is let go first.
+/// A sound with `glide` has one note: the last key pressed leads, and the note
+/// slides back when it is let go while others are down.
+pub fn press(mut player: Player, p: Plan, part: u64, key: f32, strength: f32) -> bool {
+    if part >= p.parts.len() || p.sounds[p.parts[part].sound].group || !(key >= 0.0 && key <= 127.0) || !(strength >= 1.0 && strength <= 127.0) { return false }
+    // The same chance as a written note there. While the song stands, each has another.
+    let at = if player.stands { player.clock } else { player.frame }
+    if both(player, part) { let _ = key_down(mut player.others[part], p, part, key, strength, at, player.frame) }
+    let missed = !key_down(mut player.parts[part], p, part, key, strength, at, player.frame)
+    !missed
+}
+priv fn key_down(mut q: Part, p: Plan, part: u64, key: f32, strength: f32, at: u64, frame: u64) -> bool {
+    let s = p.sounds[p.parts[part].sound]
+    if !s.kit.is_empty() { return drum_down(mut q, s, p.parts[part], p.bpm, key, strength, at, frame) }
+    pressed(mut q, s, p.parts[part], p.bpm, key, strength, at, frame)
+}
+priv fn pressed(mut q: Part, s: Sound, part: PartPlan, bpm: f64, key: f32, strength: f32, at: u64, frame: u64) -> bool {
+    q.wakes = 0
+    q.look = true
+    let hit = Hit { start: 0, stop: HELD_ON, key: key, vel: (strength.to_f64() / 127.0).to_f32(), beat: frame.to_f64() * bpm / 2880000.0, chance: chance_of(at, key.to_f64()) }
+    if s.glide.is_some() { return line_down(mut q, s, key_id(key), hit, part.seed, 0) }
+    // The same key again: the one let go does not count, but only once.
+    let most = NOTES
+    for n in q.notes { if n.on && n.held && !n.leaves && n.told.key == key { most = NOTES + 1 } }
+    if busy(q) >= most && goer(q) == PLACES { q.missed = q.missed + 1; return false }
+    end_key(mut q, key)
+    if !note_on(mut q, s, hit, part.seed, 0, 0, most) { return false }
+    for v in 0..PLACES {
+        let n = q.notes[v]
+        if n.on && n.age == 0 && n.gate == HELD_ON && !n.hand { q.notes[v].hand = true; q.notes[v].held = true }
+    }
+    true
+}
+// As far away as an end can be: 660 years.
+const HELD_ON: u64 = 1000000000000000
+
+/// A key comes up: its note ends now, as a written one does. With the pedal
+/// down it goes on until the pedal comes up.
+pub fn release(mut player: Player, part: u64, key: f32) {
+    if part >= player.parts.len() { return }
+    released(mut player.parts[part], key)
+    if both(player, part) { released(mut player.others[part], key) }
+}
+priv fn released(mut q: Part, key: f32) {
+    for k in 0..q.drums.len() { released(mut q.drums[k], key) }
+    let pedal = q.pedal
+    space.line_release(mut q.line, key_id(key))
+    line_shuts(mut q)
+    for v in 0..PLACES {
+        let n = q.notes[v]
+        if !n.on || !n.held || n.lifted || n.told.key != key { continue }
+        if pedal { q.notes[v].lifted = true } else { end_note(mut q, v) }
+    }
+}
+
+/// The sustain pedal of a part. When it comes up, every key that is not down
+/// any more ends.
+pub fn pedal(mut player: Player, part: u64, down: bool) {
+    if part >= player.parts.len() { return }
+    pedalled(mut player.parts[part], down)
+    if both(player, part) { pedalled(mut player.others[part], down) }
+}
+priv fn pedalled(mut q: Part, down: bool) {
+    for k in 0..q.drums.len() { pedalled(mut q.drums[k], down) }
+    q.pedal = down
+    space.line_pedal(mut q.line, down)
+    line_shuts(mut q)
+    if down { return }
+    for v in 0..PLACES { if q.notes[v].on && q.notes[v].lifted { end_note(mut q, v) } }
+}
+
+/// Every key of every part comes up, the pedals too: for a window that is no
+/// longer in front, or a keyboard that is gone.
+pub fn let_go(mut player: Player) {
+    for i in 0..player.parts.len() { all_up(mut player.parts[i]); if both(player, i) { all_up(mut player.others[i]) } }
+}
+priv fn all_up(mut q: Part) {
+    for k in 0..q.drums.len() { all_up(mut q.drums[k]) }
+    q.pedal = false
+    space.line_drop(mut q.line, 0, SONGS, [])
+    space.line_pedal(mut q.line, false)
+    line_shuts(mut q)
+    for v in 0..PLACES { if q.notes[v].on && q.notes[v].held { end_note(mut q, v) } }
+}
+
+/// Whether the note of a key still goes on.
+pub fn holds(player: Player, part: u64, key: f32) -> bool {
+    part < player.parts.len() && key_held(player.parts[part], key)
+}
+priv fn key_held(q: Part, key: f32) -> bool {
+    if space.line_has(q.line, key_id(key)) { return true }
+    for n in q.notes { if n.on && n.held && n.told.key == key { return true } }
+    for d in q.drums { if key_held(d, key) { return true } }
+    false
+}
+
+priv fn end_key(mut q: Part, key: f32) { for v in 0..PLACES { if q.notes[v].on && q.notes[v].held && q.notes[v].told.key == key {
+    // Not heard yet: the new one stands for both.
+    if q.notes[v].age == 0 { q.notes[v].on = false; tell(mut q.pairs[v / 2], q.notes[v], v % 2) } else { end_note(mut q, v) }
+} } }
+priv fn end_note(mut q: Part, v: u64) {
+    q.notes[v].held = false
+    q.notes[v].lifted = false
+    if q.notes[v].gate > q.notes[v].age { q.notes[v].gate = ends_now(q.notes[v]) }
+    tell(mut q.pairs[v / 2], q.notes[v], v % 2)
+}
+
+/// The song stands where it is. Its notes end as if let go, and what rings
+/// rings out. Keys go on, and can be pressed.
+pub fn stand(mut player: Player) {
+    let jump = player.jump
+    player.jump = no_jump()
+    if player.stands { return }
+    unheard_goes(mut player)
+    player.stands = true
+    // On its way to another place: it stands there. A late part was ahead: it comes back to where the song stands.
+    let elsewhere = jump.on && !jump.here
+    if elsewhere { player.frame = jump.then ?? jump.frame }
+    for i in 0..player.parts.len() {
+        if elsewhere || (!player.parts[i].ahead.is_empty() && !player.parts[i].spot.is_empty()) {
+            for l in 0..player.parts[i].spot.len() { player.parts[i].spot[l] = 0 }
+            player.parts[i].joins = true
+            player.parts[i].slides = EASE
+            player.parts[i].settled = false
+            player.parts[i].calm = false
+            player.parts[i].mix_stands = false
+            if !player.parts[i].ahead.is_empty() { player.parts[i].ahead[0].clock = player.frame }
+        }
+    }
+    for i in 0..player.parts.len() { player.parts[i].late = 0; pieces_leave(mut player.parts[i].reader) }
+    for i in 0..player.parts.len() {
+        player.parts[i].wakes = 0
+        player.parts[i].look = true
+        if player.parts[i].joined {
+            space.line_drop(mut player.parts[i].line, SONGS, LAST, [])
+            line_shuts(mut player.parts[i])
+            continue
+        }
+        song_ends(mut player.parts[i])
+    }
+}
+priv fn song_ends(mut q: Part) {
+    for v in 0..PLACES { if q.notes[v].on && !q.notes[v].hand { end_note(mut q, v) } }
+    for k in 0..q.drums.len() { q.drums[k].late = 0; q.drums[k].wakes = 0; q.drums[k].look = true; song_ends(mut q.drums[k]) }
+}
+
+/// The song goes on. Notes that would sound here come in at their age.
+pub fn go(mut player: Player, p: Plan) {
+    if !player.stands { return }
+    // Late parts first have to get there: it starts when they are ready, on the beat.
+    if !player.others.is_empty() { if !player.jump.on { let frame = player.frame; jump_to(mut player, p, frame, false, true) }; return }
+    player.stands = false
+    // What rang on makes way for the notes as they are at this frame.
+    for i in 0..player.parts.len() {
+        songs_leave(mut player.parts[i])
+        part_begins(mut player.parts[i], p.parts[i], p.sounds[p.parts[i].sound], player.frame, false, mut player.desk)
+    }
+}
+
+/// Goes to a frame of the song, playing or not. Its notes make way within 4 ms
+/// for those that would sound there; keys that are down go on, and so does all
+/// that moves slowly. Where nothing at all is heard, the song sounds from there
+/// as if it had just been opened.
+pub fn seek(mut player: Player, p: Plan, frame: u64) { player.asked = true; to_place(mut player, p, frame, false) }
+/// How many jumps have been heard: one more as soon as `fill` gives out the first frame from the new place. Two jumps
+/// of which nothing was heard in between are one. Where the song stands, a jump is heard when it goes on. A loop that
+/// turns is none. It goes along when a changed song takes over. For the playing side: no waiting, no memory.
+pub fn arrived(player: Player) -> u64 { if player.front.queued > 0 { player.front.came } else { player.came } }
+/// The number `arrived` will have once the jump asked for last is heard. Jumps from before may still be on their way.
+/// With many late parts the last one may have to wait until the one before is heard (`then`): that one counts too.
+pub fn arrives(player: Player) -> u64 { player.came + (if player.jump.then.is_some() { 2u64 } else if player.asked { 1 } else { 0 }) }
+// `turn`: a loop goes round. Then what the ceiling holds back is still to be heard, all of it.
+priv fn to_place(mut player: Player, p: Plan, frame: u64, turn: bool) {
+    let to = std.num.min(frame, p.frames)
+    // With late parts the old place plays on until they are there, see `late.blood`.
+    if !player.others.is_empty() && !player.stands { jump_to(mut player, p, to, false, false); return }
+    if song_rests(player, p) && (turn || front_silent(player.front)) { as_opened(mut player); if !turn { front_fresh(mut player.front) } }
+    let starts = player.jump.on
+    player.jump = no_jump()
+    player.frame = to
+    player.heard = player.frame
+    player.heard_bpm = p.bpm
+    for i in 0..player.parts.len() { part_at(mut player.parts[i], p.parts[i], p.sounds[p.parts[i].sound], to, player.stands, mut player.desk) }
+    if starts && player.stands { jump_to(mut player, p, to, false, true) }
+}
+// The end of a loop. A late part has turned there already, by its own clock.
+fn turns_round(mut player: Player, p: Plan) {
+    if player.others.is_empty() { to_place(mut player, p, player.loop_from, true); return }
+    player.frame = player.loop_from
+    player.heard = player.frame
+    player.heard_bpm = p.bpm
+    for i in 0..player.parts.len() { if p.parts[i].early == 0 { part_at(mut player.parts[i], p.parts[i], p.sounds[p.parts[i].sound], player.frame, false, mut player.desk) } }
+}
+
+/// The song goes round between two frames, on the frame: `to` is the first one
+/// that is not played. Notes make way at the turn as in `seek`, and what rings
+/// rings on. False, and no loop, when it would be shorter than 20 ms.
+pub fn go_round(mut player: Player, p: Plan, on: bool, from: u64, to: u64) -> bool {
+    let end = std.num.min(to, p.frames)
+    player.loops = on && end >= from + 960
+    player.loop_from = from
+    player.loop_to = end
+    round_again(mut player)
+    player.loops
+}
+
+/// The frame of the song that is heard next. In a loop, what waits in `ahead`
+/// is always from before its end.
+/// Right after Stop a ceiling still gives out what it held back, and the place goes on with that; a jump while the song
+/// stands counts at once.
+pub fn place(player: Player) -> u64 { if player.stands && (player.asked || player.front.queued == 0) { player.frame } else if player.front.queued > 0 { player.front.places[(player.front.at - player.front.queued) % player.front.places.len()] } else { player.frame - std.num.min(player.ahead, player.frame) } }
+
+// No note, nothing that rings, nothing on its way.
+fn nothing_sounds(player: Player, p: Plan) -> bool { front_silent(player.front) && song_rests(player, p) }
+// The same without what waits for the ceiling.
+priv fn song_rests(player: Player, p: Plan) -> bool {
+    for n in 0..player.ahead { if player.ahead_l[ROW - 1 - n] != 0.0 || player.ahead_r[ROW - 1 - n] != 0.0 { return false } }
+    if player.tail.at < EASE || player.fades > 0 { return false }
+    for past in player.past { if past.left > 0 { return false } }
+    for i in 0..player.parts.len() {
+        if player.parts[i].fade > 0 || coming(player.parts[i]) > 0 || player.parts[i].late > 0 || player.parts[i].tail.at < EASE || player.parts[i].rest.at < EASE { return false }
+        for n in player.parts[i].notes { if n.on { return false } }
+        for d in player.parts[i].drums { for n in d.notes { if n.on { return false } }; for left in d.opens { if left > 0 { return false } } }
+        if pieces_sound(player.parts[i].reader, p.parts[i].pieces[..], if player.parts[i].ahead.is_empty() { player.frame } else { player.parts[i].ahead[0].clock }, !player.stands) { return false }
+    }
+    for i in 0..player.parts.len() {
+        if !effects_empty(player.parts[i]) || !ahead_empty(player.parts[i]) { return false }
+        for left in player.parts[i].opens { if left > 0 { return false } }
+    }
+    true
+}
+// Knobs stay where the hand put them.
+priv fn as_opened(mut player: Player) {
+    player.ahead = 0
+    for i in 0..player.parts.len() {
+        effects_fresh(mut player.parts[i])
+        ahead_fresh(mut player.parts[i])
+        player.parts[i].line = space.line_new()
+        player.parts[i].lead = PLACES
+        player.parts[i].down.gain = 1.0
+        player.parts[i].down.hold = 0
+        player.parts[i].down.far = 0.0
+        player.parts[i].open = if player.parts[i].muted { 0.0 } else { 1.0 }
+        player.parts[i].alone = if player.parts[i].heard { 1.0 } else { 0.0 }
+        // At rest a line that jumps has nothing to slide from.
+        player.parts[i].rests = true
+        for k in 0..player.parts[i].drums.len() { player.parts[i].drums[k].rests = true }
+        // The order in which parts are added up is that of a new player too.
+        player.parts[i].plain = false
+    }
+}
+
+// The song's notes go away within 4 ms; those that were not heard yet at once.
+fn songs_leave(mut q: Part) {
+    for k in 0..q.drums.len() { songs_leave(mut q.drums[k]) }
+    space.line_drop(mut q.line, SONGS, LAST, [])
+    let stays = q.joined && space.line_open(q.line)
+    for v in 0..PLACES {
+        if !q.notes[v].on || q.notes[v].hand || (stays && v == q.lead) { continue }
+        if q.notes[v].soft == 0 || q.notes[v].age == 0 { q.notes[v].on = false } else { q.notes[v].leaves = true }
+        // It keeps the key it has: a slide ends here.
+        tell(mut q.pairs[v / 2], q.notes[v], v % 2)
+        q.pairs[v / 2].goes = false
+    }
+}
+// How many notes that have ended are asked whether they still ring.
+priv const RINGS: u64 = 32
+
+priv const LAST: u64 = 0xffffffffffffffff
+
+// One note for all that a line holds there, at the last key and without a slide,
+// beside the ends of phrases that still ring.
+priv fn line_here(mut q: Part, part: PartPlan, s: Sound, frame: u64, stands: bool, mut d: Desk) {
+    q.next_stop = 0
+    while q.next_stop < part.stops.len() && part.stops[q.next_stop].0 <= frame { q.next_stop = q.next_stop + 1 }
+    if stands { return }
+    let keys = joins(q)
+    if !keys {
+        let first = if q.next_stop > PHRASES { q.next_stop - PHRASES } else { 0 }
+        for n in first..q.next_stop {
+            let (stop, id) = part.stops[n]
+            let last = part.hits.len()
+            let goes_on = false
+            for k in 0..part.hits.len() {
+                let hit = part.hits[k]
+                if hit.start > stop { break }
+                if note_id(hit.beat) == id { last = k } else if std.num.max(hit.stop, hit.start + 1) > stop && hit.start < frame { goes_on = true }
+            }
+            if goes_on || last == part.hits.len() { continue }
+            let hit = part.hits[last]
+            let _ = space.line_press(mut q.line, id, hit.key, hit.vel, false)
+            space.line_drop(mut q.line, SONGS, LAST, [])
+            if note_on(mut q, s, hit, part.seed, 0, frame - hit.start, NOTES) { let v = q.lead; let _ = comes_in(mut q, s, v, mut d) }
+        }
+    }
+    let fresh = false
+    for n in 0..q.next {
+        let hit = part.hits[n]
+        if std.num.max(hit.stop, hit.start + 1) <= frame { continue }
+        if keys { let _ = line_down(mut q, s, note_id(hit.beat), hit, part.seed, 0); continue }
+        if !fresh { fresh = line_down(mut q, s, note_id(hit.beat), hit, part.seed, frame - hit.start); if !fresh { return }; continue }
+        let _ = space.line_press(mut q.line, note_id(hit.beat), hit.key, hit.vel, false)
+        q.notes[q.lead].told.key = hit.key
+        q.notes[q.lead].told.hz = hz_of(hit.key)
+        q.notes[q.lead].told.vel = hit.vel
+        tell(mut q.pairs[q.lead / 2], q.notes[q.lead], q.lead % 2)
+    }
+    if fresh { let v = q.lead; let _ = comes_in(mut q, s, v, mut d) }
+}
+// How many phrases that have ended are asked whether they still ring.
+priv const PHRASES: u64 = 4
+
+// Of the first `many` hits, those that sound at this frame come in: the ones
+// still written there first, then those that ring.
+fn hits_in(mut q: Part, part: PartPlan, s: Sound, many: u64, frame: u64, mut d: Desk) {
+    // More than there are places: the last ones, as when it was played up to here.
+    let (held, free) = (0u64, NOTES - std.num.min(NOTES, busy(q)))
+    // Of a chord of more than 16 only the first 16 ever begin.
+    let run = 0u64
+    for n in 0..many { run = if n > 0 && part.hits[n].start == part.hits[n - 1].start { run + 1 } else { 0 }; if run < NOTES && part.hits[n].stop > frame { held = held + 1 } }
+    run = 0
+    let over = held - std.num.min(held, free)
+    for n in 0..many { run = if n > 0 && part.hits[n].start == part.hits[n - 1].start { run + 1 } else { 0 }; if run < NOTES && part.hits[n].stop > frame {
+        if over > 0 { over = over - 1; continue }
+        if note_on(mut q, s, part.hits[n], part.seed, 0, frame - part.hits[n].start, NOTES) { let v = q.lead; comes_held(mut q, s, v, mut d) }
+    } }
+    let (n, asked) = (many, 0u64)
+    while n > 0 && asked < RINGS && busy(q) < NOTES {
+        n = n - 1
+        if part.hits[n].stop > frame { continue }
+        asked = asked + 1
+        if note_on(mut q, s, part.hits[n], part.seed, 0, frame - part.hits[n].start, NOTES) { let v = q.lead; let _ = comes_in(mut q, s, v, mut d) }
+    }
+}
+
+// After a change: a part that is always there now has its one note, and one
+// that no longer is has none of it left. `was`: it was so before.
+fn always_over(mut q: Part, part: PartPlan, s: Sound, was: bool, frame: u64, stands: bool, mut d: Desk) {
+    if was != part.always { songs_leave(mut q); q.late = 0 }
+    if !part.always || stands || frame == 0 || part.hits[0].stop <= frame { return }
+    if q.joined {
+        // It has none if `glide` came with this change.
+        if was && space.line_has(q.line, note_id(part.hits[0].beat)) { return }
+        row_here(mut q, part, s, frame)
+        line_here(mut q, part, s, frame, false, mut d)
+        return
+    }
+    let there = false
+    for v in 0..PLACES {
+        if !q.notes[v].on || q.notes[v].hand || q.notes[v].leaves || q.notes[v].gate <= q.notes[v].age { continue }
+        // Another number of beats: its end lies elsewhere.
+        there = true
+        q.notes[v].gate = q.notes[v].age + part.hits[0].stop - frame
+        tell(mut q.pairs[v / 2], q.notes[v], v % 2)
+    }
+    if there { return }
+    row_here(mut q, part, s, frame)
+    q.next = 1
+    if note_on(mut q, s, part.hits[0], part.seed, 0, frame, NOTES) { let v = q.lead; comes_held(mut q, s, v, mut d) }
+}
+
+// A part begins at a frame of the song: what sounds there comes in at its age.
+fn part_begins(mut q: Part, part: PartPlan, s: Sound, frame: u64, stands: bool, mut d: Desk) {
+    q.wakes = 0
+    q.look = true
+    row_here(mut q, part, s, frame)
+    let next = 0u64
+    let hits = part.hits.view_of()
+    while next < hits.len && hits[next].start < frame { next = next + 1 }
+    q.next = next
+    q.late = 0
+    if !q.drums.is_empty() {
+        for k in 0..q.drums.len() {
+            q.drums[k].settled = false; q.drums[k].calm = false
+            part_begins(mut q.drums[k], part.drums[k], s.kit[k].sound, frame, stands, mut d)
+        }
+        return
+    }
+    if !stands { pieces_from(mut q.reader, part.pieces[..], frame, true) }
+    if q.joined { line_here(mut q, part, s, frame, stands, mut d); return }
+    if stands { return }
+    // With many jumps within 4 ms those that go away may fill the places.
+    let free = 0u64
+    for n in q.notes { if !n.on { free = free + 1 } }
+    if free < NOTES && goes_away(q) { q.late = next; return }
+    hits_in(mut q, part, s, next, frame, mut d)
+}
+
+/// Ends all that sounds, at once and without a fade: for a player of which
+/// nothing is heard. After a `seek` the song sounds as if it had just been
+/// opened there. Takes no memory.
+pub fn hush(mut player: Player) {
+    for i in 0..player.parts.len() { let _ = hush_part(mut player, i) }
+    player.tail.at = EASE
+    for i in 0..player.past.len() { player.past[i].left = 0 }
+    player.fades = 0
+    let jump = player.jump
+    as_opened(mut player)
+    front_fresh(mut player.front)
+    if jump.on && !jump.here && !player.stands {
+        player.frame = jump.then ?? jump.frame
+        player.jump = Jump { on: true, frame: player.frame, silent: true, starts: false, here: false, step: 0, due: player.clock, since: player.clock, then: .None }
+    }
+}
+
+/// One part of it alone, for a sound card that has no time for all at once: a
+/// room that rings is half a megabyte to empty. True when there was such work.
+/// `hush` comes behind the last part and costs little then.
+pub fn hush_part(mut player: Player, i: u64) -> bool {
+    if i >= player.parts.len() { return false }
+    part_hushes(mut player.parts[i], false)
+}
+// `keys`: those that are down stay.
+fn part_hushes(mut q: Part, keys: bool) -> bool {
+    let rang = !effects_empty(q)
+    for k in 0..q.drums.len() { let _ = part_hushes(mut q.drums[k], keys) }
+    for v in 0..PLACES {
+        if keys && q.notes[v].on && q.notes[v].hand { continue }
+        q.notes[v].on = false
+        tell(mut q.pairs[v / 2], q.notes[v], v % 2)
+        q.pairs[v / 2].goes = false
+    }
+    pieces_hush(mut q.reader)
+    if !keys { q.top = 0 }
+    q.fade = 0
+    q.late = 0
+    q.tail.at = EASE
+    q.rest.at = EASE
+    for k in 0..q.opens.len() { q.opens[k] = 0; q.begins[k] = false }
+    for k in 0..q.tapes.len() { worn_tape.hush(mut q.tapes[k]) }
+    for k in 0..q.rooms.len() { space.room_hush(mut q.rooms[k]) }
+    for k in 0..q.airs.len() { space.air_hush(mut q.airs[k]) }
+    for k in 0..q.big.len() { space.bigger_hush(mut q.big[k]) }
+    if rang { effects_fresh(mut q) }
+    ahead_fresh(mut q)
+    rang
+}

@@ -1,0 +1,205 @@
+namespace one
+
+const TONE: str = r#"{"title":"Evening","rules":2,"knobs":{"bark":{"name":"Bark","low":0,"high":1,"start":0.4}},"voice":[{"as":"amp","do":"gate","attack":4,"release":300},{"as":"w","do":"saw"},{"as":"hiss","do":"noise"}],"out":"(w * 0.2 + hiss * bark * 0.1) * amp * vel","ends":"amp"}"#
+const PHRASE: str = r#"{"bpm":92,"beats":6,"notes":[[0,1.4,50,84],[0,1.4,57,84],[1.75,0.2,65,56]]}"#
+const ABOUT: str = r#"{"find":["keys","electric piano","warm"],"keys":[33,93],"one_at_a_time":false,"by":"","licence":"CC0-1.0"}"#
+
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) catch { _ => .Null } }
+priv fn preset(phrase: str, about: str) -> str {
+    let t = "{\"preset\":1,\"name\":\"evening_keys\",\"set\":{\"bark\":0.6},\"sound\":$TONE"
+    if phrase != "" { t.push(",\"phrase\":$phrase") }
+    if about != "" { t.push(",\"about\":$about") }
+    t.push("}")
+    t
+}
+priv fn refusal(text: str) -> str { try { let _ = taken(json(text), json(text), "", "")?; "" } catch { Wrong { at, why } => "$at $why" } }
+
+test "a preset says what it plays and what it is, and neither goes into the song" {
+    let song = json("{\"one\":1,\"title\":\"x\",\"bpm\":120,\"beats\":8,\"sounds\":{\"own\":$TONE},\"lines\":{\"low\":[[0,1,40,100]]},\"parts\":{\"own\":{\"sound\":\"own\",\"line\":\"low\"}}}")
+    let bare = taken(song, json(preset("", "")), "new", "low")?
+    for full in [preset(PHRASE, ""), preset("", ABOUT), preset(PHRASE, ABOUT)] { assert(taken(song, json(full), "new", "low")? == bare) }
+    // Written: as before without them, and with them as they were given.
+    let plain = preset_of(song, "own")?
+    let both = preset_with(plain, json("{\"about\":$ABOUT,\"phrase\":$PHRASE}"))?
+    assert both.starts_with(plain[0..plain.len() - 1]) && both.ends_with("}")
+    assert json(both).get_view("about") == json(preset("", ABOUT)).get_view("about")
+    assert(preset_with(plain, json("{}"))? == plain)
+}
+
+test "what a preset says of itself is checked, with its place" {
+    let cases: Vec<(str, str, str)> = [
+        (PHRASE.replace("92", "9000"), "", "phrase.bpm "), (PHRASE.replace("[1.75,0.2", "[7,0.2"), "", "phrase.notes.2.beat "),
+        (PHRASE.replace("65,56]", "65,56,\"ah\"]"), "", "phrase.notes.2.word "), (PHRASE.replace("\"beats\"", "\"bars\""), "", "phrase.bars "),
+        (PHRASE.replace("65,56", "165,56"), "", "phrase.notes.2.key "), ("{\"bpm\":90,\"beats\":4}", "", "phrase.notes is missing"),
+        ("", ABOUT.replace("\"find\"", "\"tags\""), "about.tags "), ("", "{\"keys\":[1,2],\"licence\":\"CC0-1.0\"}", "about.find is missing"),
+        ("", ABOUT.replace("[\"keys\",\"electric piano\",\"warm\"]", "[]"), "about.find "), ("", ABOUT.replace("warm", "abcdefghijklmnopqrstuvwxy"), "about.find.2 "),
+        ("", ABOUT.replace("warm", " "), "about.find.2 "), ("", ABOUT.replace("warm", "wa\\u200brm"), "about.find.2 has a hidden"),
+        ("", ABOUT.replace("\"by\":\"\"", "\"by\":\"https://x\""), "about.by may not have a link"), ("", ABOUT.replace("\"by\":\"\"", "\"by\":\"see example.com\""), "about.by may not have a link"),
+        ("", ABOUT.replace("[33,93]", "[93,33]"), "about.keys "), ("", ABOUT.replace("[33,93]", "[33.5,93]"), "about.keys "), ("", ABOUT.replace("[33,93]", "[33]"), "about.keys "),
+        ("", ABOUT.replace("CC0-1.0", "MIT"), "about.licence "), ("", ABOUT.replace("false", "true"), "about.one_at_a_time must be false"),
+        ("", ABOUT.replace("false", "\"no\""), "about.one_at_a_time must be true or false"),
+    ]
+    for (phrase, about, says) in cases { let why = refusal(preset(phrase, about)); std.test.assert_eq("$says: $why", why.starts_with(says), true) }
+    // Letters of any language, and a name with dots.
+    for by in ["t.co/abc", "x.com", "WWW.a.b", "zoë.de", "例え.jp", "a/b", "me@here"] { let why = refusal(preset(PHRASE, ABOUT.replace("\"by\":\"\"", "\"by\":\"$by\""))); std.test.assert_eq("$by: $why", why.starts_with("about.by may not have a link"), true) }
+    for word in ["\\u3164", "\\u3000", "\\u00a0", "\\u2800"] { assert refusal(preset("", ABOUT.replace("warm", word))).starts_with("about.find.2 ") }
+    assert refusal(preset(PHRASE, "").replace("\"sound\":$TONE", "\"sound\":null")).starts_with("sound must be written")
+    for by in ["J. S. Bach", "J.S. Bach", "J.\\u00a0S. Bach", "Dr. Who", "Zoë Müller", "山田"] { assert !refusal(preset(PHRASE, ABOUT.replace("\"by\":\"\"", "\"by\":\"$by\""))).starts_with("about") }
+}
+
+test "a preset is heard as the same song written by hand" {
+    let hand = plan_of(json("{\"one\":1,\"title\":\"by hand\",\"bpm\":92,\"beats\":6,\"sounds\":{\"any\":$TONE},\"lines\":{\"l\":[[0,1.4,50,84],[0,1.4,57,84],[1.75,0.2,65,56]]},\"parts\":{\"evening_keys\":{\"sound\":\"any\",\"line\":\"l\",\"set\":{\"bark\":0.6}}}}"))?
+    let ours = plan_of(phrase_song(json(preset(PHRASE, ABOUT)))?)?
+    assert(ours.frames == hand.frames)
+    let (a, b) = (player_new(ours, false), player_new(hand, false))
+    let x = play(mut a, ours, 96000, 97)
+    assert(x == play(mut b, hand, 96000, 256) && loudest_of(x) > 0.02)
+    let why = try { let _ = phrase_song(json(preset("", ABOUT)))?; "" } catch { Wrong { at, why } => "$at $why" }
+    assert why.starts_with("phrase is missing")
+    // A name that is also the name of the line.
+    assert(plan_of(phrase_song(json(preset(PHRASE, "").replace("evening_keys", "phrase")))?)?.parts.len() == 2)
+}
+
+// A long release and more and more notes: `every` beats apart, `many` of them, some inside a row.
+priv fn crowd(many: u64, every: f64, len: f64) -> str {
+    let notes = ""
+    for n in 0..many { if n > 0 { notes.push(",") }; notes.push("[${n.to_f64() * every},$len,${40 + (n * 7) % 40},100]") }
+    "{\"one\":1,\"title\":\"x\",\"bpm\":120,\"beats\":40,\"sounds\":{\"s\":${TONE.replace("300", "2500")}},\"lines\":{\"l\":[$notes]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\"}}}"
+}
+
+test "in a crowd every note begins, none is lost, no memory is taken, and blocks make no difference" {
+    for (many, every, len) in [(48u64, 0.25f64, 0.2f64), (200, 0.0517, 0.04), (300, 0.0103, 0.3), (64, 0.0931, 4.0)] {
+        let p = plan_of(json(crowd(many, every, len)))?
+        let a = player_new(p, false)
+        let (l, r) = (Vec.filled<f32>(97, 0.0), Vec.filled<f32>(97, 0.0))
+        let taken = std.perf.heap_allocs()
+        for _ in 0..4000u64 { fill(mut a, p, mut l[0..97], mut r[0..97]) }
+        assert std.perf.heap_allocs() == taken
+        std.test.assert_eq("$many at $every: began", a.parts[0].hits, many)
+        std.test.assert_eq("lost", a.parts[0].missed, 0u64)
+        assert(a.parts[0].cut > 0 && busy(a.parts[0]) <= NOTES)
+        let (b, c) = (player_new(p, false), player_new(p, false))
+        let x = play(mut b, p, 200000, 256)
+        assert(x == play(mut c, p, 200000, 97))
+        for v in x { assert(std.f32.is_finite(v)) }
+    }
+}
+
+test "a note that moves to another place goes on as it was" {
+    let p = plan_of(json(crowd(4, 0.0517, 4.0)))?
+    let a = player_new(p, false)
+    let _ = play(mut a, p, 16000, 16)
+    let b = a.clone()
+    // Each into a pair of its own first, then two of them together again.
+    assert(a.parts[0].notes[0].on && a.parts[0].notes[1].on == false || a.parts[0].notes[2].on)
+    let free = moves_up(mut b.parts[0])
+    assert(free < PLACES && !b.parts[0].notes[free].on && !b.parts[0].notes[free + 1].on)
+    let (x, y) = (play(mut a, p, 48000, 256), play(mut b, p, 48000, 256))
+    let most = 0.0f32
+    for i in 0..x.len() { most = std.f32.max(most, (x[i] - y[i]).abs()) }
+    std.test.assert_eq("apart by $most", most < 0.000001, true)
+}
+
+// The keys that sound and do not go away.
+priv fn keys_there(a: Player) -> Vec<f32> {
+    let keys: Vec<f32> = []
+    for key in 0..128u64 { for n in a.parts[0].notes { if n.on && !n.leaves && n.told.key == key.to_f32() { keys.push(n.told.key) } } }
+    keys
+}
+
+test "a jump brings in the notes that sound there when it is played" {
+    let notes = ""
+    for n in 0..20u64 { if n > 0 { notes.push(",") }; notes.push("[${n.to_f64() * 0.25},30,${40 + n},100]") }
+    let p = plan_of(json("{\"one\":1,\"title\":\"x\",\"bpm\":120,\"beats\":40,\"sounds\":{\"s\":$TONE},\"lines\":{\"l\":[$notes]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\"}}}"))?
+    let (a, b) = (player_new(p, false), player_new(p, false))
+    let _ = play(mut a, p, 144000, 256)
+    seek(mut b, p, 144000)
+    let _ = play(mut a, p, 480, 16)
+    let _ = play(mut b, p, 480, 16)
+    assert(keys_there(a).len() == 16 && keys_there(a) == keys_there(b))
+    assert(a.parts[0].missed == 0 && b.parts[0].missed == 0)
+}
+
+test "who goes first: a key only the pedal holds; and never the one note of a part that is always there" {
+    let p = plan_of(json(crowd(1, 1.0, 0.1)))?
+    let a = player_new(p, false)
+    let _ = play(mut a, p, 480000, 256)
+    assert press(mut a, p, 0, 30.0, 100.0)
+    pedal(mut a, 0, true)
+    for n in 0..16u64 { let _ = play(mut a, p, 160, 16); assert press(mut a, p, 0, 50.0 + n.to_f32(), 100.0); let _ = play(mut a, p, 160, 16); release(mut a, 0, 50.0 + n.to_f32()) }
+    let _ = play(mut a, p, 480, 16)
+    assert(holds(a, 0, 30.0) && a.parts[0].cut == 1)
+    let q = plan_of(json("{\"one\":1,\"title\":\"x\",\"bpm\":120,\"beats\":40,\"sounds\":{\"s\":$TONE},\"lines\":{},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"always\"}}}"))?
+    let b = player_new(q, false)
+    let _ = play(mut b, q, 4800, 256)
+    for n in 0..18u64 { let _ = play(mut b, q, 160, 16); assert press(mut b, q, 0, 50.0 + n.to_f32(), 100.0) }
+    let_go(mut b)
+    let _ = play(mut b, q, 48000, 256)
+    assert(loudest_of(play(mut b, q, 4800, 256)) > 0.01)
+}
+
+test "of a chord of more than sixteen a jump brings in the ones that were played" {
+    let notes = ""
+    for n in 0..20u64 { if n > 0 { notes.push(",") }; notes.push("[1,30,${40 + n},100]") }
+    let p = plan_of(json("{\"one\":1,\"title\":\"x\",\"bpm\":120,\"beats\":40,\"sounds\":{\"s\":$TONE},\"lines\":{\"l\":[$notes]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\"}}}"))?
+    let (a, b) = (player_new(p, false), player_new(p, false))
+    let _ = play(mut a, p, 240000, 256)
+    seek(mut b, p, 240000)
+    let _ = play(mut a, p, 480, 16)
+    let _ = play(mut b, p, 480, 16)
+    assert(keys_there(a).len() == 16 && keys_there(a) == keys_there(b))
+}
+
+test "keys on a part that is always there and glides are never refused" {
+    let slow = TONE.replace("\"ends\"", "\"glide\":20,\"ends\"")
+    let p = plan_of(json("{\"one\":1,\"title\":\"x\",\"bpm\":120,\"beats\":40,\"sounds\":{\"s\":$slow},\"lines\":{},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"always\"}}}"))?
+    assert(p.sounds[0].glide.is_some())
+    let a = player_new(p, false)
+    let _ = play(mut a, p, 4800, 256)
+    stand(mut a)
+    for n in 0..24u64 { assert press(mut a, p, 0, 40.0 + n.to_f32(), 100.0); let _ = play(mut a, p, 960, 16); release(mut a, 0, 40.0 + n.to_f32()); let _ = play(mut a, p, 160, 16) }
+}
+
+test "a sound keeps its look, and nothing is heard of it" {
+    let look = "{\"shape\":\"square\",\"body\":{\"material\":\"leather\",\"color\":\"#a9bf4e\"},\"big\":[\"bark\"],\"unheard_of\":3}"
+    let song = json("{\"one\":1,\"title\":\"x\",\"bpm\":120,\"beats\":8,\"sounds\":{\"own\":$TONE},\"lines\":{\"low\":[[0,6,40,100],[1,1,52,90]]},\"parts\":{\"own\":{\"sound\":\"own\",\"line\":\"low\"}}}")
+    let p = plan_of(song)?
+    let (with, back, q) = changed(song, json("{\"set\":\"sounds.own.look\",\"to\":$look}"))?
+    // Every bit as without it, and changed in the middle of a note it goes on.
+    let (a, b, c) = (player_ready(p, false), player_ready(q, false), player_ready(p, false))
+    let x = play(mut a, p, 96000, 64)
+    assert x == play(mut b, q, 96000, 64)
+    let y = play(mut c, p, 30016, 64)
+    let d = player_ready(q, false)
+    take_over(mut d, q, mut c, p)
+    for z in play(mut d, q, 96000 - 30016, 64) { y.push(z) }
+    assert x == y
+    // One field of it is changed, the preset carries it, and the way back takes it away.
+    let (other, _, _) = changed(with, json("{\"set\":\"sounds.own.look.body.color\",\"to\":\"#3d5527\"}"))?
+    assert other.encode().contains("#3d5527")
+    let given = preset_of(with, "own")?
+    assert given.contains("\"look\":$look")
+    let (again, _, _) = changed(with, back)?
+    assert again.encode() == song.encode()
+    // Into a song it is not written yet, and a sound that is there already is found with and without it.
+    assert(taken(song, json(given), "new", "low")? == taken(song, json(preset_of(song, "own")?), "new", "low")?)
+    assert(taken(with, json(given), "new", "low")?.len() == 1)
+    let long = ""
+    for _ in 0..500u64 { long.push("12345678") }
+    for (text, says) in [("[]", "sounds.own.look must be"), ("\"red\"", "sounds.own.look must be"), ("{\"a\":\"$long$long\"}", "sounds.own.look has 8008 bytes")] {
+        let why = try { let _ = changed(song, json("{\"set\":\"sounds.own.look\",\"to\":$text}"))?; "taken" } catch { Wrong { at, why } => "$at $why" }
+        std.test.assert_eq("$says: $why", why.starts_with(says), true)
+    }
+    assert !(try { let _ = changed(song, json("{\"set\":\"sounds.own.look\",\"to\":{\"a\":\"$long\"}}"))?; "" } catch { Wrong { at, why } => "$at $why" }).starts_with("sounds")
+}
+
+test "a sound that leaves its song says nothing of what its tracks are called there" {
+    let song = json("{\"one\":1,\"title\":\"x\",\"bpm\":120,\"beats\":8,\"sounds\":{\"own\":$TONE},\"lines\":{\"low\":[[0,6,40,100]]},\"parts\":{\"own\":{\"sound\":\"own\",\"line\":\"low\"}}}")
+    let plain = preset_of(song, "own")?
+    for (look, kept) in [("{\"names\":{\"own\":\"Anna demo\"}}", ""), ("{\"hue\":3,\"names\":{\"own\":\"Anna demo\"}}", "{\"hue\":3}")] {
+        let (with, _, _) = changed(song, json("{\"set\":\"sounds.own.look\",\"to\":$look}"))?
+        let given = preset_of(with, "own")?
+        assert !given.contains("Anna") && !given.contains("names")
+        if kept == "" { assert given == plain } else { assert given.contains("\"look\":$kept") }
+    }
+}

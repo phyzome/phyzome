@@ -1,0 +1,29 @@
+namespace app
+
+// Once a round: the Mac stays awake while a take is made, and the Mac's own sound card is opened again when it stopped.
+
+struct CardDesk {
+    card: player.OwnCard = player.OwnCard {},
+    /// Still to be said, when nothing else stands there.
+    word: str = "",
+}
+const NO_SOUND: str = "The Mac's own sound does not run; I go on trying"
+const SOUND_BACK: str = "The sound is back"
+
+fn CardDesk.round(mut d: CardDesk, mut app: app_ui.StudioState, mut p: player.Player, m: Pretend, sound: SoundTo, now: u64) needs { player.Desk, Frame } {
+    // From the press on Record until the song on the disk has the take, or it is said that it has not. One that waits for
+    // Retry loses nothing by sleep: it is on the disk or in memory.
+    Frame.awake(if m.keeps_awake() { 1u64 } else { 0u64 })
+    if sound is .Nowhere { return }
+    // With an input the song is on its card. After that one was lost only Play brings this one back: see OpenInput.turn.
+    if m.card.at is .Home || m.card.at is .Leaves {
+        match p.own_card(mut d.card, CARD_BLOCK.to_u32(), sound is .Silence || m.card.mute, now) {
+            .Nothing => {},
+            .Gone => { app.listening = false; d.word = NO_SOUND },
+            .Back => { app.listening = true; d.word = SOUND_BACK },
+        }
+    }
+    if d.word == "" || (app.notice_text != "" && app.notice_text != NO_SOUND) { return }
+    app.notice_text = d.word.clone()
+    d.word = ""
+}

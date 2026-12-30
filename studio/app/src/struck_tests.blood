@@ -1,0 +1,125 @@
+namespace app
+
+// The kits in the window: what their pages show against what the engine plays, and their way to others.
+
+priv const KITS: [(str, str); 3] = [("deep_kit", "deep-kit"), ("punch_kit", "punch-kit"), ("dusty_kit", "dusty-kit")]
+priv fn ready_text(name: str) -> str { for (id, text) in READY_VOICES { if id == name { return text.clone() } }; "" }
+priv fn struck_song(name: str, notes: str, set: str = "{}") -> str {
+    "{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":32,\"sections\":{\"a\":[1,8]},\"sounds\":{\"s\":${ready_text(name)}},\"lines\":{\"l\":[$notes]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\",\"set\":$set}}}"
+}
+priv fn page_app(json: str) -> app_ui.StudioState fails { live.LiveError } { let app = app_ui.StudioState.new(read_song(json)?, .Light, false); app.instrument_open = true; app }
+
+test "the new ready sounds are the engine's own, under the name of the list" {
+    provide { std.sys.Host } {
+        for (id, file) in KITS {
+            let whole = std.json.Value.parse(std.sys.Fs.read_text("core/one/presets/$file.json")?)?
+            let .Some(sound) = whole.get_view("sound") else { assert false; return }
+            let ours = std.json.Value.parse(ready_text(id))?
+            let .Object { keys, values } = sound else { assert false; return }
+            for i in 0..keys.len() { if keys[i] != "title" && keys[i] != "look" { std.test.assert_eq("$id ${keys[i]}", word_at(ours, [keys[i].clone()]), values[i].encode()) } }
+            assert live.names_read(id) == word_in(ours, "title")
+        }
+    }
+}
+
+test "the pages of a kit, with every knob a hand may turn on one of them" {
+    for (id, tabs) in [("deep_kit", "Drums"), ("punch_kit", "Drums"), ("dusty_kit", "Drums")] {
+        let app = page_app(struck_song(id, "[0,2,45,100]"))?
+        let own: Vec<str> = tabs.split(" ")
+        for t in own { assert app.set_active_stage(t) && app.active_stage == t }
+        let p = app.song.parts[0]
+        for k in p.knobs {
+            if !k.hand || k.id.contains(".") { continue }
+            let found = false
+            for e in p.effects { if e.tab == k.group || e.title == k.group { found = true } }
+            std.test.assert_eq("$id ${k.id} is on ${k.group}, main ${k.main}", found || own.contains(k.group) || k.main > 0u64, true)
+        }
+    }
+}
+
+// The bars of a drum are the loudest of each stretch of its stroke, as a song with that stroke alone plays it.
+test "each field of a kit shows its drum as the engine plays it" {
+    provide { std.sys.Host, player.Desk } {
+        let shelf = takes.Shelf.new()
+        defer shelf.unmake(takes.Watch.new())
+        for id in ["deep_kit", "punch_kit", "dusty_kit"] {
+            let json = struck_song(id, "[0,2,36,100]")
+            let app = page_app(json)?
+            let .Some(j) = note_asks(app, std.json.Value.parse(json)?) else { assert false; return }
+            let note = note_make(j, shelf)
+            assert note.drums.len() == app.song.parts[0].drums.len()
+            // The first has nothing before it, so it can be held against the song to the sample.
+            let plan = one.plan_of(std.json.Value.parse(struck_song(id, "[0,0.8,${note.drums[0].key},100]"))?)?
+            let whole = one.player_with(plan, shelf, false)
+            let (l, r): (Vec<f32>, Vec<f32>) = (Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32))
+            let far = 0.0f32
+            for x in note.drums[0].loud {
+                let top: f32 = 0.0
+                for _ in 0..app_ui.DRUM_BLOCKS { one.fill_with(mut whole, plan, shelf, mut l[..], mut r[..]); for k in 0..256u64 { top = std.f32.max(top, 0.5 * (l[k].abs() + r[k].abs())) } }
+                far = std.f32.max(far, (x - top).abs())
+            }
+            std.test.assert_eq("$id: off by $far", far < 0.002, true)
+        }
+    }
+}
+
+// A knob is read at the very stroke: while a hand holds one, the picture has it where the hand is.
+test "a knob in the hand is in the picture from the stroke on, as if it stood in the song" {
+    provide { std.sys.Host, player.Desk } {
+        let shelf = takes.Shelf.new()
+        defer shelf.unmake(takes.Watch.new())
+        for (id, knob) in [("deep_kit", "tune")] {
+            let notes: Vec<app_ui.NoteSeen> = []
+            for held in [false, true, false] {
+                let json = struck_song(id, "[0,2,45,100]", if notes.len() == 0u64 { "{\"$knob\":1}" } else { "{}" })
+                let app = page_app(json)?
+                let .Some(j) = note_asks(app, std.json.Value.parse(json)?) else { assert false; return }
+                let job = move j
+                if held { job.turned.push((knob.clone(), 1.0f32)) }
+                notes.push(note_make(job, shelf))
+            }
+            std.test.assert_eq("$id $knob held is as in the song", struck_far(notes[0], notes[1]) < 0.0001, true)
+            std.test.assert_eq("$id $knob makes a difference: ${struck_far(notes[0], notes[2])}", struck_far(notes[0], notes[2]) > 0.001, true)
+        }
+    }
+}
+priv fn struck_far(a: app_ui.NoteSeen, b: app_ui.NoteSeen) -> f32 {
+    let far: f32 = 0.0
+    for k in 0..a.drums.len() { for n in 0..a.drums[k].loud.len() { far = std.f32.max(far, (a.drums[k].loud[n] - b.drums[k].loud[n]).abs()) } }
+    far
+}
+
+test "each kit goes to others and is taken there, with its price, and is known again by what is in it" {
+    provide { std.sys.Host } {
+        let marks: Vec<str> = []
+        for (id, _) in KITS {
+            let json = struck_song(id, "")
+            let (text, soft) = share_text(json, "nowhere.json", "p", live.names_read(id)) catch { live.LiveError { why } => { std.test.assert_eq("$id: $why", false, true); return } }
+            let file = std.json.Value.parse(text)?
+            let .Some(preset) = file.get_view("sound") else { assert false; return }
+            let .Some(sound) = preset.get_view("sound") else { assert false; return }
+            let price = sound_price(sound)
+            std.test.assert_eq("$id: ${text.len()} bytes, costs $price, softer by $soft", text.len() < 20000u64 && price > 2.0 && price < 30.0 && soft == 0.0, true)
+            // Without notes in the song it strikes what it has.
+            let pads = one.pads_of(sound)
+            let .Some(phrase) = preset.get_view("phrase") else { assert false; return }
+            for n in items_of(phrase, "notes") { let .List { items } = n else { assert false; return }; assert pads.is_empty() || pads.contains((items[2].as_f64() ?? 0.0).to_u64()) }
+            assert word_in(file, "kind") == "sound"
+            let mark = one.sound_mark(sound)
+            assert mark != "" && !marks.contains(mark)
+            marks.push(mark)
+        }
+    }
+}
+
+// The reader tries every knob low, in the middle and high on its hard notes. Here each stands at its ends.
+test "no knob at its end lets one of them over the limit of a file" {
+    provide { std.sys.Host } {
+        for (id, _) in KITS {
+            let (text, _) = share_text(struck_song(id, ""), "nowhere.json", "p", live.names_read(id))?
+            let (most, where_, wrong) = loudest_at_ends(text)?
+            std.test.assert_eq("$id: at most $most dB, at $where_, broken $wrong", !wrong && most <= 6.02, true)
+        }
+    }
+}
+

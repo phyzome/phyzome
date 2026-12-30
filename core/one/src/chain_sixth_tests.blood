@@ -1,0 +1,83 @@
+namespace one
+
+// What an effect that rings on hears first when its group comes in anew.
+priv const C6_A: str = "{\"as\":\"a\",\"do\":\"push\",\"amount\":0.4}"
+priv const C6_B: str = "{\"as\":\"b\",\"do\":\"push\",\"amount\":0.2}"
+priv fn c6_echo(name: str, beats: str) -> str { ",{\"as\":\"$name\",\"do\":\"echo\",\"beats\":$beats,\"again\":0.5}" }
+priv fn c6_plan(row: str) -> Plan fails { Wrong } { plan_of(c2_late(THIRD_NO, "[[0,1]]", row))? }
+// How sharply it bends: the change of the slope from frame to frame. Only told, not judged: each straight crossing
+// over 4 ms has two corners, also without an echo.
+priv fn c6_bend(x: Vec<f32>, from: u64, to: u64) -> (f32, u64) {
+    let (most, at) = (0.0f32, 0u64)
+    for n in from..to { let d = (x[2 * n + 4] - 2.0 * x[2 * n + 2] + x[2 * n]).abs(); if d > most { most = d; at = n } }
+    (most, at)
+}
+// One change from `p` to `q`: step and bend, by the most of the two alone, and where the step is.
+priv fn c6_once(p: Plan, q: Plan) -> str {
+    let (x, one_, two_) = (c5_run(p, q, 1, 4000, 0), c5_run(p, p, 0, 4000, 0), c5_run(q, q, 0, 4000, 0))
+    let (step_, quiet) = (h_step(x, 30000, 64000), std.f32.max(h_step(one_, 30000, 64000), h_step(two_, 30000, 64000)))
+    let (bend, at) = c6_bend(x, 30000, 64000)
+    let (b1, _) = c6_bend(one_, 30000, 64000)
+    let (b2, _) = c6_bend(two_, 30000, 64000)
+    let (s, b) = ((step_ / quiet * 100.0).round() / 100.0, (bend / std.f32.max(b1, b2) * 10.0).round() / 10.0)
+    if s > 1.35 { " x$s bend x$b at ${at.to_i64() - 40000};" } else { "" }
+}
+test "an echo that is new, renamed or moved in the same change as the push: no step in what it repeats" {
+    let text = ""
+    for (name, p, q) in [("new, on", "{\"as\":\"n\",\"do\":\"lift\",\"db\":0}", "$C6_A${c6_echo("e", "0.25")}"), ("new", C6_B.clone(), "$C6_A,$C6_B${c6_echo("e", "0.25")}"), ("new, off", "$C6_A", "${"{\"as\":\"n\",\"do\":\"lift\",\"db\":0}"}${c6_echo("e", "0.25")}"), ("renamed", "{\"as\":\"n\",\"do\":\"lift\",\"db\":0}${c6_echo("e", "0.25")}", "$C6_A${c6_echo("f", "0.25")}"), ("moved", "{\"as\":\"n\",\"do\":\"lift\",\"db\":6}${c6_echo("e", "0.25")}", "{\"as\":\"n\",\"do\":\"lift\",\"db\":6},$C6_A${c6_echo("e", "0.25")}")] {
+        let t = c6_once(c6_plan(p)?, c6_plan(q)?)
+        if t != "" { text = "$text $name$t" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "new echo without a change of lateness, for comparison" {
+    let t = c6_once(c6_plan("{\"as\":\"n\",\"do\":\"lift\",\"db\":0}")?, c6_plan("{\"as\":\"n\",\"do\":\"lift\",\"db\":0}${c6_echo("e", "0.25")}")?)
+    std.test.assert_eq(t, t == "", true)
+}
+test "two echoes, worn echo, chorus, doubles behind a push switched on and off: no step" {
+    let text = ""
+    let rows = [("one", c6_echo("e", "0.25")), ("two", "${c6_echo("e", "0.25")}${c6_echo("f", "0.125")}"), ("worn", ",{\"as\":\"w\",\"do\":\"worn_echo\"}"), ("chorus", ",{\"as\":\"w\",\"do\":\"chorus\"}"), ("space", ",{\"as\":\"w\",\"do\":\"space\",\"add\":0.3}")]
+    for (name, more) in rows {
+        let off_ = "{\"as\":\"n\",\"do\":\"lift\",\"db\":0}$more"
+        let on = "{\"as\":\"n\",\"do\":\"lift\",\"db\":0},$C6_A$more"
+        let (t, u) = (c6_once(c6_plan(off_)?, c6_plan(on)?), c6_once(c6_plan(on)?, c6_plan(off_)?))
+        if t != "" { text = "$text $name on$t" }
+        if u != "" { text = "$text $name off$u" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+test "after two jumps, in a silence, a push switched off lets the echo repeat nothing" {
+    let v = h_after(c2_late(THIRD_NO, "[[0,1]]", "$C6_A${c6_echo("e", "0.25")}"), ["{\"set\":\"lines.riff.a.to\",\"to\":2}"])?
+    let (p, q) = (plan_of(v)?, plan_of(h_after(v, ["{\"set\":\"g.off\",\"to\":[\"a\"]}"])?)?)
+    let text = ""
+    for jumps in [false, true] {
+        let shelf = h_tone()
+        let a = player_with(p, shelf, false)
+        let _ = hear(mut a, p, shelf, 40000, 16)
+        if jumps { seek(mut a, p, 60000) }
+        let _ = hear(mut a, p, shelf, 300000, 256)
+        if jumps { seek(mut a, p, 150000); let _ = hear(mut a, p, shelf, 6000, 16) }
+        let was = loudest_of(hear(mut a, p, shelf, 1000, 16)[..])
+        let b = c2_next(mut a, p, q, shelf)
+        let now = loudest_of(hear(mut b, q, shelf, 20000, 16)[..])
+        off(move shelf)
+        if now > 0.00001 { text = "$text jumps $jumps: $was, then $now;" }
+    }
+    std.test.assert_eq(text, text == "", true)
+}
+priv fn c6_off(v: std.json.Value, names: str) -> Plan fails { Wrong } { if names == "" { plan_of(v)? } else { plan_of(h_after(v, ["{\"set\":\"g.off\",\"to\":[\"$names\"]}"])?)? } }
+priv fn c6_say(row: str) -> str fails { Wrong } {
+    let v = c2_late(THIRD_NO, "[[0,1]]", row)
+    let text = ""
+    for (was, now) in [("a\",\"b", "b"), ("a\",\"b", "a"), ("b", "a\",\"b"), ("b", "a"), ("a", "b"), ("b", ""), ("", "a")] {
+        let (p, q) = (c6_off(v, was)?, c6_off(v, now)?)
+        let t = c6_once(p, q)
+        if t != "" { text = "$text ${was.replace("\",\"", "")}>$now$t" }
+    }
+    text
+}
+test "one late group into another lateness, all ways between two pushes, with and without an echo: no step" {
+    let text = ""
+    for (name, row) in [("none", "$C6_A,$C6_B"), ("echo", "$C6_A,$C6_B${c6_echo("c", "0.0625")}")] { let t = c6_say(row)?; if t != "" { text = "$text $name:$t" } }
+    std.test.assert_eq(text, text == "", true)
+}

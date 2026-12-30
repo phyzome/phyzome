@@ -1,0 +1,497 @@
+namespace app_ui
+
+// The small window of one sound, over the song. Its names are the parts of the sound; a click swaps
+// the picture and the knobs in the same window. It stands where the hand left it.
+
+/// Where the window is and what moves it.
+pub struct SoundWindow {
+    /// Left upper corner, once the hand has moved it.
+    pub placed: bool
+    pub x: f32
+    pub y: f32
+    grab_x: f32
+    grab_y: f32
+    pub held: bool
+    /// The hand has just left it: where it then stands is its place.
+    let_go: bool
+    /// Where the line stood when the window opened, 0..1 of the lane: the window opens beside it.
+    pub line_at: f32
+    /// Counts what was swapped: the new knobs come in from it.
+    pub swaps: u64
+    /// Where it opens so that the row of its part stays free, and how high it may be there; below 0: there is no such place.
+    pub free_top: f32
+    free_room: f32
+    /// It has stood at its place since it opened: only then it glides to another.
+    pub stands: bool
+    /// What was off already when a whole name was switched off: On leaves it off.
+    was_off: Vec<WasOff>
+    closed_at: u64
+    /// Pictures to go until the room it opens in is known: before that it is not drawn.
+    waits: u8
+    /// The picked row, the size of the whole window and where the rows are, as they were when its place was chosen.
+    room_was: (u64, f32, f32, f32, f32)
+    /// How high it wanted to be then.
+    need_was: f32
+}
+
+struct WasOff { part: str, stage: str, bits: u32, names: str }
+// The bits go by place: with other effects, or in another order, they mean nothing any more.
+priv fn effect_names(p: live.PartInfo) -> str { let t = ""; for e in p.effects { t.push(e.id); t.push(" ") }; t }
+
+pub fn no_window() -> SoundWindow { SoundWindow { placed: false, x: 0.0, y: 0.0, grab_x: 0.0, grab_y: 0.0, held: false, let_go: false, line_at: 0.0, swaps: 0u64, free_top: -1.0, free_room: 0.0, stands: false, was_off: Vec.new(), closed_at: 0u64, waits: 0u8, room_was: (0u64, 0.0, 0.0, 0.0, 0.0), need_was: 0.0 } }
+
+/// Above it stand the bar with Play, the dark strip and the ruler: the window opens under them.
+const WIN_TOP: f32 = 140.0
+const WIN_PAD: f32 = 13.0
+const WIN_HEAD: f32 = 28.0
+const NAME_GAP: f32 = 12.0
+const WIN_KNOBS: f32 = 122.0
+/// Lower than this no picture is drawn whole.
+const LOW_PICTURE: f32 = 120.0
+/// The same for two sides of one sound, whose pictures say less.
+const LOW_SIDES: f32 = 80.0
+/// From here on two sides have their pictures whole, with every line of words in them.
+const WHOLE_SIDES: f32 = 150.0
+/// Two sounds: their picture has a head of its own.
+const LOW_PAIR: f32 = 110.0
+/// The row of small values under two sounds. Where the room beside the row is short it goes before the picture does.
+const PAIR_SMALL: f32 = 34.0
+
+/// Is there room for the small values of two sounds, or of two sides of one? Pulled away by hand the window has it.
+pub fn StudioState.pair_has_small(s: StudioState) -> bool { s.win.placed || s.win.free_room <= 0.0 || s.win.free_room >= WIN_PAD * 2.0 + if s.other_part().is_some() { 282.0f32 + LOW_PICTURE } else { 264.0 + WHOLE_SIDES } }
+
+pub fn window_id() -> ui.Id { ui.key("window").child("sound_place").child("sound") }
+
+/// On and off of the whole name that is open, one Undo.
+pub fn StudioState.switch_stage(mut s: StudioState) {
+    let stage = canon_stage_name(s.active_stage)
+    s.switch_side(stage)
+}
+
+fn StudioState.switch_side(mut s: StudioState, stage: str) {
+    let part = selected_index(s)
+    if part >= 32u64 || part >= s.song.parts.len() || refuse_locked(mut s, part) { return }
+    let bits = own_effects(s.song.parts[part], stage)
+    if bits == 0u32 { return }
+    let cur = s.part_off[part]
+    let id = s.song.parts[part].id.clone()
+    let names = effect_names(s.song.parts[part])
+    let before: u32 = 0u32
+    let kept: Vec<WasOff> = Vec.new()
+    for w in s.win.was_off { if w.part == id && w.stage == stage { if w.names == names { before = w.bits } } else { kept.push(WasOff { part: w.part.clone(), stage: w.stage.clone(), bits: w.bits, names: w.names.clone() }) } }
+    // All of it was off, one after the other: then On means all.
+    if before & bits == bits { before = 0u32 }
+    if (cur & bits) == bits {
+        s.part_off[part] = cur & (0xffffffffu32 ^ (bits & (0xffffffffu32 ^ before)))
+    } else {
+        if cur & bits != 0u32 { kept.push(WasOff { part: id.clone(), stage: stage.clone(), bits: cur & bits, names: names.clone() }) }
+        s.part_off[part] = cur | bits
+    }
+    s.win.was_off = kept
+    // By the name that stands on the tab.
+    push_off_commit(mut s, part, s.part_off[part], "${id}: ${stage} ${if (cur & bits) == bits { "on" } else { "off" }}")
+}
+
+/// The one way a sound comes up, from a name, a key or a card: this side of this part.
+pub fn StudioState.open_sound(mut s: StudioState, part: u64, side: str) {
+    if part >= s.song.parts.len() { return }
+    s.bring_row = 4u8
+    cancel_all_inst_drags(mut s)
+    // The notes below go on, with those of this part.
+    if s.notes.open && part != s.selected_part { choose_part(mut s, part); ensure_notes_keys(mut s, 210.0) } else { select_part(mut s, part) }
+    if s.instrument_open { s.win.swaps = s.win.swaps + 1u64 } else { s.window_opens(); s.notes_last = false }
+    close_pair(mut s)
+    s.instrument_open = true
+    s.show_keys_sheet = false
+    s.active_stage = "Main"
+    s.second_stage = ""
+    s.beside_picking = false
+    s.picked_knob = 0u64
+    let _ = StudioState.set_active_stage(mut s, side)
+}
+
+/// The window opens: it looks once where the line stands.
+pub fn StudioState.window_opens(mut s: StudioState) {
+    s.win.free_top = -1.0
+    s.win.stands = false
+    s.win.line_at = ((s.head_beat - s.view.from_beat) / std.f64.max(0.01, s.view.span_beats)).to_f32().clamp(0.0, 1.0)
+}
+
+const ROW_GAP: f32 = 6.0
+
+/// How high the window wants to be, also for a name with a row of small values: from name to name it keeps its place.
+/// Whatever changes this places the window again; `bring_chosen_row` sees to it.
+pub fn StudioState.window_need(s: StudioState, vw: f32, vh: f32) -> f32 {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return 0.0 }
+    let size = window_size_in(s, s.song.parts[part], 0.0, vw, vh, 0.0)
+    size.h + if size.small || !below_side(s) { 0.0f32 } else { 40.0 }
+}
+
+/// The window stands over or under the whole row of its part. `tracks`: where the rows are; `at`: how far they are scrolled, `most` at most.
+/// Gives how far they are to scroll for it. Without the room the picture is lower; without that too there is no such place.
+pub fn StudioState.free_the_row(mut s: StudioState, tracks: ui.Rect, at: f32, most: f32, vw: f32, vh: f32) -> f32 {
+    let part = selected_index(s)
+    if part >= s.song.parts.len() || s.win.placed { return 0.0 }
+    s.win.free_room = 0.0
+    let size = window_size(s, s.song.parts[part], 0.0, vw, vh)
+    let need = s.window_need(vw, vh)
+    let (lo, hi) = (tracks.y + 4.0, tracks.y + tracks.h - 4.0)
+    let (row, high) = (tracks.y + row_top(s, part), height_of_row(s, part))
+    // The row is in view as a whole.
+    let first = std.f32.max(0.0, row + high - tracks.y - tracks.h)
+    let last = std.f32.max(first, std.f32.min(std.f32.max(0.0, most), row - tracks.y))
+    let stay = at.clamp(first, last)
+    let top = s.win.free_top
+    if top >= lo && top + need <= hi && (row - stay + high + ROW_GAP <= top + 0.5 || row - stay - ROW_GAP >= top + need - 0.5) { return stay - at }
+    // Under the row from this scrolling on, over it up to that one.
+    let under = row + high + ROW_GAP + need - hi
+    let over = row - ROW_GAP - need - lo
+    let a = at.clamp(std.f32.max(first, under), std.f32.max(last, under))
+    let b = at.clamp(std.f32.min(first, over), std.f32.min(last, over))
+    let (can_a, can_b) = (under <= last, over >= first)
+    if can_a && (!can_b || (a - at).abs() <= (b - at).abs()) { s.win.free_top = row - a + high + ROW_GAP; return a - at }
+    if can_b { s.win.free_top = row - b - ROW_GAP - need; return b - at }
+    let room_a = hi - (row - last + high + ROW_GAP)
+    let room_b = row - first - ROW_GAP - lo
+    let room = std.f32.max(room_a, room_b)
+    let low = need - size.pic_h + if s.other_part().is_some() { LOW_PAIR - PAIR_SMALL } else if below_side(s) { LOW_PICTURE } else { LOW_SIDES }
+    if room < low {
+        // Over the notes, then: as low as it can be, right under the ruler, so that their bar stays free where it can.
+        if s.notes.open { s.win.free_room = low; s.win.free_top = tracks.y + 1.0 } else { s.win.free_top = -1.0 }
+        return stay - at
+    }
+    s.win.free_room = room
+    if room_a >= room_b { s.win.free_top = hi - room; return last - at }
+    s.win.free_top = lo
+    first - at
+}
+
+/// The hand has the window by its head: `x`, `y` in the window, which stands at `left`, `top`.
+pub fn StudioState.pull_window(mut s: StudioState, phase: u8, x: f32, y: f32, left: f32, top: f32) {
+    if phase == 0u8 {
+        s.win.grab_x = x
+        s.win.grab_y = y
+        s.win.held = true
+        return
+    }
+    if !s.win.held { return }
+    s.win.held = phase == 1u8
+    if phase == 3u8 { return }
+    s.win.x = left + x - s.win.grab_x
+    s.win.y = top + y - s.win.grab_y
+    s.win.placed = true
+    s.win.let_go = !s.win.held
+}
+
+/// Pulled further than it can go, the window keeps the place where it stopped.
+pub fn StudioState.keep_the_place(mut s: StudioState, vw: f32, vh: f32) {
+    if !s.win.let_go { return }
+    s.win.let_go = false
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return }
+    let h = window_size(s, s.song.parts[part], 0.0, vw, vh).h
+    s.win.y = s.win.y.clamp(HEAD_H, window_lowest(s, h, vh))
+}
+
+/// Pulled, the window goes anywhere but over the cards, which open the next side.
+fn window_lowest(s: StudioState, h: f32, vh: f32) -> f32 {
+    if cards_height(s, vh) > 0.0 { std.f32.max(HEAD_H, song_foot(s, vh) - h) } else { vh - 44.0 - master_in(s, vh) }
+}
+
+struct WindowSize { w: f32, h: f32, pic_h: f32, small: bool }
+
+fn window_size(s: StudioState, p: live.PartInfo, head_w: f32, vw: f32, vh: f32) -> WindowSize {
+    window_size_in(s, p, head_w, vw, vh, if s.win.placed { 0.0f32 } else { s.win.free_room })
+}
+
+/// `room`: how high it may be beside the row of its part; 0: as high as it wants.
+fn window_size_in(s: StudioState, p: live.PartInfo, head_w: f32, vw: f32, vh: f32, room: f32) -> WindowSize {
+    let ctrls = stage_controls_for_part(p, s.active_stage)
+    let cards = cards_height(s, vh)
+    let most_h = vh - foot_height(s, vh) - WIN_TOP - 14.0
+    // The X of the notes has its place beside it.
+    let widest = vw - s.panel_w() - 40.0 - if s.notes.open { NOTES_X } else { 0.0f32 }
+    if !below_side(s) {
+        // Under the pictures 8, the knobs with their names, the row of names 24.
+        let rest = WIN_PAD * 2.0 + 48.0 + 8.0 + (if s.other_part().is_some() { 194.0f32 } else { 176.0 }) - (if room > 0.0 && !s.pair_has_small() { PAIR_SMALL } else { 0.0f32 }) + if cards > 0.0 { 0.0f32 } else { 32.0 }
+        let pic_h = std.f32.max(0.0, std.f32.min(190.0, most_h - rest))
+        if room > 0.0 { pic_h = std.f32.max(0.0, std.f32.min(pic_h, room - rest)) }
+        return WindowSize { w: std.f32.min(widest, 980.0), h: rest + pic_h, pic_h, small: false }
+    }
+    let small = !ctrls.small_vals.is_empty()
+    // More than four small values stand in a wider window: name and value are read whole.
+    let under = if ctrls.small_vals.len() > 4 { ctrls.small_vals.len().to_f32() * 126.0 } else { ctrls.knobs.len().to_f32() * 88.0 }
+    let w = std.f32.min(widest, std.f32.max(560.0, std.f32.max(head_w, under) + WIN_PAD * 2.0))
+    let rest = WIN_PAD * 2.0 + WIN_HEAD + 18.0 + WIN_KNOBS + if small { 40.0f32 } else { 0.0 }
+    // In a low window the notes below need the room more.
+    let pic_h = std.f32.min(if vh < 700.0 && s.notes.open { LOW_PICTURE } else if vh < 700.0 { 150.0 } else { 178.0 }, most_h - rest)
+    if room > 0.0 { pic_h = std.f32.min(pic_h, room - rest - if small { 0.0f32 } else { 40.0 }) }
+    WindowSize { w, h: rest + pic_h, pic_h, small }
+}
+
+/// Where the window opens: low, under the ruler, and beside the line of the song. Its X and its head stay in reach.
+fn window_place(s: StudioState, w: f32, h: f32, foot: f32, lane_w: f32, vw: f32, vh: f32) -> (f32, f32) {
+    let lowest = window_lowest(s, h, vh)
+    if s.win.placed { let y = s.win.y.clamp(HEAD_H, lowest); return (beside_notes_x(s, s.win.x.clamp(120.0 - w, vw - 4.0 - w), y, w, h, vw, vh).round(), y.round()) }
+    let line = vw - SONG_EDGE - lane_w + s.win.line_at * lane_w
+    let right = vw - 24.0 - w
+    // Right of the line; else left of it; where neither has the room, the names of the parts stay free.
+    let names = vw - SONG_EDGE - lane_w
+    let x = if line + 16.0 > right && line - 16.0 - w >= names { std.f32.min(right, line - 16.0 - w) } else { right }
+    let y = if s.win.free_top >= 0.0 { s.win.free_top.round() } else { std.f32.max(WIN_TOP, foot - h - 14.0).round() }
+    (beside_notes_x(s, std.f32.max(s.panel_w() + SONG_EDGE, x), y, w, h, vw, vh).round(), y)
+}
+
+/// The room of the X at the right end of the notes' bar.
+const NOTES_X: f32 = 10.0 + 8.0 + 26.0 + 6.0
+
+/// The window never lies over the X of the notes: at their bar it ends left of it.
+fn beside_notes_x(s: StudioState, x: f32, y: f32, w: f32, h: f32, vw: f32, vh: f32) -> f32 {
+    if !s.notes.open { return x }
+    let bar = song_foot(s, vh) - below_height(s, vh) + 10.0
+    if y > bar + NOTES_BAR_H + 4.0 || y + h < bar - 4.0 { x } else { std.f32.min(x, vw - NOTES_X - w) }
+}
+
+/// The plain X at the top right that closes a window or the notes: the same everywhere.
+pub fn close_key(mut v: ui.View<StudioMsg>, key: str, name: str, th: ui.tokens.Theme, move msg: StudioMsg) { bare_key(mut v, key, name, .Close, 26.0, 24.0, false, th, msg) }
+
+const NAME_ROOM: f32 = 130.0
+
+/// The name of the sound; a click opens the menu of all tracks.
+fn window_name(mut v: ui.View<StudioMsg>, id: str, th: ui.tokens.Theme) {
+    let font = ui.Font.aligned(18.0, ui.FACE_BOLD, .Left)
+    let wide = std.f32.min(NAME_ROOM, v.measure_text(id, font).ceil()) + 26.0
+    let ground = key_track(th)
+    v.stack("all_parts", ui.Box { w: .Fixed(wide), h: .Fixed(28.0) }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(ground, 0.0)), hover_bg: .Some(ui.Color.from_rgb(ground, 1.0)), pressed_bg: .Some(ui.Color.from_rgb(ground, 1.0)),
+            radius: 7.0, corners: .Rounded, pad: ui.Insets { left: 5.0, top: 2.0, right: 20.0, bottom: 0.0 },
+            font, color: .Some(b3_ink(th)),
+        })
+        v.button_box("key", id, .Fixed(wide), .Fixed(28.0), st, StudioMsg.OpenMenu { what: .Tracks })
+        v.describe(0u8, "a menu with all tracks")
+        v.canvas("sign", ui.Size { w: wide, h: 28.0 }) { mut c, _t => draw_sign(mut c, .Down, wide - 18.0, 8.5, 12.0, ui.Color.from_rgb(key_word(th), 1.0)) }
+        v.decorative()
+    }
+}
+
+fn names_font() -> ui.Font { ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center) }
+
+/// The names in one row, the chosen one on a black ground that glides to it.
+fn draw_names(cards: Vec<StageCard>, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let (x, wide, total) = (0.0f32, 0.0f32, 0.0f32)
+    let widths: Vec<f32> = Vec.with_capacity(cards.len())
+    let mark = cards.len()
+    for i in 0..cards.len() {
+        let w = v.measure_text(cards[i].title, names_font()).ceil() + NAME_GAP
+        if cards[i].active && mark == cards.len() { mark = i; x = total; wide = w }
+        total = total + w
+        widths.push(w)
+    }
+    let px = v.spring("pill_x", x, ui.motion.SETTLE)
+    let pw = v.spring("pill_w", wide, ui.motion.SETTLE)
+    let gliding = (px - x).abs() > 0.4 || (pw - wide).abs() > 0.4
+    v.stack("names", ui.Box { w: .Fixed(total), h: .Fixed(24.0) }) { mut v =>
+        if !gliding { the_ground(mut v, x, wide, total, th) }
+        v.row("stages_row", ui.Box { w: .Fixed(total), h: .Fixed(24.0) }) { mut v =>
+            for i in 0..cards.len() {
+                let card = cards[i]
+                // Of two sides beside each other the second has a black ground of its own, which does not glide.
+                let own = card.active && i != mark
+                let under = if own { b3_active_bg(th) } else { ui.Color.from_rgb(key_track(th), if card.active { 0.0 } else { 1.0 }) }
+                let st = v.style(ui.Style {
+                    bg: .Some(if own { under } else { ui.Color.from_rgb(key_track(th), 0.0) }), hover_bg: .Some(under), pressed_bg: .Some(under),
+                    radius: 6.0, corners: .Rounded, pad: ui.Insets.xy(0.0, 0.0), font: names_font(), color: .Some(if own || card.active && !gliding { b3_active_ink(th) } else { b3_ink(th) }),
+                })
+                v.stack_ix(i, ui.Box { w: .Fixed(widths[i]), h: .Fixed(24.0) }) { mut v =>
+                    if card.has_moving && !own { moving_dot(mut v, widths[i]) }
+                    v.button_box("name", card.title, .Fixed(widths[i]), .Fixed(24.0), st, StudioMsg.InstSelectStage { stage: card.title.clone() })
+                    v.describe(if card.active { ui.SELECTED } else { 0u8 }, card.subtitle)
+                    if card.has_moving && own { moving_dot(mut v, widths[i]) }
+                }
+            }
+        }
+        if gliding {
+            // A letter is light exactly where the ground covers it: the row up to the right edge of the ground in light letters, and over it, up to the left edge, in dark ones.
+            names_up_to(cards, widths, mark, px + pw, .Some((px, pw)), total, mut v, th)
+            names_up_to(cards, widths, mark, px, .None, total, mut v, th)
+        }
+    }
+}
+
+/// The same row once more, cut off at `right`; with the black ground and light letters, or as it is.
+fn names_up_to(cards: Vec<StageCard>, widths: Vec<f32>, mark: u64, right: f32, pill: Option<(f32, f32)>, total: f32, mut v: ui.View<StudioMsg>, th: ui.tokens.Theme) {
+    let through = ui.Style { blocks_input: false }
+    let cut = v.style(ui.Style { blocks_input: false, clip_children: true, bg: if pill is .None { .Some(b3_enamel(th)) } else { .None } })
+    v.stack(if pill is .None { "dark" } else { "light" }, ui.Box { style: cut, w: .Fixed(right.clamp(0.0, total)), h: .Fixed(24.0) }) { mut v =>
+        if pill is .Some(at) { the_ground(mut v, at.0, at.1, total, th) }
+        v.row("words", ui.Box { style: v.style(through), w: .Fixed(total), h: .Fixed(24.0) }) { mut v =>
+            for i in 0..cards.len() {
+                let own = cards[i].active && i != mark
+                let word = v.style(ui.Style { blocks_input: false, bg: if own { .Some(b3_active_bg(th)) } else { .None }, radius: 6.0, corners: .Rounded, font: names_font(), color: .Some(if pill is .None && !own { b3_ink(th) } else { b3_active_ink(th) }) })
+                v.stack_ix(i, ui.Box { style: v.style(through), w: .Fixed(widths[i]), h: .Fixed(24.0) }) { mut v =>
+                    v.text_box("word", cards[i].title, .Fixed(widths[i]), .Fixed(24.0), word)
+                    if cards[i].has_moving { moving_dot(mut v, widths[i]) }
+                }
+            }
+        }
+    }
+}
+
+fn the_ground(mut v: ui.View<StudioMsg>, x: f32, w: f32, total: f32, th: ui.tokens.Theme) {
+    v.row("under", ui.Box { style: v.style(ui.Style { blocks_input: false }), w: .Fixed(total), h: .Fixed(24.0) }) { mut v =>
+        v.rect("to", ui.Box { w: .Fixed(std.f32.max(0.0, x)), h: .Fixed(1.0) })
+        v.rect("pill", ui.Box { style: v.style(ui.Style { bg: .Some(b3_active_bg(th)), radius: 6.0, corners: .Rounded, blocks_input: false }), w: .Fixed(std.f32.max(0.0, w)), h: .Fixed(24.0) })
+    }
+}
+
+/// Something in it moves by itself in the song.
+fn moving_dot(mut v: ui.View<StudioMsg>, w: f32) {
+    v.canvas("moves", ui.Size { w, h: 24.0 }) { mut c, _t =>
+        let at = ui.canvas.Pt.new(c.bounds.w - 4.5, 4.5)
+        c.line(at, at, ui.canvas.StrokeStyle { width: 4.4, ink: ui.Color.from_rgb(ACCENT, 1.0), caps: ui.CAP_ROUND })
+    }
+    v.decorative()
+}
+
+/// How wide the head is without the free place in it. The widest name of the song counts: from sound to sound the window keeps its size.
+fn head_width(s: StudioState, cards: Vec<StageCard>, mut v: ui.View<StudioMsg>) -> f32 {
+    let w = 26.0 + std.f32.min(NAME_ROOM, widest_name(s, mut v)) + 26.0 + 44.0 + 16.0
+    for c in cards { w = w + v.measure_text(c.title, names_font()).ceil() + NAME_GAP }
+    w
+}
+
+fn widest_name(s: StudioState, mut v: ui.View<StudioMsg>) -> f32 {
+    let name: f32 = 0.0
+    for p in s.song.parts { name = std.f32.max(name, v.measure_text(live.track_read(p), ui.Font.sized(18.0, ui.FACE_BOLD)).ceil()) }
+    name
+}
+
+/// A word measured for the first time has only a rough width, and the window would open with it and then
+/// change: the words are measured before one opens it.
+fn know_the_words(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let _ = widest_name(s, mut v)
+    for word in ["Main", "Tone", "FM", "Filter", "Drive", "Envelope", "Movement", "EQ", "Comp", "Space", "Level", "Hit", "Fall", "Body", "Noise"] { let _ = v.measure_text(word, names_font()) }
+}
+
+fn draw_window_head(s: StudioState, p: live.PartInfo, cards: Vec<StageCard>, by_cards: bool, mut v: ui.View<StudioMsg>, content_w: f32, th: ui.tokens.Theme) {
+    let one = below_side(s)
+    v.row("part_header", ui.Box { w: .Fixed(content_w), h: .Fixed(if one { WIN_HEAD } else { 38.0 }), align: .Center }) { mut v =>
+        if s.other_part() is .Some(o) {
+            v.row("pair", ui.Box { w: .Fixed(content_w - 30.0), h: .Fixed(38.0), align: .Center }) { mut v => draw_pair_header(s, o, mut v, content_w - 30.0, th) }
+            v.space()
+            close_key(mut v, "close", "Close this sound", th, StudioMsg.CloseInstrument)
+            return
+        }
+        let stage = canon_stage_name(s.active_stage)
+        if one && by_cards {
+            let font = ui.Font.aligned(18.0, ui.FACE_BOLD, .Left)
+            let named = v.style(ui.Style { blocks_input: false, font, color: .Some(b3_ink(th)), pad: ui.Insets { left: 5.0, top: 2.0, right: 0.0, bottom: 0.0 } })
+            v.text_box("side", stage, .Fixed(v.measure_text(stage, font).ceil() + 12.0), .Fixed(28.0), named)
+        }
+        window_name(mut v, live.track_read(p), th)
+        v.space()
+        if one && !by_cards { draw_names(cards, mut v, th) }
+        v.space()
+        let bits = own_effects(p, stage)
+        if one && bits != 0u32 {
+            let off = (s.part_off[std.num.min(selected_index(s), 31u64)] & bits) == bits
+            small_key(mut v, "power", if off { "Off" } else { "On" }, stage, !off, false, .None, 36.0, 22.0, th, StudioMsg.SwitchStage)
+            v.rect("g_on", ui.Box { w: .Fixed(8.0), h: .Fixed(1.0) })
+        } else if one { v.rect("no_power", ui.Box { w: .Fixed(44.0), h: .Fixed(1.0) }) }
+        close_key(mut v, "close", "Close this sound", th, StudioMsg.CloseInstrument)
+    }
+}
+
+/// The window of the open sound. While it opens and closes it is on its way; every way can be turned.
+pub fn draw_sound_window(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32, lane_w: f32, th: ui.tokens.Theme) {
+    if s.win.waits > 0u8 { know_the_words(s, mut v); return }
+    let open = v.spring("sound_open", if s.instrument_open { 1.0 } else { 0.0 }, ui.motion.SETTLE)
+    if !s.instrument_open && open <= 0.004 { know_the_words(s, mut v); return }
+    let part = selected_index(s)
+    if part >= s.song.parts.len() { return }
+    let p = s.song.parts[part]
+    let cards = cards_shown(p, s.active_stage, s.second_stage)
+    let by_cards = cards_height(s, vh) > 0.0
+    // Without the row below, the names are in the window: of the effects only the open one, or it would be too wide.
+    if !by_cards && !p.effects.is_empty() {
+        let kept: Vec<StageCard> = []
+        for c in move cards { if c.active || effect_on(p, c.title).is_none() { kept.push(c) } }
+        cards = move kept
+    }
+    let head_w = if by_cards { 0.0f32 } else { head_width(s, cards, mut v) }
+    let size = window_size(s, p, head_w, vw, vh)
+    let w = v.spring("sound_w", size.w, ui.motion.SETTLE).round()
+    let h = v.spring("sound_h", size.h, ui.motion.SETTLE).round()
+    // Over the notes, when they are open and leave the room.
+    let foot = if s.notes.open { song_foot(s, vh) - below_height(s, vh) } else { vh - foot_height(s, vh) }
+    let (x, y) = window_place(s, size.w, size.h, foot, lane_w, vw, vh)
+    // While its width glides the right edge stays: nothing hangs out of the song.
+    if !s.win.placed { x = std.f32.max(10.0, x + size.w - w) }
+    // From part to part it glides to its new place; in the hand it is where the hand is.
+    if !s.win.placed && s.win.stands { y = v.spring("sound_y", y, ui.motion.SETTLE).round() }
+    let count = s.win.swaps.to_f32()
+    let swap = (1.0 - (count - v.spring("sound_swap", count, ui.motion.SNAP)).abs()).clamp(0.0, 1.0)
+    let place = v.style(ui.Style { blocks_input: false, pad: ui.Insets { left: x, top: y + (1.0 - open) * 16.0, right: 0.0, bottom: 0.0 } })
+    v.col("sound_place", ui.Box { style: place, w: .Fixed(vw), h: .Fixed(vh) }) { mut v =>
+        let card = v.style(ui.Style {
+            bg: .Some(b3_enamel(th)), radius: 12.0, corners: .Rounded,
+            // On the dark song no shadow is seen: a fine line says where the window ends.
+            border_w: if th is .Dark { 1.0 } else { 0.0 }, border: if th is .Dark { .Some(b3_card_border_off(th)) } else { .None },
+            shadow_blur: 34.0, shadow_dy: 14.0, shadow_alpha: if s.win.held { 0.46 } else { 0.36 },
+            opacity: open.clamp(0.01, 1.0), pad: ui.Insets.xy(WIN_PAD, WIN_PAD),
+        })
+        v.col("sound", ui.Box { style: card, w: .Fixed(w), h: .Fixed(h), gap: 0.0 }) { mut v =>
+            let content_w = w - WIN_PAD * 2.0
+            // On its way to its size nothing hangs out below it.
+            let inside = v.style(ui.Style { blocks_input: false, clip_children: h + 0.5 < size.h || w + 0.5 < size.w })
+            v.col("body", ui.Box { style: inside, w: .Fixed(content_w), h: .Fill, gap: 0.0 }) { mut v =>
+                draw_window_head(s, p, cards, by_cards, mut v, content_w, th)
+                v.rect("g_head", ui.Box { w: .Fixed(1.0), h: .Fixed(10.0) })
+                if below_side(s) {
+                    let ctrls = stage_controls_for_part(p, s.active_stage)
+                    // The card stays, what is drawn on it comes out of the dark.
+                    v.stack("shown", ui.Box { w: .Fixed(content_w), h: .Fixed(size.pic_h) }) { mut v =>
+                        draw_inst_pictures_area(s, p, mut v, content_w, size.pic_h, .Dark)
+                        if swap < 0.995 {
+                            let veil = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(screen(.Dark), 1.0 - swap)), radius: 6.0, corners: .Rounded, blocks_input: false })
+                            v.rect("veil", ui.Box { style: veil, w: .Fixed(content_w), h: .Fixed(size.pic_h) })
+                        }
+                    }
+                    v.rect("g_knobs", ui.Box { w: .Fixed(1.0), h: .Fixed(8.0) })
+                    // What is new comes in from a little below.
+                    let fresh = v.style(ui.Style { opacity: (0.15 + swap * 0.85).clamp(0.01, 1.0), pad: ui.Insets { left: 0.0, top: (1.0 - swap) * 5.0, right: 0.0, bottom: 0.0 } })
+                    v.col("turn", ui.Box { style: fresh, w: .Fixed(content_w), h: .Fill, gap: 10.0 }) { mut v =>
+                        // The choice stands where the knobs are: the window neither grows nor moves for it.
+                        if s.beside_picking { draw_beside_picker_bar(s, cards, mut v, content_w, th) } else { draw_inst_knobs_row_offset(s, p, ctrls.knobs, 0u64, false, mut v, content_w, WIN_KNOBS, th) }
+                        if size.small && !s.beside_picking { draw_inst_small_vals_row_offset(s, p, ctrls.knobs.len(), ctrls.small_vals, 0u64, mut v, content_w, th) }
+                    }
+                } else {
+                    if size.pic_h >= 60.0 {
+                        if s.other_part() is .Some(o) { draw_pair_picture(s, o, mut v, content_w, size.pic_h, .Dark) }
+                            else { draw_inst_pictures_area(s, p, mut v, content_w, size.pic_h, .Dark) }
+                    }
+                    v.rect("g_knobs", ui.Box { w: .Fixed(1.0), h: .Fixed(8.0) })
+                    if s.beside_picking { draw_beside_picker_bar(s, cards, mut v, content_w, th) }
+                        else if s.other_part() is .Some(o) { draw_pair_controls(s, o, mut v, content_w, 18.0, 128.0, 8.0, th) }
+                        else { draw_inst_two_stage_controls(s, p, mut v, content_w, 128.0, 8.0, s.pair_has_small(), th) }
+                    if !by_cards { v.space(); draw_names(cards, mut v, th) }
+                }
+            }
+        }
+        // The whole window, its edge too.
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+            let (px, py, left, top) = (ev.x, ev.y, ev.rect.x, ev.rect.y)
+            match ev.kind {
+                // By its head; elsewhere a press stays here and does nothing to the song.
+                .Down { .. } => if py < WIN_PAD + 38.0 { ui.Reply.Send(StudioMsg.PullWindow { phase: 0u8, x: px, y: py, left, top }) } else { ui.Reply.Take },
+                .Move => ui.Reply.Send(StudioMsg.PullWindow { phase: 1u8, x: px, y: py, left, top }),
+                .Up { .. } => ui.Reply.Send(StudioMsg.PullWindow { phase: 2u8, x: px, y: py, left, top }),
+                .Cancel => ui.Reply.Send(StudioMsg.PullWindow { phase: 3u8, x: px, y: py, left, top }),
+                .Wheel { .. } => ui.Reply.Take,
+                _ => ui.Reply.Pass,
+            }
+        })
+    }
+}

@@ -1,0 +1,170 @@
+namespace app_ui
+
+// A row of the song: the head of the track with its sign, name, M, S, level and pan, and its bars. All rows are alike; the
+// picked one has another ground. Nothing here asks where in the window the rows begin.
+
+/// The level in a head.
+pub const TRACK_FADER_W: f32 = 100.0
+priv const PLATE: f32 = 30.0
+/// A track that goes into a group stands a little to the right.
+priv const UNDER: f32 = 8.0
+
+/// Something in the head of a track, by its name.
+pub fn head_part(row: ui.Id, name: str) -> ui.Id {
+    let two = row.child("mix").child("two")
+    if name == "m" || name == "s" || name == "label" { two.child("one").child(name) } else { two.child("set").child(name) }
+}
+
+// M or S: a bare letter, and on a ground of its own once it is on.
+priv fn ms_key(mut v: ui.View<StudioMsg>, key: str, word: str, what: str, on: bool, faint: bool, lit: Option<u32>, th: ui.tokens.Theme, move msg: StudioMsg) {
+    let ground = match lit { .Some(c) => ui.Color.from_rgb(c, 1.0), .None => track_ink(th) }
+    let over = track_bed(th)
+    let st = v.style(ui.Style {
+        bg: .Some(if on { ground } else { ui.Color.clear() }), hover_bg: .Some(if on { ground } else { over }), pressed_bg: .Some(if on { ground } else { over }),
+        radius: 5.0, corners: .Rounded, pad: ui.Insets.xy(2.0, 1.0), font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center),
+        color: .Some(if !on { track_soft(th) } else if lit.is_some() { ui.Color.from_rgb(INK, 1.0) } else { head_ground(th, true) }), opacity: if faint { 0.45 } else { 1.0 },
+    })
+    v.button_box(key, word, .Fixed(22.0), .Fixed(19.0), st, msg)
+    v.describe(if on { ui.CHECKED } else { 0u8 }, what)
+}
+
+priv fn mix_input(mut v: ui.View<StudioMsg>, i: u64, gain: f32) {
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        let (x, width) = (ev.x, TRACK_FADER_W)
+        match ev.kind {
+            .Down { button: _, clicks } => {
+                // Beside the handle the track is meant, as on its name.
+                if !on_handle(x, width, gain) { ui.Reply.Send(StudioMsg.SelectPart { index: i }) }
+                else if ev.mods.opt || clicks >= 2u32 { ui.Reply.Send(StudioMsg.MixReset { index: i, is_pan: false }) }
+                else { ui.Reply.Send(StudioMsg.MixDrag { index: i, is_pan: false, phase: 0u8, x, width, fine: ev.mods.shift }) }
+            },
+            .Move => ui.Reply.Send(StudioMsg.MixDrag { index: i, is_pan: false, phase: 1u8, x, width, fine: ev.mods.shift }),
+            .Up { button: _ } => ui.Reply.Send(StudioMsg.MixDrag { index: i, is_pan: false, phase: 2u8, x, width, fine: false }),
+            .Cancel => ui.Reply.Send(StudioMsg.MixDrag { index: i, is_pan: false, phase: 3u8, x, width, fine: false }),
+            _ => ui.Reply.Pass,
+        }
+    })
+}
+
+priv fn draw_head(s: StudioState, mut v: ui.View<StudioMsg>, i: u64) {
+    let th = s.theme
+    let p = s.song.parts[i]
+    let picked = i == s.selected_part && !s.master_picked()
+    let heard = s.is_heard(i)
+    let pale: f32 = if heard { 1.0 } else { 0.4 }
+    let ground = v.style(ui.Style { bg: .Some(head_ground(th, picked)), border_w: if s.picked_track() == .Some(i) { 1.0 } else { 0.0 }, border: .Some(track_ink(th)), corners: .Sharp })
+    v.row("mix", ui.Box { style: ground, w: .Fixed(MIX_W), h: .Fixed(height_of_row(s, i)), align: .Center }) { mut v =>
+        let bar = v.style(ui.Style { bg: .Some(if picked { track_ink(th) } else { ui.Color.clear() }) })
+        v.rect("accent", ui.Box { style: bar, w: .Fixed(3.0), h: .Fill })
+        let under: f32 = if p.group.is_some() { UNDER } else { 0.0 }
+        v.rect("gap", ui.Box { w: .Fixed(9.0 + under), h: .Fixed(1.0) })
+        let day = s.ink_of(i)
+        let red = s.rec.busy() && s.rec.part == p.id
+        let plate = ui.Color.from_rgb(if red { ACCENT } else { plate_rgb(day, th) }, 1.0)
+        let sign = ui.Color.from_rgb(if red { 0xffffffu32 } else { sign_rgb(day, th) }, 1.0)
+        let plate_st = v.style(ui.Style { bg: .Some(plate), radius: 7.0, corners: .Rounded, opacity: pale })
+        v.stack("plate", ui.Box { style: plate_st, w: .Fixed(PLATE), h: .Fixed(PLATE) }) { mut v =>
+            v.canvas("sign", ui.Size { w: PLATE, h: PLATE }) { mut c, _t => draw_track_sign(mut c, s.kind_at(i), PLATE * 0.5, PLATE * 0.5, sign, plate) }
+        }
+        v.rect("gap2", ui.Box { w: .Fixed(8.0), h: .Fixed(1.0) })
+        let wide = MIX_W - 3.0 - 9.0 - under - PLATE - 8.0
+        v.col("two", ui.Box { w: .Fixed(wide), h: .Fill, justify: .Center, gap: 1.0 }) { mut v =>
+            v.row("one", ui.Box { w: .Fixed(wide), h: .Fixed(20.0), align: .Center }) { mut v =>
+                let room = wide - 44.0 - 9.0
+                let marked = i < 32u64 && s.changed_parts[i]
+                let quiet = v.style(ui.Style { opacity: pale })
+                v.row("label", ui.Box { style: quiet, w: .Fixed(room), h: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                    let w = room - (if marked { 11.0f32 } else { 0.0f32 }) - (if p.locked { 14.0f32 } else { 0.0f32 })
+                    v.col("names", ui.Box { w: .Fixed(w), h: .Hug }) { mut v =>
+                        v.row("idrow", ui.Box { w: .Fixed(w), h: .Hug, align: .Center }) { mut v =>
+                            if picked && s.naming is .Some(n) && !s.types_tempo() { draw_name_field(n, mut v, w - 2.0, th) }
+                            else {
+                                // A long name gets smaller before it is cut.
+                                let read = live.track_read(p)
+                                let size: f32 = if read.len().to_f32() * 7.3 <= w { 13.0 } else { 11.0 }
+                                let st = v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: .Some(track_ink(th)) })
+                                v.text_box("id", read, .Fixed(w), .Fixed(size * 1.35), st)
+                            }
+                        }
+                    }
+                    if p.locked { v.canvas("lock", ui.Size { w: 10.0, h: 12.0 }) { mut c, _t => draw_lock(mut c, 0.5, 0.5, track_soft(th)) } }
+                    if marked {
+                        let dot = v.style(ui.Style { bg: .Some(col_of(STUDIO_AGENT, th)), radius: 3.5, corners: .Rounded })
+                        v.rect("changed", ui.Box { style: dot, w: .Fixed(7.0), h: .Fixed(7.0) })
+                    }
+                }
+                let (muted, alone) = if i < 32u64 { (s.part_mute[i], s.part_solo[i]) } else { (false, false) }
+                ms_key(mut v, "m", "M", "mute ${live.track_read(p)}", muted, !muted && (p.mute_in_song || !heard), .None, th, StudioMsg.ToggleMute { index: i })
+                ms_key(mut v, "s", "S", "solo ${live.track_read(p)}", alone, !heard, .Some(SOLO), th, StudioMsg.ToggleSolo { index: i })
+            }
+            v.row("set", ui.Box { w: .Fixed(wide), h: .Fixed(20.0), align: .Center }) { mut v =>
+                let clear = v.style(ui.Style { clip_children: true, opacity: pale })
+                v.canvas_styled("fader", ui.Size { w: TRACK_FADER_W, h: 20.0 }, clear) { mut c, _t => { let (gain, loud) = if i < 32u64 { (s.part_gain[i], s.loud[i]) } else { (1.0f32, 0.0f32) }; draw_slider(mut c, gain_to_turn(gain.to_f64()).to_f32(), loud, false, th) } }
+                mix_input(mut v, i, if i < 32u64 { s.part_gain[i] } else { 1.0f32 })
+                // The number at the edge where S ends; the pan stands in the panel.
+                let say = record_line(s, i)
+                let read = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right), color: .Some(track_soft(th)), opacity: pale })
+                v.text_box("read", if say == "" { row_reading(s, i) } else { "take" }, .Fixed(wide - TRACK_FADER_W - 15.0), .Fixed(15.0), read)
+            }
+        }
+    }
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        match ev.kind {
+            // Two clicks on the sign or the name open the sound, one picks the track, as between M, S, pan and level.
+            .Down { button: _, clicks } => if ev.x < 50.0 || (ev.x < MIX_W - 53.0 && ev.y < ev.rect.h * 0.5) {
+                ui.Reply.Send(StudioMsg.LaneHand { index: i, phase: 0u8, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, ratio: 0.0, twice: clicks == 2u32, name: true, mods: held_bits(ev.mods) })
+            } else { ui.Reply.Send(StudioMsg.SelectPart { index: i }) },
+            .Move => ui.Reply.Send(StudioMsg.LaneHand { index: i, phase: 1u8, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }),
+            .Up { .. } => ui.Reply.Send(StudioMsg.LaneHand { index: i, phase: 2u8, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }),
+            .Cancel => ui.Reply.Send(StudioMsg.LaneHand { index: i, phase: 3u8 }),
+            _ => ui.Reply.Pass,
+        }
+    })
+}
+
+/// Whether anything of this row is in sight. Before the first picture nobody knows.
+priv fn StudioState.row_in_sight(s: StudioState, i: u64) -> bool {
+    let .Some(r) = s.rows else { return true }
+    let y = r.first + row_top(s, i)
+    // Some rows more on each side: a wheel moves the list before the next look.
+    y + ROW_H * 4.0 > r.top && y - ROW_H * 3.0 < r.foot
+}
+
+/// The wheel over the bars: sideways, or larger and smaller with a key; up and down is the list's.
+fn wheel_over(s: StudioState, ev: ui.InputEvent, dx: f32, dy: f32) -> ui.Reply<StudioMsg> {
+    // The Mac's shell brings the wheel without its keys: Studio knows which are down.
+    let modk = ev.mods.cmd || ev.mods.ctrl || ev.mods.opt || s.keys_down & (KEY_CMD | KEY_OPTION) != 0
+    if dx == 0.0 && !modk { return ui.Reply.Pass }
+    let ratio = if ev.rect.w > 1.0 { ev.x / ev.rect.w } else { 0.5 }
+    let bpp = (s.view.span_beats / std.f64.max(ev.rect.w.to_f64(), 1.0)).to_f32()
+    ui.Reply.Send(StudioMsg.Wheel { dx, dy, ratio, beats_per_px: bpp, zoom: modk && dy.abs() >= dx.abs() })
+}
+
+fn draw_track(s: StudioState, mut v: ui.View<StudioMsg>, i: u64, lane_w: f32) {
+    let (th, high) = (s.theme, height_of_row(s, i))
+    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(high) }) { mut v =>
+        draw_head(s, mut v, i)
+        let paper = v.style(ui.Style { bg: .Some(song_paper(th)), clip_children: true })
+        v.stack("lanebox", ui.Box { style: paper, w: .Fixed(lane_w), h: .Fixed(high) }) { mut v =>
+            let sight = s.row_in_sight(i)
+            let seen: Vec<Seen> = if sight { blocks_seen(s, i, lane_w) } else { [] }
+            // The bars of the ground in a canvas of their own: lines lie over all the areas of the same one.
+            v.canvas("ground", ui.Size { w: lane_w, h: high }) { mut c, _t => if sight { draw_bars(s, mut c) } }
+            v.canvas("lane", ui.Size { w: lane_w, h: high }) { mut c, _t => if sight { draw_blocks(s, i, seen, mut c) } }
+            v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+                match ev.kind {
+                    .Down { button: _, clicks } => ui.Reply.Send(StudioMsg.LaneHand { index: i, phase: 0u8, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, ratio: if ev.rect.w > 1.0 { ev.x / ev.rect.w } else { 0.5 }, twice: clicks == 2u32, mods: held_bits(ev.mods), wide: ev.rect.w, up: ev.y }),
+                    .Move => ui.Reply.Send(StudioMsg.LaneHand { index: i, phase: 1u8, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, ratio: if ev.rect.w > 1.0 { ev.x / ev.rect.w } else { 0.5 } }),
+                    .Up { .. } => ui.Reply.Send(StudioMsg.LaneHand { index: i, phase: 2u8, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }),
+                    .Cancel => ui.Reply.Send(StudioMsg.LaneHand { index: i, phase: 3u8 }),
+                    .Wheel { dx, dy, .. } => wheel_over(s, ev, dx, dy),
+                    _ => ui.Reply.Pass,
+                }
+            })
+            if sight { draw_lane_over(s, i, seen, mut v, lane_w, high) }
+        }
+    }
+}
+
+/// After a click of the mouse the rows stay where they are. Only the window of a sound still finds a place that leaves its row free.
+fn StudioState.rows_stay(mut s: StudioState) { if !s.instrument_open { s.bring_row = 0u8; s.bring_late = 0u64 } }

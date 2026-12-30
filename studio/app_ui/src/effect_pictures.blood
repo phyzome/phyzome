@@ -1,0 +1,296 @@
+namespace app_ui
+
+// The moving pictures of the effects. Heights are worked out from the settings with the engine's own sums; what moves is
+// the sound that came in (heard_before.blood), or the place in the song. An effect whose picture would need more than that has none yet.
+
+/// So quiet a repeat is not drawn any more.
+const ECHO_REACH: f32 = 48.0
+/// A room is drawn down to here.
+const ROOM_REACH: f32 = 60.0
+
+/// The swing of a tremolo as the window last saw it. `astray`: its speed was changed since, and the sound swings on from
+/// where it was, which only the engine knows. After a jump the engine sets it by the song's beginning again.
+pub struct Swing { part: str, id: str, hz: f32, astray: bool }
+
+fn watch_swings(mut s: StudioState, frame: u64) {
+    let jumped = frame < s.head_frame || frame > s.head_frame + 480000
+    let next: Vec<Swing> = []
+    for p in s.song.parts { for e in p.effects {
+        if e.kind != "tremble" { continue }
+        let hz = stands(s, p, e.places[0])
+        // Small steps count together: a line may move it slowly.
+        let (astray, from) = (false, hz)
+        for w in s.swings { if w.part == p.id && w.id == e.id { astray = !jumped && (w.astray || (w.hz - hz).abs() > 0.001); if !jumped && !astray { from = w.hz } } }
+        next.push(Swing { part: p.id.clone(), id: e.id.clone(), hz: from, astray })
+    } }
+    s.swings = move next
+}
+fn is_astray(s: StudioState, p: live.PartInfo, e: live.EffectInfo) -> bool { for w in s.swings { if w.part == p.id && w.id == e.id { return w.astray } }; false }
+
+fn down_db(x: f32) -> f32 { 20.0 * std.f32.log10(std.f32.max(x, 1.0e-6)) }
+
+/// How high something this loud stands, when `reach` dB under full is nothing.
+fn height_of(gain: f32, reach: f32) -> f32 { (1.0 + down_db(gain) / reach).clamp(0.0, 1.0) }
+
+/// The repeats of an echo as (left, right), the first one first: the engine's line, for a sound that is the same on both sides.
+fn echo_repeats(add: f32, again: f32, cross: f32) -> [(f32, f32); 32] {
+    let out: [(f32, f32); 32] = [(0.0, 0.0); 32]
+    let (add, again, cross) = (add.clamp(0.0, 1.0), again.clamp(0.0, 0.95), cross.clamp(0.0, 1.0))
+    let (l, r) = (1.0 - cross + cross * 1.4142135, 1.0 - cross)
+    for k in 0..32u64 {
+        out[k] = (add * l, add * r)
+        let (a, b) = (again * ((1.0 - cross) * l + cross * r), again * ((1.0 - cross) * r + cross * l))
+        l = a
+        r = b
+    }
+    out
+}
+
+/// How loud a tremolo leaves the sound, `turns` swings from the beginning of the song: the engine's own swing.
+fn tremble_at(turns: f64, depth: f32, square: f32) -> f32 {
+    let steep = 1.0 + 7.0 * square.clamp(0.0, 1.0)
+    let c = std.f64.cos(6.283185307179586 * (turns - turns.floor())).to_f32() * steep
+    let swing = 0.5 + 0.5 * c / std.f32.sqrt(1.0 + c * c) * std.f32.sqrt(1.0 + 1.0 / (steep * steep))
+    1.0 - depth.clamp(0.0, 1.0) * (1.0 - swing)
+}
+
+/// How much of the difference between left and right a Mono bass leaves at `hz`.
+fn sides_left(hz: f32, below: f32) -> f32 { if below <= 20.0 { return 1.0 }; let r = hz / below; r / std.f32.sqrt(1.0 + r * r) }
+
+/// A room is always drawn over the longest there is, so that a longer one looks longer; the short ones get more of the
+/// width than the long ones, as on the knob.
+const ROOM_SPAN: f32 = 12.0
+/// Where along the picture so many seconds lie, and back.
+fn room_along(t: f32) -> f32 { std.f32.sqrt(std.f32.max(0.0, t) / ROOM_SPAN) }
+fn room_seconds(u: f32) -> f32 { u * u * ROOM_SPAN }
+/// So many seconds after the sound nothing of it is drawn any more.
+fn room_ends(add: f32, time: f32) -> f32 { height_of(add, ROOM_REACH) * time }
+fn seconds_words(t: f32) -> str {
+    let each: f32 = if t < 1.0 { 100.0 } else { 10.0 }
+    let n = (t * each).round()
+    if (n / each).floor() * each == n { "${(n / each).to_i64()} s" } else { "${n.to_f64() / each.to_f64()} s" }
+}
+
+fn beats_a_second(s: StudioState) -> f32 { std.f32.max(0.1, s.current_bpm.to_f32() / 60.0) }
+
+@derive(Copy)
+struct Pens { ink: ui.Color, soft: ui.Color, faint: ui.Color, ground: ui.Color, lit: ui.Color, big: bool, rgb: u32 = 0u32, soft_rgb: u32 = 0u32, red: u32 = 0u32,
+    /// Switched off: it is as it would be, and nothing moves.
+    still: bool = false }
+
+fn Pens.wide(q: Pens, small: f32, large: f32) -> f32 { if q.big { large } else { small } }
+
+fn stroke(mut c: ui.canvas.Ctx, f: Frame, u: f32, v0: f32, v1: f32, width: f32, ink: ui.Color) {
+    c.line(f.at(u, v0), f.at(u, v1), ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND })
+}
+
+// What stands for a sound that came in `ago` seconds before is as red as that sound was strong.
+fn lit(s: StudioState, p: live.PartInfo, q: Pens, ago: f32, rest: u32) -> ui.Color {
+    let strong = if q.big && !q.still { heard_before(s, p, ago) } else { 0.0 }
+    if strong <= 0.0 { if rest == q.rgb { q.ink } else { q.soft } } else { between(rest, q.red, (strong * 24.0).round() / 24.0) }
+}
+
+/// The picture itself, large or on the card.
+fn draw_effect_picture(s: StudioState, p: live.PartInfo, e: live.EffectInfo, f: Frame, q: Pens, mut c: ui.canvas.Ctx) {
+    let at: [f32; 5] = [0.0; 5]
+    for i in 0..5u64 { at[i] = stands(s, p, e.places[i]) }
+    let pace = beats_a_second(s)
+    match e.kind {
+        "echo" => {
+            let (every, span) = (at[1].clamp(0.01, 8.0), echo_span(p, e.places[1]))
+            stroke(mut c, f, 0.012, 0.03, 0.97, q.wide(2.6, 7.0), if q.big { lit(s, p, q, 0.0, q.soft_rgb) } else { q.ink })
+            let repeats = echo_repeats(at[0], at[2], at[3])
+            for k in 0..32u64 {
+                let beat = (k + 1u64).to_f32() * every
+                if beat > span + 0.001 { break }
+                let (up, down) = (0.47 * height_of(repeats[k].0, ECHO_REACH), 0.47 * height_of(repeats[k].1, ECHO_REACH))
+                if up + down < 0.01 { break }
+                stroke(mut c, f, beat / span, 0.5 - down, 0.5 + up, q.wide(2.6, 7.0), lit(s, p, q, beat / pace, q.rgb))
+            }
+        },
+        "room" => {
+            let time = at[1].clamp(0.1, 12.0)
+            let n = if q.big { 110u64 } else { 22u64 }
+            for i in 0..n {
+                let u = (i.to_f32() + 0.5) / n.to_f32()
+                let tall = 0.47 * (height_of(at[0], ROOM_REACH) - room_seconds(u) / time)
+                if tall < 0.005 { continue }
+                stroke(mut c, f, u, 0.5 - tall, 0.5 + tall, q.wide(1.8, 2.4), lit(s, p, q, room_seconds(u), q.rgb))
+            }
+        },
+        "space" => {
+            let much = at[0].clamp(0.0, 1.0)
+            let n = if q.big { 80u64 } else { 17u64 }
+            for i in 0..n {
+                let u = (i.to_f32() + 0.5) / n.to_f32()
+                let beat = u * 4.0
+                let tall: f32 = 0.0
+                // Its small room hears the sound and both echoes.
+                for (from, gain) in [(0.0f32, 1.0f32), (0.75, 0.09), (1.0, 0.075), (1.75, 0.06), (2.5, 0.012)] {
+                    if beat < from { continue }
+                    tall = std.f32.max(tall, 0.47 * (height_of(much * 0.33 * gain, ROOM_REACH) - (beat - from) / pace / 0.8))
+                }
+                if tall > 0.005 { stroke(mut c, f, u, 0.5 - tall, 0.5 + tall, q.wide(1.4, 1.6), lit(s, p, q, beat / pace, q.soft_rgb)) }
+            }
+            for (beat, gain, up) in [(0.75f32, 0.3f32, true), (1.0, 0.25, false), (1.75, 0.108, true), (1.75, 0.09, false), (2.5, 0.03888, true), (2.75, 0.0324, false)] {
+                let tall = 0.47 * height_of(much * gain, ROOM_REACH)
+                if tall > 0.005 { stroke(mut c, f, beat / 4.0, 0.5, if up { 0.5 + tall } else { 0.5 - tall }, q.wide(2.6, 7.0), lit(s, p, q, beat / pace, q.rgb)) }
+            }
+        },
+        "tremble" => {
+            let hz = at[0].clamp(0.0, 20.0)
+            let still = s.calm || q.still || is_astray(s, p, e)
+            let now = if !q.big || still { 0.0f64 } else { s.head_frame.to_f64() / 48000.0 }
+            let us: [f32; 124] = [0.0; 124]
+            let n = tremble_places(now * hz.to_f64(), hz, q.big, mut us)
+            let from = (now - TREMBLE_SECONDS.to_f64()) * hz.to_f64()
+            // A canvas holds 256 lines: at the fastest the edge needs them all.
+            if q.big && n < 96u64 { for i in 0..56u64 {
+                let u = (i.to_f32() + 0.5) / 56.0
+                let tall = 0.47 * tremble_at(from + (u * hz).to_f64(), at[1], at[2])
+                stroke(mut c, f, u, 0.5 - tall, 0.5 + tall, f.w / 112.0, q.faint)
+            } }
+            for side in [1.0f32, -1.0] {
+                let last = f.at(0.0, 0.5 + side * 0.47 * tremble_at(from, at[1], at[2]))
+                for i in 1..n {
+                    let next = f.at(us[i], 0.5 + side * 0.47 * tremble_at(from + (us[i] * hz).to_f64(), at[1], at[2]))
+                    c.line(last, next, ui.canvas.StrokeStyle { width: q.wide(1.4, 3.0), ink: q.ink, caps: ui.CAP_ROUND })
+                    last = next
+                }
+            }
+            if !q.big { return }
+            let end = f.at(1.0, 0.5 + 0.47 * tremble_at(now * hz.to_f64(), at[1], at[2]))
+            if s.playing && !still { c.line(end, end, ui.canvas.StrokeStyle { width: 13.0, ink: q.lit, caps: ui.CAP_ROUND }) }
+        },
+        "center" => {
+            let n = if q.big { 100u64 } else { 30u64 }
+            for i in 0..n {
+                let u = (i.to_f32() + 0.5) / n.to_f32()
+                let w = 0.43 * sides_left(visuals.freq_at_norm(u), at[0])
+                c.line(f.at(u, 0.5 - w), f.at(u, 0.5 + w), ui.canvas.StrokeStyle { width: f.w / n.to_f32(), ink: q.ground })
+            }
+            let steps = if q.big { 60u64 } else { 30u64 }
+            for side in [1.0f32, -1.0] {
+                let last = f.at(0.0, 0.5 + side * 0.43 * sides_left(visuals.freq_at_norm(0.0), at[0]))
+                for i in 1..steps + 1u64 {
+                    let u = i.to_f32() / steps.to_f32()
+                    let next = f.at(u, 0.5 + side * 0.43 * sides_left(visuals.freq_at_norm(u), at[0]))
+                    c.line(last, next, ui.canvas.StrokeStyle { width: q.wide(1.8, 3.0), ink: q.ink, caps: ui.CAP_ROUND })
+                    last = next
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// So many beats an echo is drawn over: four, or as many as its knob allows between two repeats. The beats stand, the
+/// repeats move.
+fn echo_span(p: live.PartInfo, every: live.Place) -> f32 {
+    let most = if every.knob is .Some(k) && k < p.knobs.len() { p.knobs[k].high.to_f32() } else { every.at }
+    if most > 4.0 { 8.0 } else { 4.0 }
+}
+
+/// So many seconds a tremolo is always drawn over: at 5 Hz five waves, at 12 Hz twelve.
+const TREMBLE_SECONDS: f32 = 1.0
+
+// Where its line is bent: equally far apart in the swing itself, so that each top and each bottom is one of them.
+fn tremble_places(turns: f64, hz: f32, big: bool, mut us: [f32; 124]) -> u64 {
+    let fast = std.f32.max(0.05, hz)
+    let each = (std.f32.max(3.0, ((if big { 90.0f32 } else { 60.0 }) / fast * 0.5).floor()) * 2.0).to_f64()
+    let from = turns - (TREMBLE_SECONDS * hz).to_f64()
+    let n = 1u64
+    us[0] = 0.0
+    let next = (from * each).floor() + 1.0
+    while n < 123u64 && hz > 0.0 {
+        let u = ((next / each - from) / (TREMBLE_SECONDS * hz).to_f64()).to_f32()
+        if u >= 1.0 { break }
+        if u > us[n - 1u64] + 0.0005 { us[n] = u; n = n + 1u64 }
+        next = next + 1.0
+    }
+    us[n] = 1.0
+    n + 1u64
+}
+
+// What stands under and over a large picture: words, where along it, and whether that is their middle.
+fn effect_marks(s: StudioState, p: live.PartInfo, e: live.EffectInfo) -> Vec<(str, f32)> {
+    let out: Vec<(str, f32)> = []
+    match e.kind {
+        "echo" | "space" => {
+            // A line on every beat; in the long one each second is named.
+            let beats = if e.kind == "space" { 4u64 } else { echo_span(p, e.places[1]).to_u64() }
+            for i in 1..beats { out.push((if beats > 4u64 && i % 2u64 == 1u64 { "" } else if i == 1u64 { "1 beat" } else { "$i beats" }, i.to_f32() / beats.to_f32())) }
+        },
+        "room" => {
+            for t in [0.5f32, 2.0, 5.0, 9.0] { out.push((seconds_words(t), room_along(t))) }
+        },
+        "tremble" => { for (words, u) in [("0.75 s ago", 0.25f32), ("0.5 s ago", 0.5), ("0.25 s ago", 0.75), ("now", 1.0)] { out.push((words.clone(), u)) } },
+        "center" => { for (words, hz) in [("60 Hz", 60.0f32), ("200 Hz", 200.0), ("1 kHz", 1000.0), ("5 kHz", 5000.0)] { out.push((words.clone(), visuals.norm_at_freq(hz))) } },
+        _ => {},
+    }
+    out
+}
+
+fn effect_says(e: live.EffectInfo) -> str {
+    match e.kind {
+        "echo" => "each repeat, in the beat of the song", "room" => "how the room fades", "space" => "two echoes and a small room",
+        "tremble" => "how loud, up and down", "center" => "how far apart left and right are", _ => "",
+    }
+}
+
+// What must be known before a turn, where there is little room.
+fn short_also(s: StudioState, p: live.PartInfo, e: live.EffectInfo) -> str {
+    live.line_read(if held_words(p, e) != "" { "${e.held} has this sound too and is locked: unlock it first" } else { "changes only ${live.track_read(p)}, not ${e.also}" }, s.song.parts)
+}
+
+/// The large picture of an effect that has one.
+fn draw_effect_large(s: StudioState, p: live.PartInfo, e: live.EffectInfo, also: str, off: bool, side: Option<u8>, mut v: ui.View<StudioMsg>, big_w: f32, big_h: f32, th: ui.tokens.Theme) {
+    let hdr_h: f32 = 44.0
+    let plot_h = std.f32.max(60.0, big_h - hdr_h)
+    let q = large_pens(off, th)
+    let f = Frame { x: 40.0, y: 8.0, w: std.f32.max(60.0, big_w - 80.0), h: std.f32.max(30.0, plot_h - 38.0), ink: q.ink, soft: q.soft, ground: q.ground }
+    let marks = effect_marks(s, p, e)
+    let lines: Vec<f32> = []
+    for m in marks { lines.push(m.1) }
+    v.col("effect_box", ui.Box { w: .Fixed(big_w), h: .Fixed(big_h), gap: 0.0 }) { mut v =>
+        draw_oled_header(mut v, e.side, if big_w < 460.0 { "" } else if also == "" { effect_says(e) } else if big_w > 700.0 { also.clone() } else { short_also(s, p, e) }, hdr_h, side, th)
+        let clear = v.style(ui.Style { clip_children: true })
+        v.stack("plot", ui.Box { w: .Fixed(big_w), h: .Fixed(plot_h) }) { mut v =>
+            v.canvas_styled("canvas", ui.Size { w: big_w, h: plot_h }, clear) { mut c, _t =>
+                let grid = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(screen_grid(th), 1.0) }
+                for u in lines { c.line(f.at(u, 0.0), f.at(u, 1.0), grid) }
+                c.line(f.at(0.0, 0.5), f.at(1.0, 0.5), grid)
+                draw_effect_picture(s, p, e, f, q, mut c)
+            }
+            if e.kind == "echo" || e.kind == "room" || e.kind == "space" { draw_oled_plot_caption(mut v, "m_sound", "sound", f.x, f.y + f.h + 8.0, 60.0, .Left, th) }
+            if e.kind == "room" && stands(s, p, e.places[0]) > 0.001 {
+                // At the end of the tail, and never outside.
+                let (add, time) = (stands(s, p, e.places[0]), stands(s, p, e.places[1]).clamp(0.1, 12.0))
+                let u = std.f32.min(room_along(room_ends(add, time)) + 10.0 / f.w, 1.0 - 90.0 / f.w)
+                // Where the tail is still high there, over it.
+                let over = 0.47 * std.f32.max(0.0, height_of(add, ROOM_REACH) - room_seconds(u) / time)
+                draw_oled_plot_label(mut v, "m_length", "Length ${seconds_words(time)}", f.x + u * f.w, f.y + f.h * (0.5 - over) - 24.0, 90.0, .Left, screen_ink(th))
+            }
+            for i in 0..marks.len() { draw_oled_plot_caption(mut v, "m$i", marks[i].0, f.x + marks[i].1 * f.w - 40.0, f.y + f.h + 8.0, 80.0, .Center, th) }
+            if e.kind == "echo" || e.kind == "space" || e.kind == "center" {
+                // Between the two lines of a Mono bass, not on them.
+                let inner: f32 = if e.kind == "center" { std.f32.max(10.0, f.h * 0.07 + 6.0) } else { 0.0 }
+                draw_oled_plot_caption(mut v, "m_left", "left", f.x + f.w - 66.0, f.y + inner, 60.0, .Right, th)
+                draw_oled_plot_caption(mut v, "m_right", "right", f.x + f.w - 66.0, f.y + f.h - 16.0 - inner, 60.0, .Right, th)
+            }
+        }
+    }
+}
+
+/// The small one, on the card.
+fn draw_effect_small(s: StudioState, e: live.EffectInfo, wide: f32, ink: u32, strength: f32, mut v: ui.View<StudioMsg>) {
+    let p = s.song.parts[selected_index(s)]
+    let w = picture_w(wide)
+    let (full, half) = (ui.Color.from_rgb(ink, 1.0), ui.Color.from_rgb(ink, 0.35))
+    let f = Frame { x: wide - 8.0 - w, y: 8.0, w, h: PICTURE_H, ink: full, soft: half, ground: ui.Color.from_rgb(ink, 0.1) }
+    let clear = v.style(ui.Style { clip_children: true, blocks_input: false, opacity: strength })
+    v.canvas_styled("picture", ui.Size { w: wide, h: 52.0 }, clear) { mut c, _t =>
+        draw_small_picture(s, p, e, f, Pens { ink: full, soft: half, faint: half, ground: f.ground, lit: full, big: false }, mut c)
+    }
+    v.decorative()
+}

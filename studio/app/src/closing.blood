@@ -1,0 +1,240 @@
+namespace app
+
+// Every way out of a song: Close, Open and Rename. One place says what would be lost if the window went now, `loss_now`, and one says whether the
+// person has read it, `Closing`. Two rules: nobody goes with something that is owed and was not shown, and what was shown holds nobody a second time.
+
+/// How the last take stands. `Works`: it is being made, or is on its way into the song. `Stuck`: its end could not be written. `Hangs`: whoever writes it
+/// does not come back. `Beside`: it is safe, and not in the song.
+@derive(Copy, Eq)
+enum TakeStands { Rests, Works, Stuck, Hangs, Beside }
+
+/// What going now would lose.
+struct Loss {
+    /// Steps that are not in the song's file for good, and which is the newest of them.
+    steps: u64 = 0u64,
+    newest: u64 = 0u64,
+    /// Why the disk refused them.
+    why: str = "",
+    /// A step that is lost already, and nobody was held for it yet; how many times that happened.
+    gone: str = "",
+    gone_n: u64 = 0u64,
+    take: TakeStands = .Rests,
+    /// Which take, and what was said when the song would not have it.
+    nth: u64 = 0u64,
+    miss: str = "",
+    /// Something is still on its way, and since when nothing came of it. `silent`: that is too long.
+    busy: bool = false,
+    since: u64 = 0u64,
+    silent: bool = false,
+    /// "the copy", "the new song", "2 copies": what is still being made, how many, and which is the newest. `lasts`: for longer than a moment.
+    copy: str = "",
+    copies: u64 = 0u64,
+    copy_newest: u64 = 0u64,
+    lasts: bool = false,
+    /// Another program is faster each time, and nobody knows for how long.
+    passed: bool = false,
+}
+fn Loss.nothing(l: Loss) -> bool { l.steps == 0u64 && l.take == .Rests && l.gone == "" && l.copy == "" && !l.busy }
+// Nothing gets better by waiting, as far as anybody knows; or it lasts, and nobody should have to wait for it.
+priv fn Loss.is_known(l: Loss) -> bool { l.silent || l.take == .Hangs || l.lasts || l.passed || !l.busy }
+
+const LOSES_END: str = "Press Retry first. If you go on, part of the take may be lost"
+const STILL_KEPT: str = "The take is still being kept. If you go on, part of it may be lost"
+/// So long a warning stands before a second close goes through: nobody saw it if both came at once.
+const WARNED_NS: u64 = 500000000
+/// So long a close that was warned about waits for the last try.
+const LAST_NS: u64 = 1000000000
+
+/// The one sentence for all of it. The one sentence for all of it: first how much is lost, then how to go all the same, and why last: it may be cut. `again`: what the person does: Close,
+/// Open or Rename. It has the whole strip, see `draw_warning`.
+fn Loss.words(l: Loss, again: str) -> str {
+    let n = steps_word(l.steps)
+    let take = l.take != .Rests
+    let hangs = l.silent || l.take == .Hangs
+    // Nobody can leave for another song while somebody is still at this one.
+    let (is, it) = if l.copies > 1u64 { ("are", "them") } else { ("is", "it") }
+    if hangs && again != "Close" { return if l.copy != "" { "${upper_first(l.copy)} $is not finished. This song stays open" } else { "$NO_ANSWER This song stays open" } }
+    let all: Vec<str> = []
+    if take { all.push(if l.take == .Stuck { "the end of the take" } else { "the take" }) }
+    if l.steps > 0u64 { all.push(n.clone()) }
+    // What is still being made is no hanging disk, and what comes behind it only waits.
+    if l.copy != "" && (l.take == .Rests || l.take == .Works) {
+        if all.is_empty() { return "${upper_first(l.copy)} $is not finished. Studio closes when ${if l.copies > 1u64 { "they are" } else { "it is" }}. $again again to go without $it" }
+        let are = if take || l.steps > 1u64 { "are" } else { "is" }
+        if take && l.steps == 0u64 { are = "is" }
+        return with_reason("${upper_first(l.copy)} $is not finished, and ${listed(all)} $are not saved. $again$AGAIN without them", if l.silent { "" } else { l.why })
+    }
+    if l.copy != "" { all.push(l.copy.clone()) }
+    if hangs {
+        if l.take == .Hangs && all.len() == 1u64 { return STILL_KEPT.clone() }
+        return "$NO_ANSWER $again$AGAIN without ${listed(all)}"
+    }
+    if l.take == .Stuck { return if all.len() > 1u64 { "$again again to lose ${listed(all)}. Or press Retry" } else { LOSES_END.clone() } }
+    if l.take == .Beside {
+        if all.len() == 1u64 { return l.miss.clone() }
+        return if l.copy == "" { "The take and $n are not in the song. $again$AGAIN" } else { "${upper_first(listed(all))} are not in place. $again$AGAIN without them" }
+    }
+    if l.steps == 0u64 { return stays_open(l.gone, again) }
+    with_reason("$n ${if l.steps == 1u64 { "is" } else { "are" }} not saved. $again$AGAIN without ${if l.steps == 1u64 { "it" } else { "them" }}", l.why)
+}
+@derive(Copy, Eq)
+enum Goes { Stays, Waits,
+    /// Nothing is owed. `Without`: what was shown is left. `AtOnce`: the same, and somebody still stands at the disk.
+    Goes, Without, AtOnce }
+
+struct Closing {
+    again: str = "Close",
+    /// The person wants to go: it goes by itself as soon as nothing is owed. Since when, and the newest step then.
+    on: bool = false,
+    asked_at: u64 = 0u64,
+    newest: u64 = 0u64,
+    /// All that is owed was shown before this was asked.
+    lets_go: bool = false,
+    /// Has to stand in the bar, what it is about, and since when it does. It is written with the names of the tracks, `read`, and that once: a track may
+    /// be called what another one is in the file.
+    text: str = "",
+    said: str = "",
+    read: str = "",
+    shown: Loss = Loss {},
+    stood: Option<u64> = .None,
+    /// It stood there for long enough.
+    told: Option<Loss> = .None,
+    /// What had stood there when somebody last wanted to go.
+    knew: Option<Loss> = .None,
+    /// It was just said: the window comes to the front.
+    calls: bool = false,
+    /// Others that work for the window and are still out.
+    out: u64 = 0u64,
+}
+/// The warning stands in the bar.
+fn Closing.stands_in(c: Closing, notice: str) -> bool { c.read != "" && (notice == c.read || notice == c.said) }
+
+fn Closing.covers(c: Closing, l: Loss) -> bool { if c.told is .Some(t) { t.covers(l) } else { false } }
+/// Who has read `t` has read `l`.
+priv fn Loss.covers(t: Loss, l: Loss) -> bool {
+    l.steps <= t.steps && l.newest <= t.newest && (l.take == .Rests || t.take != .Rests && t.nth == l.nth) && (l.gone == "" || l.gone_n == t.gone_n) && l.copies <= t.copies && l.copy_newest <= t.copy_newest
+}
+// `seen`: the window can be seen, it is neither hidden nor in the Dock.
+priv fn Closing.sees(mut c: Closing, notice: str, seen: bool, at: u64) {
+    if c.text == "" { return }
+    if !seen || !c.stands_in(notice) { c.stood = .None; return }
+    let since = c.stood ?? at
+    c.stood = .Some(since)
+    if at >= since && at - since >= WARNED_NS { c.told = .Some(c.shown.clone()); c.text = "" }
+}
+/// Somebody wants to go. `at`: the clock of what stands in the bar; `now`: the Mac's.
+fn Closing.asks(mut c: Closing, l: Loss, notice: str, seen: bool, at: u64, now: u64) {
+    c.sees(notice, seen, at)
+    // Asked again and again while the last try runs: that does not make it longer.
+    if !c.on || !c.lets_go { c.asked_at = now }
+    c.on = true
+    c.newest = l.newest
+    c.lets_go = c.covers(l)
+    c.knew = c.told.clone()
+}
+/// Whether there is anything to do in a round.
+fn Closing.looks(c: Closing) -> bool { c.on || c.text != "" || c.told.is_some() }
+
+/// Once a round, with what is owed by now.
+fn Closing.round(mut c: Closing, l: Loss, mut notice: str, parts: Vec<live.PartInfo>, seen: bool, at: u64, now: u64) -> Goes {
+    c.sees(notice, seen, at)
+    if l.nothing() {
+        let goes = c.on
+        c.on = false
+        c.text = ""
+        c.told = .None
+        return if goes { Goes.Goes } else { Goes.Stays }
+    }
+    if c.on && c.lets_go && !c.covers(l) { c.lets_go = false }
+    // What came to it meanwhile is saved, and all the rest was read before this was asked.
+    if c.on && !c.lets_go && l.is_known() && c.knew is .Some(k) { if k.covers(l) { c.lets_go = true } }
+    if c.on && c.lets_go {
+        if !l.busy { return .Without }
+        if now < std.num.max(c.asked_at, l.since) + LAST_NS { return .Waits }
+        // Nobody stands at the disk then: the other program is only faster.
+        if l.passed && !l.silent && l.take != .Hangs && l.take != .Works && l.copies == 0u64 { return .Without }
+        if c.again == "Close" { return .AtOnce }
+    }
+    let hangs = l.silent || l.take == .Hangs
+    if c.on && hangs && c.again != "Close" {
+        // Nothing to answer: this song just stays.
+        notice = l.words(c.again)
+        c.text = ""
+        c.lets_go = false
+    }
+    else if c.on && l.is_known() && !c.covers(l) {
+        let w = l.words(c.again)
+        if c.text != w { c.stood = .None; c.calls = true }
+        c.read = live.line_read(w, parts)
+        c.said = w.clone()
+        c.text = w
+        c.shown = l.clone()
+        c.lets_go = false
+    }
+    // It waits on only for a disk that may still answer, and not for somebody who went on working.
+    if c.on && l.is_known() && (!hangs && !l.lasts || c.again != "Close" || l.newest > c.newest) { c.on = false }
+    if c.text != "" && !c.stands_in(notice) { notice = c.text.clone(); c.stood = .None }
+    if c.on && c.again == "Close" && c.text == "" && l.steps > 0u64 && l.take == .Rests && !c.covers(l) && now > c.asked_at + WARNED_NS { notice = CLOSES_SAVED.clone() }
+    if c.on { .Waits } else { .Stays }
+}
+
+/// What would be lost now. `more`: something the hand did is not a step yet.
+fn loss_now(sess: SongSession, m: Pretend, app: app_ui.StudioState, more: bool, out: u64, now: u64) -> Loss needs { std.sys.Fs } {
+    let l = Loss { take: m.stands(sess), nth: m.nth, miss: m.miss.clone(), gone: sess.unsaved.clone(), gone_n: sess.desk.gone_n, busy: more }
+    let d = sess.desk
+    for s in d.waiting { if l.take == .Rests || !s.is_take() { l.steps = l.steps + 1u64; l.newest = s.first } }
+    let coming = 0u64
+    for e in app.pending_commits { if e.param_key != app_ui.TAKE_EDIT_KEY { coming = coming + 1u64 }; l.busy = true }
+    if app.undo_requested || app.redo_requested { coming = coming + 1u64; l.busy = true }
+    if coming > 0u64 { l.newest = d.ids + coming }
+    l.steps = l.steps + coming + d.aside
+    if !d.waiting.is_empty() || d.aside > 0u64 { l.why = d.failed.clone(); if l.why == "" && d.aside > 0u64 { l.why = NOT_KEPT.clone() } }
+    let asked = d.asiding || sess.writes_on() || app.undo_requested && sess.fetches(true) || app.redo_requested && sess.fetches(false)
+    if asked || d.other.is_some() || l.take == .Works || l.take == .Hangs { l.busy = true }
+    l.silent = asked && now > d.since && now - d.since > SLOW_NS
+    l.since = std.num.max(d.since, m.away_at)
+    if d.passed_from != 0u64 && !d.waiting.is_empty() && now > d.passed_from && now - d.passed_from > SLOW_NS {
+        l.passed = true
+        l.since = std.num.max(d.passed_from, m.away_at)
+        if l.why == "" { l.why = "Another program keeps writing this song" }
+    }
+    l.copies = d.copies.len() + if d.copy_wanted { 1u64 } else { 0u64 }
+    if l.copies > 0u64 {
+        l.copy = d.copies_named()
+        l.copy_newest = d.copy_ids + if d.copy_wanted { 1u64 } else { 0u64 }
+        // One that waits behind a take that is stuck is not begun.
+        if !d.copies.is_empty() || !m.saves() { l.busy = true }
+        if !d.copies.is_empty() { let from = d.copies[0].0; l.lasts = now > from && now - from > WARNED_NS && d.leaving.is_none() }
+    }
+    // For another song everything that was asked has to come back, and everybody who is out.
+    if d.leaving is .Some(from) && (d.owed > 0u64 || out > 0u64 || m.job.is_some()) {
+        l.busy = true
+        l.since = std.num.max(l.since, from)
+        if now > l.since && now - l.since > SLOW_NS { l.silent = true }
+    }
+    l
+}
+
+/// Somebody wants to go, for the first time or again: what the disk refused is tried once more, and a take that runs is ended.
+fn Closing.wants(mut c: Closing, again: str, mut sess: SongSession, mut m: Pretend, mut app: app_ui.StudioState, seen: bool, at: u64, now: u64) needs { std.sys.Fs, record.Drive } {
+    c.again = again.clone()
+    c.asks(loss_now(sess, m, app, false, 0u64, now), app.notice_text, seen, at, now)
+    sess.desk.leaving = if again == "Close" { Option<u64>.None } else { .Some(now) }
+    sess.tries_all()
+    if m.stuck.is_some() { let _ = m.again(mut app, sess) }
+    app.end_the_take()
+}
+/// Once a round, where nobody has to wait. What the hand did last goes into the song without a pause meanwhile.
+fn Closing.turn(mut c: Closing, mut sess: SongSession, mut m: Pretend, mut app: app_ui.StudioState, more: bool, seen: bool, at: u64, now: u64) -> Goes needs { std.sys.Fs } {
+    if !c.looks() { return .Stays }
+    let l = loss_now(sess, m, app, more, c.out, now)
+    // Waited for: that it was not made in the end holds the window once more.
+    if c.on && l.copy != "" { sess.desk.copy_held = true }
+    let goes = c.round(l, mut app.notice_text, app.song.parts, seen, at, now)
+    app.warning = if c.stands_in(app.notice_text) { app.notice_text.clone() } else { "" }
+    sess.together.last_look = c.on
+    if !c.on { sess.desk.leaving = .None }
+    if c.closes() && c.text == "" && c.told.is_none() { m.closes_after() }
+    goes
+}
+fn Closing.closes(c: Closing) -> bool { c.on && c.again == "Close" }

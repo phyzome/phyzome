@@ -1,0 +1,53 @@
+namespace app_ui
+
+// The bar over the notes where the panel of the track leaves it little room: what else is a row of choices is one button there
+// that says which is chosen, and goes on to the next.
+
+/// From here on every choice of the bar has its own button.
+const NOTES_ROWS_FROM: f32 = 900.0
+/// Under this the bars are one button too.
+const NOTES_BARS_FROM: f32 = 780.0
+
+fn draw_step_one(s: StudioState, mut v: ui.View<StudioMsg>, names: [str], th: ui.tokens.Theme) {
+    let now = 0u64
+    for i in 0..names.len() { if (s.notes.step - note_step_value(i)).abs() < 0.01 { now = i } }
+    word_key(mut v, "snap_one", "Snap: ${names[now]}", .None, .Clear, 74.0, 22.0, 10.5, th, StudioMsg.NotesSetStep { step_idx: (now + 1u64) % names.len() })
+}
+
+fn draw_bars_one(s: StudioState, mut v: ui.View<StudioMsg>, names: [str], bars: [f64], th: ui.tokens.Theme) {
+    // Zoomed by hand it is none of them, and the next one is all.
+    let (word, next) = ("Free", 0u64)
+    for i in 0..names.len() {
+        if if i == 0u64 { s.view.shows_all() } else { (s.view.span_beats - bars[i] * BAR_BEATS).abs() < 0.5 } { word = names[i].clone(); next = (i + 1u64) % names.len(); break }
+    }
+    word_key(mut v, "bars_one", "Bars: $word", .None, .Clear, 62.0, 22.0, 10.5, th, StudioMsg.NotesSetSpan { bars: bars[next] })
+}
+
+fn draw_octaves_one(s: StudioState, mut v: ui.View<StudioMsg>, names: [str], octaves: [i32], th: ui.tokens.Theme) {
+    let (word, next) = ("Free", 0u64)
+    for i in 0..names.len() {
+        if (s.notes.key_span - (if i == 0u64 { 128.0 } else { (octaves[i] * 12i32).to_f64() })).abs() < 0.5 { word = names[i].clone(); next = (i + 1u64) % names.len(); break }
+    }
+    word_key(mut v, "octaves_one", "Oct: $word", .None, .Clear, 58.0, 22.0, 10.5, th, StudioMsg.NotesSetOctaves { octs: octaves[next] })
+}
+
+/// From here on the words of the notes' bar stand in full; below it the name of the track gets less room and stands alone.
+const NOTES_WORDS_FROM: f32 = 1300.0
+
+/// The name of the track in the notes' bar, and how wide it is. One that is too long ends in "…": what stands beside it keeps its place.
+fn whose_notes(name: str, chassis_w: f32, mut v: ui.View<StudioMsg>) -> (str, f32) {
+    let room: f32 = if chassis_w < 1180.0 { 70.0 } else if chassis_w < NOTES_WORDS_FROM { 96.0 } else { 130.0 }
+    let font = ui.Font.sized(13.0, ui.FACE_BOLD)
+    let shown = name.clone()
+    let chars: Vec<std.text.Char> = Vec.new()
+    for c in std.text.chars(name) { chars.push(c) }
+    let left = chars.len()
+    while left > 1u64 && v.measure_text(shown, font) > room {
+        left = left - 1u64
+        shown = ""
+        for i in 0..left { shown.push_char(chars[i]) }
+        shown = "${shown.trim()}…"
+    }
+    let wide = v.measure_text(shown, font).ceil() + 2.0
+    (shown, wide)
+}

@@ -1,0 +1,221 @@
+namespace app_ui
+
+// The large picture of a page that has none of its own: the sound itself (note_seen.blood). Strong is the sound as it is,
+// faint the same without what this page adds, red what sounds now.
+
+/// An effect that is off keeps its picture, but faint: each color goes most of the way to the ground, so that lines that
+/// cross are as faint as one.
+fn resting(rgb: u32, off: bool, th: ui.tokens.Theme) -> u32 {
+    if !off { return rgb }
+    let (ground, out) = (screen(th), 0u32)
+    for i in 0..3u32 { let (a, b) = ((ground >> (i * 8u32) & 255u32).to_f32(), (rgb >> (i * 8u32) & 255u32).to_f32()); out = out | ((a + 0.4 * (b - a)).round().to_u32() << (i * 8u32)) }
+    out
+}
+fn large_pens(off: bool, th: ui.tokens.Theme) -> Pens {
+    let (ink, soft, bar, red) = (resting(screen_ink(th), off, th), resting(screen_soft(th), off, th), resting(screen_bar(th), off, th), resting(now_red(th), off, th))
+    Pens { ink: ui.Color.from_rgb(ink, 1.0), soft: ui.Color.from_rgb(soft, 1.0), faint: ui.Color.from_rgb(bar, 1.0), ground: ui.Color.from_rgb(ink, 0.1), lit: ui.Color.from_rgb(red, 1.0), big: true, rgb: ink, soft_rgb: soft, red, still: off }
+}
+
+fn note_of(s: StudioState, p: live.PartInfo, stage: str) -> Option<u64> {
+    let own = page_own(p, stage)
+    for i in 0..s.notes_seen.len() { if s.notes_seen[i].part == p.id && s.notes_seen[i].own == own && s.notes_seen[i].bars > 0u64 { return .Some(i) } }
+    .None
+}
+/// What an open page is about while nothing is known of its note.
+fn form_of(s: StudioState, p: live.PartInfo, stage: str) -> NoteForm { match note_of(s, p, stage) { .Some(i) => s.notes_seen[i].form, .None => .Time } }
+
+fn note_says(form: NoteForm, stage: str, tab: bool) -> str {
+    if !tab { return match form { .Time => "how loud, over time", .Wave => "what it does to the wave", .Tones => "what it does to low and high", .Full => "how loud against full" } }
+    if stage == "Main" || stage == "" { "one note, and what plays now" } else if stage == "Level" { "how loud, against full" } else if stage.starts_with("Filter") { "pale: what the filter takes away" } else if form == .Tones { "pale: with these at zero" } else if stage.starts_with("Envelope") { "how a note rises and falls" } else if form == .Time { "how loud one note is" } else if stage.starts_with("Drive") { "what goes in, and what comes out" } else { "the wave of a note" }
+}
+fn note_faint(form: NoteForm, tab: bool) -> str { if !tab { "faint: as it came" } else { "faint: with these at zero" } }
+
+/// Where a sounding note is on the picture of the test note, which is held for a second.
+fn note_place(age: f32, gate: f32, short: bool) -> Option<f32> {
+    if short { let u = age / (NOTE_BARS * NOTE_SHORT_BAR).to_f32(); return if u > 1.0 { .None } else { .Some(u) } }
+    let held = NOTE_HELD.to_f32()
+    let at = if age <= gate { std.f32.min(age, held) } else { held + age - gate }
+    let u = at / (NOTE_BARS * NOTE_BAR).to_f32()
+    if u > 1.0 { .None } else { .Some(u) }
+}
+
+fn bar_tall(linear: bool, most: f32, x: f32) -> f32 { if linear { 0.46 * x / std.f32.max(most, 1.0e-6) } else { both_ways(loud_db(x)) } }
+
+fn draw_note_time(s: StudioState, p: live.PartInfo, n: Option<u64>, stage: str, live_now: bool, layer: u64, f: Frame, q: Pens, mut c: ui.canvas.Ctx, th: ui.tokens.Theme) {
+    let second = ui.Color.from_rgb(resting(screen_second(th), q.still, th), 1.0)
+    if live_now && !stage.starts_with("Envelope") {
+        let w = f.w / 64.0 * 0.56
+        if layer == 1u64 { for b in passing(s.sight, four_beats(s), 64u64) {
+            let (i, o) = (both_ways(loud_db(b.i)), both_ways(loud_db(b.o)))
+            if i > 0.004 { stroke(mut c, f, b.u, 0.5 - i, 0.5 + i, w, q.faint) }
+            if o > 0.004 { stroke(mut c, f, b.u, 0.5 - o, 0.5 + o, w, if b.now { q.lit } else { q.ink }) }
+        } }
+        return
+    }
+    let .Some(k) = n else {
+        // Nothing is known but how loud the part is right now, as its row shows it.
+        if layer == 1u64 {
+            let h = both_ways(loud_db(if p.index < 32u64 { s.loud[p.index] } else { 0.0 }))
+            c.line(f.at(0.0, 0.5), f.at(1.0, 0.5), ui.canvas.StrokeStyle { width: 2.4, ink: q.ink, caps: ui.CAP_ROUND })
+            if h > 0.004 { stroke(mut c, f, 0.99, 0.5 - h, 0.5 + h, 5.0, q.lit) }
+        }
+        return
+    }
+    let note = s.notes_seen[k]
+    let w = f.w / NOTE_BARS.to_f32()
+    // The way of an envelope is seen as it is made; everywhere else a height is as the ear has it.
+    let linear = stage.starts_with("Envelope")
+    let most: f32 = 0.0
+    for x in note.loud { most = std.f32.max(most, x) }
+    if layer == 1u64 { for i in 0..note.bars {
+        let u = (i.to_f32() + 0.5) / NOTE_BARS.to_f32()
+        if note.pair { let h = bar_tall(linear, most, note.bare_loud[i]); if h > 0.004 { c.line(f.at(u, 0.5 - h), f.at(u, 0.5 + h), ui.canvas.StrokeStyle { width: w + 0.4, ink: q.faint }) } }
+    } }
+    if layer == 2u64 { for i in 0..note.bars { if i % 2u64 == 0u64 {
+        let u = (i.to_f32() + 0.5) / NOTE_BARS.to_f32()
+        let h = bar_tall(linear, most, std.f32.max(note.loud[i], if i + 1u64 < note.bars { note.loud[i + 1u64] } else { 0.0 }))
+        if h > 0.004 { c.line(f.at(u, 0.5 - h), f.at(u, 0.5 + h), ui.canvas.StrokeStyle { width: w * 1.1, ink: q.ink, caps: ui.CAP_ROUND }) } else { c.line(f.at(u, 0.5), f.at(u, 0.5), ui.canvas.StrokeStyle { width: 1.4, ink: second, caps: ui.CAP_ROUND }) }
+    } } }
+    if layer == 3u64 && stage.starts_with("Envelope") && s.playing && !s.calm && s.live_notes.part == p.index { for i in 0..s.live_notes.n {
+        let x = s.live_notes.notes[i]
+        if note_place(x.age, x.gate, note.short) is .Some(u) { let bar = std.num.min(note.bars - 1u64, (u * NOTE_BARS.to_f32()).to_u64()); draw_now_dot(mut c, f.at(u, 0.5 + bar_tall(linear, most, note.loud[bar])), th) }
+    } }
+}
+
+/// Left and right as two bars: the end is full, where a sound breaks. Pale is the loudest of the last four beats.
+fn draw_note_full(s: StudioState, n: Option<u64>, live_now: bool, layer: u64, f: Frame, q: Pens, mut c: ui.canvas.Ctx) {
+    if layer != 1u64 { return }
+    let (now, top): ((f32, f32), (f32, f32)) = ((0.0, 0.0), (0.0, 0.0))
+    if live_now {
+        for k in 0..four_beats(s).to_u64() { if s.sight.back(k) is .Some(x) { top = (std.f32.max(top.0, x.a), std.f32.max(top.1, x.b)); if k < 3u64 { now = (std.f32.max(now.0, x.a), std.f32.max(now.1, x.b)) } } }
+    } else if n is .Some(k) { now = (s.notes_seen[k].left, s.notes_seen[k].right) }
+    for (y, x, most) in [(0.72f32, now.0, top.0), (0.28f32, now.1, top.1)] {
+        let thick = f.h * 0.26
+        c.line(f.at(0.0, y), f.at(1.0, y), ui.canvas.StrokeStyle { width: thick, ink: q.ground })
+        let (a, b) = (full_along(most), full_along(x))
+        if a > 0.0 { c.line(f.at(0.0, y), f.at(a, y), ui.canvas.StrokeStyle { width: thick, ink: q.faint }) }
+        if b > 0.0 { c.line(f.at(0.0, y), f.at(b, y), ui.canvas.StrokeStyle { width: thick, ink: q.ink }) }
+        if b > 0.0 && live_now { c.line(f.at(std.f32.max(0.0, b - 0.012), y), f.at(b, y), ui.canvas.StrokeStyle { width: thick, ink: q.lit }) }
+    }
+}
+/// From -60 dB to full.
+fn full_along(x: f32) -> f32 { ((loud_db(x) + 60.0) / 60.0).clamp(0.0, 1.0) }
+
+fn draw_note_wave(s: StudioState, n: Option<u64>, live_now: bool, layer: u64, f: Frame, q: Pens, mut c: ui.canvas.Ctx, th: ui.tokens.Theme) {
+    let second = ui.Color.from_rgb(resting(screen_second(th), q.still, th), 1.0)
+    if live_now {
+        let (from, top) = (wave_start(s.sight, 720u64), wave_reach(s.sight, 0.09))
+        if layer == 1u64 { draw_wave(mut c, f, s.sight.wave_in, from, 720u64, top, 1.8, second, 0.0) }
+        if layer == 2u64 { draw_wave(mut c, f, s.sight.wave_out, from, 720u64, top, 2.6, q.ink, 0.0) }
+        return
+    }
+    let .Some(k) = n else { return }
+    let note = s.notes_seen[k]
+    if note.wave.is_empty() { return }
+    let top: f32 = 0.09
+    let most = std.f32.max(most_of(note.wave, 0u64, SIGHT_WAVE), most_of(note.bare_wave, 0u64, SIGHT_WAVE))
+    while top < most && top < 16.0 { top = top * 1.4142135 }
+    let from = steepest(note.wave, 720u64)
+    if layer == 1u64 && note.pair { draw_wave(mut c, f, note.bare_wave, from, 720u64, top, 1.8, second, 0.0) }
+    if layer == 2u64 { draw_wave(mut c, f, note.wave, from, 720u64, top, 2.6, q.ink, 0.0) }
+}
+
+/// The curve is drawn only where it says what is heard: from pitch to pitch it takes away what the note has lost, give or
+/// take 6 dB. In a sound of several voices, each with a filter of its own, one curve can say nothing about all of them.
+fn curve_holds(s: StudioState, n: Option<u64>, ys: [f32; 41]) -> bool {
+    let .Some(k) = n else { return true }
+    let note = s.notes_seen[k]
+    if !note.pair { return true }
+    let (many, sum, square) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0..SIGHT_TONES { if note.bare_tones[i] > -54.0 {
+        let d = 27.0 * (ys[i] + ys[i + 1u64]) - (std.f32.max(note.tones[i], -90.0) - note.bare_tones[i])
+        many = many + 1.0
+        sum = sum + d
+        square = square + d * d
+    } }
+    many == 0.0 || std.f32.sqrt(std.f32.max(0.0, square / many - sum * sum / (many * many))) < 6.0
+}
+
+fn draw_note_tones(s: StudioState, p: live.PartInfo, n: Option<u64>, stage: str, live_now: bool, layer: u64, f: Frame, q: Pens, mut c: ui.canvas.Ctx, _th: ui.tokens.Theme) {
+    if layer == 0u64 && live_now { draw_tones(s.sight, mut c, f, q) }
+    if layer == 0u64 && !live_now { if n is .Some(k) {
+        let note = s.notes_seen[k]
+        for i in 0..SIGHT_TONES {
+            let (u, a, b) = ((i.to_f32() + 0.5) / 40.0, tone_height(note.bare_tones[i]), tone_height(note.tones[i]))
+            if note.pair && a > 0.01 { c.line(f.at(u, 0.0), f.at(u, a), ui.canvas.StrokeStyle { width: f.w / 40.0 * 0.78, ink: q.faint }) }
+            if b > 0.01 { c.line(f.at(u, 0.0), f.at(u, b), ui.canvas.StrokeStyle { width: f.w / 40.0 * 0.38, ink: q.soft }) }
+        }
+    } }
+    // All the filters of the sound together, worked out from its description.
+    if layer == 1u64 && stage.starts_with("Filter") && p.sums is .Some(_) { if shape_now(s, p).filter is .Some(ys) && curve_holds(s, n, ys) {
+        for i in 0..40u64 { if (ys[i] > 0.0 && ys[i] < 1.0) || (ys[i + 1u64] > 0.0 && ys[i + 1u64] < 1.0) { c.line(f.at(i.to_f32() / 40.0, ys[i]), f.at((i + 1u64).to_f32() / 40.0, ys[i + 1u64]), ui.canvas.StrokeStyle { width: 2.6, ink: q.ink, caps: ui.CAP_ROUND }) } }
+    } }
+}
+
+fn draw_note_large(s: StudioState, p: live.PartInfo, stage: str, also: str, off: bool, side: Option<u8>, mut v: ui.View<StudioMsg>, big_w: f32, big_h: f32, th: ui.tokens.Theme) {
+    let hdr_h: f32 = 44.0
+    let plot_h = std.f32.max(60.0, big_h - hdr_h)
+    let q = large_pens(off, th)
+    let f = Frame { x: 40.0, y: 8.0, w: std.f32.max(60.0, big_w - 80.0), h: std.f32.max(30.0, plot_h - 38.0), ink: q.ink, soft: q.soft, ground: q.ground }
+    let effect = effect_on(p, stage)
+    let tab = effect.is_none()
+    let n = note_of(s, p, stage)
+    let form = form_of(s, p, stage)
+    let seen = !off && s.sight.part == p.id && s.sight.id == page_own(p, stage)
+    let loud = s.sight.now()
+    let lives = seen && (loud.i > 0.00003 || loud.o > 0.00003 || ((form == .Time || form == .Full) && s.playing && passing_most(s.sight, four_beats(s)) > 0.00003))
+    let now = if seen { note_now(s, form) } else { "" }
+    let made = match effect { .Some(i) => made_words(s, p.effects[i]), .None => "" }
+    let hint = if big_w < 460.0 { "" } else if also != "" { if big_w > 700.0 || effect.is_none() { also.clone() } else { match effect { .Some(i) => short_also(s, p, p.effects[i]), .None => "" } } } else if made != "" { made } else { if tab && stage == "Main" && (p.records || p.is_group) { "a plain tone through it, and what plays now" } else { note_says(form, stage, tab) } }
+    let (pair, short) = match n { .Some(k) => (s.notes_seen[k].pair, s.notes_seen[k].short), .None => (false, false) }
+    v.stack("note", ui.Box { w: .Fixed(big_w), h: .Fixed(big_h) }) { mut v =>
+        v.col("note_box", ui.Box { w: .Fixed(big_w), h: .Fixed(big_h), gap: 0.0 }) { mut v =>
+            draw_oled_header(mut v, if stage == "" { "Main" } else { stage }, hint, hdr_h, side, th)
+            let clear = v.style(ui.Style { clip_children: true })
+            v.stack("plot", ui.Box { w: .Fixed(big_w), h: .Fixed(plot_h) }) { mut v =>
+                v.canvas_styled("lines", ui.Size { w: big_w, h: plot_h }, clear) { mut c, _t =>
+                    let grid = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(screen_grid(th), 1.0) }
+                    let across: Vec<f32> = if form == .Tones { pitch_lines() } else if form == .Full { [0.0f32, 0.2, 0.4, 0.6, 0.8, 1.0] } else if form == .Time && !lives { if short { [0.0f32, 0.4, 0.8] } else { [0.0f32, 0.390625, 0.78125] } } else { [0.0f32, 0.25, 0.5, 0.75, 1.0] }
+                    for u in across { c.line(f.at(u, 0.0), f.at(u, 1.0), grid) }
+                    if form == .Time || form == .Wave { c.line(f.at(0.0, 0.5), f.at(1.0, 0.5), grid) }
+                }
+                for layer in 0..4u64 { v.canvas_styled("layer$layer", ui.Size { w: big_w, h: plot_h }, clear) { mut c, _t =>
+                    match form { .Time => draw_note_time(s, p, n, stage, lives, layer, f, q, mut c, th), .Full => draw_note_full(s, n, lives, layer, f, q, mut c), .Wave => draw_note_wave(s, n, lives, layer, f, q, mut c, th), .Tones => draw_note_tones(s, p, n, stage, lives, layer, f, q, mut c, th) }
+                } }
+                let y = f.y + f.h + 8.0
+                if form == .Tones { for (words, hz) in [("60 Hz", 60.0f32), ("200 Hz", 200.0), ("1 kHz", 1000.0), ("5 kHz", 5000.0)] { draw_oled_plot_caption(mut v, "hz$words", words, f.x + visuals.norm_at_freq(hz) * f.w - 32.0, y, 64.0, .Center, th) } }
+                else if form == .Full {
+                    for (words, u) in [("\u{2212}48", 0.2f32), ("\u{2212}36", 0.4), ("\u{2212}24", 0.6), ("\u{2212}12 dB", 0.8), ("full", 1.0)] { draw_oled_plot_caption(mut v, "db$words", words, f.x + u * f.w - 32.0, y, 64.0, .Center, th) }
+                    for (words, u) in [("L", 0.72f32), ("R", 0.28)] { draw_oled_plot_caption(mut v, "side$words", words, f.x - 26.0, f.at(0.0, u).y - 8.0, 18.0, .Right, th) }
+                } else {
+                    let passes = form == .Time && lives && !stage.starts_with("Envelope")
+                    draw_oled_plot_caption(mut v, "left", if passes { "4 beats ago" } else if pair { note_faint(form, tab) } else if form == .Time { "pressed" } else { "" }, f.x, y, 170.0, .Left, th)
+                    if form == .Time && !passes && !short { draw_oled_plot_caption(mut v, "let_go", "let go", f.x + 0.390625 * f.w - 40.0, y, 80.0, .Center, th) }
+                    draw_oled_plot_caption(mut v, "right", if passes { "now" } else if form == .Time { if short { "0.25 s" } else { "2.5 s" } } else { "15 ms" }, f.x + f.w - 100.0, y, 100.0, .Right, th)
+                }
+            }
+        }
+        if now != "" && (also == "" || big_w > 700.0) { draw_oled_plot_label(mut v, "now", now, big_w - (if side is .Some(_) { 206.0 } else { 172.0 }), 18.0, 150.0, .Right, screen_ink(th)) }
+    }
+}
+
+/// What is so now, in words.
+fn note_now(s: StudioState, form: NoteForm) -> str {
+    let x = s.sight.now()
+    if x.o < 0.0005 { return "" }
+    match form {
+        .Tones => { let top = 0u64; for i in 0..SIGHT_TONES { if s.sight.tones_out[i] > s.sight.tones_out[top] { top = i } }; "most at ${hz_short(visuals.freq_at_norm((top.to_f32() + 0.5) / 40.0))}" },
+        _ => "${minus_words(loud_db(x.o))} dB",
+    }
+}
+/// For a written hand, as for the pictures of the effects.
+fn note_told(s: StudioState) -> str {
+    for page in s.note_pages() {
+        let p = s.song.parts[page.part]
+        if page.own != s.sight.id { continue }
+        let form = form_of(s, p, page.tab)
+        let x = s.sight.back(0u64) ?? SeenStep { i: 0.0, o: 0.0, a: 0.0, b: 0.0 }
+        return "sight\t${page.own}\t${note_now(s, form)}\t${s.sight.frame}\t${fmt_f64_6(x.i.to_f64())}\t${fmt_f64_6(x.o.to_f64())}\t0.000000\t0.000000"
+    }
+    ""
+}

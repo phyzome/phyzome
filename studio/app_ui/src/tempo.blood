@@ -1,0 +1,119 @@
+namespace app_ui
+
+// The tempo by hand: press on the number in the dark display and pull up or
+// down. The song goes on at the same beat; the file is written once, when the
+// hand lets go.
+
+pub const TEMPO_KEY: str = "__tempo__"
+/// What the hand can reach. A song beyond it stays where it is until it is pulled.
+const TEMPO_LEAST: f64 = 40.0
+const TEMPO_MOST: f64 = 240.0
+/// Points for one step: a whole beat a minute, with Shift a tenth.
+const TEMPO_STEP: f32 = 3.0
+
+@derive(Copy)
+pub struct TempoPull {
+    pub held: bool
+    was: f64
+    // Where the hand is, not yet rounded, and where it was last.
+    at: f64
+    y: f32
+    /// The second press of two: let go where it came down, it begins the typing.
+    twice: bool = false
+}
+
+/// Phases: 0 pressed, 4 pressed a second time, 1 moved, 2 let go, 3 given up.
+fn pull_tempo(mut s: StudioState, phase: u8, y: f32, fine: bool) {
+    if phase == 0u8 || phase == 4u8 {
+        s.tempo = TempoPull { held: true, was: s.song.bpm, at: s.song.bpm, y, twice: phase == 4u8 }
+        return
+    }
+    if !s.tempo.held { return }
+    if phase == 3u8 {
+        s.tempo.held = false
+        s.put_tempo(s.tempo.was)
+        return
+    }
+    let step = if fine { 0.1 } else { 1.0 }
+    let least = std.f64.min(TEMPO_LEAST, s.tempo.was)
+    let most = std.f64.max(TEMPO_MOST, s.tempo.was)
+    if y != s.tempo.y {
+        s.tempo.at = (s.tempo.at + ((s.tempo.y - y) / TEMPO_STEP).to_f64() * step).clamp(least, most)
+        s.tempo.y = y
+        let to = ((s.tempo.at / step).round() * step * 10.0).round() / 10.0
+        // Less than a step from where it began, it is still the song's own number.
+        if (s.tempo.at - s.tempo.was).abs() < step * 0.5 && s.tempo.at > least && s.tempo.at < most { to = s.tempo.was }
+        s.put_tempo(to.clamp(least, most))
+    }
+    if phase == 2u8 {
+        s.tempo.held = false
+        if s.song.bpm != s.tempo.was { ask_tempo(mut s) } else if s.tempo.twice && s.tempo.at == s.tempo.was { begin_tempo(mut s) }
+    }
+}
+
+/// The tempo the song has on the screen goes into the file, as one step.
+fn ask_tempo(mut s: StudioState) {
+    s.pending_commits.push(PendingFileEdit { part_idx: std.u64.MAX, part_id: "", param_key: TEMPO_KEY, is_word: false, num_val: s.song.bpm, word_val: "", off_mask: 0u32, tells: tempo_tells(s) })
+}
+
+/// The song at this tempo, on the screen and for the sound; not in the file.
+pub fn StudioState.put_tempo(mut s: StudioState, bpm: f64) {
+    if bpm == s.song.bpm { return }
+    live.put_song_tempo(mut s.song, bpm)
+    s.current_bpm = s.song.bpm
+    s.head_frame = live.song_frame_at_beat(s.song, s.head_beat)
+    s.tempo_asked = .Some(bpm)
+}
+
+/// Another edit was saved while the hand holds the number: the file's tempo is not the hand's.
+pub fn StudioState.keep_tempo(mut s: StudioState, bpm: f64) {
+    if s.tempo.held { s.put_tempo(bpm); s.tempo_asked = .Some(bpm) }
+}
+
+fn tempo_place() -> ui.Id { ui.key("window").child("root").child("chassis").child("header").child("lcd").child("tempo") }
+
+/// The pointer over the number, or the hand on it: it is pulled up and down.
+pub fn StudioState.pulls_tempo(s: StudioState, w: ui.Scene<StudioMsg>) -> bool { s.tempo.held || w.hovered() == tempo_place() && !s.types_tempo() }
+
+fn tempo_key(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let ground = v.style(ui.Style {
+        bg: if s.tempo.held { .Some(ui.Color.from_rgb(GLASS_CREAM, 0.16)) } else { .None },
+        hover_bg: .Some(ui.Color.from_rgb(GLASS_CREAM, 0.16)),
+        radius: 4.0, corners: .Rounded, pad: ui.Insets.xy(5.0, 6.0),
+    })
+    if s.naming is .Some(n) && s.types_tempo() {
+        v.col("tempo", ui.Box { w: .Hug, h: .Hug }) { mut v => draw_tempo_field(n, mut v) }
+        return
+    }
+    v.col("tempo", ui.Box { style: ground, w: .Hug, h: .Hug }) { mut v =>
+        let small = v.style(ui.Style {
+            font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+            color: .Some(ui.Color.from_rgb(GLASS_CREAM, if s.tempo.held { 1.0 } else { 0.72 })),
+        })
+        let n = fmt_bpm(s.current_bpm)
+        v.text("bpm", "$n BPM", small)
+    }
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        let y = ev.rect.y + ev.y
+        let fine = ev.mods.shift
+        match ev.kind {
+            .Down { clicks, .. } => ui.Reply.Send(StudioMsg.PullTempo { phase: if clicks == 2u32 { 4u8 } else { 0u8 }, y, fine }),
+            .Move => ui.Reply.Send(StudioMsg.PullTempo { phase: 1u8, y, fine }),
+            .Up { button: _ } => ui.Reply.Send(StudioMsg.PullTempo { phase: 2u8, y, fine }),
+            .Cancel => ui.Reply.Send(StudioMsg.PullTempo { phase: 3u8, y, fine }),
+            _ => ui.Reply.Pass,
+        }
+    })
+}
+
+/// For checks: the tempo on the screen, and where the number stands.
+pub fn tempo_line(s: StudioState, mut w: ui.Scene<StudioMsg>) -> str {
+    let at = match w.rect_of(tempo_place()) { .Some(r) => "${fmt_f64_6((r.x + r.w * 0.5).to_f64())}\t${fmt_f64_6((r.y + r.h * 0.5).to_f64())}", .None => "-\t-" }
+    "tempo\t${fmt_f64_6(s.song.bpm)}\t$at"
+}
+
+/// A take is what was sung: it does not go along, and whoever hears that should know why. "" where there is none.
+fn tempo_tells(s: StudioState) -> str {
+    for p in s.song.parts { if !p.pieces.is_empty() { return "Tempo saved. Takes keep their own speed; Undo brings the old tempo back" } }
+    ""
+}

@@ -1,0 +1,117 @@
+namespace app_ui
+
+// Which part of the song is in view: zoom, moving along, going with the sound, and up and down the tracks.
+
+pub const MIN_SPAN_BEATS: f64 = 0.5
+pub const ZOOM_STEP: f64 = 1.6
+priv const NEAR_BEATS: f64 = 16.0
+priv const FOLLOW_AHEAD: f64 = 0.4
+
+@derive(Copy)
+pub struct TimeView {
+    pub total_beats: f64,
+    pub from_beat: f64,
+    pub span_beats: f64,
+    pub follow: bool,
+    pub prev_from: f64,
+    pub prev_span: f64,
+    pub track_scroll_y: f32,
+}
+
+pub fn TimeView.new(total_beats: f64) -> TimeView {
+    let total = if total_beats > 0.0 { total_beats } else { 1.0 }
+    TimeView {
+        total_beats: total,
+        from_beat: 0.0,
+        span_beats: total,
+        follow: true,
+        prev_from: 0.0,
+        prev_span: total,
+        track_scroll_y: 0.0,
+    }
+}
+
+priv fn clamp_window(mut v: TimeView) {
+    let total = if v.total_beats > 0.0 { v.total_beats } else { 1.0 }
+    let min_span = if MIN_SPAN_BEATS < total { MIN_SPAN_BEATS } else { total }
+    v.span_beats = v.span_beats.clamp(min_span, total)
+    let max_from = total - v.span_beats
+    v.from_beat = v.from_beat.clamp(0.0, if max_from > 0.0 { max_from } else { 0.0 })
+}
+
+pub fn TimeView.beat_to_x(v: TimeView, beat: f64, lane_w: f32) -> f32 {
+    let span = if v.span_beats > 1.0e-9 { v.span_beats } else { 1.0e-9 }
+    ((beat - v.from_beat) / span).to_f32() * lane_w
+}
+
+pub fn TimeView.x_to_beat(v: TimeView, x: f32, lane_w: f32) -> f64 {
+    let w = if lane_w > 1.0e-6 { lane_w } else { 1.0e-6 }
+    v.from_beat + (x / w).to_f64() * v.span_beats
+}
+
+// factor > 1.0 zooms IN (span_beats /= factor). Keeps the beat at anchor_ratio in [0, 1] fixed.
+pub fn TimeView.zoom_around(mut v: TimeView, factor: f64, anchor_ratio: f64) {
+    if !(factor > 0.0) {
+        return
+    }
+    let ratio = anchor_ratio.clamp(0.0, 1.0)
+    let anchor_beat = v.from_beat + ratio * v.span_beats
+    let total = if v.total_beats > 0.0 { v.total_beats } else { 1.0 }
+    let min_span = if MIN_SPAN_BEATS < total { MIN_SPAN_BEATS } else { total }
+    let next_span = (v.span_beats / factor).clamp(min_span, total)
+    v.span_beats = next_span
+    v.from_beat = anchor_beat - ratio * next_span
+    clamp_window(mut v)
+}
+
+pub fn TimeView.pan_beats(mut v: TimeView, delta_beats: f64) {
+    if !std.f64.is_finite(delta_beats) {
+        return
+    }
+    v.follow = false
+    v.from_beat = v.from_beat + delta_beats
+    clamp_window(mut v)
+}
+
+pub fn TimeView.shows_all(v: TimeView) -> bool {
+    v.span_beats >= v.total_beats * 0.9999
+}
+
+// Z key: toggles between whole song and previous zoomed view (or 16-beat window around playhead).
+pub fn TimeView.toggle_all(mut v: TimeView, head_beat: f64) {
+    if v.shows_all() {
+        let total = if v.total_beats > 0.0 { v.total_beats } else { 1.0 }
+        let has_prev = v.prev_span < total * 0.9999 && v.prev_span >= MIN_SPAN_BEATS
+        if has_prev {
+            v.from_beat = v.prev_from
+            v.span_beats = v.prev_span
+        } else {
+            if total <= NEAR_BEATS {
+                return
+            }
+            v.span_beats = NEAR_BEATS
+            v.from_beat = head_beat - FOLLOW_AHEAD * NEAR_BEATS
+        }
+        v.follow = false
+        clamp_window(mut v)
+    } else {
+        v.prev_from = v.from_beat
+        v.prev_span = v.span_beats
+        v.from_beat = 0.0
+        v.span_beats = v.total_beats
+        clamp_window(mut v)
+    }
+}
+
+// Keeps playhead visible when follow is enabled and the view is zoomed in.
+pub fn TimeView.step_follow(mut v: TimeView, head_beat: f64, playing: bool) {
+    if !v.follow || v.shows_all() {
+        return
+    }
+    let view_end = v.from_beat + v.span_beats
+    let out_of_view = head_beat < v.from_beat || head_beat > view_end
+    if out_of_view || (playing && head_beat > v.from_beat + v.span_beats * 0.85) {
+        v.from_beat = head_beat - FOLLOW_AHEAD * v.span_beats
+        clamp_window(mut v)
+    }
+}

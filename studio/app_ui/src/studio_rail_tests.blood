@@ -1,0 +1,88 @@
+namespace app_ui
+
+priv fn rail_near(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() < eps
+}
+
+test "scale_real and scale_turn round-trip cleanly for Linear, Log, Square, and Gain" {
+    let lin = RailScale.Linear { min: -10.0, max: 50.0 }
+    assert rail_near(scale_real(lin, 0.0), -10.0, 1.0e-9)
+    assert rail_near(scale_real(lin, 1.0), 50.0, 1.0e-9)
+    assert rail_near(scale_turn(lin, scale_real(lin, 0.37)), 0.37, 1.0e-9)
+
+    let lg = RailScale.Log { min: 20.0, max: 20000.0 }
+    assert rail_near(scale_real(lg, 0.0), 20.0, 1.0e-6)
+    assert rail_near(scale_real(lg, 1.0), 20000.0, 1.0e-3)
+    assert rail_near(scale_turn(lg, scale_real(lg, 0.5)), 0.5, 1.0e-9)
+    assert rail_near(scale_turn(lg, 1200.0), 0.592717, 1.0e-4)
+
+    let sq = RailScale.Time { min: 10.0, max: 4000.0 }
+    assert rail_near(scale_real(sq, 0.0), 10.0, 1.0e-9)
+    assert rail_near(scale_real(sq, 1.0), 4000.0, 1.0e-9)
+    assert rail_near(scale_turn(sq, scale_real(sq, 0.25)), 0.25, 1.0e-9)
+
+    let gn = RailScale.Gain { max: 2.0 }
+    assert rail_near(scale_real(gn, 0.0), RAIL_OFF_AMP, 1.0e-9)
+    assert rail_near(scale_real(gn, 1.0), 2.0, 1.0e-9)
+    assert rail_near(scale_turn(gn, scale_real(gn, 0.65)), 0.65, 1.0e-9)
+
+    // NaN safety
+    let nan = 0.0 / 0.0
+    assert scale_turn(lin, nan) == 0.0
+    assert scale_turn(lg, nan) == 0.0
+    assert scale_turn(sq, nan) == 0.0
+    assert scale_turn(gn, nan) == 0.0
+}
+
+test "format_knob_val formats every RailUnit in Studio style" {
+    assert format_knob_val(.Percent, 0.38) == "38%"
+    assert format_knob_val(.Cents, 14.0) == "14 cents"
+    assert format_knob_val(.Hertz, 957.0) == "957 Hz"
+    assert format_knob_val(.Hertz, 1200.0) == "1.20 kHz"
+    assert format_knob_val(.Hertz, 2.5) == "2.50 Hz"
+    assert format_knob_val(.HertzOrOff, 40.0) == "off"
+    assert format_knob_val(.HertzOrOff, 120.0) == "120 Hz"
+    assert format_knob_val(.Millis, 37.0) == "37 ms"
+    assert format_knob_val(.Seconds, 0.8) == "0.8 s"
+    assert format_knob_val(.Beats, 0.5) == "0.50 beats"
+    assert format_knob_val(.Decibel, -3.0) == "−3.0 dB"
+    assert format_knob_val(.Decibel, -48.0) == "−48.0 dB"
+    assert format_knob_val(.Decibel, -60.0) == "−∞ dB"
+    assert format_knob_val(.Gain, 1.0) == "0.0 dB"
+    assert format_knob_val(.Pan, 0.0) == "C"
+    assert format_knob_val(.Pan, -0.5) == "L50"
+    assert format_knob_val(.Pan, 0.5) == "R50"
+    assert format_knob_val(.Ratio, 3.0) == "3.0:1"
+    assert format_knob_val(.Times, 2.0) == "2.00 ×"
+    assert format_knob_val(.Octaves, 1.5) == "+1.5 oct"
+    assert format_knob_val(.Q, 1.4) == "1.40 Q"
+    assert format_knob_val(.Louder, 3.0) == "+3.0 dB"
+    assert format_knob_val(.Vowel, 0.0) == "A"
+    assert format_knob_val(.Vowel, 0.25) == "E"
+    assert format_knob_val(.Vowel, 0.5) == "I"
+    assert format_knob_val(.Vowel, 0.75) == "O"
+    assert format_knob_val(.Vowel, 1.0) == "U"
+}
+
+// ------------------------------------------------ flat 2D: no seams
+
+priv fn knob_ctx(size: f32) -> ui.canvas.Ctx {
+    ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, size, size), 0u64)
+}
+
+test "a knob that goes both ways fills its arc from the middle: none at zero" {
+    let both = RailScale.Linear { min: -5.0, max: 5.0 }
+    assert (scale_origin(both) - 0.5).abs() < 1.0e-9
+    assert scale_origin(RailScale.Linear { min: 0.0, max: 1.0 }) == 0.0
+    assert scale_origin(RailScale.Linear { min: -60.0, max: 0.0 }) == 0.0
+    assert scale_origin(RailScale.Gain { max: 2.0 }) == 0.0
+    let o = scale_origin(both).to_f32()
+    for i in 0..3u64 {
+        let t: f32 = if i == 0u64 { 0.5 } else if i == 1u64 { 0.2 } else { 0.9 }
+        let want: u64 = if i == 0u64 { 3u64 } else { 4u64 }
+        let b = knob_ctx(132.0)
+        draw_b3_knob(mut b, 54.0, 44.0, t, o, false, 0.0, 0.0, false, .Light)
+        assert b.len() == want
+    }
+}
+
