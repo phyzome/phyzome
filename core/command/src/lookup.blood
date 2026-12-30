@@ -21,6 +21,8 @@ priv fn words_of(t: str) -> Vec<str> {
 // "darker", "darkest" and "dark" are one word here, and so are "echoes" and "echo".
 priv fn stem(w: str) -> str {
     let t = w.clone()
+    // "toms" and "hats", but not "bass".
+    if t.len() == 4 && t.ends_with("s") && !t.ends_with("ss") { t = t[0..3].clone() }
     if t.len() > 4 { for end in ["iness", "iest", "ier", "ness", "ing", "est", "er", "ed", "ly", "es", "s", "y"] { if t.ends_with(end) && t.len() - end.len >= 3 { t = t[0..t.len() - end.len].clone(); break } } }
     let b: [u8] = t
     if b.len > 3 && (b[b.len - 1] == b[b.len - 2] || b[b.len - 1] == 101u8) { t[0..t.len() - 1].clone() } else { t }
@@ -55,8 +57,22 @@ priv fn best_five(points: Vec<f64>) -> Vec<u64> {
     }
     out
 }
+// Who asks to hear something may want to play the song, or cannot make out one thing in it. The words for the first:
+priv const TO_PLAY: str = "hear listen play player aloud speakers headphones phone open file wav result finished whole everything music thing again now computer mac"
+priv enum Hearing { Play, Silent, Covered, Other }
+priv fn hearing(text: str) -> Hearing {
+    let plain = text.replace("\u{2019}", "'")
+    if !stems(plain).contains("hear") { return .Play }
+    let all = words_of(plain)
+    if all.contains("anything") || all.contains("nothing") { return .Silent }
+    for w in ["cant", "cannot", "not", "couldnt", "dont", "doesnt", "never", "hardly", "barely", "better", "clearer", "clearly"] { if all.contains(w) { return .Covered } }
+    let play = stems(TO_PLAY)
+    for w in meant(plain) { if !play.contains(w) { return .Other } }
+    .Play
+}
 fn how_places(text: str) -> Vec<u64> {
-    let words = meant(text)
+    let said = lower(text).replace("out loud", "aloud")
+    let (words, asks) = (meant(said), hearing(said))
     let (titles, own): (Vec<Vec<str>>, Vec<Vec<str>>) = ([], [])
     let often: std.Map<str, f64> = std.Map.new()
     for h in HOW {
@@ -70,6 +86,11 @@ fn how_places(text: str) -> Vec<u64> {
     for i in 0..HOW.len {
         let sum = 0.0f64
         for w in words { sum = sum + best_fit(own[i], w, often) + 0.5 * best_fit(titles[i], w, often) }
+        if HOW[i].id == "hear_it" {
+            if asks is .Silent { sum = sum + 2.0 }
+            if asks is .Covered || asks is .Other { sum = 0.0 }
+        }
+        if asks is .Covered && (HOW[i].id == "loudness" || HOW[i].id == "give_way") { sum = sum + 2.0 }
         points.push(sum)
     }
     best_five(points)
@@ -87,7 +108,8 @@ priv fn drums_of(r: Ready) -> str {
     out
 }
 fn ready_places(text: str) -> Vec<u64> {
-    let words = meant(text)
+    // A bass drum is a kick and no bass.
+    let words = meant(lower(text).replace("bass-drum", "bass drum").replace("bassdrum", "bass drum").replace("bass drum", "kick drum"))
     let points: Vec<f64> = []
     for r in READY {
         let own = stems("${r.title} ${r.words} ${r.id.replace("_", " ")} ${drums_of(r)}")

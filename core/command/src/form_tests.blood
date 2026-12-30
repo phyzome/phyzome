@@ -66,18 +66,31 @@ test "a wish finds its way and its ready sounds" {
     std.test.assert_eq("capitals", lower("Bass 9 \u{c4} LoFi"), "bass 9 \u{c4} lofi")
 }
 test "who asks how to hear it, or for a small file, finds that first" {
-    for (wish, id) in [("listen", "hear_it"), ("how do I hear it", "hear_it"), ("play", "hear_it"), ("play it", "hear_it"), ("mp3", "small_file"), ("small file", "small_file"), ("I can't hear the voice", "give_way"), ("play it harder", "strength")] {
+    for (wish, id) in [("listen", "hear_it"), ("how do I hear it", "hear_it"), ("play", "hear_it"), ("play it", "hear_it"), ("mp3", "small_file"), ("small file", "small_file"), ("play the song", "hear_it"), ("hear it out loud", "hear_it"), ("I can't hear anything", "hear_it"), ("I can't hear the voice", "give_way"), ("I hear clicks", "clicks"), ("play it harder", "strength")] {
         let ids = how_places(wish)
         std.test.assert_eq(wish, if ids.is_empty() { "" } else { HOW[ids[0]].id.clone() }, id)
     }
 }
 priv fn ids(text: str) -> Vec<str> { let out: Vec<str> = []; for i in ready_places(text) { out.push(READY[i].id.clone()) }; out }
+test "who cannot make something out is shown louder or softer and what hides it, not how to play the song" {
+    for wish in ["I can't hear the bass", "I can\u{2019}t hear the bass", "can't hear it", "hear the bass better", "I cannot hear the drums", "can hardly hear the piano", "I can't hear the guitar", "hear the bass"] {
+        let ids: Vec<str> = []
+        for i in how_places(wish) { ids.push(HOW[i].id.clone()) }
+        std.test.assert_eq("$wish: ${std.text.join(ids, " ")}", !ids.contains("hear_it") && ids.contains("loudness") && ids.contains("give_way"), true)
+        if wish != "hear the bass" { std.test.assert_eq("the first two for $wish", (ids[0] == "loudness" || ids[0] == "give_way") && (ids[1] == "loudness" || ids[1] == "give_way"), true) }
+    }
+}
+test "a name is written as a shell takes it" {
+    for (name, typed_) in [("night", "night"), ("/a/b-2.x_y", "/a/b-2.x_y"), ("my song", "'my song'"), ("it's", "'it'\\''s'"), ("$$HOME", "'$$HOME'"), ("", "''")] { std.test.assert_eq(name, quoted(name), typed_) }
+}
 test "everyday words find a ready sound, the drums in a kit are found, and what it is counts more than how it is" {
-    for (text, first) in [("synth", "silver_voice"), ("hihat", "thin_hat"), ("arp", "glass_steps"), ("percussion", "deep_kit"), ("shaker", "dusty_kit"), ("kick", "wood_kick"), ("snare", "wood_snare"), ("clap", "dusty_clap"), ("bell", "bronze_bell"), ("strings", "sunrise_pad"), ("piano", "evening_keys"), ("soft keys", "evening_keys"), ("drums", "deep_kit")] {
+    for (text, first) in [("synth", "silver_voice"), ("hihat", "thin_hat"), ("arp", "glass_steps"), ("percussion", "deep_kit"), ("shaker", "dusty_kit"), ("kick", "wood_kick"), ("snare", "wood_snare"), ("clap", "dusty_clap"), ("bell", "bronze_bell"), ("strings", "sunrise_pad"), ("piano", "evening_keys"), ("soft keys", "evening_keys"), ("drums", "deep_kit"), ("bass drum", "wood_kick"), ("Bass-drum", "wood_kick"), ("hats", "thin_hat"), ("pads", "sunrise_pad"), ("toms", "deep_kit"), ("bass", "round_bass"), ("drum and bass", "prowler")] {
         let found = ids(text)
         std.test.assert_eq(text, if found.is_empty() { "" } else { found[0].clone() }, first)
     }
     for kit in ["deep_kit", "punch_kit", "dusty_kit"] { for text in ["drums", "tom", "soft drum"] { std.test.assert_eq("$kit for $text", ids(text).contains(kit), true) } }
+    let kick = ids("bass drum")
+    std.test.assert_eq("kicks and kits for bass drum: ${std.text.join(kick, " ")}", kick.contains("deep_kit") && kick.contains("punch_kit") && !kick.contains("prowler") && !kick.contains("round_bass"), true)
     for text in ["soft drum", "warm drum"] { std.test.assert_eq("no piano for $text", ids(text).contains("evening_keys"), false) }
 }
 test "notes are put in the order of their beats, and equal beats stay as they were" {
