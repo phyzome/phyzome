@@ -80,13 +80,22 @@ priv fn best_fit(list: Vec<str>, w: str, often: std.Map<str, f64>) -> f64 {
     for x in list { most = std.f64.max(most, fits(w, x) / std.f64.sqrt(often.get(x) ?? 1.0)) }
     most
 }
+// The drums of a kit, without what they are like: "36 Low kick, 38 Soft snare" is "kick snare".
+priv fn drums_of(r: Ready) -> str {
+    let out = ""
+    if r.drums != "" { for d in r.drums.split(", ") { let w = d.split(" "); out.push(" ${w[w.len() - 1]}") } }
+    out
+}
 fn ready_places(text: str) -> Vec<u64> {
     let words = meant(text)
     let points: Vec<f64> = []
     for r in READY {
-        let own = stems("${r.title} ${r.words} ${r.id.replace("_", " ")}")
+        let own = stems("${r.title} ${r.words} ${r.id.replace("_", " ")} ${drums_of(r)}")
+        // What it is stands first among its words or last in its title, and counts twice: of "soft drum" the drum matters more than the soft.
+        let title = r.title.split(" ")
+        let is = stems("${r.words.split(",")[0]} ${title[title.len() - 1]}")
         let sum = 0.0f64
-        for w in words { let most = 0.0f64; for x in own { most = std.f64.max(most, fits(w, x)) }; sum = sum + most }
+        for w in words { let (most, kind) = (0.0f64, 0.0f64); for x in own { most = std.f64.max(most, fits(w, x)) }; if is.contains(w) { kind = 1.0 }; sum = sum + most + kind }
         points.push(sum)
     }
     best_five(points)
