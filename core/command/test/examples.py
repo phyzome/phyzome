@@ -282,6 +282,26 @@ for sound in run(folder, ["sounds"])["sounds"]:
     if not run(fresh, ["measure", "night"]).get("peak_db", -99) > -60:
         bad.append(f"{sound['id']}: is not heard")
 
+# The same ready sounds from their files in the source: the same song and, to the byte, the same WAV as by name.
+here = os.path.dirname(os.path.abspath(__file__))
+source = next((f for f in (os.path.join(here, "../sounds"), os.path.join(here, "../../../sounds")) if os.path.exists(os.path.join(f, "list.json"))), None)
+if not source:
+    bad.append("the folder of the ready sounds is not there")
+else:
+    for sound in run(folder, ["sounds"])["sounds"]:
+        fresh, heard = new_folder("from_file_" + sound["id"]), []
+        low = int(sound["keys"].split(" ")[0])
+        for name, what in (("named", sound["id"]), ("filed", os.path.join(source, sound["id"] + ".json"))):
+            run(fresh, ["new", name, "--title", "it", "--bars", "1"])
+            run(fresh, ["add", name, what, "--notes", f"[[0,1,{low},100],[2,1,{low + 2 if sound.get('drums') else low + 7},80]]"])
+            run(fresh, ["render", name, name + ".wav"])
+            try:
+                heard.append((json.load(open(os.path.join(fresh, name, "song.json"), encoding="utf-8")), open(os.path.join(fresh, name + ".wav"), "rb").read()))
+            except OSError:
+                heard.append(None)
+        if None in heard or heard[0] != heard[1]:
+            bad.append(f"{sound['id']}: its file in the source is not the same as the ready sound")
+
 # Where the page of the source stands beside the program: does it say how many ready sounds there are?
 beside = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../README.md")
 if os.path.exists(beside):

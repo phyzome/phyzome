@@ -67,6 +67,17 @@ fn id_from(t: str) -> str {
     while out.ends_with("_") { out = out[0..out.len() - 1].clone() }
     if out == "" { "track" } else { out }
 }
+/// A ready sound as it lies in the source, in the folder `sounds`: it says who made it and its licence, and not the form of a saved sound.
+/// Made into a saved sound; everything else stays as it is and is looked at like any other.
+priv fn as_saved(v: std.json.Value) -> std.json.Value fails { No } {
+    let .Object { keys, values } = v else { return v.clone() }
+    if v.get_view("preset").is_some() || v.get_view("licence").is_none() { return v.clone() }
+    let t = "{\"preset\":1"
+    for i in 0..keys.len() { if keys[i] != "by" && keys[i] != "licence" { t.push(",${std.json.encode(keys[i])}:${values[i].encode()}") } }
+    t.push("}")
+    json_in(t, "the sound")?
+}
+priv fn ready_called(name: str) -> Option<u64> { for i in 0..READY.len { if READY[i].id == name { return .Some(i) } }; .None }
 /// `brought`: the recording that lies in the song's folder already, when the command is done again.
 fn add(q: Asked, mut brought: Vec<takes.Recording>) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
     let s = song_of(q.word(0), .None)?
@@ -76,7 +87,7 @@ fn add(q: Asked, mut brought: Vec<takes.Recording>) -> Answer needs { std.sys.Fs
     for i in 0..READY.len { ids.push(READY[i].id.clone()); if READY[i].id == what { ready = .Some(i) } }
     let (is_wav, is_file) = (lower(what).ends_with(".wav"), what.ends_with(".json"))
     if ready.is_none() && !is_wav && !is_file { fail no(what, "is no ready sound", "a name from phyzome sounds, a saved sound (.json) or a recording (.wav)", if nearest(what, ids) is .Some(x) { "did you mean $x?" } else { "find one with phyzome sounds ${what.replace("_", " ")}" }) }
-    let preset: std.json.Value = if ready is .Some(i) { json_in(READY[i].preset, what)? } else if is_file { json_in(file_text(what)?, what)? } else { .Null }
+    let preset: std.json.Value = if ready is .Some(i) { json_in(READY[i].preset, what)? } else if is_file { as_saved(json_in(file_text(what)?, what)?)? } else { .Null }
     let for_master = preset.get_view("sum").is_some()
     let track = q.option("track") ?? (if for_master { one.MASTER.clone() } else if is_file { id_from(text_at(preset, ["name"])) } else { id_from(if is_wav { let w = last_of(what); w[0..w.len() - 4].clone() } else { what.clone() }) })
     if track == one.MASTER && !for_master { fail no("--track", "$track is what all tracks run through, and no track", "the name of a track is any other", "take --track ${id_from(what.replace(".", "_"))}, or change the Master with phyzome change: {\"add\":\"master.after\",\"item\":{...}}") }
@@ -102,7 +113,9 @@ fn add(q: Asked, mut brought: Vec<takes.Recording>) -> Answer needs { std.sys.Fs
         if !voice && !for_master { warnings.push("$track is a group: this sound is only effects, and nothing is heard until another track goes into it, {\"set\":\"OTHER.into\",\"to\":\"$track\"}") }
         if voice && notes == "[]" { warnings.push("$track has no notes yet: {\"set\":\"$track.notes\",\"to\":[[0,1,60,100]]}") }
         // As loud as the list of the ready sounds says, so that all are about equally loud.
-        if ready is .Some(i) { if READY[i].gain != 1.0 { changes.push("{\"set\":\"=parts.$track.mix\",\"to\":{\"gain\":${READY[i].gain}}}") } }
+        // One of them that was read from its file, or changed there, begins as loud as it does by its name.
+        let listed: Option<u64> = if ready.is_some() { ready } else if is_file { ready_called(text_at(preset, ["name"])) } else { .None }
+        if listed is .Some(i) { if READY[i].gain != 1.0 { changes.push("{\"set\":\"=parts.$track.mix\",\"to\":{\"gain\":${READY[i].gain}}}") } }
         if ready is .Some(i) { let r = READY[i]; note_ends(json_in(notes, "--notes")?, r, mut warnings) }
         past_end(s, json_in(notes, "--notes")?, mut warnings)
     }

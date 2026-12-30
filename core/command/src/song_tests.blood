@@ -56,6 +56,25 @@ test "play and hear write the file, and say that nothing was played" {
         std.test.assert_eq("a small file", typed(["render", "/n", "/r.mp3"], false).contains("phyzome help mp3"), true)
     }
 }
+test "a ready sound from its file in the source is the same as by its name" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        for r in READY {
+            let (name, file) = ("/name_${r.id}", "/file_${r.id}")
+            for song in [name.clone(), file.clone()] { let _ = typed(["new", song.clone(), "--title", "it", "--bars", "1"], false) }
+            let form = "{\"by\":\"Somebody\",\"licence\":\"CC0-1.0\",${r.preset["{\"preset\":1,".len..r.preset.len]}"
+            std.sys.Fs.write_atomic("/${r.id}.json", std.bytes.of_str(form)[..])?
+            std.test.assert_eq(r.id, first(typed(["add", file.clone(), "/${r.id}.json", "--notes", "[[0,1,40,100]]"], false)), first(typed(["add", name.clone(), r.id.clone(), "--notes", "[[0,1,40,100]]"], false)))
+            std.test.assert_eq("the song of ${r.id}", std.sys.Fs.read_text("$file/song.json")?, std.sys.Fs.read_text("$name/song.json")?)
+        }
+        // Only these two fields are let through, and only there.
+        let bad = "{\"licence\":\"CC0-1.0\",\"name\":\"x\",\"set\":{},\"sound\":{\"title\":\"X\",\"knobs\":{},\"after\":[]},\"more\":1}"
+        std.sys.Fs.write_atomic("/bad.json", std.bytes.of_str(bad)[..])?
+        begun()
+        std.test.assert_eq("another field", first(typed(["add", "/n", "/bad.json"], false)), "no: more is not known here")
+        std.sys.Fs.write_atomic("/both.json", std.bytes.of_str("{\"preset\":1,${bad[1..bad.len]}")[..])?
+        std.test.assert_eq("a saved sound with a licence", first(typed(["add", "/n", "/both.json"], false)), "no: licence is not known here")
+    }
+}
 test "all changes or none, and a wrong one says where" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
         begun()
