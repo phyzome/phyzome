@@ -17,6 +17,9 @@ To play one, take it by its name: `phyzome add night thin_hat`. To change one, c
 | `small_choir` | Small choir | PHYZOME | CC0-1.0 |
 | `sunrise_pad` | Sunrise pad | PHYZOME | CC0-1.0 |
 | `swarm` | Swarm | PHYZOME | CC0-1.0 |
+| `deep_kit` | Deep Kit | PHYZOME | CC0-1.0 |
+| `punch_kit` | Punch Kit | PHYZOME | CC0-1.0 |
+| `dusty_kit` | Dusty Kit | PHYZOME | CC0-1.0 |
 | `thin_hat` | Thin hat | PHYZOME | CC0-1.0 |
 | `wood_kick` | Wooden kick | PHYZOME | CC0-1.0 |
 | `wood_snare` | Wooden snare | PHYZOME | CC0-1.0 |
@@ -30,9 +33,6 @@ To play one, take it by its name: `phyzome add night thin_hat`. To change one, c
 | `prowler` | Prowler | PHYZOME | CC0-1.0 |
 | `sour_line` | Sour line | PHYZOME | CC0-1.0 |
 | `sunday_organ` | Sunday organ | PHYZOME | CC0-1.0 |
-| `deep_kit` | Deep Kit | PHYZOME | CC0-1.0 |
-| `punch_kit` | Punch Kit | PHYZOME | CC0-1.0 |
-| `dusty_kit` | Dusty Kit | PHYZOME | CC0-1.0 |
 | `blushing_bells` | Blushing Bells | PHYZOME | CC0-1.0 |
 | `thaw_box` | Thaw Box | PHYZOME | CC0-1.0 |
 | `soaked_reel` | Soaked Reel | PHYZOME | CC0-1.0 |
