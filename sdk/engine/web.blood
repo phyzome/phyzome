@@ -1,0 +1,204 @@
+namespace one
+
+// The engine as a web program: scripts/build-wasm.sh puts this file in place
+// of the commands. A page needs to know nothing about the sounds: `web_list`
+// names every part and knob, `web_ask` says where they are.
+priv struct Web { song: std.json.Value, plan: Plan, player: Player, tape: Vec<f32> }
+
+priv fn read(text: [u8]) -> std.json.Value fails { Wrong } {
+    std.json.Value.parse_bytes(text) catch { std.json.Bad { .. } => fail Wrong { at: "", why: "is not readable JSON" } }
+}
+// Texts go out as bytes. Gives the length, also when there was no room.
+priv fn give(text: str, mut out: [u8]) -> u32 {
+    let b: [u8] = text
+    if b.len <= out.len { for n in 0..b.len { out[n] = b[n] } }
+    b.len.to_u32()
+}
+
+/// A song ready to play, or 0 and the reason in `out`, up to a zero byte.
+@export("web_open")
+pub fn web_open(text: [u8], mut out: [u8]) -> u64 { opened(text, [], mut out) }
+/// The same for a song whose only recording the page has read already: its samples, 48 kHz, one channel.
+@export("web_open_tape")
+pub fn web_open_tape(text: [u8], tape: [f32], mut out: [u8]) -> u64 { opened(text, tape, mut out) }
+priv fn opened(text: [u8], tape: [f32], mut out: [u8]) -> u64 {
+    try {
+        let song = read(text)?
+        let plan = plan_of(song)?
+        if plan.recordings.len() > 1 { fail Wrong { at: "recordings", why: "can be only one here" } }
+        if plan.recordings.len() == 1 && plan.recordings[0].frames_48k() != tape.len { fail Wrong { at: "recordings", why: "is not as long as the samples that came with it" } }
+        let l: Vec<f32> = Vec.with_capacity(tape.len)
+        for n in 0..tape.len { l.push(tape[n]) }
+        let shelf = takes.Shelf.of_one(move l)
+        let player = player_with(plan, shelf, true)
+        for_hands(mut player, plan)
+        std.hot.box_new<Web>(Web { song: move song, plan: move plan, player: move player, tape: takes.Shelf.one_back(move shelf) })
+    } catch { Wrong { at, why } => {
+        let n = give("{\"at\":${std.json.encode(at)},\"why\":${std.json.encode(why)}}", mut out).to_u64()
+        if n < out.len { out[n] = 0 }
+        0u64
+    } }
+}
+@export("web_close")
+pub fn web_close(handle: u64) -> bool { std.hot.try_box_drop<Web>(handle) }
+
+@export("web_list")
+pub fn web_list(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    give(song_list(w.plan), mut out)
+}
+
+/// The next frames, all of the left and then all of the right.
+@export("web_play")
+pub fn web_play(handle: u64, mut left: [f32], mut right: [f32]) -> bool {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return false }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    if left.len != right.len { return false }
+    // The samples change hands for the call and come back; none is copied.
+    let shelf = takes.Shelf.of_one(move std.mem.replace(mut w.tape, []))
+    fill_with(mut w.player, w.plan, shelf, mut left, mut right)
+    w.tape = takes.Shelf.one_back(move shelf)
+    true
+}
+@export("web_ask")
+pub fn web_ask(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    ask(mut w.player, mut out).to_u32()
+}
+/// How each part gives way and whether it is heard: see `ways`.
+@export("web_ways")
+pub fn web_ways(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    ways(w.player, mut out).to_u32()
+}
+/// Mute and solo by hand. They change nothing in the song.
+@export("web_mute")
+pub fn web_mute(handle: u64, part: u32, on: bool) -> bool {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return false }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    if part.to_u64() >= w.plan.parts.len() { return false }
+    mute(mut w.player, part.to_u64(), on)
+    true
+}
+@export("web_solo")
+pub fn web_solo(handle: u64, part: u32, on: bool) -> bool {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return false }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    if part.to_u64() >= w.plan.parts.len() { return false }
+    solo(mut w.player, w.plan, part.to_u64(), on)
+    true
+}
+@export("web_turn")
+pub fn web_turn(handle: u64, part: u32, knob: u32, value: f32) -> bool {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return false }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    try { turn(mut w.player, w.plan, part.to_u64(), knob.to_u64(), value)?; true } catch { Wrong { .. } => false }
+}
+
+/// One small change while it plays. Gives {"undo": ...} or {"at", "why"}.
+@export("web_change")
+pub fn web_change(handle: u64, text: [u8], mut out: [u8]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    try {
+        let (song, undo, plan) = changed(w.song, read(text)?)?
+        let fresh = player_bare(plan, true)
+        take_over(mut fresh, plan, mut w.player, w.plan)
+        w.song = move song
+        w.plan = move plan
+        w.player = move fresh
+        give("{\"undo\":${undo.encode()}}", mut out)
+    } catch { Wrong { at, why } => give("{\"at\":${std.json.encode(at)},\"why\":${std.json.encode(why)}}", mut out) }
+}
+
+/// A key goes down, `strength` 1 to 127. False: the part has 16 notes already,
+/// or there is no such part or key. It is heard until web_release.
+@export("web_press")
+pub fn web_press(handle: u64, part: u32, key: f32, strength: f32) -> bool {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return false }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    press(mut w.player, w.plan, part.to_u64(), key, strength)
+}
+@export("web_release")
+pub fn web_release(handle: u64, part: u32, key: f32) -> bool {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return false }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    release(mut w.player, part.to_u64(), key)
+    true
+}
+@export("web_pedal")
+pub fn web_pedal(handle: u64, part: u32, down: bool) -> bool {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return false }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    pedal(mut w.player, part.to_u64(), down)
+    true
+}
+/// Every key and pedal comes up: call it when the window loses the keyboard.
+@export("web_let_go")
+pub fn web_let_go(handle: u64) -> bool {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return false }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    let_go(mut w.player)
+    true
+}
+/// Is the note of this key still going on?
+@export("web_holds")
+pub fn web_holds(handle: u64, part: u32, key: f32) -> bool {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return false }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    holds(w.player, part.to_u64(), key)
+}
+/// The song stands, or goes on. Keys are heard either way.
+@export("web_stand")
+pub fn web_stand(handle: u64, stands: bool) -> bool {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return false }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    if stands { stand(mut w.player) } else { go(mut w.player, w.plan) }
+    true
+}
+/// Go to a beat of the song.
+@export("web_seek")
+pub fn web_seek(handle: u64, beat: f64) -> bool {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return false }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    if !(beat >= 0.0 && beat < 1000000.0) { return false }
+    seek(mut w.player, w.plan, (beat * 2880000.0 / w.plan.bpm).round().to_u64())
+    true
+}
+
+/// Several changes at once, all or none: a list. Gives {"undo": [...]} or
+/// {"at", "why"}.
+@export("web_many")
+pub fn web_many(handle: u64, text: [u8], mut out: [u8]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    try {
+        let all = read(text)?
+        let .List { items } = all else { fail Wrong { at: "", why: "is no list of changes" } }
+        if items.len() == 0 { fail Wrong { at: "", why: "has no change" } }
+        let song = w.song.clone()
+        let undo = ""
+        for i in 0..items.len() {
+            let (next, back, _) = changed(song, items[i])?
+            song = move next
+            undo = if undo.is_empty() { back.encode() } else { "${back.encode()},$undo" }
+        }
+        let plan = plan_of(song)?
+        let fresh = player_bare(plan, true)
+        take_over(mut fresh, plan, mut w.player, w.plan)
+        w.song = move song
+        w.plan = move plan
+        w.player = move fresh
+        give("{\"undo\":[$undo]}", mut out)
+    } catch { Wrong { at, why } => give("{\"at\":${std.json.encode(at)},\"why\":${std.json.encode(why)}}", mut out) }
+}
+/// The song as it is now.
+@export("web_text")
+pub fn web_text(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<Web>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Web>(handle, move w) }
+    give(w.song.encode(), mut out)
+}
