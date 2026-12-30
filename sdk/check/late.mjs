@@ -8,5 +8,7 @@ const all=[];for(const word of['jump kick','words snare','string snare'])for(con
   while(el()<4000&&!first){await pic();const n=phyzome.now()?.time;if(n!==undefined){if(!turned&&n<was-.5)turned=el();was=n}if(!put&&el()>=${ms}){h.setAttribute('data-dance','${word}');put=el();continue}if(put){const a=nums(h);const m=Math.max(...a.map((v,i)=>Math.abs(v-[0,0,0,1,0,0,0,1,0,0][i]||0)));const y=a.filter(v=>Math.abs(v)>1.5).length;if(y)first=el()}}
   while(!turned&&el()<4000){await pic();const n=phyzome.now()?.time;if(n!==undefined){if(n<was-.5)turned=el();was=n}}return[Math.round(put-turned),first?Math.round(first-put):-1]})()`))}
  all.push(...o);console.log(`      ${word}, to ${to}: `+o.map(x=>x[0]+': '+x[1]).join(', '))}
-ok(all.every(x=>x[1]>=0&&x[1]<=400),`put on between ${Math.min(...all.map(x=>x[0]))} and ${Math.max(...all.map(x=>x[0]))} ms from the change: moves after ${Math.max(...all.map(x=>x[1]))} ms at most`);
+// A word put on before the change waits, so as not to flash, until the new song has begun: it is counted from the later of the two moments, with a limit for the whole as well.
+const after=x=>x[1]-Math.max(0,-x[0]);
+ok(all.every(x=>x[1]>=0&&x[1]<=500&&after(x)<=200),`put on between ${Math.min(...all.map(x=>x[0]))} and ${Math.max(...all.map(x=>x[0]))} ms from the change: moves ${Math.max(...all.map(after))} ms after the later of the two at most, ${Math.max(...all.map(x=>x[1]))} ms after it was put on`);
 ok(!c.errors.length,'no errors '+(c.errors[0]??''));await c.close();s.close();console.log(bad?bad+' FAILED':'all good');process.exit(bad?1:0)
