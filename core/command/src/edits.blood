@@ -78,6 +78,13 @@ priv fn as_saved(v: std.json.Value) -> std.json.Value fails { No } {
     json_in(t, "the sound")?
 }
 priv fn ready_called(name: str) -> Option<u64> { for i in 0..READY.len { if READY[i].id == name { return .Some(i) } }; .None }
+/// Whether this is the folder of a song, or its file.
+priv fn is_song(path: str) -> bool needs { std.sys.Fs } {
+    if is_there("${drop_slash(path)}/song.json") { return true }
+    if !path.ends_with(".json") { return false }
+    let v = json_in(file_text(path) catch { _ => return false }, path) catch { _ => return false }
+    v.get_view("one").is_some() && v.get_view("parts").is_some()
+}
 /// `brought`: the recording that lies in the song's folder already, when the command is done again.
 fn add(q: Asked, mut brought: Vec<takes.Recording>) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
     let s = song_of(q.word(0), .None)?
@@ -86,6 +93,7 @@ fn add(q: Asked, mut brought: Vec<takes.Recording>) -> Answer needs { std.sys.Fs
     let ids: Vec<str> = []
     for i in 0..READY.len { ids.push(READY[i].id.clone()); if READY[i].id == what { ready = .Some(i) } }
     let (is_wav, is_file) = (lower(what).ends_with(".wav"), what.ends_with(".json"))
+    if ready.is_none() && is_song(what) { fail no(what, "is a song, and add takes a sound", "a name from phyzome sounds, a saved sound (.json) or a recording (.wav)", "to take a sound out of it: phyzome save-sound ${quoted(what)} TRACK my_sound.json, then add my_sound.json") }
     if ready.is_none() && !is_wav && !is_file { fail no(what, "is no ready sound", "a name from phyzome sounds, a saved sound (.json) or a recording (.wav)", if nearest(what, ids) is .Some(x) { "did you mean $x?" } else { "find one with phyzome sounds ${what.replace("_", " ")}" }) }
     let preset: std.json.Value = if ready is .Some(i) { json_in(READY[i].preset, what)? } else if is_file { as_saved(json_in(file_text(what)?, what)?)? } else { .Null }
     let for_master = preset.get_view("sum").is_some()

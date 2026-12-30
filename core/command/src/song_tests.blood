@@ -51,6 +51,10 @@ test "play and hear write the file, and say that nothing was played" {
             let said = typed([word.clone(), "/n"], false)
             std.test.assert_eq(said, said.starts_with("no: $word plays nothing aloud") && said.contains("phyzome render SONG OUT.wav") && said.contains("phyzome render /n try.wav"), true)
         }
+        std.test.assert_eq("a name with a space", typed(["play", "my song"], false).contains("phyzome render 'my song' try.wav"), true)
+        std.test.assert_eq("too much", first(typed(["play", "/n", "a", "b", "c"], false)), "no: play has too much behind it: \"b\"")
+        std.test.assert_eq("an option", first(typed(["play", "/n", "--from", "1"], false)), "no: --from is no option of play")
+        std.test.assert_eq("of render", first(typed(["render", "/n", "--from", "1"], false)), "no: --from is no option of render")
         std.test.assert_eq("render says it as before", first(typed(["render", "/n", "/r.wav"], false)), "ok: n is whole and written")
         std.test.assert_eq("and needs a name too", first(typed(["render", "/n"], false)), "no: render needs more: something is missing")
         std.test.assert_eq("a small file", typed(["render", "/n", "/r.mp3"], false).contains("phyzome help mp3"), true)
@@ -73,6 +77,17 @@ test "a ready sound from its file in the source is the same as by its name" {
         std.test.assert_eq("another field", first(typed(["add", "/n", "/bad.json"], false)), "no: more is not known here")
         std.sys.Fs.write_atomic("/both.json", std.bytes.of_str("{\"preset\":1,${bad[1..bad.len]}")[..])?
         std.test.assert_eq("a saved sound with a licence", first(typed(["add", "/n", "/both.json"], false)), "no: licence is not known here")
+    }
+}
+test "a song given to add is called a song" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let _ = typed(["new", "/my other"], false)
+        for what in ["/my other", "/my other/", "/my other/song.json"] {
+            let said = typed(["add", "/n", what.clone()], false)
+            std.test.assert_eq(said, said.starts_with("no: $what is a song, and add takes a sound\n") && said.contains("phyzome save-sound '$what' TRACK my_sound.json"), true)
+        }
+        std.test.assert_eq("no song", first(typed(["add", "/n", "/nowhere"], false)), "no: /nowhere is no ready sound")
     }
 }
 test "all changes or none, and a wrong one says where" {

@@ -12,6 +12,16 @@ fn Asked.word(a: Asked, i: u64) -> str { if i < a.plain.len() { a.plain[i].clone
 /// Whether somebody expects to hear something now.
 fn Asked.wants_to_hear(a: Asked) -> bool { a.typed == "play" || a.typed == "hear" }
 
+/// The command as a refusal names it: `play` stays play, so that whoever typed it knows what is meant.
+fn Asked.said(a: Asked) -> str { if a.wants_to_hear() { a.typed.clone() } else { a.of.id.clone() } }
+/// A name as it has to be typed in a shell: as it is, or in single quotation marks.
+fn quoted(t: str) -> str {
+    let b: [u8] = t
+    let plain = b.len > 0
+    for i in 0..b.len { let c = b[i]; if !((c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 47u8 || c == 46u8 || c == 95u8 || c == 45u8) { plain = false } }
+    if plain { t.clone() } else { "'${t.replace("'", "'\\''")}'" }
+}
+
 /// Whether --json was said. It may stand anywhere, and is known before anything else is, so that a refusal has that form too.
 fn wants_json(args: Vec<str>) -> bool { args.contains("--json") }
 
@@ -45,13 +55,13 @@ fn asked(args: Vec<str>) -> Asked fails { No } {
                 i = i + 1
             }
         }
-        if !known { fail no("--$name", "is no option of ${q.of.id}", if names.is_empty() { "${q.of.id} has none" } else { "there are ${std.text.join(names, ", ")}, --json" }, if nearest("--$name", names) is .Some(x) { "did you mean $x?" } else { "phyzome help ${q.of.id} shows what each does" }) }
+        if !known { fail no("--$name", "is no option of ${q.said()}", if names.is_empty() { "${q.of.id} has none" } else { "there are ${std.text.join(names, ", ")}, --json" }, if nearest("--$name", names) is .Some(x) { "did you mean $x?" } else { "phyzome help ${q.of.id} shows what each does" }) }
         if q.has(name) { fail no("--$name", "is there twice", "once", "say it once") }
         q.options.push((name, value ?? ""))
     }
-    if q.wants_to_hear() && q.plain.len() < q.of.least { fail no(word, "plays nothing aloud: phyzome writes a sound file, and its name is missing", "phyzome render SONG OUT.wav", "for example: phyzome render ${if q.plain.is_empty() { "night" } else { q.word(0) }} try.wav; then open try.wav with any player") }
+    if q.wants_to_hear() && q.plain.len() < q.of.least { fail no(word, "plays nothing aloud: phyzome writes a sound file, and its name is missing", "phyzome render SONG OUT.wav", "for example: phyzome render ${if q.plain.is_empty() { "night" } else { quoted(q.word(0)) }} try.wav; then open try.wav with any player") }
     if q.plain.len() < q.of.least || q.plain.len() > q.of.most {
-        fail no(q.of.id, if q.plain.len() < q.of.least { "needs more: something is missing" } else { "has too much behind it: \"${q.plain[q.of.most]}\"" }, "phyzome ${q.of.form}", "for example: phyzome ${q.of.example}")
+        fail no(q.said(), if q.plain.len() < q.of.least { "needs more: something is missing" } else { "has too much behind it: \"${q.plain[q.of.most]}\"" }, "phyzome ${q.of.form}", "for example: phyzome ${q.of.example}")
     }
     move q
 }
