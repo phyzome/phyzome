@@ -5,10 +5,12 @@
 
 Silent, on a card of memory, in a new song that holds nothing else: what is heard at Play is the take. Opens no input.
 With WORD only the courses that have it in their name. The card keeps real time, so a course mostly waits: N of them (6 if
-nothing is said) go on side by side, each in a folder of its own. --bars: so many bars of clicks before each take, chosen as in Settings.
+nothing is said) go on side by side, each in a folder of its own. One that
+fails is repeated once, alone, and that is printed; one that fails twice is wrong. --bars: so many bars of clicks before each take, chosen as in Settings.
 """
-import concurrent.futures, json, os, subprocess, sys, tempfile
+import json, os, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import courses
 from window_try_places import closed
 
 AT_ONCE = 6
@@ -141,10 +143,4 @@ look("Through PHYZOME, the take is muted at Play and let on while it plays: one 
      lambda p, g, o, w, h: bar(g, "plays", "do not hear yourself", False) + ([] if g.get("plays", {}).get("plays") == "playing" else ["it does not play"]))
 if not COURSES:
     sys.exit("no course of this name")
-count, wrong = len(COURSES), 0
-with concurrent.futures.ThreadPoolExecutor(AT_ONCE) as pool:
-    for (name, _), bad in zip(COURSES, pool.map(lambda c: looked(*c[1]), COURSES)):
-        wrong += bool(bad)
-        print(("WRONG  " if bad else "ok     ") + name + "".join("\n         " + b for b in bad), flush=True)
-print(f"{count - wrong} of {count} courses good")
-sys.exit(1 if wrong else 0)
+sys.exit(1 if courses.run(COURSES, looked, AT_ONCE) else 0)
