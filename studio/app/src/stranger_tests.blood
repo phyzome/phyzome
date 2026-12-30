@@ -294,27 +294,41 @@ test "numbers that go down in the log cost none of the person's own versions" {
     }
 }
 
-test "a song that is a link out of its folder says at opening which file is changed" {
+test "a song that is a link out of its folder is not opened, and the song it leads to stays as it is" {
     provide { std.sys.Host } {
         let dir = st_bed("song-link")?
         let home = "$dir/a folder with a long name, long enough to be cut off somewhere/größer"
         std.sys.Fs.make_dir_all("$dir/other")?
         std.sys.Fs.make_dir_all(home)?
+        let path = "$dir/got/song.json"
         for real in ["$dir/other/mine.json", "$home/mine.json", "$dir/other/${"long name ".repeat(9u64)}.json"] {
             atomic_write_text(real, st_song()?)?
-            let path = "$dir/got/song.json"
             std.sys.Fs.symlink(real, path)?
-            let sess = SongSession.open(path, .None)?
-            std.sys.Stdio.eprintln("SAID ${sess.adds}")
-            assert sess.adds.contains("link") && sess.adds.contains(if real.contains("long name ") { ".json" } else if real.contains("other") { "other/mine.json" } else { "größer/mine.json" })
-            assert sess.adds.len() <= NOTICE_MOST && !sess.adds.contains(dir)
-            assert st_step(mut sess, 0.21).starts_with("Saved") && read_song_file(real)? == sess.history.current_json()
+            let said = try { let _ = SongSession.open(path, .None)?; "opened" } catch { live.LiveError { why } => why.clone(), _ => "another failure" }
+            std.test.assert_eq("asked for", no_song(path), said)
+            assert said.contains("link") && said.contains(if real.contains("long name ") { ".json" } else if real.contains("other") { "other/mine.json" } else { "größer/mine.json" })
+            assert said.len() + 12u64 <= NOTICE_MOST && !said.contains(dir)
+            std.test.assert_eq("the song it leads to", read_song_file(real)?, st_song()?)
+            assert !std.sys.Fs.exists(versions_folder(real))? && !std.sys.Fs.exists("$dir/got/song versions")?
             std.sys.Fs.remove(path)?
         }
-        // A link beside the song, and a plain song, need no words.
-        std.sys.Fs.symlink("other.json", "$dir/got/song.json")?
-        atomic_write_text("$dir/got/other.json", st_song()?)?
-        assert SongSession.open("$dir/got/song.json", .None)?.adds == "" && SongSession.open("$dir/got/other.json", .None)?.adds == ""
+        // One link more, or a way back up, changes nothing.
+        std.sys.Fs.symlink("../other/mine.json", "$dir/got/there.json")?
+        std.sys.Fs.symlink("there.json", path)?
+        assert no_song(path).ends_with("other/mine.json")
+        std.sys.Fs.remove(path)?
+        // A link that stays in the folder may be one, and so may the folder: the changes come into the song.
+        std.sys.Fs.symlink("other.json", path)?
+        std.sys.Fs.symlink("got", "$dir/a way to it")?
+        let own = "$dir/got/other.json"
+        for p in [path.clone(), "$dir/a way to it/other.json", "$dir/a way to it/song.json"] {
+            atomic_write_text(own, st_song()?)?
+            std.test.assert_eq(p, no_song(p), "")
+            let sess = SongSession.open(p, .None)?
+            assert sess.adds == "" && st_step(mut sess, 0.21).starts_with("Saved")
+            assert read_song_file(own)? == sess.history.current_json() && read_song_file(own)? != st_song()?
+        }
+        assert std.sys.Fs.lstat(path)?.kind is .Symlink
         std.sys.Fs.remove_tree(dir)?
     }
 }

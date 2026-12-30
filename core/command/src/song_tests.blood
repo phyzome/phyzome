@@ -29,6 +29,29 @@ test "a new song is empty, holds tracks, and is never written over" {
         std.test.assert_eq("and no folder", is_there("/m"), false)
     }
 }
+test "a song that is a link out of its folder is not opened, and the song it leads to stays as it is" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        let was = std.sys.Fs.read_text("/n/song.json")?
+        let kept = std.sys.Fs.list("/n/song versions")?.len()
+        std.sys.Fs.make_dir_all("/got")?
+        std.sys.Fs.symlink("/n/song.json", "/got/song.json")?
+        for c in ["change /got {\"set\":\"bpm\",\"to\":111}", "add /got wood_kick --track more", "undo /got", "redo /got", "versions /got", "show /got/", "render /got /a.wav"] {
+            let words: Vec<str> = c.split(" ")
+            std.test.assert_eq(c, first(typed(words[..], false)), "no: ${words[1]} has a song.json that is a link out of the folder, and it is not followed")
+        }
+        std.test.assert_eq("its file", first(typed(["change", "/got/song.json", "{\"set\":\"bpm\",\"to\":111}"], false)), "no: /got/song.json is a link that leads out of its folder, and is not followed")
+        std.test.assert_eq("the song", std.sys.Fs.read_text("/n/song.json")?, was)
+        std.test.assert_eq("its versions", std.sys.Fs.list("/n/song versions")?.len(), kept)
+        std.test.assert_eq("nothing beside the link", std.sys.Fs.list("/got")?.len(), 1)
+        // One that stays in the folder may be there. A folder reached through a link: test/together.py, on a real disk.
+        std.sys.Fs.rename("/n/song.json", "/n/mine.json")?
+        std.sys.Fs.symlink("mine.json", "/n/song.json")?
+        std.test.assert_eq("in the folder", first(typed(["change", "/n", "{\"set\":\"bpm\",\"to\":111}"], false)), "ok: 1 change made; phyzome undo /n takes it back")
+        std.test.assert_eq("it is in the song", number_at(song_now("/n/mine.json"), ["bpm"]) ?? 0.0, 111.0)
+        std.test.assert_eq("still a link", std.sys.Fs.lstat("/n/song.json")?.kind is .Symlink, true)
+    }
+}
 test "a track is the way to its notes and effects" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
         begun()

@@ -63,29 +63,24 @@ priv fn write_over(path: str, content: str, still: Option<str>) -> bool needs { 
     }
 }
 
-/// Which file is changed when the song is a link out of its folder, by the last two names of its path; else empty.
-priv fn leads_out(given: str, path: str) -> str needs { std.sys.Fs } {
-    let is_link = try { std.sys.Fs.lstat(given)?.kind is .Symlink } catch { std.sys.IoError { .. } => false }
-    if !is_link { return "" }
-    let home = try { std.sys.Fs.resolve(next_to(given, "."))? } catch { std.sys.IoError { .. } => "" }
+/// Why a song is not opened that is a link out of its folder, with the last two names of the path it leads to; else empty.
+priv fn link_out(given: str) -> str needs { std.sys.Fs } {
+    let path = versions.leads_out(given)
+    if path == "" { return "" }
     let names: Vec<str> = path.split("/")
     let n = names.len()
-    if n < 2u64 || path == "$home/${names[n - 1u64]}" { return "" }
-    let two = "${names[n - 2u64]}/${names[n - 1u64]}"
-    let said = "A link: changes are saved in "
+    let two = if n < 2u64 { path.clone() } else { "${names[n - 2u64]}/${names[n - 1u64]}" }
+    let said = "it is a link out of its folder, to "
+    let most = NOTICE_MOST - 12u64 // "Not opened: " stands before it
     // Too long: the end of it, on whole letters.
     let b: [u8] = two
     let from = 0u64
-    if said.len() + two.len() > NOTICE_MOST {
-        from = two.len() - (NOTICE_MOST - said.len() - 3u64)
+    if said.len() + two.len() > most {
+        from = two.len() - (most - said.len() - 3u64)
         while from < b.len() && (b[from] & 192u8) == 128u8 { from = from + 1u64 }
     }
     let shown = if from == 0u64 { move two } else { "...${two[from..two.len()]}" }
     "$said${shown.replace("\n", " ")}"
-}
-priv fn next_to(path: str, name: str) -> str {
-    let at = try { std.text.rfind(path, "/")? } catch { std.NotFound { .. } => return name.clone() }
-    "${path[0..at]}/$name"
 }
 
 pub fn save_failed(kind: std.sys.IoKind) -> str {

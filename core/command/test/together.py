@@ -219,6 +219,21 @@ a = run("finish", n, "late/f.wav")
 judge("finish takes away what a kill has left, and only that", a["ok"] and sorted(os.listdir("late")) == [".phyzome-11-24.part", ".phyzome-11-25.part", ".phyzome-11-26.part", ".phyzome-mine-1.part", "f.wav"], [a, os.listdir("late")])
 used.close()
 
+# A song.json that leads out of its folder is not followed. A song's folder may be reached through a link, and song.json may be one that stays in it.
+n = fresh(); os.mkdir("got"); os.symlink(f"../{n}/song.json", "got/song.json"); os.symlink(n, "way")
+was, tempo = open(n + "/song.json").read(), '{"set":"bpm","to":%d}'
+for at in ("got", "got/", "got/song.json"):
+    a = run("change", at, tempo % 111)
+    judge("a link out of the folder is refused, and the song behind it stays", not a["ok"] and "link" in a["why"] and os.path.realpath(n) in a["do"] and open(n + "/song.json").read() == was and os.listdir("got") == ["song.json"], a)
+for i, at in enumerate(("way", "way/", "way/song.json")):
+    a = run("change", at, tempo % (90 + i))
+    judge("a song reached through a link to its folder is changed as ever", a["ok"] and song(n)["bpm"] == 90 + i, a)
+a = run("render", n, "way/v.wav")
+judge("a file goes into a folder reached through a link", a["ok"] and os.path.isfile(n + "/v.wav"), a)
+os.rename(n + "/song.json", n + "/mine.json"); os.symlink("mine.json", n + "/song.json")
+a = run("change", n, tempo % 99)
+judge("a link that stays in the folder is followed, and stays a link", a["ok"] and json.load(open(n + "/mine.json"))["bpm"] == 99 and os.path.islink(n + "/song.json"), a)
+
 # A disk without room: only with the folder of such a disk, which has to be nearly full, see FULL.
 full = os.environ.get("FULL")
 if full:

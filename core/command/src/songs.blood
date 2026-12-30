@@ -14,7 +14,8 @@ struct Song {
 }
 
 priv const MOST_TEXT: u64 = 67108864
-fn is_dir(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false } }
+/// Also through a link: somebody may keep their songs on another disk.
+fn is_dir(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind == .Dir } catch { std.sys.IoError { .. } => false } }
 fn is_there(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
 fn last_of(path: str) -> str { let w = path.split("/"); let t = ""; for x in w { if x != "" { t = x.clone() } }; t }
 fn folder_of(path: str) -> str { let i = std.text.rfind(path, "/") catch { _ => return "." }; if i == 0 { "/" } else { path[0..i].clone() } }
@@ -38,8 +39,14 @@ fn json_in(text: str, at: str) -> std.json.Value fails { No } {
     std.json.Value.parse(text) catch { bad => fail no(at, "is not readable JSON: ${bad.format_in(std.bytes.of_str(text)[..])}", "", "mend it at that place; names and texts stand in double quotation marks") }
 }
 
-/// Where song.json of this name lies.
+/// Where song.json of this name lies. One that is a link out of its folder is not opened: whoever sent the folder could mean another song of yours.
 priv fn song_path(name: str) -> str needs { std.sys.Fs } fails { No } {
+    let path = song_file_of(name)?
+    let to = versions.leads_out(path)
+    if to != "" { fail no(name, if path == name { "is a link that leads out of its folder, and is not followed" } else { "has a song.json that is a link out of the folder, and it is not followed" }, "a song lies in its own folder", "give the song it leads to, if you mean that one: $to") }
+    path
+}
+priv fn song_file_of(name: str) -> str needs { std.sys.Fs } fails { No } {
     let t = name.clone()
     while t.len() > 1 && t.ends_with("/") { t = t[0..t.len() - 1].clone() }
     if is_dir(t) {

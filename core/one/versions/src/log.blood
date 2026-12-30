@@ -85,6 +85,17 @@ pub fn real_song(path: str) -> str needs { std.sys.Fs } {
     if folder == "/" { "/${name_of(at)}" } else { "$folder/${name_of(at)}" }
 }
 
+/// A song's folder may come from a stranger, and a link in it would have a song of yours changed. Where `song` is a link that leads out of the
+/// folder it lies in: the file it leads to; else empty. The folder itself may be reached through a link.
+pub fn leads_out(song: str) -> str needs { std.sys.Fs } {
+    if !is_link(song) { return "" }
+    let home = try { std.sys.Fs.resolve(folder_of(song))? } catch { std.sys.IoError { .. } => return "" }
+    let to = real_song(song)
+    // After so many links one after the other that there is still one, nobody knows where it ends.
+    if to.starts_with(if home == "/" { "/" } else { "$home/" }) && !is_link(to) { "" } else { to }
+}
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.kind is .Symlink } catch { std.sys.IoError { .. } => false } }
+
 /// Two songs never share one: "song" and "song.json" may lie side by side.
 pub fn versions_folder(song: str) -> str {
     if song.ends_with(".json") { "${song[0..song.len() - 5u64]} versions" } else { "$song versions (no .json)" }
