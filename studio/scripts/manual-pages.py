@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The manual as pages a browser shows: manual-pages.py FROM TO [NAME]. Knows what manual uses: headings, paragraphs, lists, tables, pictures, links, bold and code."""
+"""The manual as pages a browser shows: manual-pages.py FROM TO [NAME [SAYS]], SAYS a sentence for the first page. Knows what manual uses: headings, paragraphs, lists, tables, pictures, links, bold and code."""
 import html, os, re, shutil, sys
 
 LOOK = """body{max-width:44rem;margin:3rem auto;padding:0 1.5rem;font:16px/1.55 -apple-system,sans-serif;color:#1a1a1f;background:#f2ede1}
@@ -53,7 +53,7 @@ def page(text):
 SAID = re.compile(r"(?<!early )(?<!first )\bPHYZOME(?!\w|\.\w| files?\b)")
 
 
-def main(src, to, name="PHYZOME"):
+def main(src, to, name="PHYZOME", says=""):
     called = name
     os.makedirs(to)
     pages = []
@@ -71,9 +71,9 @@ def main(src, to, name="PHYZOME"):
     # Help has one item, for the page that leads to all of them.
     if pages[0][0] not in ("index.html", "README.html"):
         with open(os.path.join(to, "index.html"), "w", encoding="utf-8") as f:
-            f.write(f'<!doctype html><meta charset="utf-8"><title>{called} Help</title><style>{LOOK}</style>\n<h1>{called} Help</h1>\n<ul>' + "".join(f'<li><a href="{a}">{html.escape(b)}</a></li>' for a, b in pages) + "</ul>\n")
+            f.write(f'<!doctype html><meta charset="utf-8"><title>{called} Help</title><style>{LOOK}</style>\n<h1>{called} Help</h1>\n' + (f"<p>{html.escape(says)}</p>\n" if says else "") + "<ul>" + "".join(f'<li><a href="{a}">{html.escape(b)}</a></li>' for a, b in pages) + "</ul>\n")
         pages.insert(0, ("index.html", f"{called} Help"))
     with open(os.path.join(to, "pages.txt"), "w", encoding="utf-8") as f: f.write("{}\t{}\n".format(*pages[0]))
 
 
-main(*sys.argv[1:4])
+main(*sys.argv[1:5])

@@ -1,5 +1,7 @@
 # PHYZOME Studio
 
+Studio is a beta: it works, and every version of your song is kept, but some things are still rough. Please tell us what is wrong.
+
 The window of PHYZOME for macOS: tracks, notes, sounds with their knobs and pictures, effects, takes from a microphone or an instrument, and a finished file. A song is a folder with a text file and its recordings. Another program, such as the command line in `core` or an AI agent, can change the same song while it is open: you hear the change and keep or refuse it.
 
 ## Build

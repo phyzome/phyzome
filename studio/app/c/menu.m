@@ -79,6 +79,7 @@ static void group(NSMenu *m, NSString *name) {
 
 @interface PzMenu : NSObject <NSMenuItemValidation, NSMenuDelegate>
 @end
+NSDictionary<NSAboutPanelOptionKey, id> *pz_menu_about(void);
 @implementation PzMenu
 // Keys without Cmd are the window's own and only shown here: an item is not to act a second time for one of them.
 - (void)pick:(NSMenuItem *)it {
@@ -92,6 +93,7 @@ static void group(NSMenu *m, NSString *name) {
 - (void)beside:(NSMenuItem *)it { say(BESIDE + (uint64_t)it.tag, @""); }
 - (void)recent:(NSMenuItem *)it { say(OPEN_THIS, ((NSURL *)it.representedObject).path); }
 - (void)forget:(NSMenuItem *)it { (void)it; [NSDocumentController.sharedDocumentController clearRecentDocuments:nil]; }
+- (void)about:(NSMenuItem *)it { (void)it; [NSApp orderFrontStandardAboutPanelWithOptions:pz_menu_about()]; }
 - (void)page:(NSMenuItem *)it { [NSWorkspace.sharedWorkspace openURL:it.representedObject]; }
 - (BOOL)validateMenuItem:(NSMenuItem *)it {
     if (it.action == @selector(page:)) return YES;
@@ -190,11 +192,22 @@ static void refill(NSArray<NSArray<NSString *> *> *rows) {
 }
 
 static NSString *named = @""; // how the program is called, from the window (package brand)
+static NSString *beta = @"";  // what it says of itself while it is a beta, from the window (beta.blood); empty: it is none
+
+// What About shows beside the name and the icon, which the Mac takes from the app.
+NSDictionary<NSAboutPanelOptionKey, id> *pz_menu_about(void) {
+    if (!beta.length) return @{};
+    NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
+    NSMutableParagraphStyle *middle = [NSMutableParagraphStyle new];
+    middle.alignment = NSTextAlignmentCenter;
+    NSDictionary *look = @{ NSFontAttributeName : [NSFont systemFontOfSize:NSFont.smallSystemFontSize], NSForegroundColorAttributeName : NSColor.labelColor, NSParagraphStyleAttributeName : middle };
+    return @{ NSAboutPanelOptionApplicationVersion : [version stringByAppendingString:version.length ? @" Beta" : @"Beta"], NSAboutPanelOptionCredits : [[NSAttributedString alloc] initWithString:beta attributes:look] };
+}
 static void make(NSArray<NSArray<NSString *> *> *rows) {
     NSMenu *bar = NSApp.mainMenu;
     hand = [PzMenu new];
     NSMenu *app = bar.itemArray.firstObject.submenu;
-    [app insertItemWithTitle:[@"About " stringByAppendingString:named] action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@"" atIndex:0].target = NSApp;
+    [app insertItemWithTitle:[@"About " stringByAppendingString:named] action:@selector(about:) keyEquivalent:@"" atIndex:0].target = hand;
     [app insertItem:NSMenuItem.separatorItem atIndex:1];
     [app insertItem:pz_settings_item() atIndex:2];
     [app insertItem:NSMenuItem.separatorItem atIndex:3];
@@ -283,7 +296,7 @@ void pz_menu_set(const uint8_t *at, size_t n) {
         table = [NSMutableDictionary new];
         for (NSString *line in [text_of(at, n) componentsSeparatedByString:@"\n"]) {
             NSArray<NSString *> *f = [line componentsSeparatedByString:@"\t"];
-            if (f.count == 1 && line.length) named = line; // the first line
+            if (f.count == 2) { named = f[0]; beta = f[1]; } // the first line
             if (f.count != 7 && f.count != 8) continue;
             [all addObject:f];
             // What is in the menu "-" comes under a right click only.

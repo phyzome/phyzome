@@ -6,7 +6,7 @@ PHYZOME makes music from songs that are kept as text. The sound is calculated: t
 
 **With an AI agent:** install the command line, then say to your agent: "Run `phyzome guide song`, and make me a slow beat with a warm bass."
 
-**With a window:** [Studio](studio/README.md) says what it needs and how it is built.
+**With a window:** [PHYZOME Studio](studio/README.md), for the Mac. Studio is a beta: it works, and every version of your song is kept, but some things are still rough. Please tell us what is wrong. The command line is no beta: it is 1.0.
 
 | Folder | What it is | Needs |
 |---|---|---|
