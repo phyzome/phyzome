@@ -2,6 +2,12 @@
 
 PHYZOME makes music from songs that are kept as text. The sound is calculated: there is no recording in it.
 
+**Make a sound in a few minutes:** [install the command line](core/README.md#install), then copy the [first song](core/README.md#a-first-song) and hear it.
+
+**With an AI agent:** install the command line, then say to your agent: "Run `phyzome guide song`, and make me a slow beat with a warm bass."
+
+**With a window:** [Studio](studio/README.md) says what it needs and how it is built.
+
 | Folder | What it is | Needs |
 |---|---|---|
 | [core](core/README.md) | The engine, and `phyzome`, its command line, made for AI agents and usable by hand | the compiler, nothing else |

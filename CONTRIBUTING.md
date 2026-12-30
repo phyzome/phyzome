@@ -1,15 +1,23 @@
 # Contributing
 
-**Issues** are welcome: something that is wrong, a page that is unclear, a refusal that did not say what to do. Say what you did, what you saw, and which Mac and system you have. If a song is needed to see it, add the smallest one that shows it.
+You do not have to write code. A clear report or a good sound helps as much.
 
-**Changes** are read when they are small, do one thing and bring a test. Ask in an issue before you write something large. Nobody promises how soon there is an answer.
+**Questions** are welcome as an issue, in your own words. If a page was unclear, say which one.
 
-Before you send one, for what you touched:
+**Something that is wrong:** open an issue. Say what you did, what you expected, what you saw, and which Mac and system you have; for the command line, add its answer with `--json`. If a song is needed to see it, add the smallest one that shows it. A song folder holds your recordings and all earlier versions: send only what everybody may see. What could harm somebody goes to us in private: [SECURITY.md](SECURITY.md).
+
+**A sound of your own:** make one (`phyzome guide sound`), listen to it high and low, soft and loud, and keep it with `phyzome save-sound SONG TRACK my_sound.json`. Then open an issue with the file, a name for it, and three words to find it by. It has to be your own, without a recording, and free for everybody (CC0 1.0).
+
+**Changes** are read when they are small, do one thing and bring a test. Ask in an issue before you write something large, so that you do not work in vain. Nobody promises how soon there is an answer.
+
+While you work, one test is enough: `core/scripts/test.sh -k WORD` runs those with this word in their name. Before you send one, for what you touched:
 
 ```sh
 core/scripts/build.sh && core/scripts/test.sh && core/scripts/test.sh --program
 studio/scripts/build.sh && studio/scripts/test.sh && studio/scripts/check.sh
 ```
+
+If something fails and you do not know why, send it all the same and say so.
 
 - `core/command/src/made_*.blood` are made from `core/command/pages`, `core/command/ways.json` and `sounds`. Change those, then run `node core/command/tools/make-tables.mjs` (Node 20.11 or newer).
 - A song that exists must go on sounding the same. A block with another curve is a new block, or a new number in `core/one/src/rules.blood`.

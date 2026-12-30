@@ -2,6 +2,28 @@
 
 This folder holds the engine of PHYZOME and its command line. The engine, `one`, reads a song that is kept as text and plays it. The command line, `phyzome`, is a program made for AI agents and usable by hand. You give it notes, sounds and knobs; it plays the song silently into a WAV file and answers in numbers what came out: how loud, what is cut off, what hides what.
 
+## Install
+
+On a Mac with an Apple chip and macOS 15 or newer, type this into Terminal:
+
+```sh
+curl -fsSL https://ADDRESS-OF-THE-DOWNLOAD/get.sh | sh
+```
+
+It fetches the program, checks that it is the one that was published, and puts it into `.local` in your home folder: `bin/phyzome` and `share/phyzome`, nothing else. No password is asked for and no setting of the Mac is changed.
+
+If Terminal then says `command not found: phyzome`, type `export PATH="$HOME/.local/bin:$PATH"` and try again. That counts for this window; to keep it, put the same line at the end of the file `.zshrc` in your home folder.
+
+Do not fetch it with a browser: macOS marks what a browser brings and stops programs with that mark that Apple has not looked at. `curl` leaves no mark.
+
+```sh
+curl -fsSL https://ADDRESS-OF-THE-DOWNLOAD/get.sh | sh -s -- ~/tools          # into another folder
+curl -fsSL https://ADDRESS-OF-THE-DOWNLOAD/get.sh | sh -s -- --replace-old    # where the older phyzome, 0.x, is: it stays beside it as phyzome-0.x
+sh ~/.local/share/phyzome/remove.sh                                           # takes it away again; your songs stay
+```
+
+## A first song
+
 ```sh
 phyzome new night --tempo 96 --bars 4
 phyzome add night round_bass --track bass --notes '[[0,1.5,33,100],[2,1,40,85],[4,1.5,29,100],[6,1,36,85]]'
@@ -12,7 +34,9 @@ phyzome change night '{"set":"bass.tone","to":900}' --wish "Bass brighter"
 phyzome finish night night.wav --loudness normal --fade 2
 ```
 
-The last line writes `night.wav`, about ten seconds. A note is `[beat, length, key, strength]`; key 60 is middle C. `phyzome undo night` takes the last step back, and every version is kept.
+The last line writes `night.wav`, about ten seconds. PHYZOME itself plays nothing aloud; to hear the song, type `open night.wav`.
+
+Keep the single quotation marks around notes and changes. A note is `[beat, length, key, strength]`; key 60 is middle C. `phyzome undo night` takes the last step back, and every version is kept.
 
 **If you are an agent:** `phyzome version` has to say 1 or higher; an older program, 0.x, has the same name and other commands. Then run `phyzome guide song` and work from that page. `phyzome help "far away"` finds how to get what somebody wants to hear. `--json` after any command gives the answer in one line. You cannot hear, so do not say that something sounds good.
 
@@ -28,27 +52,18 @@ The last line writes `night.wav`, about ten seconds. A note is `[beat, length, k
 
 - Only for Macs with an Apple chip and macOS 15 or newer. No Linux, no Windows.
 - The command line has no window and plays nothing aloud: it writes WAV files. The window is [Studio](../studio/README.md).
-- No MIDI files, no plug-ins, no network.
+- No MIDI files and no network, and it loads no plug-ins of others.
 - It does not read songs of the PHYZOME command line 0.7 and earlier: this is a new program.
-
-## Install
-
-From `ADDRESS-OF-THE-DOWNLOAD` you get a folder with the program, its licences and `install.sh`.
-
-```sh
-sh install.sh ~/tools                      # ~/tools/bin/phyzome and ~/tools/share/phyzome, nothing else
-sh install.sh --replace-old ~/.local       # where the older phyzome, 0.x, is: it stays beside it as phyzome-0.x
-sh ~/tools/share/phyzome/remove.sh         # takes it away again; your songs stay
-```
 
 ## Build
 
-You need a Mac with an Apple chip and the compiler Blood, version 0.0.19 and no other: <https://github.com/anomalyco/blood>. Nothing else is fetched.
+You need a Mac with an Apple chip and the compiler Blood, version 0.0.19 and no other: <https://github.com/anomalyco/blood>, under Releases. Its installer takes the version: `sh install.sh --version 0.0.19`. Nothing else is fetched.
 
 ```sh
 cd core
 scripts/build.sh                 # build/phyzome
 scripts/test.sh                  # the tests of all packages
+scripts/test.sh -k undo          # only the tests with this word in their name; quick, while you work
 scripts/test.sh --program        # every example of the help and the guide, with the finished program; needs python3, node and cc
 command/pack.sh NEW_FOLDER       # a folder to hand over, with install.sh
 ```
