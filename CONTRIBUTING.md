@@ -19,6 +19,8 @@ plugin/scripts/build.sh && plugin/scripts/test.sh
 sdk/scripts/build-wasm.sh && node sdk/check/examples.mjs
 ```
 
+For pages, scripts and the tables `python3 -I .github/check.py` is enough: a few seconds and no compiler. It runs for every pull request as well; the tests above do not, they need a Mac.
+
 The plugin and the web SDK need something more than the compiler; their READMEs say what. Without Steinberg's kit `plugin/scripts/build.sh` and `test.sh` take the Audio Unit alone, and say so. A change to the engine changes both: when `sdk/phyzome.wasm` no longer comes out the same, say so, and leave the new file to us.
 
 If something fails and you do not know why, send it all the same and say so.
