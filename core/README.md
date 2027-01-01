@@ -16,6 +16,8 @@ If the terminal then says `command not found: phyzome`, type `export PATH="$HOME
 
 On a Mac do not fetch it with a browser: macOS marks what a browser brings and stops programs with that mark that Apple has not looked at. `curl` leaves no mark.
 
+On Windows 10 or 11, 64 bit, it is a beta and not signed. Type `irm https://phyzome.com/install.ps1 | iex` into PowerShell; what Windows says to it, and how to take it away, is in [On Windows](docs/ON-WINDOWS.md).
+
 To put it into another folder, here `tools` in your home folder:
 
 ```sh
@@ -42,7 +44,7 @@ phyzome change night '{"set":"bass.tone","to":900}' --wish "Bass brighter"
 phyzome finish night night.wav --loudness normal --fade 2
 ```
 
-The last line writes `night.wav`, about ten seconds. PHYZOME itself plays nothing aloud; to hear the song, type `open night.wav`, on Linux `xdg-open night.wav`.
+The last line writes `night.wav`, about ten seconds. PHYZOME itself plays nothing aloud; to hear the song, type `open night.wav`, on Linux `xdg-open night.wav`, on Windows `start night.wav`.
 
 Keep the single quotation marks around notes and changes. A note is `[beat, length, key, strength]`; key 60 is middle C. `phyzome undo night` takes the last step back, and every version is kept.
 

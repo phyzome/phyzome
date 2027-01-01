@@ -6,7 +6,7 @@ Every flower is a sound. Hear and pull them in your browser, on a phone too: htt
 
 PHYZOME makes music from songs that are kept as text. The sound is calculated: there is no recording in it, unless you record one. This repository holds all of it: one sound engine, and what is built on it.
 
-Studio is a beta: it works, and every version of your song is kept, but some things are still rough. Please tell us what is wrong. The plugin is a beta too, and fewer people have tried it. The command line is no beta: it is 1.1. What is new: [CHANGELOG.md](CHANGELOG.md).
+Studio is a beta: it works, and every version of your song is kept, but some things are still rough. Please tell us what is wrong. The plugin is a beta too, and fewer people have tried it. The command line is no beta: it is 1.1. Only on Windows it is one: it is new there, and nobody has tried it on a PC of their own yet. What is new: [CHANGELOG.md](CHANGELOG.md).
 
 **Without any code:** the finished apps for the Mac are on the web, [Studio](https://phyzome.com/studio/) and the [plugin](https://phyzome.com/plugin/); each page says how to open it the first time.
 
@@ -16,17 +16,23 @@ Studio is a beta: it works, and every version of your song is kept, but some thi
 curl -fsSL https://phyzome.com/install | sh
 ```
 
+On Windows 10 or 11, a beta and not signed, type this into PowerShell, and read [what Windows says to it](core/docs/ON-WINDOWS.md#what-windows-says-to-it):
+
+```powershell
+irm https://phyzome.com/install.ps1 | iex
+```
+
 **With an AI agent:** then say to it: "Run `~/.local/bin/phyzome guide song`, and make me a slow beat with a warm bass." **By hand:** copy the [first song](core/README.md#a-first-song) and hear it.
 
 | Part | State | What it is for | Where to begin |
 |---|---|---|---|
-| Command line | 1.1 | Make songs and sounds, by an AI agent or by hand; out comes a WAV file | [core](core/README.md) |
+| Command line | 1.1, on Windows beta | Make songs and sounds, by an AI agent or by hand; out comes a WAV file | [core](core/README.md) |
 | Studio | beta | The window: see and play a song, turn its knobs, record | [studio](studio/README.md) |
 | Plugin | beta | Play these sounds in other music programs, one in each track | [plugin](plugin/README.md) |
 | Web SDK | | A web page that moves to a song | [sdk](sdk/README.md) |
 | Sounds | | 29 ready sounds as text, given to everybody (CC0 1.0) | [sounds](sounds/README.md) |
 
-The engine lies in `core`, with the command line. The other parts use it from there, and `core` needs none of them. Each folder says what it needs, and how it is built and tested. Studio and the plugin are only for Macs with an Apple chip and macOS 15 or newer. The command line also runs on Linux, on arm64 and on x86_64: [which ones](core/README.md#install). The web SDK runs in a browser.
+The engine lies in `core`, with the command line. The other parts use it from there, and `core` needs none of them. Each folder says what it needs, and how it is built and tested. Studio and the plugin are only for Macs with an Apple chip and macOS 15 or newer. The command line also runs on Linux, on arm64 and on x86_64: [which ones](core/README.md#install), and as a beta on [Windows](core/docs/ON-WINDOWS.md). The web SDK runs in a browser.
 
 ## Licence
 
