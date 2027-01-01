@@ -16,11 +16,11 @@ which_ones() {
 look_at_kit() {
     local kit=${VST3_SDK:-} f
     if [[ -z $kit || ! -f $kit/pluginterfaces/base/funknown.h ]]; then
-        print -u2 "The VST3 needs Steinberg's kit. This script fetches nothing. Fetch it once, for example beside this repository, and say where it lies:
+        print -u2 "The VST3 needs Steinberg's kit. This script fetches nothing. Fetch it once, for example beside this repository. From its top:
 
-  git clone --depth 1 --branch v3.8.1_build_84 --no-recurse-submodules https://github.com/steinbergmedia/vst3sdk.git vst3sdk
-  git -C vst3sdk submodule update --init --depth 1 base pluginterfaces public.sdk
-  export VST3_SDK=\$PWD/vst3sdk
+  git clone --depth 1 --branch v3.8.1_build_84 --no-recurse-submodules https://github.com/steinbergmedia/vst3sdk.git ../vst3sdk
+  git -C ../vst3sdk submodule update --init --depth 1 base pluginterfaces public.sdk
+  export VST3_SDK=\$PWD/../vst3sdk
 
 It has to be commit ${KIT_IS[1]}."
         return 1
