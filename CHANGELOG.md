@@ -17,6 +17,7 @@ If you have 1.0.0, please take this one: it mends two serious faults.
 **New**
 
 - **The command line runs on Linux,** on computers with an Intel, AMD or ARM chip. It makes the same sound as on a Mac, to the last bit. Studio and the plugin are still for the Mac only.
+- **The command line runs on Windows 10 and 11, as a beta,** with the same sound. It is not signed, so Windows may warn you or refuse it, and nobody has tried it on a PC of their own yet: [what to know](core/docs/ON-WINDOWS.md).
 - Before a song of half an hour or more is worked out, `phyzome` says how much memory and room that takes.
 
 **Faster and smaller**
