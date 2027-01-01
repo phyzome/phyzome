@@ -1,5 +1,9 @@
 # PHYZOME
 
+[![Four flowers, each drawn from a PHYZOME sound](sounds/pictures/flowers.png)](https://phyzome.com/sounds/)
+
+Every flower is a sound. Hear and pull them in your browser, on a phone too: https://phyzome.com/sounds/
+
 PHYZOME makes music from songs that are kept as text. The sound is calculated: there is no recording in it, unless you record one. This repository holds all of it: one sound engine, and what is built on it.
 
 Studio is a beta: it works, and every version of your song is kept, but some things are still rough. Please tell us what is wrong. The plugin is a beta too, and fewer people have tried it. The command line is no beta: it is 1.0.
