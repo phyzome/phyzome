@@ -1,13 +1,30 @@
 #!/usr/bin/env python3
 # What can be looked at without the compiler, in a few seconds: every link and heading inside the pages, every JSON file, the syntax of the
-# scripts, the tables made from the pages and sounds, the licences of the web SDK, and that no path of somebody's home came in.
-#   python3 -I .github/check.py
+# scripts, the tables made from the pages and sounds, the licences of the web SDK, and that nothing private came in.
+#   python3 -I .github/check.py [BASE]      with BASE also every file and message of the commits since then, those taken out again too
 import json, os, re, shutil, subprocess, sys
 
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 bad = []
 files = [f for f in subprocess.run(["git", "ls-files", "-z"], capture_output=True, text=True, check=True).stdout.split("\0") if f and os.path.isfile(f)]
 read = lambda f: open(f, encoding="utf-8").read()
+
+
+# What is private by its form, whoever it belongs to. Only the kind is said and never the text: the log of a check is public too.
+PRIVATE = [(what, re.compile(form)) for what, form in (
+    ("a path of somebody's home", rb"/(?:Users|home)/(?!runner/)[a-z][\w.-]*/"),
+    ("a path on somebody's disk", rb"/Volumes/\w"),
+    ("a private key", rb"-----BEGIN [A-Z ]*PRIVATE KEY"),
+    ("a key or token", rb"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,}|sk-[\w-]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}\b|AIza[\w-]{35}|xox[abprs]-[\w-]{10,}|tskey-[\w-]{10,}|npm_[A-Za-z0-9]{36})"),
+    ("the name of a machine in a private network", rb"\b[\w-]+\.(?:[\w-]+\.)?ts\.net\b"),
+    ("an address in a private network", rb"(?<![\d.])(?:100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}(?![\d.])"),
+)]
+
+
+def look(where, what):
+    for kind, form in PRIVATE:
+        at = form.search(what)
+        if at: bad.append(f"{where}: {kind}, line {what.count(bytes([10]), 0, at.start()) + 1}")
 
 
 def headings(page):
@@ -47,8 +64,7 @@ for f in files:
     if f.endswith((".mjs", ".js")) and shutil.which("node"):
         r = subprocess.run(["node", "--check", f], capture_output=True, text=True)
         if r.returncode: bad.append(f"{f}: {r.stderr.strip()[:300]}")
-    # A name with a small letter after Users, as a real home has.
-    if re.search(rb"/(?:Users|home)/[a-z][\w.-]*/", open(f, "rb").read()): bad.append(f"{f}: a path of somebody's home")
+    look(f, open(f, "rb").read())
 
 if shutil.which("node"):
     r = subprocess.run(["node", "core/command/tools/make-tables.mjs", "--check"], capture_output=True, text=True)
@@ -66,6 +82,14 @@ if not sorted(ids) == sorted(rows) == sorted(lie): bad.append("sounds: the files
 for page in ("README.md", "core/README.md", "plugin/README.md"):
     for n in re.findall(r"(\d+) ready sounds", read(page)):
         if int(n) != len(ids): bad.append(f"{page}: {n} ready sounds, and there are {len(ids)}")
+
+base = sys.argv[1] if len(sys.argv) > 1 else ""
+if base:
+    git = lambda *a: subprocess.run(["git", *a], capture_output=True, check=True).stdout
+    for commit in git("rev-list", f"{base}..HEAD").decode().split(): look(f"the message of {commit[:9]}", git("log", "-1", "--format=%B", commit))
+    for line in git("rev-list", "--objects", f"{base}..HEAD").decode().splitlines():
+        thing, _, name = line.partition(" ")
+        if name and git("cat-file", "-t", thing).strip() == b"blob": look(f"{name} in a commit of this change ({thing[:9]})", git("cat-file", "blob", thing))
 
 print("\n".join(bad) if bad else f"all good: {len(files)} files")
 sys.exit(1 if bad else 0)
