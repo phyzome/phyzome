@@ -2,7 +2,7 @@
 
 Only the newest version gets mended.
 
-**Tell us in private,** through "Report a vulnerability" under the Security tab of this repository, not in an open issue. Say what can happen, how to see it, and which version and Mac you have; for the web SDK, which browser and device.
+**Tell us in private,** through "Report a vulnerability" under the Security tab of this repository, not in an open issue. Say what can happen, how to see it, and which version, computer and system you have; for the web SDK, which browser and device.
 
 What matters most here:
 

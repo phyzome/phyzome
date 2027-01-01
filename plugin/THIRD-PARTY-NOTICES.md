@@ -8,7 +8,7 @@ Beside it a logo of Steinberg's, `pictures/vst-compatible.png`. It is not under 
 
 | What | Licence | Text |
 |---|---|---|
-| Blood 0.0.19, copyright (c) 2026 Anomaly | MIT | `core/command/licences/language.txt` |
+| Blood 0.0.29, and seven functions of 0.0.19 in `core/lanes/src/numbers.blood`, copyright (c) 2026 Anomaly | MIT | `core/command/licences/language.txt` |
 | What Blood took from others, all of it, whether used here or not | MIT, Apache-2.0, BSD and others, as named there | `core/command/licences/language-third-party.md` |
 | Unicode data, copyright (c) 1991-2026 Unicode, Inc. | Unicode License V3 | `core/command/licences/unicode.txt` |
 

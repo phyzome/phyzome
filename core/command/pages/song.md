@@ -70,7 +70,7 @@ phyzome finish night --off
 
 With `--length` the file is exactly so long, and what still rings then is cut. For a last chord that rings out, end the last notes earlier: `ending` says by how much.
 
-To hear it, the person opens the file with any player, on a Mac with `open night.wav`; phyzome plays nothing aloud. Tell them where the file is. For a small file to send: `phyzome help mp3`.
+To hear it, the person opens the file with any player, on a Mac with `open night.wav`, on Linux with `xdg-open night.wav`, on Windows with `start night.wav`; phyzome plays nothing aloud. Tell them where the file is. For a small file to send: `phyzome help mp3`.
 
 Only when somebody wants the tracks apart, for another music program: `phyzome render night single.wav --each` writes `single-bass.wav` and so on, all beginning at the same moment.
 

@@ -3,7 +3,36 @@
 
   python3 -I command/test/together.py PHYZOME EMPTY_FOLDER [ROUNDS]
 """
-import fcntl, json, math, os, signal, struct, subprocess, sys, threading, time, wave
+import json, math, os, signal, struct, subprocess, sys, threading, time, wave
+
+windows = os.name == "nt"
+if windows:
+    import ctypes, msvcrt
+    from ctypes import wintypes
+
+    class Place(ctypes.Structure):
+        _fields_ = [("a", ctypes.c_void_p), ("b", ctypes.c_void_p), ("low", wintypes.DWORD), ("high", wintypes.DWORD), ("event", wintypes.HANDLE)]
+
+
+    def lock(f):
+        """Held as the program holds it: one byte far behind the end."""
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        if not k.LockFileEx(wintypes.HANDLE(msvcrt.get_osfhandle(f.fileno())), 2, 0, 1, 0, ctypes.byref(Place(high=0x7FFFFFFF))):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+    def shut(folder):
+        """Nobody may make or write a file in it."""
+        subprocess.run(["icacls", folder, "/deny", "*S-1-1-0:(OI)(CI)(WD,AD,WEA,WA,DC)"], check=True, capture_output=True)
+
+
+    def opened(folder):
+        subprocess.run(["icacls", folder, "/remove:d", "*S-1-1-0"], check=True, capture_output=True)
+else:
+    import fcntl
+    lock = lambda f: fcntl.flock(f, fcntl.LOCK_EX)
+    shut = lambda folder: os.chmod(folder, 0o555)
+    opened = lambda folder: os.chmod(folder, 0o755)
 
 program, room = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 20
@@ -15,7 +44,7 @@ wrong, made = {}, 0
 
 
 def start(*words):
-    return subprocess.Popen([program, *words, "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return subprocess.Popen([program, *words, "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
 
 
 def said(p):
@@ -37,9 +66,18 @@ def both(*commands):
     return [said(p) for p in [start(*c) for c in commands]]
 
 
+def text_of(name):
+    """The song's text. Windows lets nobody open a file in the moment in which it is replaced: then once more."""
+    for again in range(200):
+        try:
+            with open(name + "/song.json", encoding="utf-8") as f: return f.read()
+        except PermissionError:
+            if not windows or again == 199: raise
+            time.sleep(0.005)
+
+
 def song(name):
-    with open(name + "/song.json") as f:
-        return json.load(f)
+    return json.loads(text_of(name))
 
 
 def fresh():
@@ -101,12 +139,12 @@ for own in ("song versions", "song audio"):
 
 # The song stays as it was when the finished file cannot be written.
 os.makedirs("shut")
-os.chmod("shut", 0o555)
-before = open(n + "/song.json").read()
+shut("shut")
+before = text_of(n)
 count = len(run("versions", n)["versions"])
 a = run("finish", n, "shut/x.wav")
-judge("finish into a folder that is shut", not a["ok"] and open(n + "/song.json").read() == before and len(run("versions", n)["versions"]) == count, a)
-os.chmod("shut", 0o755)
+judge("finish into a folder that is shut", not a["ok"] and text_of(n) == before and len(run("versions", n)["versions"]) == count, a)
+opened("shut")
 a = run("finish", n, "f.wav")
 judge("finish leaves nothing beside the file", a["ok"] and not [x for x in os.listdir(".") if x.startswith(".phyzome")], a)
 
@@ -125,29 +163,29 @@ def audio(name):
 
 n = fresh()
 wav("short.wav", 1)
-was = open(n + "/song.json").read()
+was = text_of(n)
 for what, more in [("a place that is none", ["--at", "-1"]), ("a track that is there", ["--track", "bass"]), ("behind any song", ["--at", "1e12"])]:
     a = run("add", n, "short.wav", *more)
-    judge("a refused recording leaves nothing: " + what, not a["ok"] and audio(n) == [] and open(n + "/song.json").read() == was, [a, audio(n)])
+    judge("a refused recording leaves nothing: " + what, not a["ok"] and audio(n) == [] and text_of(n) == was, [a, audio(n)])
 wav("long.wav", 24 * 60)
 a = run("add", n, "long.wav")
-judge("a recording the song has no room for", not a["ok"] and "23 minutes" in a.get("limit", "") and audio(n) == [] and open(n + "/song.json").read() == was, [a, audio(n)])
+judge("a recording the song has no room for", not a["ok"] and "23 minutes" in a.get("limit", "") and audio(n) == [] and text_of(n) == was, [a, audio(n)])
 wav("half.wav", 13 * 60)
 a, b = run("add", n, "half.wav", "--track", "one_half"), run("check", n)
 judge("one that fits", a["ok"] and b["ok"] and audio(n) == ["half.wav"], [a, b, audio(n)])
 with open("half.wav", "r+b") as f: f.seek(44); f.write(b"\1\1")
 a, b = run("add", n, "half.wav", "--track", "other_half"), run("check", n)
 judge("and a second that does not", not a["ok"] and b["ok"] and audio(n) == ["half.wav"], [a, b, audio(n)])
-os.chmod(n, 0o555)
+shut(n)
 a = run("add", n, "short.wav")
-os.chmod(n, 0o755)
+opened(n)
 judge("a song that may not be written: the copy goes again", not a["ok"] and audio(n) == ["half.wav"], [a, audio(n)])
 for f in ("long.wav", "half.wav", n + "/song audio/half.wav"): os.remove(f)
 
 # Another program keeps the versions for three seconds, as one does on a slow disk: all that writes waits for it.
 def held(name, seconds):
     f = open(name + "/song versions/versions.jsonl", "r+b")
-    fcntl.flock(f, fcntl.LOCK_EX)
+    lock(f)
     return threading.Timer(seconds, f.close)
 
 
@@ -158,15 +196,50 @@ for what in ("undo", "redo"):
     t.join()
     judge(f"{what} waits for a program that is saving", a["ok"], a)
 # The song is louder already, and then the file does not get its name: the song goes back, also behind one who saves for long.
-for turn in range(10):
-    n = fresh(); was = open(n + "/song.json").read(); os.mkdir(f"out{turn}")
-    p = start("finish", n, f"out{turn}/f.wav")
-    while p.poll() is None and open(n + "/song.json").read() == was: pass
-    os.chmod(f"out{turn}", 0o555)
-    t = held(n, 3); t.start()
-    a = said(p); t.join(); os.chmod(f"out{turn}", 0o755)
-    if not a["ok"]: break
-judge("the song goes back although another program is saving", not a["ok"] and open(n + "/song.json").read() == was, a)
+if windows:
+    # A file that somebody holds keeps its name there, so every round has to end with the song as it was.
+    k = ctypes.WinDLL("kernel32", use_last_error=True); k.CreateFileW.restype = ctypes.c_void_p
+    went = 0
+    for turn in range(rounds):
+        n = fresh(); out = f"out{turn}/f.wav"; os.mkdir(f"out{turn}")
+        a = run("finish", n, out, "--loudness", "calm")
+        was, (had, file) = text_of(n), (len(run("versions", n)["versions"]), open(out, "rb").read())
+        h = ctypes.c_void_p(k.CreateFileW(os.path.abspath(out), 0x80000000, 3, None, 3, 0, None))
+        p = start("finish", n, out, "--loudness", "loud")
+        while p.poll() is None and text_of(n) == was: pass
+        went += text_of(n) != was
+        t = held(n, 3 if turn < 5 else 0.3); t.start()
+        b = said(p); t.join(); k.CloseHandle(h)
+        judge("the song goes back although another program is saving", a["ok"] and not b["ok"] and text_of(n) == was and open(out, "rb").read() == file and os.listdir(f"out{turn}") == ["f.wav"], (a["ok"], b))
+        c = run("finish", n, out, "--loudness", "loud")
+        judge("and is finished when the file is free", c["ok"] and text_of(n) != was and len(run("versions", n)["versions"]) > had, c)
+    print(f"{went} of {rounds} times the song was changed already when its file did not get its name")
+    judge("that was looked at in every round", went == rounds, went)
+    # And a folder that takes the name away in just that moment. Whoever is first has it: then the song is as it was, or the file is whole and the song is its.
+    first = {"the folder": 0, "the file": 0}
+    for turn in range(3 * rounds):
+        n = fresh(); was = text_of(n); out = f"race{turn}/f.wav"; os.mkdir(f"race{turn}")
+        p = start("finish", n, out)
+        while p.poll() is None and text_of(n) == was: pass
+        try: os.mkdir(out); folder = True
+        except FileExistsError: folder = False
+        first["the folder" if folder else "the file"] += 1
+        a = said(p)
+        if folder: good = not a["ok"] and text_of(n) == was and os.listdir(out) == []
+        else: good = a["ok"] and text_of(n) != was and os.path.getsize(out) == int.from_bytes(open(out, "rb").read(8)[4:], "little") + 8 and run("check", n)["ok"]
+        judge("the song and its file belong together, whoever was first", good and os.listdir(f"race{turn}") == ["f.wav"], (folder, text_of(n) == was, a))
+    print(f"who was first: {first}")
+else:
+    for turn in range(30): # To come between the two takes luck.
+        n = fresh(); was = text_of(n); os.mkdir(f"out{turn}")
+        p = start("finish", n, f"out{turn}/f.wav")
+        while p.poll() is None and text_of(n) == was: pass
+        shut(f"out{turn}")
+        t = held(n, 3); t.start()
+        a = said(p); t.join()
+        opened(f"out{turn}")
+        if not a["ok"]: break
+    judge("the song goes back although another program is saving", not a["ok"] and text_of(n) == was, a)
 
 # Restore and the list of versions wait too.
 n = fresh()
@@ -177,7 +250,7 @@ for words in (["versions", n], ["restore", n, "1"], ["render", n, "v.wav", "--ve
     judge(f"{words[0]} waits for a program that is saving", a["ok"] and a["beside"].count("\n") == 1 and "another program is saving" in a["beside"], a)
 
 # Held for longer than anybody waits: all give up after 20 seconds, say why, and leave nothing.
-n = fresh(); os.mkdir("late"); was = open(n + "/song.json").read()
+n = fresh(); os.mkdir("late"); was = text_of(n)
 t = held(n, 26); t.start(); began = time.monotonic()
 late = [["add", n, "one/voice.wav"], ["change", n, '{"set":"bpm","to":90}'], ["undo", n], ["restore", n, "1"], ["versions", n], ["finish", n, "late/f.wav"]]
 ends = []
@@ -195,11 +268,12 @@ for what, after, a in ends:
     # finish has worked out the sound before it waits.
     judge(f"{what} gives up after 20 seconds", 15 < after < (24 if what == "finish" else 21), [after, a])
     judge(f"{what} says who is in the way, and waits with one line", not a["ok"] and "another program" in a["why"] and "wait until" in a["do"] and a["lines"] == 1 and a["beside"].count("\n") == 1, a)
-judge("nothing is left of them", audio(n) == [] and os.listdir("late") == [] and open(n + "/song.json").read() == was, [audio(n), os.listdir("late")])
+judge("nothing is left of them", audio(n) == [] and os.listdir("late") == [] and text_of(n) == was, [audio(n), os.listdir("late")])
 t.join()
 
 # Stopped while they wait: nothing of theirs lies there.
-for sign in (signal.SIGTERM, signal.SIGINT):
+# Windows has no such word to a program, only its end: what that leaves is looked at below.
+for sign in () if windows else (signal.SIGTERM, signal.SIGINT):
     n = fresh()
     t = held(n, 9); t.start()
     ps = [start("add", n, "one/voice.wav"), start("finish", n, "late/f.wav")]
@@ -212,19 +286,20 @@ for sign in (signal.SIGTERM, signal.SIGINT):
 # What a kill has left, the next finish there takes away; what somebody holds, and what is not surely ours, stays.
 n = fresh()
 left = {".phyzome-11-22.part": b"RIFF1234WAVE", ".phyzome-11-23.part": b"", ".phyzome-11-24.part": b"RIFF, and in use", ".phyzome-11-25.part": b"something else", ".phyzome-mine-1.part": b"RIFF"}
-for name, b in left.items(): open("late/" + name, "wb").write(b)
+for name, b in left.items():
+    with open("late/" + name, "wb") as f: f.write(b)
 os.symlink("../one/voice.wav", "late/.phyzome-11-26.part")
-used = open("late/.phyzome-11-24.part"); fcntl.flock(used, fcntl.LOCK_EX)
+used = open("late/.phyzome-11-24.part", "r+b"); lock(used)
 a = run("finish", n, "late/f.wav")
 judge("finish takes away what a kill has left, and only that", a["ok"] and sorted(os.listdir("late")) == [".phyzome-11-24.part", ".phyzome-11-25.part", ".phyzome-11-26.part", ".phyzome-mine-1.part", "f.wav"], [a, os.listdir("late")])
 used.close()
 
 # A song.json that leads out of its folder is not followed. A song's folder may be reached through a link, and song.json may be one that stays in it.
 n = fresh(); os.mkdir("got"); os.symlink(f"../{n}/song.json", "got/song.json"); os.symlink(n, "way")
-was, tempo = open(n + "/song.json").read(), '{"set":"bpm","to":%d}'
+was, tempo = text_of(n), '{"set":"bpm","to":%d}'
 for at in ("got", "got/", "got/song.json"):
     a = run("change", at, tempo % 111)
-    judge("a link out of the folder is refused, and the song behind it stays", not a["ok"] and "link" in a["why"] and os.path.realpath(n) in a["do"] and open(n + "/song.json").read() == was and os.listdir("got") == ["song.json"], a)
+    judge("a link out of the folder is refused, and the song behind it stays", not a["ok"] and "link" in a["why"] and os.path.realpath(n).replace("\\", "/") in a["do"] and text_of(n) == was and os.listdir("got") == ["song.json"], a)
 for i, at in enumerate(("way", "way/", "way/song.json")):
     a = run("change", at, tempo % (90 + i))
     judge("a song reached through a link to its folder is changed as ever", a["ok"] and song(n)["bpm"] == 90 + i, a)

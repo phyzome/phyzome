@@ -31,9 +31,41 @@ pub fn name_from(path: str) -> str {
         if k < 36 { t.push("abcdefghijklmnopqrstuvwxyz0123456789"[k..k + 1]) }
         else if !t.is_empty() && !t.ends_with("_") { t.push("_") }
     }
-    if t.is_empty() { "take" } else { t }
+    if t.is_empty() { return "take" }
+    if std.os.target() is .Windows && is_device(t) { "${t}_take" } else { t }
 }
-
+// A name that means a device to Windows, with any ending: aux.wav is one.
+priv fn is_device(name: str) -> bool {
+    let stem = ""
+    let b: [u8] = name
+    for i in 0..b.len {
+        let c = b[i]
+        if c == '.' { break }
+        if c > 126u8 { return false }
+        if c >= 'A' && c <= 'Z' { stem.push("abcdefghijklmnopqrstuvwxyz"[(c - 'A').to_u64()..(c - 'A').to_u64() + 1]) } else { stem.push(name[i..i + 1]) }
+    }
+    stem = stem.trim()
+    let only: Vec<str> = ["con", "prn", "aux", "nul", "conin$", "conout$"]
+    if only.contains(stem) { return true }
+    if stem.len() != 4 || !(stem.starts_with("com") || stem.starts_with("lpt")) { return false }
+    let n = std.bytes.of_str(stem)[3]
+    n >= '1' && n <= '9'
+}
+/// The first name in this path, with / between them, that Windows would take for something else or change, or that is too long for it.
+pub fn no_windows_name(path: str) -> Option<str> {
+    let b = std.bytes.of_str(path)
+    let from = if b.len() > 2u64 && b[1] == ':' && b[2] == '/' { 3u64 } else { 0u64 }
+    let rest = path[from..path.len()].clone()
+    for name in rest.split("/") {
+        if name == "" || name == "." || name == ".." { continue }
+        if name.ends_with(".") || name.ends_with(" ") || is_device(name) { return .Some(name.clone()) }
+        let long = 0u64
+        for c in std.bytes.of_str(name) { if c < 128u8 || c >= 192u8 { long = long + (if c >= 240u8 { 2u64 } else { 1u64 }) } }
+        if long > 255 { return .Some(name.clone()) }
+        for c in std.bytes.of_str(name) { if c < 32u8 || c == '<' || c == '>' || c == ':' || c == '"' || c == '|' || c == '?' || c == '*' { return .Some(name.clone()) } }
+    }
+    .None
+}
 // Whether the folder is there. Nothing goes through a link: it could lead anywhere, and what is read
 // or written there would not be the song's.
 priv fn there(folder: str) -> Result<bool, str> needs { std.sys.Fs } {
@@ -63,11 +95,18 @@ pub fn wav_there(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.
 }
 /// What the song would say of it if it came in now, and nothing is copied: so that whoever asks can refuse first. What cannot be played is refused here.
 pub fn as_if_brought(name: str, bytes: [u8], taken: [str]) -> takes.Recording fails { takes.Bad } {
-    let (of, first) = (takes.wav(bytes)?.facts(), name_from(name))
+    let (of, first) = (facts_of(bytes)?, name_from(name))
     let (id, n, there): (str, u64, std.Set<str>) = (first.clone(), 2, std.Set.new())
     for t in taken { let _ = there.insert(t.clone()) }
     while there.contains(id) { id = "${first}_$n"; n = n + 1 }
     takes.Recording { file: "$id.wav", id, sum: sum_of(bytes), rate: of.rate, channels: of.channels, frames: of.frames, peak: of.peak, used: true }
+}
+// A song takes no recording with a higher peak: numbers that large are a mistake in the file, and no sound.
+priv const PEAK_MOST: f64 = 200.0
+priv fn facts_of(bytes: [u8]) -> takes.Facts fails { takes.Bad } {
+    let of = takes.wav(bytes)?.facts()
+    if of.peak > PEAK_MOST { fail takes.Bad { why: "holds numbers that are no sound: the highest is ${of.peak} dB above full, and $PEAK_MOST is the most" } }
+    of
 }
 /// How much memory these need together, each file once. A song may need `MOST`.
 pub fn needs_memory(all: Vec<takes.Recording>) -> u64 {
@@ -85,13 +124,13 @@ pub fn takes_back(song: str, r: takes.Recording) needs { std.sys.Fs } {
 }
 /// The same with a WAV that is in memory. `name`: the file it comes from, for what it will be called.
 pub fn bring_bytes(song: str, name: str, bytes: [u8], taken: [str]) -> takes.Recording needs { std.sys.Fs } fails { std.sys.IoError, takes.Bad } {
-    let of = takes.wav(bytes)?.facts()
+    let of = facts_of(bytes)?
     let folder = ready(song)?
     let (pid, seed) = std.sys.Fs.temp_seed("take")
     // One that was left behind may have that name.
-    let (beside, n) = ("$folder/.$pid-$seed.part", 0u64)
-    while is_there(beside) { n = n + 1; beside = "$folder/.$pid-$seed-$n.part" }
-    let named: Result<(str, str), std.sys.IoError> = try { writes(beside, bytes)?; .Ok(gets_name(folder, beside, name_from(name), taken)?) } catch { err => .Err(err) }
+    let beside = "$folder/.$pid-$seed.part"
+    for n in 1..NAMES_MOST { if !is_taken(beside)? { break }; beside = "$folder/.$pid-$seed-$n.part" }
+    let named: Result<(str, str), std.sys.IoError> = try { writes(beside, bytes)?; tidies(folder, beside); .Ok(gets_name(folder, beside, name_from(name), taken)?) } catch { err => .Err(err) }
     // Under both names it is one file; if it has only this one, it goes.
     let _ = try { std.sys.Fs.remove(beside)? } catch { std.sys.IoError { .. } => {} }
     match named {
@@ -101,6 +140,35 @@ pub fn bring_bytes(song: str, name: str, bytes: [u8], taken: [str]) -> takes.Rec
             takes.Recording { id, file, sum: sum_of(bytes), rate: of.rate, channels: of.channels, frames: of.frames, peak: of.peak, used: true }
         },
     }
+}
+// So long after it was written nobody is at work on a copy any more.
+priv const LEFT_NS: i64 = 3600000000000
+// Takes away what a program that was stopped while a file came in has left here: only a plain file with such a name that is empty or begins as a WAV,
+// and was written an hour before `beside`, which has just been.
+priv fn tidies(folder: str, beside: str) needs { std.sys.Fs } {
+    let _ = try {
+        let now = std.sys.Fs.lstat(beside)?.modified.ns
+        for e in std.sys.Fs.list(folder)? {
+            if !is_part(e.name) { continue }
+            let at = "$folder/${e.name}"
+            let s = std.sys.Fs.lstat(at)?
+            if s.kind == .File && s.modified.ns < now - LEFT_NS && (s.len == 0 || begins_as_wav(at)?) { std.sys.Fs.remove(at)? }
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+priv fn begins_as_wav(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.size(fd)? >= 4 && std.sys.Fs.read_exact_at(fd, 0, 4)?[..] == std.bytes.of_str("RIFF")[..]
+}
+// Whether `bring_bytes` gives such names: .PROGRAM-TURN.part, or with one more number.
+fn is_part(name: str) -> bool {
+    if !name.starts_with(".") || !name.ends_with(".part") || name.len() < 7 { return false }
+    let inner = name[1..name.len() - 5].clone()
+    let w = inner.split("-")
+    for x in w { if x == "" { return false }; for c in std.bytes.of_str(x) { if c < '0' || c > '9' { return false } } }
+    w.len() == 2 || w.len() == 3
 }
 // Writes a new file, waits until the disk itself has it, and compares what the disk gives back. Past
 // the memory in between, where the system can do that: there it would only be compared with itself.
@@ -128,7 +196,7 @@ fn holds(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Fs } fails { std.sy
 pub fn named(beside: str, to: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let why: Option<std.sys.IoKind> = try { std.sys.Fs.link_os(std.path.OsPath.from_str(beside), std.path.OsPath.from_str(to))?; .None } catch { std.sys.IoError { kind, .. } => .Some(kind) }
     if why is .Some(kind) {
-        if kind == .Exists || is_there(to) { return false }
+        if kind == .Exists || is_taken(to)? { return false }
         std.sys.Fs.rename(beside, to)?
     }
     true
@@ -141,13 +209,38 @@ priv fn gets_name(folder: str, beside: str, name: str, taken: [str]) -> (str, st
         for t in taken { if t == id { known = true } }
         if known { continue }
         // A take that is being sung, or waits to be kept, has its name already.
-        if is_there("$folder/$id.take.json") { continue }
+        if is_taken("$folder/$id.take.json")? { continue }
         if named(beside, "$folder/$id.wav")? { return (id.clone(), "$id.wav") }
     }
     fail std.sys.IoError { kind: .Exists, path: folder.clone() }
 }
-// Also when it is a link that leads nowhere.
-pub fn is_there(path: str) -> bool needs { std.sys.Fs } { try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { kind, .. } => kind != .NotFound } }
+/// Whether something has this name, also a link that leads nowhere. It fails where nobody can tell: what stands before the name is no folder or
+/// may not be looked into, or the name is longer than a name can be. Whoever looks for a free name asks this, or it looks for ever.
+pub fn is_taken(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { kind, path: at } => if kind == .NotFound && !(std.os.target() is .Windows && behind_a_file(path)) { false } else { fail std.sys.IoError { kind: if kind == .NotFound { .NotDir } else { kind }, path: at } } }
+}
+// Windows says of a name behind a file only that it is not there. A link to a folder counts as a folder.
+fn behind_a_file(path: str) -> bool needs { std.sys.Fs } {
+    let at = path.clone()
+    loop {
+        let i = try { std.text.rfind(at, "/")? } catch { std.NotFound { .. } => return false }
+        if i == 0u64 { return false }
+        at = at[0..i].clone()
+        try { return std.sys.Fs.stat(std.sys.Fs.resolve(at)?)?.kind != .Dir } catch { std.sys.IoError { kind, .. } => if kind != .NotFound { return kind == .NotDir } }
+    }
+}
+/// For whoever must not take for gone what cannot be seen: where nobody can tell it is there.
+pub fn is_there(path: str) -> bool needs { std.sys.Fs } { is_taken(path) catch { std.sys.IoError { .. } => true } }
+/// So many names are tried, and then it is enough.
+priv const NAMES_MOST: u64 = 1000
+/// The first free name of `stem`-2, `stem`-3 and so on, with this end. None: all are taken, or nobody can tell.
+pub fn free_name(stem: str, end: str) -> Option<str> needs { std.sys.Fs } {
+    for n in 2..NAMES_MOST {
+        let name = "$stem-$n$end"
+        if !(is_taken(name) catch { std.sys.IoError { .. } => return .None }) { return .Some(name) }
+    }
+    .None
+}
 /// The change that puts it into a song.
 pub fn as_change(r: takes.Recording) -> str {
     "{\"set\":\"recordings.${r.id}\",\"to\":{\"file\":${std.json.encode(r.file)},\"sha256\":\"${r.sum}\",\"rate\":${r.rate},\"channels\":${r.channels},\"frames\":${r.frames},\"peak\":${r.peak}${if r.longer == 1.0 { "" } else { ",\"longer\":${r.longer}" }}}}"
@@ -170,11 +263,11 @@ fn shelf_within(most: u64, mut library: takes.Library, all: Vec<takes.Recording>
     }
     if much + new > most { fail TooMuch { why: "the recordings of this song need ${(much + new + 1048575) / 1048576} MB of memory; ${most / 1048576} is the most" } }
     library.at_most(most - new, sums, w)
-    let s = takes.Shelf.new()
+    let (s, lying) = (takes.Shelf.new(), Lying.new())
     for r in all {
         let why = ""
         if r.used {
-            if !library.has(r.mark()) { match read(r, folder) {
+            if !library.has(r.mark()) { match read(r, folder, mut lying) {
                 .Ok((tape, other)) => {
                     library.keep(move tape)
                     if other != "" { notes.push(Note { id: r.id.clone(), why: "${r.file} is not there, but $other is the same file, and is used", silent: false }) }
@@ -190,19 +283,138 @@ fn shelf_within(most: u64, mut library: takes.Library, all: Vec<takes.Recording>
 }
 
 // The file under its own name, or else any other in the folder with the same sum; that one's name comes along.
-priv fn read(r: takes.Recording, folder: str) -> Result<(takes.Tape, str), str> needs { std.sys.Fs } {
+fn read(r: takes.Recording, folder: str, mut all: Lying) -> Result<(takes.Tape, str), str> needs { std.sys.Fs } {
     if !there(folder)? { return .Err("${r.file} is missing") }
+    all.lists(folder)
     let why = ""
-    match bytes_of(folder, r.file, takes.FILE_MOST) {
-        .Ok(b) => { if sum_of(b.view_of()) == r.sum { return checked(r, b, "") }; why = "${r.file} is another file than the one this song was made with" },
+    match all.own(r, folder) {
+        .Ok((b, i)) => return all.checked(i, r, b, ""),
         .Err(no) => { why = move no },
     }
-    let list = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return .Err(why) }
-    for e in list {
-        if e.name == r.file || e.name.starts_with(".") || !e.name.ends_with(".wav") { continue }
-        if bytes_of(folder, e.name, takes.FILE_MOST) is .Ok(b) { if sum_of(b.view_of()) == r.sum { return checked(r, b, e.name) } }
+    let passed = false
+    for i in 0..all.files.len() {
+        if !all.files[i].listed || all.files[i].name == r.file { continue }
+        all.looks(i, folder)
+        // Only one that says of itself what the song says of it can be the one that is missed.
+        if !all.files[i].fits(r) { continue }
+        if all.files[i].sum == "" && !all.sums(i, folder) { passed = true; continue }
+        if all.files[i].sum != r.sum { continue }
+        let name = all.files[i].name.clone()
+        if bytes_of(folder, name, takes.FILE_MOST) is .Ok(b) { if sum_of(b.view_of()) == r.sum { return all.checked(i, r, b, name) } }
     }
+    if passed { why.push("; song audio holds more files of just this length than are looked through") }
     .Err(why)
+}
+
+// What is known of the files in the folder while one shelf is filled. A song may miss many recordings, and its folder may come from a stranger: so
+// each file is looked at once, and only what can be the one that is missed is read.
+struct Lying { files: Vec<OneFile>, places: std.Map<str, u64>, asked: bool, left: u64 }
+// `listed`: it may stand in for another one. `head`: what it says of itself, its peak left out. `facts`: what is true of it, once it was read.
+struct OneFile { name: str, listed: bool, looked: bool, size: u64, head: Option<takes.Facts>, sum: str, facts: Option<takes.Facts> }
+// So much is read for one shelf beyond what the song says its own files hold.
+priv const READ_MOST: u64 = 4294967296
+// And so much may stand beside the sound in a file before its head is asked: names, notes, a picture.
+priv const BESIDE_MOST: u64 = 16777216
+// More pieces before its sound no WAV has.
+priv const PIECES_MOST: u64 = 4096
+
+fn Lying.new() -> Lying { Lying { files: [], places: std.Map.new(), asked: false, left: READ_MOST } }
+priv fn Lying.lists(mut all: Lying, folder: str) needs { std.sys.Fs } {
+    if all.asked { return }
+    all.asked = true
+    for e in std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return } { if !e.name.starts_with(".") && e.name.ends_with(".wav") { let _ = all.place(e.name, true) } }
+}
+priv fn Lying.place(mut all: Lying, name: str, listed: bool) -> u64 {
+    if all.places.lookup(name) is .Some(i) { return i }
+    let i = all.files.len()
+    all.files.push(OneFile { name: name.clone(), listed, looked: false, size: 0, head: .None, sum: "", facts: .None })
+    all.places.insert(name.clone(), i)
+    i
+}
+// How large it is and what its head says. Of one that cannot be looked at nothing is known, and whoever reads it says why.
+priv fn Lying.looks(mut all: Lying, i: u64, folder: str) needs { std.sys.Fs } {
+    if all.files[i].looked { return }
+    all.files[i].looked = true
+    let _ = try {
+        let fd = std.sys.Fs.open("$folder/${all.files[i].name}", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let s = std.sys.Fs.stat_fd(fd)?
+        if s.kind == .File && s.len <= takes.FILE_MOST {
+            all.files[i].size = s.len
+            all.files[i].head = head_of(fd, s.len)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+priv fn four(b: [u8], i: u64) -> u64 { b[i].to_u64() | (b[i + 1].to_u64() << 8) | (b[i + 2].to_u64() << 16) | (b[i + 3].to_u64() << 24) }
+// What a WAV says of itself, read without its sound. None: it is none that could be played.
+fn head_of(fd: std.os.Fd, size: u64) -> Option<takes.Facts> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if size < 12 { return .None }
+    let first = std.sys.Fs.read_exact_at(fd, 0, 12)?
+    if first[0..4] != std.bytes.of_str("RIFF")[..] || first[8..12] != std.bytes.of_str("WAVE")[..] { return .None }
+    let (at, form): (u64, Option<takes.Form>) = (12, .None)
+    for _ in 0..PIECES_MOST {
+        if at + 8 > size { return .None }
+        let b = std.sys.Fs.read_exact_at(fd, at, 8)?
+        let much = four(b[..], 4)
+        if at + 8 + much > size { return .None }
+        if b[0..4] == std.bytes.of_str("data")[..] {
+            let .Some(f) = form else { return .None }
+            return if much % f.each() == 0 { .Some(takes.Facts { rate: f.rate, channels: f.channels, frames: much / f.each(), peak: 0.0 }) } else { .None }
+        }
+        if b[0..4] == std.bytes.of_str("fmt ")[..] {
+            let words = std.sys.Fs.read_exact_at(fd, at + 8, std.num.min(much, 40))?
+            form = .Some(takes.form_of(words[..]) catch { takes.Bad { .. } => return .None })
+        }
+        at = at + 8 + much + much % 2
+    }
+    .None
+}
+priv fn OneFile.fits(f: OneFile, r: takes.Recording) -> bool { if f.head is .Some(h) { h.rate == r.rate && h.channels == r.channels && h.frames == r.frames } else { false } }
+// Its sum, piece by piece, so that it takes no memory. False: that would be too much for one song.
+priv fn Lying.sums(mut all: Lying, i: u64, folder: str) -> bool needs { std.sys.Fs } {
+    let size = all.files[i].size
+    if size > all.left { return false }
+    all.left = all.left - size
+    all.files[i].sum = try {
+        let fd = std.sys.Fs.open("$folder/${all.files[i].name}", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let (sum, at) = (std.crypto.Sha256.new(), 0u64)
+        while at < size {
+            let n = std.num.min(1048576, size - at)
+            sum.update(std.sys.Fs.read_exact_at(fd, at, n)?[..])
+            at = at + n
+        }
+        hex_of(sum.finish()[..])
+    } catch { std.sys.IoError { .. } => "unread" }
+    true
+}
+// The file under its own name, with its place. It is read whole if it is about as large as the song says; if not, its head is asked first.
+priv fn Lying.own(mut all: Lying, r: takes.Recording, folder: str) -> Result<(std.bytes.Bytes, u64), str> needs { std.sys.Fs } {
+    let other = "${r.file} is another file than the one this song was made with"
+    let i = all.place(r.file, false)
+    all.looks(i, folder)
+    let f = all.files[i].clone()
+    if f.sum != "" && f.sum != r.sum { return .Err(other) }
+    if f.sum != "" { if f.facts is .Some(x) { let why = differs(r, x); if why != "" { return .Err(why) } } }
+    let more = f.size - std.num.min(f.size, 4 * r.channels * r.frames)
+    if more > BESIDE_MOST && !f.fits(r) { return .Err(if f.head is .Some(h) { "${r.file} has rate ${h.rate}, ${h.channels} channels and ${h.frames} frames; the song says ${r.rate}, ${r.channels} and ${r.frames}" } else { other }) }
+    if more > all.left { return .Err("${r.file} holds so much beside its sound that it is not read") }
+    all.left = all.left - more
+    match bytes_of(folder, r.file, takes.FILE_MOST) {
+        .Ok(b) => {
+            all.files[i].sum = sum_of(b.view_of())
+            if all.files[i].sum == r.sum { .Ok((move b, i)) } else { .Err(other) }
+        },
+        .Err(no) => .Err(move no),
+    }
+}
+priv fn Lying.checked(mut all: Lying, i: u64, r: takes.Recording, b: std.bytes.Bytes, other: str) -> Result<(takes.Tape, str), str> {
+    let s = takes.wav(b.view_of()) catch { takes.Bad { why } => return .Err("${r.file} $why") }
+    all.files[i].facts = .Some(s.facts())
+    let why = differs(r, s.facts())
+    if why != "" { return .Err(why) }
+    .Ok((s.tape_as_long(r.mark(), r.longer), other.clone()))
 }
 fn bytes_of(folder: str, file: str, most: u64) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
     try { .Ok(std.sys.Fs.read_regular_bounded_nofollow("$folder/$file", most)?) } catch { std.sys.IoError { kind, .. } => .Err("$file ${why_not("$folder/$file", kind, false, most)}") }
@@ -217,12 +429,6 @@ priv fn why_not(path: str, kind: std.sys.IoKind, follows: bool, most: u64) -> st
         if s.len > most { return "has ${s.len / 1048576} MB; ${most / 1048576} is the most for one file" }
     }
     if kind == .Denied { "may not be read" } else { "is there, but cannot be read" }
-}
-priv fn checked(r: takes.Recording, b: std.bytes.Bytes, other: str) -> Result<(takes.Tape, str), str> {
-    let s = takes.wav(b.view_of()) catch { takes.Bad { why } => return .Err("${r.file} $why") }
-    let why = differs(r, s.facts())
-    if why != "" { return .Err(why) }
-    .Ok((s.tape_as_long(r.mark(), r.longer), other.clone()))
 }
 // What the song says of a file has to be true, also of one that was read for another song.
 priv fn differs(r: takes.Recording, f: takes.Facts) -> str {

@@ -2733,3 +2733,24 @@ test "a take that waited for the disk asks it once for all that came meanwhile, 
         match r.finish() { .Ok(d) => { std.test.assert_eq("frames", d.rec.frames, 11000u64); d.not_saved() }, .Err(u) => { std.test.assert_eq("finish", u.lies(), "") } }
     }
 }
+
+// A folder in which nobody can tell whether a paper has a name.
+priv layer Untold: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path.ends_with(".take.json") { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+test "a finished take without a paper, where nobody can tell which names are free: it comes to an end, and the take stays" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MadeDrive } {
+        begins(a_song(""))?
+        lost_take(300, true)
+        std.sys.Fs.remove("$DIR/hook.take.json")?
+        let was = std.sys.Fs.read("$DIR/hook.wav")?
+        provide { Untold } { let k = up("hook"); std.test.assert_eq("refused: ${k.note}", !k.saved && k.note.contains("stays where it is"), true) }
+        assert std.sys.Fs.read("$DIR/hook.wav")? == was
+        // And when it can be told again it comes in.
+        assert up("hook").saved && all_there()?
+    }
+}

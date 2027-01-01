@@ -36,8 +36,8 @@ fn hush_tells(q: Hush) -> (f32, f32) { (6.0206 * octaves_small(q.env), if q.leas
 @inline(never)
 pub fn hush_row(mut q: Hush, k: [[f32; 16]], l: [f32; 16], r: [f32; 16], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
     for n in 0..count {
-        if q.fresh || q.at != k[0][n] { q.at = k[0][n]; q.over = std.f64.exp2(q.at.to_f64() / 6.020599913279624).to_f32() }
-        if q.fresh || q.by != k[1][n] { q.by = k[1][n]; q.least = if q.by >= 89.9 { 0.0 } else { std.f64.exp2(-q.by.to_f64() / 6.020599913279624).to_f32() } }
+        if q.fresh || q.at != k[0][n] { q.at = k[0][n]; q.over = lanes.exp2_64(q.at.to_f64() / 6.020599913279624).to_f32() }
+        if q.fresh || q.by != k[1][n] { q.by = k[1][n]; q.least = if q.by >= 89.9 { 0.0 } else { lanes.exp2_64(-q.by.to_f64() / 6.020599913279624).to_f32() } }
         // At rest it is shut, whether it was worked out until then or left out.
         if q.fresh || hush_rests(q) { q.fresh = false; q.much = q.least }
         let x = std.f32.max(fine(l[n]).abs(), fine(r[n]).abs())
@@ -72,7 +72,7 @@ pub fn touch_row(mut q: Touch, k: [[f32; 16]], count: u64, mut left: [f32; 16], 
         if q.hand < 0.00001 { q.hand = 0.0 }
         if q.bank.turn == 0 {
             // At half of `sense` a firm note, FIRM, takes it two thirds of the way.
-            let u = q.hand / FIRM * std.f64.exp2((6.0 * k[2][n] - 2.0).to_f64()).to_f32()
+            let u = q.hand / FIRM * lanes.exp2_64((6.0 * k[2][n] - 2.0).to_f64()).to_f32()
             let place = u / (1.0 + u)
             let (low, high) = (octaves(k[0][n]), octaves(k[1][n]))
             if asked_of(mut q.bank, [low + place * (high - low), k[3][n], 0.0, 0.0, 0.0], [0.3, 0.034, 0.0, 0.0, 0.0]) {
@@ -101,7 +101,7 @@ pub fn squeeze_new() -> Squeeze { Squeeze { env: 0.0, rise: 0.0, fall: 0.0, at: 
 pub fn squeeze_rests(q: Squeeze) -> bool { q.env == 0.0 && q.dry }
 pub fn squeeze_fresh(mut q: Squeeze) { q = squeeze_new() }
 /// So many dB a sound loses that is mixed with itself made `less` dB softer.
-pub fn taken(less: f32, mix: f32) -> f32 { (0.0 - 20.0 * std.f64.log10(std.f64.max(1.0 + mix.to_f64() * (std.f64.exp2(-0.16609640474436813 * less.to_f64()) - 1.0), 0.00001))).to_f32() }
+pub fn taken(less: f32, mix: f32) -> f32 { (0.0 - 20.0 * std.f64.log10(std.f64.max(1.0 + mix.to_f64() * (lanes.exp2_64(-0.16609640474436813 * less.to_f64()) - 1.0), 0.00001))).to_f32() }
 // What `squeeze_row` works out for each frame, from where its knobs are. `up` is not in it.
 fn squeeze_tells(q: Squeeze) -> (f32, f32) {
     let level = 6.0206 * octaves_small(q.env)
@@ -130,12 +130,12 @@ pub fn squeeze_row(mut q: Squeeze, k: [[f32; 16]], count: u64, mut left: [f32; 1
         q.knobs.fresh = false
         let above = if far <= -half { 0.0 } else if far >= half { far } else { (far + half) * (far + half) / (4.0 * half) }
         let db = up - above * less
-        let much = 1.0 + mix * (std.f64.exp2(db.to_f64() * 0.16609640474436813).to_f32() - 1.0)
+        let much = 1.0 + mix * (lanes.exp2_64(db.to_f64() * 0.16609640474436813).to_f32() - 1.0)
         left[n] = l * much
         right[n] = r * much
     }
 }
-priv fn slow_of(ms: f32) -> f32 { (1.0 - std.f64.exp(-1.0 / (48.0 * std.f32.max(ms, 0.05).to_f64()))).to_f32() }
+priv fn slow_of(ms: f32) -> f32 { (1.0 - lanes.exp64(-1.0 / (48.0 * std.f32.max(ms, 0.05).to_f64()))).to_f32() }
 priv fn octaves_small(x: f32) -> f32 { std.f64.log2(std.f32.max(x, 0.000001).to_f64()).to_f32() }
 
 /// Louder or softer, in dB, -60 to 24. It remembers how much, for a knob that
@@ -151,7 +151,7 @@ pub fn lift_fresh(mut q: Lift) { q = lift_new() }
 pub fn lift_row(mut q: Lift, k: [[f32; 16]], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
     for n in 0..count {
         if left[n] != 0.0 || right[n] != 0.0 { if q.quiet >= 64 { q.fresh = true }; q.quiet = 0 } else { q.quiet = std.num.min(q.quiet + 1, 64u64) }
-        if q.fresh || q.at != k[0][n] { q.at = k[0][n]; q.goal = std.f64.exp2(q.at.to_f64() * 0.16609640474436813).to_f32() }
+        if q.fresh || q.at != k[0][n] { q.at = k[0][n]; q.goal = lanes.exp2_64(q.at.to_f64() * 0.16609640474436813).to_f32() }
         q.much = if q.fresh { q.goal } else { q.much + 0.0052 * (q.goal - q.much) }
         q.fresh = false
         left[n] = fine(left[n]) * q.much
@@ -189,7 +189,7 @@ pub fn tremble_row(mut q: Tremble, k: [[f32; 16]], at: u64, count: u64, mut left
         let steep = 1.0 + 7.0 * glide(mut q.knobs, 0, k[2][n], SOON)
         let depth = glide(mut q.knobs, 1, k[1][n], SOON)
         q.knobs.fresh = false
-        let c = std.f64.cos(6.283185307179586 * q.phase).to_f32() * steep
+        let c = lanes.cos64(6.283185307179586 * q.phase).to_f32() * steep
         let swing = 0.5 + 0.5 * c / (1.0 + c * c).sqrt() * (1.0 + 1.0 / (steep * steep)).sqrt()
         let much = 1.0 - depth * (1.0 - swing)
         // After a jump it gets there within some 10 ms.

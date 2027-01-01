@@ -6,7 +6,7 @@
 
 | What | Licence | Text |
 |---|---|---|
-| Blood 0.0.19: its runtime, standard library, and the packages `ui`, `ui.tokens`, `image`, `abi` and those under `ui`; copyright (c) 2026 Anomaly | MIT | `core/command/licences/language.txt` |
+| Blood 0.0.29: its runtime, standard library, and the packages `ui`, `ui.tokens`, `image`, `motion`, `color`, `gpu`, `abi` and those under `ui`; copyright (c) 2026 Anomaly | MIT | `core/command/licences/language.txt` |
 | What Blood took from others, for `image` parts of image-rs among them | MIT, Apache-2.0, BSD and others, as named there | `core/command/licences/language-third-party.md` |
 | Unicode data, copyright (c) 1991-2026 Unicode, Inc. | Unicode License V3 | `core/command/licences/unicode.txt` |
 

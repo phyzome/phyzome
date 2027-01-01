@@ -3,7 +3,7 @@
 #   sdk/scripts/build-wasm.sh            writes sdk/build/phyzome.wasm and compares
 #   sdk/scripts/build-wasm.sh --new      after a change to the engine: if both songs sound the same to the sample, the new file
 #                                        becomes phyzome.wasm, and the sum of the source it is from goes into engine/SOURCE
-# BLOOD names the compiler (version 0.0.19) if it is not in your PATH, WASM_LD a wasm-ld; else the one of your Rust is taken.
+# BLOOD names the compiler (version 0.0.29) if it is not in your PATH, WASM_LD a wasm-ld; else the one of your Rust is taken.
 set -eu
 here=${0:A:h:h} new=${1:-} blood=${BLOOD:-blood}; core=$here/../core
 (( $# < 2 )) && [[ $new == (|--new) ]] || { sed -n '2,6s/^# //p' $0; exit 2 }

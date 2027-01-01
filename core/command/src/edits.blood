@@ -6,14 +6,14 @@ priv fn drop_slash(t: str) -> str { let x = t.clone(); while x.len() > 1 && x.en
 fn new_song(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
     let dir = drop_slash(q.word(0))
     if dir.trim() == "" { fail no("the name", "is empty", "a name for the folder of the song", "phyzome new night") }
+    can_be_made(dir)?
     let tempo = q.number("tempo", 20.0, 400.0)? ?? 120.0
     let bars = q.number("bars", 1.0, 1024.0)? ?? 16.0
     if bars != bars.floor() { fail no("--bars", "is ${two(bars)}", "a whole number, 1 to 1024", "round it") }
     if dir.ends_with(".json") || dir.ends_with(".wav") { fail no(q.word(0), "looks like a file, and a song is a folder", "", "leave the end out: phyzome new ${dir[0..dir.len() - 5 + (if dir.ends_with(".wav") { 1u64 } else { 0 })]}") }
-    if folder.is_there(dir) {
-        let n = 2u64
-        while folder.is_there("$dir-$n") { n = n + 1 }
-        fail no(q.word(0), "is there already, and is left alone", "", if is_there("$dir/song.json") { "go on with it, phyzome show ${q.word(0)}, or take another name: phyzome new $dir-$n" } else { "take another name: phyzome new $dir-$n" })
+    if is_taken(dir, q.word(0))? {
+        let other = if folder.free_name(dir, "") is .Some(name) { "take another name: phyzome new $name" } else { "take another name" }
+        fail no(q.word(0), "is there already, and is left alone", "", if is_there("$dir/song.json") { "go on with it, phyzome show ${q.word(0)}, or $other" } else { other })
     }
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { kind, .. } => fail no(q.word(0), why_not(kind), "", "make it in a folder that may be written") }
     let title = q.option("title") ?? last_of(dir)
@@ -49,7 +49,7 @@ fn ready_said(q: Asked) -> Answer fails { No } {
 
 /// Notes as they were typed, or the file that holds them.
 priv fn notes_given(t: str) -> str needs { std.sys.Fs } fails { No } {
-    let text = if t.trim().starts_with("[") { t.clone() } else { file_text(t)? }
+    let text = if t.trim().starts_with("[") { t.clone() } else { given_text(t)? }
     let v = json_in(text, "--notes")?
     if !v.is_array() { fail no("--notes", "is no list", "[[beat, length, key, strength], ...]", "write it like --notes '[[0,1,40,100],[2,1,43,90]]'") }
     for x in items_of(v) { if !x.is_array() { fail no("--notes", "has a note that is no list: ${x.encode()}", "[beat, length, key, strength]", "put brackets around each note, also when there is only one: [[0,1,40,100]]") } }
@@ -95,7 +95,7 @@ fn add(q: Asked, mut brought: Vec<takes.Recording>) -> Answer needs { std.sys.Fs
     let (is_wav, is_file) = (lower(what).ends_with(".wav"), what.ends_with(".json"))
     if ready.is_none() && is_song(what) { fail no(what, "is a song, and add takes a sound", "a name from phyzome sounds, a saved sound (.json) or a recording (.wav)", "to take a sound out of it: phyzome save-sound ${quoted(what)} TRACK my_sound.json, then add my_sound.json") }
     if ready.is_none() && !is_wav && !is_file { fail no(what, "is no ready sound", "a name from phyzome sounds, a saved sound (.json) or a recording (.wav)", if nearest(what, ids) is .Some(x) { "did you mean $x?" } else { "find one with phyzome sounds ${what.replace("_", " ")}" }) }
-    let preset: std.json.Value = if ready is .Some(i) { json_in(READY[i].preset, what)? } else if is_file { as_saved(json_in(file_text(what)?, what)?)? } else { .Null }
+    let preset: std.json.Value = if ready is .Some(i) { json_in(READY[i].preset, what)? } else if is_file { as_saved(json_in(given_text(what)?, what)?)? } else { .Null }
     let for_master = preset.get_view("sum").is_some()
     let track = q.option("track") ?? (if for_master { one.MASTER.clone() } else if is_file { id_from(text_at(preset, ["name"])) } else { id_from(if is_wav { let w = last_of(what); w[0..w.len() - 4].clone() } else { what.clone() }) })
     if track == one.MASTER && !for_master { fail no("--track", "$track is what all tracks run through, and no track", "the name of a track is any other", "take --track ${id_from(what.replace(".", "_"))}, or change the Master with phyzome change: {\"add\":\"master.after\",\"item\":{...}}") }
@@ -242,7 +242,7 @@ fn change(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     let s = song_of(q.word(0), .None)?
     let typed: Vec<str> = []
     for i in 1..q.plain.len() { typed.push(q.plain[i].clone()) }
-    if q.option("from") is .Some(f) { typed.push(file_text(f)?) }
+    if q.option("from") is .Some(f) { typed.push(given_text(f)?) }
     if typed.is_empty() { fail no("change", "says no change", "phyzome change SONG CHANGE...", "for example: phyzome ${q.of.example}") }
     let changes: Vec<str> = []
     for t in typed {
@@ -327,7 +327,7 @@ fn copy_bars(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdi
 fn step(q: Asked, back: bool) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
     let path = song_path(q.word(0))?
     let v = versions.Versions.of(path)
-    let done = stepped(mut v, back) catch { std.sys.IoError { kind, path: at } => fail if kind is .WouldBlock { held_long() } else { no(at, why_not(kind), "", "nothing was changed") } }
+    let done = stepped(mut v, back) catch { std.sys.IoError { kind, path: at } => fail if kind is .WouldBlock { held_long() } else { versions_no(path, no(at, why_not(kind), "", "nothing was changed"), "nothing was changed; it works again") } }
     match done {
         .Done { passed, unsure, .. } => {
             let all = v.list()
@@ -351,7 +351,7 @@ fn step(q: Asked, back: bool) -> Answer needs { std.sys.Fs, std.sys.Clock, std.s
 fn history(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
     let path = song_path(q.word(0))?
     let last = (q.number("last", 1.0, 1000000.0)? ?? 20.0).to_u64()
-    let v = looked(path) catch { std.sys.IoError { kind, .. } => { if kind is .WouldBlock { fail held_long() }; if kind == .NotFound { return answer("no versions yet: the first change makes one") }; fail no(q.word(0), why_not(kind), "", "check the folder's rights") } }
+    let v = looked(path) catch { std.sys.IoError { kind, .. } => { if kind is .WouldBlock { fail held_long() }; if kind == .NotFound { return answer("no versions yet: the first change makes one") }; fail versions_no(path, no(q.word(0), why_not(kind), "", "check the folder's rights"), "they can be read again") } }
     let lost = v.lost() catch { std.sys.IoError { .. } => [] }
     let all = v.list()
     let t = "["
@@ -401,8 +401,9 @@ fn save_sound(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Std
     if !has_track(s.value, track) { fail no_track(s.value, track) }
     if !out.ends_with(".json") { fail no(out, "is no name for a saved sound", "it ends in .json", "write it like ${if out == "" { "sound" } else { out }}.json") }
     if last_of(out) == "song.json" { fail no(out, "is the name of a song", "", "take another name, such as $track.json") }
+    can_be_made(out)?
     not_a_songs(out)?
-    if folder.is_there(out) { fail sound_there(out) }
+    if is_taken(out, out)? { fail sound_there(out) }
     let text = one.preset_of(s.value, track) catch { one.Wrong { at, why } => fail from_engine(at, why) }
     // Four bars of what it plays go with it, so that the file can be rendered by itself.
     let notes = items_of(under(s.value, ["lines", line_name(s.value, track)]) ?? .Null)
@@ -421,8 +422,6 @@ fn save_sound(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Std
     a
 }
 fn sound_there(out: str) -> No needs { std.sys.Fs } {
-    let n = 2u64
-    let name = out[0..out.len() - 5].clone()
-    while folder.is_there("$name-$n.json") { n = n + 1 }
-    no(full(out), "is there already, and is left alone", "a saved sound is never written over", "take another name: $name-$n.json")
+    let other = if folder.free_name(out[0..out.len() - 5].clone(), ".json") is .Some(name) { "take another name: $name" } else { "take another name" }
+    no(full(out), "is there already, and is left alone", "a saved sound is never written over", other)
 }

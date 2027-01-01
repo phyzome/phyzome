@@ -4,17 +4,17 @@ This folder holds the engine of PHYZOME and its command line. The engine, `one`,
 
 ## Install
 
-On a Mac with an Apple chip and macOS 15 or newer, type this into Terminal:
+Type this into a terminal, on a Mac with an Apple chip and macOS 15 or newer, or on Linux with glibc 2.28 or newer (Debian 10, Ubuntu 20.04, Fedora and others from 2019 on; not Alpine), on arm64 or on an Intel or AMD chip with AVX2:
 
 ```sh
 curl -fsSL https://phyzome.com/install | sh
 ```
 
-It fetches the program, checks that it is the one that was published, and puts it into `.local` in your home folder: `bin/phyzome` and `share/phyzome`, nothing else. No password is asked for and no setting of the Mac is changed.
+It fetches the program, checks that it is the one that was published, and puts it into `.local` in your home folder: `bin/phyzome` and `share/phyzome`, nothing else. No password is asked for and no setting of the system is changed.
 
-If Terminal then says `command not found: phyzome`, type `export PATH="$HOME/.local/bin:$PATH"` and try again. That counts for this window; to keep it, put the same line at the end of the file `.zshrc` in your home folder.
+If the terminal then says `command not found: phyzome`, type `export PATH="$HOME/.local/bin:$PATH"` and try again. That counts for this window; to keep it, put the same line at the end of the file `.zshrc` in your home folder, on most Linux systems `.bashrc`.
 
-Do not fetch it with a browser: macOS marks what a browser brings and stops programs with that mark that Apple has not looked at. `curl` leaves no mark.
+On a Mac do not fetch it with a browser: macOS marks what a browser brings and stops programs with that mark that Apple has not looked at. `curl` leaves no mark.
 
 To put it into another folder, here `tools` in your home folder:
 
@@ -42,7 +42,7 @@ phyzome change night '{"set":"bass.tone","to":900}' --wish "Bass brighter"
 phyzome finish night night.wav --loudness normal --fade 2
 ```
 
-The last line writes `night.wav`, about ten seconds. PHYZOME itself plays nothing aloud; to hear the song, type `open night.wav`.
+The last line writes `night.wav`, about ten seconds. PHYZOME itself plays nothing aloud; to hear the song, type `open night.wav`, on Linux `xdg-open night.wav`.
 
 Keep the single quotation marks around notes and changes. A note is `[beat, length, key, strength]`; key 60 is middle C. `phyzome undo night` takes the last step back, and every version is kept.
 
@@ -58,17 +58,17 @@ Keep the single quotation marks around notes and changes. A note is `[beat, leng
 
 ## What it is not
 
-- Only for Macs with an Apple chip and macOS 15 or newer. No Linux, no Windows.
-- The command line has no window and plays nothing aloud: it writes WAV files. The window is [Studio](../studio/README.md).
+- Not for Macs with an Intel chip, and not for Linux systems without glibc, such as Alpine.
+- The command line has no window and plays nothing aloud: it writes WAV files. The window is [Studio](../studio/README.md), for the Mac only.
 - No MIDI files and no network, and it loads no plug-ins of others.
 - It does not read songs of the PHYZOME command line 0.7 and earlier: this is a new program.
 
 ## Build
 
-You need a Mac with an Apple chip and the compiler Blood, version 0.0.19 and no other, from <https://github.com/anomalyco/blood>. Its installer takes the version; it puts the compiler into `.blood` in your home folder and says how to put it into your PATH:
+You need a Mac with an Apple chip, or Linux on arm64 or x86_64 with Clang 16 or newer, and the compiler Blood, version 0.0.29 and no other, from <https://github.com/anomalyco/blood>. Its installer takes the version; it puts the compiler into `.blood` in your home folder and says how to put it into your PATH:
 
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.19
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.29
 ```
 
 Nothing else is fetched.
@@ -99,13 +99,15 @@ A folder to hand over, with `install.sh`; NEW_FOLDER is a name of your choice:
 command/pack.sh NEW_FOLDER
 ```
 
+On Linux the program then needs a system as new as the one it was built on. `scripts/build-for-linux.sh` builds it in a container, with docker, for all from glibc 2.28 on; released programs are made so.
+
 `BLOOD=/path/to/blood` names the compiler if it is not in your PATH. The same source gives the same bytes when `build/` was empty before. How the source is laid out: [docs/HOW-IT-IS-BUILT.md](docs/HOW-IT-IS-BUILT.md).
 
-The scripts set `BLOOD_QUERY_V2_COLD=1` for every build; set it too when you call `blood` yourself. Without it Blood 0.0.19 can put an older piece of the code into a new program and says nothing (its issue 2519, mended in 0.0.23).
+The scripts set `BLOOD_QUERY_V2_COLD=1` for every build; set it too when you call `blood` yourself. Without it Blood 0.0.19 could put an older piece of the code into a new program and said nothing (its issue 2519, mended in 0.0.23).
 
 ## If something is wrong
 
-Open an issue with the command you typed, its whole answer with `--json`, your Mac and its system. If a song is needed to see it, add the smallest one that shows it. For anything that could harm somebody, see [SECURITY.md](../SECURITY.md).
+Open an issue with the command you typed, its whole answer with `--json`, your computer and its system. If a song is needed to see it, add the smallest one that shows it. For anything that could harm somebody, see [SECURITY.md](../SECURITY.md).
 
 ## Licence
 

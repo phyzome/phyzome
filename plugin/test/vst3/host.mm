@@ -50,13 +50,14 @@ bool v_rate(VHost *h, double rate, uint32_t slice) {
 }
 void v_stop(VHost *h) { One *o = O; o->a->setProcessing(false); o->c->setActive(false); o->e->setComponentHandler(nullptr); o->c->terminate(); o->m->release(); o->e->release(); o->a->release(); uint32 left = o->c->release(); if (left) printf("BAD  an instance was not let go: %u\n", left); if (o->refs != 1) printf("BAD  the plugin still holds its host: %d\n", o->refs); delete o; h->v = NULL; }
 void v_reset(VHost *h) { O->a->setProcessing(false); O->a->setProcessing(true); }
+void (*v_around)(bool) = nullptr;
 void v_slice(VHost *h, uint32_t n, float *l, float *r) {
   One *o = O; { std::lock_guard<std::mutex> g(o->lock); std::swap(o->keys.all, o->keys2.all); std::swap(o->moves.all, o->moves2.all); o->keys.all.clear(); o->moves.all.clear(); }
   for (auto &q : o->moves2.all) std::stable_sort(q.all.begin(), q.all.end(), [](auto &a, auto &b) { return a.first < b.first; });
   ProcessContext c{}; c.sampleRate = h->rate; c.projectTimeSamples = (TSamples)h->at; c.state = ProcessContext::kProjectTimeMusicValid | ProcessContext::kTempoValid | (h->plays ? ProcessContext::kPlaying : 0); c.projectTimeMusic = h->beat; c.tempo = h->bpm;
   float *ch[2] = {l, r}; double *wide[2]; AudioBusBuffers b; b.numChannels = 2; b.silenceFlags = 0; if (h->wide) { o->dl.resize(n); o->dr.resize(n); wide[0] = o->dl.data(); wide[1] = o->dr.data(); b.channelBuffers64 = wide; } else b.channelBuffers32 = ch;
   ProcessData d; d.processMode = kRealtime; d.symbolicSampleSize = h->wide ? kSample64 : kSample32; d.numSamples = (int32)n; d.numOutputs = n ? 1 : 0; d.outputs = n ? &b : nullptr; d.inputParameterChanges = &o->moves2; d.inputEvents = &o->keys2; d.processContext = &c;
-  tresult e = o->a->process(d); if (e != kResultOk) h->e = e; if (h->wide) for (uint32_t i = 0; i < n; i++) { l[i] = o->dl[i]; r[i] = o->dr[i]; } h->silent = b.silenceFlags == 3;
+  if (v_around) v_around(true); tresult e = o->a->process(d); if (v_around) v_around(false); if (e != kResultOk) h->e = e; if (h->wide) for (uint32_t i = 0; i < n; i++) { l[i] = o->dl[i]; r[i] = o->dr[i]; } h->silent = b.silenceFlags == 3;
 }
 void v_note(VHost *h, bool down, int key, double v, uint32_t at) { Event e{}; e.sampleOffset = at; e.type = down ? Event::kNoteOnEvent : Event::kNoteOffEvent; if (down) { e.noteOn.pitch = key; e.noteOn.velocity = v; e.noteOn.noteId = -1; } else { e.noteOff.pitch = key; e.noteOff.noteId = -1; } std::lock_guard<std::mutex> g(O->lock); O->keys.all.push_back(e); }
 void v_midi(VHost *h, int s, int a, int b, uint32_t at) {

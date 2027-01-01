@@ -13,7 +13,7 @@ A song is JSON text. `one` reads it into a plan, plays the plan in rows of up to
 | `voice` | For one voice: softer s sounds, a filter that opens, doubles, tuning |
 | `brand` | The name, the sign and the icon: the one place for them |
 | `space` | Rooms, echoes, width, gliding notes |
-| `lanes` | Vector arithmetic |
+| `lanes` | Vector arithmetic; sine, cosine and powers that stay the same to the last digit whatever the compiler (`numbers.blood`): the engine asks these and never `std` |
 
 A package says in `package.blood` what it may do. Those of single effects and instruments may do nothing but calculate: no files, no clock, no network.
 

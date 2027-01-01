@@ -9,7 +9,7 @@ about: In the command line, Studio, the plugin, the web SDK or a page of text
 
 **What did you expect, and what did you see or hear?**
 
-**Which Mac, which macOS, which version of PHYZOME?** (`phyzome version`, or About in Studio)
+**Which computer, which system, which version of PHYZOME?** (`phyzome version`, or About in Studio)
 
 Please add, if it fits:
 

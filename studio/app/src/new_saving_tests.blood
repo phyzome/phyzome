@@ -197,6 +197,33 @@ test "what a new part begins as is what its file says" {
     }
 }
 
+// The same in any order of its fields.
+priv fn in_order(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            let all: Vec<str> = []
+            for i in 0..keys.len() { all.push("${std.json.encode(keys[i])}:${in_order(values[i])}") }
+            all.sort()
+            "{${std.text.join(all, ",")}}"
+        },
+        .List { items } => { let all: Vec<str> = []; for i in 0..items.len() { all.push(in_order(items[i])) }; "[${std.text.join(all, ",")}]" },
+        _ => v.encode(),
+    }
+}
+test "the ready sounds of the menu are those of the folder sounds" {
+    provide { std.sys.Host } {
+        for (name, text) in READY_VOICES {
+            let here = std.json.Value.parse(text)?
+            let file = std.json.Value.parse(read_song_file("sounds/$name.json")?)?
+            let .Some(x) = file.get_view("sound") else { std.test.assert_eq(name, "no sound in its file", ""); continue }
+            let there = x.to_owned()
+            let (title, own) = (name_at(here, ["title"]), name_at(there, ["title"]))
+            std.test.assert_eq("$name: $title", title == own || (name.ends_with("_kit") && title == "$own Kit"), true)
+            std.test.assert_eq(name, in_order(here).replace("\"title\":\"$title\"", "\"title\":\"$own\""), in_order(there))
+        }
+    }
+}
+
 test "each ready sound becomes a part with its name, can be played, and Undo takes it away" {
     provide { std.sys.Host } {
         let json = read_song_file("studio/tests/studio/new-song.json")?

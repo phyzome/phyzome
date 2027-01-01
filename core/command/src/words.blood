@@ -9,6 +9,14 @@ fn Asked.has(a: Asked, name: str) -> bool { a.option(name).is_some() }
 /// The word at this place, "" if there is none.
 fn Asked.word(a: Asked, i: u64) -> str { if i < a.plain.len() { a.plain[i].clone() } else { "" } }
 
+// The words of this command that are paths get / between their names, as the table's form says which they are.
+priv fn Asked.slashed(mut a: Asked) {
+    if !versions.on_windows() { return }
+    let forms = a.of.form.split(" ")
+    for i in 0..a.plain.len() { if i + 1 < forms.len() { if " SONG WHAT OUT.wav FILE.json ".contains(" ${forms[i + 1]} ") { a.plain[i] = versions.slashed(a.plain[i]) } } }
+    for i in 0..a.options.len() { if a.options[i].0 == "from" || (a.options[i].0 == "notes" && !a.options[i].1.trim().starts_with("[")) { a.options[i].1 = versions.slashed(a.options[i].1) } }
+}
+
 /// Whether somebody expects to hear something now.
 fn Asked.wants_to_hear(a: Asked) -> bool { a.typed == "play" || a.typed == "hear" }
 
@@ -19,7 +27,7 @@ fn quoted(t: str) -> str {
     let b: [u8] = t
     let plain = b.len > 0
     for i in 0..b.len { let c = b[i]; if !((c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 47u8 || c == 46u8 || c == 95u8 || c == 45u8) { plain = false } }
-    if plain { t.clone() } else { "'${t.replace("'", "'\\''")}'" }
+    if plain { t.clone() } else { "'${t.replace("'", if versions.on_windows() { "''" } else { "'\\''" })}'" }
 }
 
 /// Whether --json was said. It may stand anywhere, and is known before anything else is, so that a refusal has that form too.
@@ -63,6 +71,7 @@ fn asked(args: Vec<str>) -> Asked fails { No } {
     if q.plain.len() < q.of.least || q.plain.len() > q.of.most {
         fail no(q.said(), if q.plain.len() < q.of.least { "needs more: something is missing" } else { "has too much behind it: \"${q.plain[q.of.most]}\"" }, "phyzome ${q.of.form}", "for example: phyzome ${q.of.example}")
     }
+    q.slashed()
     move q
 }
 priv fn other_name(n: str) -> str {
