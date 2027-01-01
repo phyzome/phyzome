@@ -4,7 +4,7 @@ Each is a description in text: blocks, numbers and knobs. None holds a recording
 [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/): use them, change them, sell what you make with them, name nobody.
 `list.json` says how each is found and which keys it is for.
 
-To play one, take it by its name: `phyzome add night thin_hat`. To change one, copy its file, change the numbers in the copy, and take that: `phyzome add night my_hat.json`. Or turn its knobs in a song and keep what came out: `phyzome save-sound night thin_hat my_hat.json`.
+To play one, take it by its name: `phyzome add night thin_hat`. To change one, copy its file, change the numbers in the copy, and take that: `phyzome add night my_hat.json --track my_hat`. Or turn its knobs in a song and keep what came out: `phyzome save-sound night thin_hat my_hat.json`.
 
 **A new one** is a file here in the same form, with `by` and `licence` where a saved sound has `preset`, an entry in `list.json` (what kind of sound it is comes first among its `words`), and a row below. The number of ready sounds stands in the README of the command line too. Then make the tables and run the tests, as [CONTRIBUTING.md](../CONTRIBUTING.md) says. In the menu of Studio it does not appear by itself.
 
