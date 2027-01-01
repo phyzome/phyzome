@@ -18,7 +18,7 @@ Hold Option while you let go. The first block stays, and a copy lies where you l
 
 ## Onto another track
 
-Pull the block up or down onto another track that plays notes, and the notes go there; with Option a copy does. Undo brings both tracks back. The drawn lines stay with their track. If notes lie there already, or the track is locked or has no notes of its own, nothing happens and Studio says why. In a song from before New, notes stay on their track.
+Pull the block up or down onto another track that plays notes, and the notes go there; with Option a copy does. Undo brings both tracks back. The drawn lines stay with their track. If notes lie there already, or the track is locked or has no notes of its own, nothing happens and Studio says why.
 
 ## Cut at the line
 
