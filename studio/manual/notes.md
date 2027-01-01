@@ -4,7 +4,7 @@
 
 Click a block in the song. The notes of its track are below the song, at that place. A click on another block shows that one. The X at the top right, P or Escape closes them.
 
-To write where nothing is yet, double-click an empty place in the row of a track: the notes open at that bar, with the pencil. If they are open already, they show this track, and the bars on the screen stay. It stays in the hand until you take the arrow (A). P opens the notes of the picked track anywhere.
+To write where nothing is yet, double-click an empty place in the row of a track: the notes open at that bar, with the pencil. The pencil stays in your hand until you take the arrow (A). If the notes are open already, they show this track, and the bars on the screen stay. P opens the notes of the picked track anywhere.
 
 ## The tools
 
