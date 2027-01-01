@@ -65,7 +65,13 @@ Keep the single quotation marks around notes and changes. A note is `[beat, leng
 
 ## Build
 
-You need a Mac with an Apple chip and the compiler Blood, version 0.0.19 and no other: <https://github.com/anomalyco/blood>, under Releases. Its installer takes the version: `sh install.sh --version 0.0.19`. Nothing else is fetched.
+You need a Mac with an Apple chip and the compiler Blood, version 0.0.19 and no other, from <https://github.com/anomalyco/blood>. Its installer takes the version; it puts the compiler into `.blood` in your home folder and says how to put it into your PATH:
+
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.19
+```
+
+Nothing else is fetched.
 
 From the top of the repository. This makes the program, `build/phyzome`:
 
