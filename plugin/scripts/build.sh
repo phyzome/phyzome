@@ -2,7 +2,7 @@
 # Builds the plugin: build/PHYZOME.component, the Audio Unit, and build/PHYZOME.vst3. Installs nothing and fetches nothing.
 #   plugin/scripts/build.sh [unit|vst3]      without a word both; without Steinberg's kit the Audio Unit alone, and it says so
 # The VST3 needs Steinberg's kit: VST3_SDK names its folder. Without it this says how to get it.
-# BLOOD names the compiler (version 0.0.19) if it is not in your PATH; PHYZOME_BUILD another folder than build/, not on an exFAT disk.
+# BLOOD names the compiler (version 0.0.29) if it is not in your PATH; PHYZOME_BUILD another folder than build/, not on an exFAT disk.
 set -eu
 source "${0:A:h}/common.sh"
 which_ones build "$@"

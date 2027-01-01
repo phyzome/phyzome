@@ -1,0 +1,60 @@
+namespace versions
+
+// What is different on Windows where files are concerned. Everywhere else in this program a path has / between its names.
+
+pub fn on_windows() -> bool { std.os.target() is .Windows }
+
+/// A path as somebody typed it or the system gave it, with / between its names. Elsewhere \ is a letter like any other, and nothing is changed.
+pub fn slashed(path: str) -> str { if on_windows() { slashed_windows(path) } else { path.clone() } }
+fn slashed_windows(path: str) -> str {
+    let t = path.replace("\\", "/")
+    // The long form, which the system is given anyway where it needs it.
+    if t.starts_with("//?/UNC/") { "//${t[8..t.len()]}" } else if t.starts_with("//?/") && is_drive(t[4..t.len()]) { t[4..t.len()].clone() } else { t }
+}
+// C: or what begins with C:/
+priv fn is_drive(t: str) -> bool {
+    let b = std.bytes.of_str(t)
+    if b.len() < 2u64 || b[1] != 58u8 || (b.len() > 2u64 && b[2] != 47u8) { return false }
+    (b[0] >= 65u8 && b[0] <= 90u8) || (b[0] >= 97u8 && b[0] <= 122u8)
+}
+fn is_whole(path: str) -> bool { path.starts_with("/") || (on_windows() && is_drive(path)) }
+
+/// The folder a path lies in; of C:/song it is C:/, for C: alone is another place.
+pub fn folder_of(path: str) -> str {
+    let at = try { std.text.rfind(path, "/")? } catch { std.NotFound { .. } => return "." }
+    if at == 0u64 { "/" } else if on_windows() && at == 2u64 && is_drive(path) { path[0..3].clone() } else { path[0..at].clone() }
+}
+/// This name in that folder.
+pub fn within(folder: str, name: str) -> str { if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" } }
+
+// A new or renamed file is only there for good when its folder is on the disk. Windows opens no folder for this: there whoever names a file asks for
+// that file instead, see sync_name. It is tried there all the same, for the simulated disk of the tests is one that has to be asked for folders.
+fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { err => if on_windows() && err.kind is .IsDir { return } else { fail err } }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+}
+/// Waits until a file that just got its name has it for good.
+fn sync_name(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if on_windows() {
+        let fd = std.sys.Fs.open(path, .WriteOnly)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    sync_folder(folder_of(path))?
+}
+
+/// `std.sys.Fs.rename`. On Windows somebody who only looks at a file, such as a virus scanner, can keep it from being replaced for a moment: then
+/// it is tried again, for two seconds at most.
+/// Windows has two more calls for this. ReplaceFile can end with the old file gone and the new one not yet in its place, and its word for waiting
+/// until the disk has it does nothing. MoveFileEx has such a word, but promises it only for a move that is a copy. What FlushFileBuffers does is
+/// said for the file's data, for what the disk keeps about the file, and for the disk's own memory: so that is asked afterwards, see sync_name.
+fn renamed(from: str, to: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let began = std.perf.now_ns()
+    loop {
+        let no: Option<std.sys.IoError> = try { std.sys.Fs.rename(from, to)?; .None } catch { err => .Some(err) }
+        let .Some(err) = no else { return }
+        if !on_windows() || err.kind is .NotFound || std.perf.now_ns() - began > 2000000000u64 { fail err }
+        std.time.sleep(std.time.millis(20))
+    }
+}

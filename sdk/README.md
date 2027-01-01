@@ -31,7 +31,7 @@ A song is text, not a recording: the page plays the notes itself. That is why ev
 
 ## Good to know
 
-- **Sizes**, packed with Brotli as most web servers can: `phyzome.js` 41 kB, `phyzome.wasm` 394 kB, a song 4 to 17 kB. With gzip it is about a third more.
+- **Sizes**, packed with Brotli as most web servers can: `phyzome.js` 41 kB, `phyzome.wasm` 360 kB, a song 4 to 17 kB. With gzip it is about a third more.
 - **Less movement:** who asked their system for it gets the sound and a still page. The movements are held to three flashes a second at most; measure a page of your own with `check/flash.mjs`.
 - **Tried** only in Chrome, at desk and phone size, with a slowed processor. Not on a real phone, not in Safari or Firefox.
 - **Slow phones:** a phone too slow for the song has rests in it, unless the page names a sound file with `data-sound`. `node check/record.mjs songs/X.json OUT.wav` makes it.

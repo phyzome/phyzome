@@ -487,3 +487,19 @@ test "an instrument that is not here: told, silent, kept as it is, and none is p
         std.test.assert_eq(done, done.starts_with("ok") && done.contains("lamp is silent") && !done.contains("never heard"), true)
     }
 }
+test "a name below something that is no folder is refused, and the next free name is offered where there is one" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        begun()
+        std.sys.Fs.write_atomic("/r.wav", std.bytes.of_str("x"))?
+        std.test.assert_eq("new", first(typed(["new", "/r.wav/x"], false)), "no: /r.wav/x leads through something that is no folder")
+        std.test.assert_eq("save-sound", first(typed(["save-sound", "/n", "bass", "/r.wav/x.json"], false)), "no: /r.wav/x.json leads through something that is no folder")
+        let _ = typed(["new", "/n-2"], false)
+        std.test.assert_eq("the next song", typed(["new", "/n"], false).contains("or take another name: phyzome new /n-3\n"), true)
+        for name in ["/s.json", "/s-2.json"] { let _ = typed(["save-sound", "/n", "bass", name.clone()], false) }
+        std.test.assert_eq("the next sound", typed(["save-sound", "/n", "bass", "/s.json"], false).contains("take another name: /s-3.json\n"), true)
+    }
+}
+test "a very long song is told before the work begins, and none that lasts less than half an hour" {
+    std.test.assert_eq("29 minutes", long_said(86399999, 15, ""), "")
+    std.test.assert_eq("the longest", long_said(589824000, 15, "; --bars 1-8 takes a part of it"), "wait: this is 3 h 24 min of sound; to work it out takes about 8.8 GB of memory, and a file of it 3.5 GB; --bars 1-8 takes a part of it")
+}

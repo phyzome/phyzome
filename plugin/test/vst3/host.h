@@ -13,6 +13,14 @@ static double now_us(void) { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_I
 static void put_in(NSString *path) { if (!v_load(path)) { puts("not loaded"); exit(2); } ready = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:[path stringByAppendingPathComponent:@"Contents/Resources/ready.json"]] options:0 error:nil]; }
 static bool start(Host *h, double rate, UInt32 slice) { return v_start(h, rate, slice); }
 static void stop(Host *h) { v_stop(h); }
+// What a thread asks memory for while it makes a slice. The system calls these two for every piece; nobody else here has set them.
+typedef void Logger(uint32_t what, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uint32_t skip);
+extern Logger *malloc_logger, *__syscall_logger;
+static _Atomic(pthread_t) slicing; static atomic_int asked; // no variable of the thread: a new thread asks memory for that, and would come here for ever
+static void counts(uint32_t what, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uint32_t skip) { if (pthread_self() == atomic_load(&slicing) && what & (2 | 16)) atomic_fetch_add(&asked, 1); }
+static void around(bool begins) { atomic_store(&slicing, begins ? pthread_self() : NULL); }
+static void count_from_here(void) { v_around = around; malloc_logger = __syscall_logger = counts; atomic_store(&asked, 0); }
+static int counted(void) { return atomic_load(&asked); } // they stay set: another thread may be about to call them
 typedef struct { Host *h; UInt32 n; float *l, *r; } Pull;
 static void *pull(void *v) { Pull *p = v; double a = now_us(); v_slice(p->h, p->n, p->l, p->r); double us = now_us() - a; p->h->sum += us; p->h->slices++; if (us > p->h->worst) p->h->worst = us; return NULL; }
 // So many frames, in slices, each from a new thread if `hop` (with 512 KB of stack, as a host's threads have).

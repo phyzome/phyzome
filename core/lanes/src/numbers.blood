@@ -1,0 +1,467 @@
+// Sine, cosine and powers as they always were.
+//
+// These are the functions of Blood 0.0.19, letter for letter; only the names of the seven at the top are others. Blood 0.0.24
+// and later ones work them out in another way, and the last digit is another one. That is enough to change a song: where a part
+// stands between left and right, the sway of a tape, a pitch. A song that exists must go on sounding the same, so the
+// engine asks here and never `std` for these seven. `numbers_tests.blood` holds them.
+//
+// Copyright (c) 2026 Anomaly, MIT licence: command/licences/language.txt.
+namespace lanes
+
+pub fn sin64(x: f64) -> f64 {
+    let a: f64 = x.abs()
+    if a < CODY_WAITE_LIMIT64 {
+        let (q, r): (i64, f64) = reduce_small64(x)
+        sin_quadrant64(q, r)
+    } else if a < std.f64.INFINITY {
+        let (q, r, _): (i64, f64, f64) = reduce_large_hilo64(a)
+        let v: f64 = sin_quadrant64(q, r)
+        if x < 0.0 { -v } else { v }
+    } else {
+        std.f64.NAN
+    }
+}
+pub fn cos64(x: f64) -> f64 {
+    let a: f64 = x.abs()
+    if a < CODY_WAITE_LIMIT64 {
+        let (q, r): (i64, f64) = reduce_small64(x)
+        cos_quadrant64(q, r)
+    } else if a < std.f64.INFINITY {
+        let (q, r, _): (i64, f64, f64) = reduce_large_hilo64(a)
+        cos_quadrant64(q, r)
+    } else {
+        std.f64.NAN
+    }
+}
+@overflow(wrap)
+pub fn exp64(x: f64) -> f64 {
+    let ax: u64 = x.to_bits() & 0x7fff_ffff_ffff_ffffu64
+    if ax >= 0x4086_2e00_0000_0000u64 {
+        if ax > std.f64.INF { return x }
+        if x > 709.782_712_893_384 { return std.f64.from_bits(std.f64.INF) }
+        if x < -745.133_219_101_941_2 { return 0.0 }
+    }
+    let z: f64 = x * 1.442_695_040_888_963_4 + ROUND_MAGIC64
+    let kf: f64 = z - ROUND_MAGIC64
+    scale_exp64(exp_kernel64(((x - kf * LN2_HI) - kf * LN2_MID) - kf * LN2_LO), z)
+}
+@overflow(wrap)
+pub fn exp2_64(x: f64) -> f64 {
+    let ax: u64 = x.to_bits() & 0x7fff_ffff_ffff_ffffu64
+    if ax >= 0x4090_0000_0000_0000u64 {
+        if ax > std.f64.INF { return x }
+        if x >= 1024.0 { return std.f64.from_bits(std.f64.INF) }
+        if x <= -1075.0 { return 0.0 }
+    }
+    let z: f64 = x + ROUND_MAGIC64
+    let kf: f64 = z - ROUND_MAGIC64
+    scale_exp64(exp_kernel64((x - kf) * 0.693_147_180_559_945_3), z)
+}
+@budget(max_heap_allocs: 0) @overflow(wrap)
+pub fn expm1_64(x: f64) -> f64 {
+    let u: u64 = x.to_bits()
+    let mag: u64 = u & 0x7fff_ffff_ffff_ffffu64
+    let sign: bool = (u >> 63u64) != 0u64
+    if mag - EXPM1_TINY_BITS >= EXPM1_NEG_SAT_BITS - EXPM1_TINY_BITS {
+        if mag > std.f64.INF || mag < EXPM1_TINY_BITS { return x }
+        if sign { return -1.0 }
+        if mag >= EXPM1_OVF_BITS { return std.f64.INFINITY }
+    }
+    let (hi, lo): (f64, f64) = expm1_dd64(x, mag, sign, false)
+    hi + lo
+}
+@overflow(wrap)
+pub fn sin32(x: f32) -> f32 {
+    let ax: u32 = x.to_bits() & 0x7fff_ffffu32
+    if ax - 0x3980_0000u32 < 0x0c9c_4000u32 {
+        let q: i32 = quadrant32(x)
+        sin_quadrant32(q, reduced32(x, q))
+    } else if ax < 0x3980_0000u32 {
+        flush32(x)
+    } else if ax < std.f32.INF {
+        sin_large32(x)
+    } else {
+        x - x
+    }
+}
+@overflow(wrap)
+pub fn cos32(x: f32) -> f32 {
+    let ax: u32 = x.to_bits() & 0x7fff_ffffu32
+    if ax - 0x0080_0000u32 < 0x459c_4000u32 {
+        let q: i32 = quadrant32(x)
+        cos_quadrant32(q, reduced32(x, q))
+    } else if ax < 0x0080_0000u32 {
+        1.0
+    } else if ax < std.f32.INF {
+        cos_large32(x)
+    } else {
+        x - x
+    }
+}
+
+priv const CODY_WAITE_LIMIT64: f64 = 67_108_864.0;
+priv const LN2_MID: f64 = 5.545_926_273_775_592e-9;
+priv const LN2_HI: f64 = 0.693_147_175_014_019;
+priv const LN2_LO: f64 = 2.319_046_813_846_299_6e-17;
+priv const ROUND_MAGIC64: f64 = 6_755_399_441_055_744.0;
+priv const EXPM1_NEG_SAT_BITS: u64 = 0x4043_687a_9f1a_f2b1u64;
+priv const EXPM1_TINY_BITS: u64 = 0x3c90_0000_0000_0000u64;
+priv const EXPM1_OVF_BITS: u64 = 0x4086_2e42_fefa_39f0u64;
+priv const TWO_OVER_PI64: [u32; 38] = [
+    0xa2f9_836eu32, 0x4e44_1529u32, 0xfc27_57d1u32, 0xf534_ddc0u32, 0xdb62_9599u32, 0x3c43_9041u32,
+    0xfe51_63abu32, 0xdebb_c561u32, 0xb724_6e3au32, 0x424d_d2e0u32, 0x0649_2eeau32, 0x09d1_921cu32,
+    0xfe1d_eb1cu32, 0xb129_a73eu32, 0xe882_35f5u32, 0x2ebb_4484u32, 0xe99c_7026u32, 0xb45f_7e41u32,
+    0x3991_d639u32, 0x8353_39f4u32, 0x9c84_5f8bu32, 0xbdf9_283bu32, 0x1ff8_97ffu32, 0xde05_980fu32,
+    0xef2f_118bu32, 0x5a0a_6d1fu32, 0x6d36_7ecfu32, 0x27cb_09b7u32, 0x4f46_3f66u32, 0x9e5f_ea2du32,
+    0x7527_bac7u32, 0xebe5_f17bu32, 0x3d07_39f7u32, 0x8a52_92eau32, 0x6bfb_5fb1u32, 0x1f8d_5d08u32,
+    0x5603_3046u32, 0xfc7b_6babu32,
+];
+priv const EXPM1_Q1_BITS: u64 = 0xbfa1_1111_1111_10f4u64;
+priv const EXPM1_Q3_BITS: u64 = 0xbf14_ce19_9eaa_dbb7u64;
+priv const EXPM1_LN2_HI_BITS: u64 = 0x3fe6_2e42_fee0_0000u64;
+priv const EXPM1_LN2_LO_BITS: u64 = 0x3dea_39ef_3579_3c76u64;
+priv const EXPM1_Q2_BITS: u64 = 0x3f5a_01a0_19fe_5585u64;
+priv const EXPM1_Q4_BITS: u64 = 0x3ed0_cfca_86e6_5239u64;
+priv const EXPM1_THREE_HALF_LN2_BITS: u64 = 0x3ff0_a2b2_3f3b_ab73u64;
+priv const EXPM1_Q5_BITS: u64 = 0xbe8a_fdb7_6e09_c32du64;
+priv const EXPM1_HALF_LN2_BITS: u64 = 0x3fd6_2e42_fefa_39efu64;
+priv const IVLN2_FULL_BITS: u64 = 0x3ff7_1547_652b_82fe;
+priv const HALF_PI_3: f64 = 5.721_188_709_663_575e-18;
+priv const HALF_PI_4: f64 = 1.644_625_693_632_425_8e-26;
+priv const HALF_PI_2: f64 = 9.920_935_739_593_517e-10;
+priv const HALF_PI_1: f64 = 1.570_796_325_802_803;
+
+@cold
+priv fn sin_large32(x: f32) -> f32 {
+    let (q, r): (i32, f32) = reduce_large32(x.abs())
+    let v: f32 = sin_quadrant32(q, r)
+    if x < 0.0 {
+        -v
+    } else {
+        v
+    }
+}
+@inline @overflow(wrap)
+priv fn sin_quadrant32(q: i32, r: f32) -> f32 {
+    sin_cos_quadrant32(q, r).0
+}
+priv fn flush32(x: f32) -> f32 {
+    let b: u32 = x.to_bits() & (std.f32.SIGN - 1)
+    if b == 0 || b >= std.f32.EXP {
+        x
+    } else {
+        std.f32.from_bits(x.to_bits() & std.f32.SIGN)
+    }
+}
+@inline
+priv fn reduced32(x: f32, q: i32) -> f32 {
+    let qf: f32 = q.to_f32();
+    ((x - qf * 1.570_312_5) - qf * 0.000_483_751_296_997_070_312_5) - qf * 0.000_000_075_497_899_548_918_82
+}
+@inline
+priv fn quadrant32(x: f32) -> i32 {
+    let y: f32 = x * 0.636_619_77;
+    (if y < 0.0 { y - 0.5 } else { y + 0.5 }).to_i32()
+}
+@cold
+priv fn cos_large32(x: f32) -> f32 {
+    let (q, r): (i32, f32) = reduce_large32(x.abs())
+    cos_quadrant32(q, r)
+}
+@inline @overflow(wrap)
+priv fn cos_quadrant32(q: i32, r: f32) -> f32 {
+    sin_cos_quadrant32(q, r).1
+}
+@inline
+priv fn reduce_small64(x: f64) -> (i64, f64) {
+    let q: i64 = quadrant64(x);
+    (q, reduced64(x, q))
+}
+@cold @overflow(wrap)
+priv fn reduce_large_hilo64(a: f64) -> (i64, f64, f64) {
+    let u: u64 = a.to_bits()
+    let p: i64 = ((u >> 52u64) & 0x7ffu64).to_i64() - 1075i64
+    let m: u64 = (u & 0x000f_ffff_ffff_ffffu64) | 0x0010_0000_0000_0000u64
+    let m_lo: u64 = m & 0xffff_ffffu64
+    let m_hi: u64 = m >> 32u64
+    let w0: u64 = if p >= 34i64 { ((p - 2i64) / 32i64).to_u64() } else { 0u64 }
+    let prod: [u32; 10] = [0u32; 10]
+    let carry: u64 = 0u64
+    for r in 0u64..8u64 {
+        let j: u64 = 7u64 - r
+        let v: u64 = m_lo * TWO_OVER_PI64[w0 + j].to_u64() + carry
+        prod[j + 2u64] = (v & 0xffff_ffffu64).to_u32()
+        carry = v >> 32u64
+    }
+    prod[1] = carry.to_u32()
+    carry = 0u64
+    for r in 0u64..8u64 {
+        let j: u64 = 7u64 - r
+        let v: u64 = prod[j + 1u64].to_u64() + m_hi * TWO_OVER_PI64[w0 + j].to_u64() + carry
+        prod[j + 1u64] = (v & 0xffff_ffffu64).to_u32()
+        carry = v >> 32u64
+    }
+    prod[0] = carry.to_u32()
+    let bp: u64 = (32i64 * (w0.to_i64() + 8i64) - p).to_u64()
+    let q0: i64 = (bits_at64(prod, bp) & 3u64).to_i64()
+    let f_hi: u64 = bits_at64(prod, bp - 64u64)
+    let f_lo: u64 = bits_at64(prod, bp - 128u64)
+    if (f_hi >> 63u64) == 1u64 {
+        let new_lo: u64 = std.u64.wrapping_sub(0u64, f_lo)
+        let borrow: u64 = if f_lo == 0u64 { 0u64 } else { 1u64 }
+        let new_hi: u64 = std.u64.wrapping_sub(std.u64.wrapping_sub(0u64, f_hi), borrow)
+        let (rh, rl): (f64, f64) = frac_to_rad_hilo64(new_hi, new_lo);
+        ((q0 + 1i64) & 3i64, -rh, -rl)
+    } else {
+        let (rh, rl): (f64, f64) = frac_to_rad_hilo64(f_hi, f_lo);
+        (q0, rh, rl)
+    }
+}
+priv fn sin_quadrant64(q: i64, r: f64) -> f64 {
+    let k: i64 = q & 3
+    let v: f64 = if k == 0 || k == 2 { sin_kernel64(r) } else { cos_kernel64(r) }
+    if k < 2 { v } else { -v }
+}
+@overflow(wrap)
+priv fn cos_quadrant64(q: i64, r: f64) -> f64 {
+    let k: i64 = q & 3
+    let v: f64 = if (k & 1) == 0 { cos_kernel64(r) } else { sin_kernel64(r) }
+    if ((k + 1i64) & 2i64) != 0i64 { -v } else { v }
+}
+@inline(always) @overflow(wrap)
+priv fn scale_exp64(p: f64, z: f64) -> f64 {
+    let k: i64 = (z.to_bits() - 0x4338_0000_0000_0000u64).to_i64()
+    if (k + 1022i64).to_u64() <= 2045u64 {
+        p * pow2_64_fast(k)
+    } else {
+        let k1: i64 = if k < -1022i64 { -1022i64 } else { 1023i64 }
+        pow2_64_fast(k1) * (p * pow2_64_fast(k - k1))
+    }
+}
+@inline(always)
+priv fn exp_kernel64(r: f64) -> f64 {
+    1.0 + expm1_kernel64(r)
+}
+@inline(always) @overflow(wrap)
+priv fn expm1_dd64(x: f64, mag: u64, sign: bool, need_lo: bool) -> (f64, f64) {
+    let (k, r, c): (i64, f64, f64) = if mag > EXPM1_HALF_LN2_BITS {
+        let ln2_hi: f64 = std.f64.from_bits(EXPM1_LN2_HI_BITS)
+        let ln2_lo: f64 = std.f64.from_bits(EXPM1_LN2_LO_BITS)
+        let (ki, hi, lo): (i64, f64, f64) = if mag < EXPM1_THREE_HALF_LN2_BITS {
+            if !sign { (1i64, x - ln2_hi, ln2_lo) } else { (-1i64, x + ln2_hi, -ln2_lo) }
+        } else {
+            let z: f64 = std.f64.from_bits(IVLN2_FULL_BITS) * x + ROUND_MAGIC64
+            let kn: i64 = (z.to_bits() - 0x4338_0000_0000_0000u64).to_i64()
+            let t: f64 = z - ROUND_MAGIC64;
+            (kn, x - t * ln2_hi, t * ln2_lo)
+        }
+        let rr: f64 = hi - lo;
+        (ki, rr, (hi - rr) - lo)
+    } else {
+        (0i64, x, 0.0)
+    }
+
+    let hfx: f64 = 0.5 * r
+    let hxs: f64 = r * hfx
+    let q1: f64 = std.f64.from_bits(EXPM1_Q1_BITS)
+    let q2: f64 = std.f64.from_bits(EXPM1_Q2_BITS)
+    let q3: f64 = std.f64.from_bits(EXPM1_Q3_BITS)
+    let q4: f64 = std.f64.from_bits(EXPM1_Q4_BITS)
+    let q5: f64 = std.f64.from_bits(EXPM1_Q5_BITS)
+    let r1: f64 = 1.0 + hxs * (q1 + hxs * (q2 + hxs * (q3 + hxs * (q4 + hxs * q5))))
+    let t: f64 = 3.0 - r1 * hfx
+    let e0: f64 = hxs * ((r1 - t) / (6.0 - r * t))
+    if k == 0i64 {
+        let d0: f64 = hxs - r * e0
+        return if need_lo { two_sum64(r, d0) } else { (r + d0, 0.0) }
+    }
+    let e: f64 = (r * (e0 - c) - c) - hxs
+    if (k - 1i64).to_u64() < 19u64 {
+        let (s_hi, s_lo): (f64, f64) = two_sum64(1.0 - pow2_64_fast(-k), r)
+        let scale: f64 = pow2_64_fast(k)
+        if !need_lo {
+            return ((s_hi + (s_lo - e)) * scale, 0.0)
+        }
+        let (p_hi, p_lo): (f64, f64) = two_sum64(s_hi, s_lo - e)
+        return (p_hi * scale, p_lo * scale)
+    }
+    let (s_hi, s_lo): (f64, f64) = two_sum64(1.0, r)
+    let (p_hi, p_lo): (f64, f64) = two_sum64(s_hi, s_lo - e)
+    if k == 1024i64 {
+        let half: f64 = pow2_64_fast(1023i64)
+        return ((p_hi * 2.0) * half, (p_lo * 2.0) * half)
+    }
+    let scale: f64 = pow2_64_fast(k)
+    let (out_hi, out_lo): (f64, f64) = two_sum64(p_hi * scale, -1.0)
+    if need_lo { two_sum64(out_hi, out_lo + p_lo * scale) } else { (out_hi + (out_lo + p_lo * scale), 0.0) }
+}
+@cold
+priv fn reduce_large32(a: f32) -> (i32, f32) {
+    let t: [u32; 7] = two_over_pi_times32(a)
+    let e: u32 = a.to_bits() >> 23
+    let frac: u64 = bits_at32(t, 278 - e)
+    let q: i32 = (bits_at32(t, 342 - e) & 3).to_i32()
+    if (frac >> 63) == 1 {
+        (q + 1, -times_half_pi32(std.u64.wrapping_sub(0, frac)))
+    } else {
+        (q, times_half_pi32(frac))
+    }
+}
+@inline @overflow(wrap)
+priv fn sin_cos_quadrant32(q: i32, r: f32) -> (f32, f32) {
+    let k: u32 = (q & 3i32).to_u32()
+    let sb: u32 = sin_kernel32(r).to_bits()
+    let cb: u32 = cos_kernel32(r).to_bits()
+    let swap: u32 = 0u32 - (k & 1u32)
+    let diff: u32 = (sb ^ cb) & swap;
+    (
+        std.f32.from_bits((sb ^ diff) ^ ((k & 2u32) << 30u32)),
+        std.f32.from_bits((cb ^ diff) ^ (((k + 1u32) & 2u32) << 30u32)),
+    )
+}
+priv fn reduced64(x: f64, q: i64) -> f64 {
+    let qf: f64 = q.to_f64();
+    (((x - qf * HALF_PI_1) - qf * HALF_PI_2) - qf * HALF_PI_3) - qf * HALF_PI_4
+}
+priv fn quadrant64(x: f64) -> i64 {
+    let y: f64 = x * 0.636_619_772_367_581_4;
+    (if y < 0.0 { y - 0.5 } else { y + 0.5 }).to_i64()
+}
+@overflow(wrap)
+priv fn frac_to_rad_hilo64(f_hi: u64, f_lo: u64) -> (f64, f64) {
+    if f_hi == 0u64 && f_lo == 0u64 { return (0.0, 0.0) }
+    let (lz, nhi, nlo): (u64, u64, u64) = if f_hi != 0u64 {
+        let z: u64 = std.u64.leading_zeros(f_hi)
+        if z == 0u64 { (0u64, f_hi, f_lo) } else { (z, (f_hi << z) | (f_lo >> (64u64 - z)), f_lo << z) }
+    } else {
+        let z2: u64 = std.u64.leading_zeros(f_lo);
+        (64u64 + z2, f_lo << z2, 0u64)
+    }
+    let a: f64 = (nhi >> 38u64).to_f64() * pow2_64_fast(-26i64)
+    let b: f64 = ((nhi >> 12u64) & 0x3ff_ffffu64).to_f64() * pow2_64_fast(-52i64)
+    let c: f64 = (((nhi & 0xfffu64) << 14u64) | (nlo >> 50u64)).to_f64() * pow2_64_fast(-78i64)
+    let hi: f64 = a * HALF_PI_1
+    let (m_hi, m_lo): (f64, f64) = two_sum64(a * HALF_PI_2, b * HALF_PI_1)
+    let tail: f64 = m_lo + ((a * HALF_PI_3 + b * HALF_PI_2) + c * HALF_PI_1)
+    let (s_hi, s_lo): (f64, f64) = two_sum64(hi, m_hi)
+    let (r_hi, r_lo): (f64, f64) = two_sum64(s_hi, s_lo + tail)
+    let scale: f64 = pow2_64_fast(-lz.to_i64());
+    (r_hi * scale, r_lo * scale)
+}
+@overflow(wrap)
+priv fn bits_at64(prod: [u32; 10], at: u64) -> u64 {
+    let wi: u64 = at >> 5u64
+    let s: u64 = at & 31u64
+    let lo: u64 = prod[9u64 - wi].to_u64()
+    let mid: u64 = prod[8u64 - wi].to_u64()
+    if s == 0u64 {
+        lo | (mid << 32u64)
+    } else {
+        let hi: u64 = if wi < 8u64 { prod[7u64 - wi].to_u64() } else { 0u64 };
+        (lo >> s) | (mid << (32u64 - s)) | (hi << (64u64 - s))
+    }
+}
+priv fn sin_kernel64(r: f64) -> f64 {
+    let z: f64 = r * r
+    let p: f64 = 1.0 - z * (0.16666666666666666 - z * (0.008333333333333333
+        - z * (0.0001984126984126984 - z * (0.0000027557319223985893
+            - z * (0.00000002505210838544172 - z * (1.6059043836821613e-10
+                - z * 7.647163731819817e-13))))))
+    r * p
+}
+priv fn cos_kernel64(r: f64) -> f64 {
+    let z: f64 = r * r
+    1.0 - z * (0.5 - z * (0.041666666666666664 - z * (0.001388888888888889
+        - z * (0.0000248015873015873 - z * (0.0000002755731922398589
+            - z * (0.00000000208767569878681 - z * (1.1470745597729725e-11
+                - z * 4.779477332387385e-14)))))))
+}
+@inline(always) @overflow(wrap)
+priv fn pow2_64_fast(k: i64) -> f64 {
+    std.f64.from_bits((k + 1023i64).to_u64() << 52u64)
+}
+@inline(always)
+priv fn expm1_kernel64(r: f64) -> f64 {
+    let z: f64 = r * r
+    let z2: f64 = z * z
+    let a: f64 = 0.5 + r * 0.166_666_666_666_666_66
+    let b: f64 = 0.041_666_666_666_666_664 + r * 0.008_333_333_333_333_333
+    let c: f64 = 0.001_388_888_888_888_889 + r * 0.000_198_412_698_412_698_4
+    let d: f64 = 0.000_024_801_587_301_587_3 + r * 0.000_002_755_731_922_398_589_3
+    let e: f64 = 0.000_000_275_573_192_239_858_9 + r * 0.000_000_025_052_108_385_441_72
+    let f: f64 = 0.000_000_002_087_675_698_786_81 + r * 0.000_000_000_160_590_438_368_216_15
+    let z3: f64 = z2 * z
+    let lo: f64 = z * (a + z * b)
+    let hi: f64 = z2 * (z * (c + z * d) + z3 * (e + z * f))
+    r + (lo + hi)
+}
+@inline
+priv fn two_sum64(a: f64, b: f64) -> (f64, f64) {
+    let s: f64 = a + b
+    let v: f64 = s - a;
+    (s, (a - (s - v)) + (b - v))
+}
+priv fn two_over_pi_times32(x: f32) -> [u32; 7] {
+    let m: u64 = (x.to_bits() & std.f32.MANTISSA).to_u64() | std.f32.EXP.to_u64()
+    let t: [u32; 7] = [0; 7]
+    let carry: u64 = 0
+    mul_word32(mut t, 0, m, 0x3c43_9041, mut carry)
+    mul_word32(mut t, 1, m, 0xdb62_9599, mut carry)
+    mul_word32(mut t, 2, m, 0xf534_ddc0, mut carry)
+    mul_word32(mut t, 3, m, 0xfc27_57d1, mut carry)
+    mul_word32(mut t, 4, m, 0x4e44_1529, mut carry)
+    mul_word32(mut t, 5, m, 0xa2f9_836e, mut carry)
+    t[6] = carry.to_u32()
+    t
+}
+@overflow(wrap)
+priv fn times_half_pi32(g: u64) -> f32 {
+    if g == 0u64 { return 0.0 }
+    let lz: u64 = std.u64.leading_zeros(g)
+    let gn: u64 = g << lz
+    let a: f32 = ((gn >> 52) & 4095).to_f32()
+    let b: f32 = ((gn >> 40) & 4095).to_f32()
+    let c: f32 = ((gn >> 28) & 4095).to_f32()
+    let d: f32 = ((gn >> 16) & 4095).to_f32()
+    let hi: f32 = a * 3.834_962_844_848_633e-4
+    let mid: f32 = b * 9.362_702_257_931_232e-8 + a * -1.087_300_915_969_535_7e-9
+    let lo: f32 = (c * 2.285_815_980_940_242_3e-11 + a * -2.125_521_980_644_862_2e-13)
+        + (b * -2.654_543_251_878_749_3e-13 + d * 5.580_605_422_217_388_4e-15)
+    let tail: f32 = c * -6.480_818_486_032_103e-17
+        + (b * -5.189_262_648_058_745_6e-17 + a * 1.519_238_294_195_313e-17);
+    (hi + (mid + (lo + tail))) * std.f32.from_bits((127u32 - lz.to_u32()) << 23u32)
+}
+priv fn bits_at32(t: [u32; 7], at: u32) -> u64 {
+    let w: u64 = (at >> 5).to_u64()
+    let s: u32 = at & 31
+    let lo: u32 = if w < 7 { t[w] } else { 0 }
+    let mid: u32 = if w < 6 { t[w + 1] } else { 0 }
+    let high: u32 = if w < 5 { t[w + 2] } else { 0 }
+    if s == 0 {
+        lo.to_u64() | (mid.to_u64() << 32)
+    } else {
+        (lo >> s).to_u64()
+            | (mid.to_u64() << (32u32 - s).to_u64())
+            | (high.to_u64() << (64u32 - s).to_u64())
+    }
+}
+@inline
+priv fn cos_kernel32(r: f32) -> f32 {
+    let z: f32 = r * r
+    let hi: f32 = z * 0.041_666_668 - 0.5
+    let mid: f32 = 0.000_024_801_587 - z * 0.000_000_275_573_19
+    let lo: f32 = z * mid - 0.001_388_888_9
+    1.0 + z * (z * z * lo + hi)
+}
+@inline
+priv fn sin_kernel32(r: f32) -> f32 {
+    let z: f32 = r * r
+    let hi: f32 = z * 0.008_333_333_3 - 0.166_666_67
+    let lo: f32 = z * 0.000_002_755_731_9 - 0.000_198_412_7
+    r + (r * z) * (z * z * lo + hi)
+}
+priv fn mul_word32(mut t: [u32; 7], at: u64, m: u64, w: u32, mut carry: u64) {
+    let v: u64 = m * w.to_u64() + carry
+    t[at] = (v & 4_294_967_295).to_u32()
+    carry = v >> 32
+}

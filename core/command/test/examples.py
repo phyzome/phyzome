@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs every example the program shows, with the program itself: in help, in every page of the guide, and in every way that help finds.
 
-  python3 -I command/test/examples.py PHYZOME EMPTY_FOLDER
+  python3 -I command/test/examples.py PHYZOME EMPTY_FOLDER          on Windows: python -I -X utf8 ...
 
 Nothing is played. Each example of a page follows the ones before it, in one folder, as somebody who works through the page would do it.
 """
@@ -99,7 +99,7 @@ for page in pages:
     for words in commands_in(text):
         if words[0] == "python3":
             ran += 1
-            done = subprocess.run([sys.executable, "-I", *words[1:]], cwd=folder, capture_output=True, text=True)
+            done = subprocess.run([sys.executable, "-I", "-X", "utf8", *words[1:]], cwd=folder, capture_output=True, text=True)
             told.append(done.stdout)
             if done.returncode or not done.stdout:
                 bad.append(f"{page}: {' '.join(words)}: {done.stderr[-300:]}")

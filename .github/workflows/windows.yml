@@ -1,0 +1,136 @@
+# The command line for Windows, built and tried. Nothing is published, and there are no secrets in it.
+# These machines cost money: it runs only when .github/try-windows.txt is changed, which is done once many changes have come together.
+# That file names after "run:" what is wanted, of: sound examples together killed only package arm tests. The tests of all packages take a quarter of
+# an hour; arm needs package.
+name: windows
+on:
+  push:
+    branches: [next-windows, next, "release-*"]
+    paths: [.github/try-windows.txt]
+permissions:
+  contents: read
+concurrency:
+  group: windows
+  cancel-in-progress: true
+env:
+  # From SHA256SUMS.txt of the release v0.0.29.
+  BLOOD_LINUX: 9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083
+  BLOOD_WINDOWS: d171ec135ccffc0ef69a218c25bcb349578775ad614adc26799cbc832d1388bb
+  BLOOD_FROM: https://github.com/anomalyco/blood/releases/download/v0.0.29
+jobs:
+  objects:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs: { run: "${{ steps.asked.outputs.run }}" }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: done
+        with: { path: out, key: "windows-objects-0.0.29-${{ hashFiles('core/**/*.blood', 'sounds/**', 'core/scripts/for-windows.sh') }}" }
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: steps.done.outputs.cache-hit != 'true'
+        with: { path: ~/blood, key: blood-0.0.29-linux-x86_64 }
+      - name: The compiler, as it was published, and phyzome
+        if: steps.done.outputs.cache-hit != 'true'
+        run: |
+          [ -d ~/blood ] || { mkdir ~/blood; curl -fsSL --retry 3 -o it.tar.gz "$BLOOD_FROM/blood-0.0.29-linux-x86_64.tar.gz"
+            echo "$BLOOD_LINUX  it.tar.gz" | sha256sum -c -; tar -xzf it.tar.gz -C ~/blood; rm it.tar.gz; }
+          export BLOOD="$(find ~/blood -type f -name blood -perm -u+x | head -n 1)"; "$BLOOD" --version; clang --version | head -n 1
+          cd core && scripts/for-windows.sh command.main "$PWD/../out/phyzome"
+      - id: asked
+        run: grep '^run:[a-z ]*$' .github/try-windows.txt | sed 's/^run:/run=/; s/ /,/g; s/$/,/' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: objects, path: out, retention-days: 2 }
+  windows:
+    needs: objects
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults: { run: { shell: pwsh } }
+    env: { PYTHONUTF8: "1" }
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: objects, path: out }
+      - name: Link phyzome
+        run: |
+          core\scripts\link-windows.ps1 out\phyzome "$PWD\phyzome.exe"
+          .\phyzome.exe version
+      - name: The same sound as on the Mac
+        if: ${{ !cancelled() && contains(needs.objects.outputs.run, ',sound,') }}
+        run: python -I core/command/test/same_sound.py "$PWD\phyzome.exe" "$env:RUNNER_TEMP\sound"
+      - name: Every example of the help and the pages
+        if: ${{ !cancelled() && contains(needs.objects.outputs.run, ',examples,') }}
+        run: python -I -X utf8 core/command/test/examples.py "$PWD\phyzome.exe" "$env:RUNNER_TEMP\examples"
+      - name: Two programs at once
+        if: ${{ !cancelled() && contains(needs.objects.outputs.run, ',together,') }}
+        run: python -I core/command/test/together.py "$PWD\phyzome.exe" "$env:RUNNER_TEMP\together"
+      - name: Killed while saving
+        if: ${{ !cancelled() && contains(needs.objects.outputs.run, ',killed,') }}
+        timeout-minutes: 5
+        run: python -I core/command/test/killed.py "$PWD\phyzome.exe" "$env:RUNNER_TEMP\killed" 200
+      - name: What only Windows has
+        if: ${{ !cancelled() && contains(needs.objects.outputs.run, ',only,') }}
+        timeout-minutes: 10
+        run: python -I -X utf8 core/command/test/windows.py "$PWD\phyzome.exe" "$env:RUNNER_TEMP\only"
+      - name: Package and install line, as a new user
+        if: ${{ !cancelled() && contains(needs.objects.outputs.run, ',package,') }}
+        timeout-minutes: 12
+        run: |
+          Start-Transcript "$env:RUNNER_TEMP\package.txt" | Out-Null
+          core\command\test\windows-install.ps1 "$PWD\phyzome.exe" "$env:RUNNER_TEMP\install"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() && contains(needs.objects.outputs.run, ',package,') }}
+        with: { name: package, path: "${{ runner.temp }}/install/one\n${{ runner.temp }}/package.txt", retention-days: 7 }
+  # The same package on Windows for ARM, which translates it while it runs.
+  arm:
+    needs: [objects, windows]
+    if: ${{ !cancelled() && contains(needs.objects.outputs.run, ',arm,') }}
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: package, path: package }
+      - name: Installed from the archive
+        run: |
+          "$([Environment]::OSVersion.VersionString), $([Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
+          Expand-Archive (Get-Item package\install\one\web\releases\*\*.zip) it
+          powershell -NoProfile -ExecutionPolicy Bypass -File (Get-Item it\*\install.ps1).FullName "$PWD\in"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          in\bin\phyzome.exe version
+      - name: The same sound as on the Mac
+        run: python -I core/command/test/same_sound.py "$PWD\in\bin\phyzome.exe" "$env:RUNNER_TEMP\sound"
+  # The tests of all packages, by the compiler for Windows itself.
+  tests:
+    needs: objects
+    if: contains(needs.objects.outputs.run, ',tests,')
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with: { path: blood, key: blood-0.0.29-windows-x86_64 }
+      - name: The compiler, as it was published
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          if (-not (Test-Path blood)) {
+              Invoke-WebRequest "$env:BLOOD_FROM/blood-0.0.29-windows-x86_64.zip" -OutFile it.zip
+              if ((Get-FileHash it.zip).Hash -ne $env:BLOOD_WINDOWS) { throw 'not what was published' }
+              Expand-Archive it.zip blood; Remove-Item it.zip
+          }
+          $b = (Get-ChildItem blood -Recurse -Filter blood.exe | Select-Object -First 1).FullName; & $b --version; "BLOOD=$b" >> $env:GITHUB_ENV
+      - name: Tests
+        env: { BLOOD_QUERY_V2_COLD: "1", BLOOD_TEST_TIMEOUT_MS: "600000" }
+        run: |
+          cd core; & $env:BLOOD test --release --db "$env:RUNNER_TEMP\db" 2>&1 | Tee-Object said.txt | Select-Object -Last 400
+          $ended = $LASTEXITCODE; if ($ended -ne 0) { exit $ended }
+          if (-not (Select-String -Path said.txt -Pattern 'passed=[1-9][0-9]* .*refused=0')) { throw 'no test ran' }

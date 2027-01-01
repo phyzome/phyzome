@@ -18,21 +18,37 @@ priv const MOST_TEXT: u64 = 67108864
 fn is_dir(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind == .Dir } catch { std.sys.IoError { .. } => false } }
 fn is_there(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
 fn last_of(path: str) -> str { let w = path.split("/"); let t = ""; for x in w { if x != "" { t = x.clone() } }; t }
-fn folder_of(path: str) -> str { let i = std.text.rfind(path, "/") catch { _ => return "." }; if i == 0 { "/" } else { path[0..i].clone() } }
+fn folder_of(path: str) -> str { versions.folder_of(path) }
+/// Windows takes some names for devices, drives or streams of another file, or changes them, and what is written there is lost: these are refused.
+fn can_be_made(path: str) fails { No } {
+    if versions.on_windows() { if folder.no_windows_name(path) is .Some(name) { fail no(path, "has a name in it that Windows cannot keep: $name", "none of < > : \" | ? * in a name, no point or space at its end, no more than 255 letters, and not CON, PRN, AUX, NUL, COM1 to COM9 or LPT1 to LPT9", "take another name") } }
+}
 /// The whole path, also of a file that is not there yet.
 fn full(path: str) -> str needs { std.sys.Fs } {
-    let base = try { std.sys.Fs.resolve(folder_of(path))? } catch { std.sys.IoError { .. } => return path.clone() }
-    if base == "/" { "/${last_of(path)}" } else { "$base/${last_of(path)}" }
+    let base = try { versions.slashed(std.sys.Fs.resolve(folder_of(path))?) } catch { std.sys.IoError { .. } => return path.clone() }
+    versions.within(base, last_of(path))
 }
 fn file_text(path: str) -> str needs { std.sys.Fs } fails { No } {
     let b = std.sys.Fs.read_regular_bounded(path, MOST_TEXT) catch { std.sys.IoError { kind, .. } => fail no(path, why_not(kind), "", "check the path") }
     b.to_str() catch { _ => fail no(path, "is not text", "", "give the file that was meant") }
 }
+/// A text somebody wrote for a command: changes, notes, a saved sound. PowerShell 5.1 writes two bytes for each letter, and a mark in front; so do some
+/// editors on Windows. A song is never read like this, for it is compared to the byte.
+fn given_text(path: str) -> str needs { std.sys.Fs } fails { No } {
+    let b = std.sys.Fs.read_regular_bounded(path, MOST_TEXT) catch { std.sys.IoError { kind, .. } => fail no(path, why_not(kind), "", "check the path") }
+    let v = b.view_of()
+    let text: Option<str> = if v.len >= 2 && v[0] == 255u8 && v[1] == 254u8 {
+        let units: Vec<u16> = []
+        for i in 1..v.len / 2 { units.push(v[2 * i].to_u16() | (v[2 * i + 1].to_u16() << 8u16)) }
+        try { .Some(std.sys.utf16_to_utf8(units)?) } catch { _ => .None }
+    } else { try { let t = b.to_str()?; .Some(if t.starts_with("\u{feff}") { t[3..t.len()].clone() } else { t }) } catch { _ => .None } }
+    text ?? { fail no(path, "is not text", "", "give the file that was meant") }
+}
 fn why_not(k: std.sys.IoKind) -> str {
     match k {
         .NotFound => "is not there", .Denied => "may not be read or written", .Exists => "is there already, and is left alone",
         .WouldBlock => "is in use by another program", .Invalid => "is damaged or not text", .NotDir => "leads through something that is no folder", .IsDir => "is a folder",
-        .Other { code } => if code == std.os.ENOSPC { "does not fit any more: the disk is full" } else { "could not be read or written" }, _ => "could not be read or written",
+        .Other { code } => if code == std.os.ENOSPC { "does not fit any more: the disk is full" } else if code == std.os.ENAMETOOLONG { "has a name that is too long" } else { "could not be read or written" }, _ => "could not be read or written",
     }
 }
 fn json_in(text: str, at: str) -> std.json.Value fails { No } {
@@ -96,6 +112,12 @@ fn version_text(path: str, n: u64) -> str needs { std.sys.Fs, std.sys.Clock, std
     let v = looked(path) catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { fail held_long() } else { fail no("version $n", if kind == .NotFound { "is not there: this song has no versions yet" } else { why_not(kind) }, "", "work with the song as it is now") } }
     let t = v.text(n) catch { _ => Option<str>.None }
     t ?? { fail no("version $n", "is none that can be read", "there are 1 to ${newest(v)}", "phyzome versions SONG lists them") }
+}
+/// Something lies where the versions of this song go, and is not theirs: then that is said, and what helps.
+fn versions_no(path: str, n: No, said: str) -> No needs { std.sys.Fs } {
+    let way = versions.in_the_way(versions.versions_folder(versions.real_song(path)))
+    if way == "" { return n.clone() }
+    no(n.at, "cannot be used: in the place of the song's versions lies something else", "the versions lie in a folder of their own beside the song, and no link is followed", "$said when $way")
 }
 fn newest(v: versions.Versions) -> u64 { let n = 0u64; for e in v.list() { n = e.n }; n }
 fn Song.plan(s: Song) -> one.Plan fails { No } { one.plan_of(s.value) catch { one.Wrong { at, why } => fail from_engine(at, why) } }
@@ -185,7 +207,7 @@ fn keep_how(s: Song, changes: Vec<str>, what: str, at_once: bool, mut warnings: 
 const AGAIN: str = "the song"
 /// None: somebody else was faster.
 fn keep_text(path: str, was: Option<str>, next: str, what: str, changes: Vec<str>, at_once: bool, mut warnings: Vec<str>) -> Option<u64> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
-    let (done, v) = saved(path, was, next, versions.Edit { who: "command", what: what.clone(), changes: changes.clone(), hand: 0u64 }, at_once) catch { std.sys.IoError { kind, path: at } => fail if kind is .WouldBlock { if at_once { held_now() } else { held_long() } } else { no(if at == "" { path.clone() } else { at.clone() }, why_not(kind), "", "nothing was changed; make room or give the folder its rights, then try again") } }
+    let (done, v) = saved(path, was, next, versions.Edit { who: "command", what: what.clone(), changes: changes.clone(), hand: 0u64 }, at_once) catch { std.sys.IoError { kind, path: at } => fail if kind is .WouldBlock { if at_once { held_now() } else { held_long() } } else { versions_no(path, no(if at == "" { path.clone() } else { at.clone() }, why_not(kind), "", "nothing was changed; make room or give the folder its rights, then try again"), "nothing was changed; it works again") } }
     match done {
         .Done { unsure, .. } => { if unsure { warnings.push("the disk did not confirm it: a power cut now may bring back the song from before") }; .Some(newest(v)) },
         _ => .None,

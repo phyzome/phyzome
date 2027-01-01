@@ -67,15 +67,8 @@ pub fn Versions.text(v: Versions, n: u64) -> Option<str> needs { std.sys.Fs } fa
 /// Which of them cannot be read back, by number: something they are told from is damaged.
 pub fn Versions.lost(v: Versions) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } { versions_lost(v.folder)? }
 
-// A new or renamed file is only there for good when its folder is on the disk.
-priv fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.sync(fd, .Stable)?
-}
-
 /// The folder this song lies in, and that with its name, are on the disk for good, as far as the disk says. For a song that was just made.
-pub fn lies_there(song: str) -> bool needs { std.sys.Fs } { try { sync_folder(folder_of(song))?; sync_folder(folder_of(folder_of(song)))?; true } catch { std.sys.IoError { .. } => false } }
+pub fn lies_there(song: str) -> bool needs { std.sys.Fs } { try { sync_name(song)?; sync_folder(folder_of(folder_of(song)))?; true } catch { std.sys.IoError { .. } => false } }
 
 /// Writes the new song beside the old one, whole and on the disk, and answers where. Nothing has
 /// changed yet; what fails here, fails before a version is kept.
@@ -104,11 +97,11 @@ priv fn write_beside(path: str, content: str, there: bool) -> str needs { std.sy
 priv fn drop_file(path: str) needs { std.sys.Fs } { let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () } }
 
 /// Puts it in the song's place, but only while the song is still `was`; false when it is not.
-priv fn put_in_place(beside: str, path: str, was: Option<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn put_in_place(beside: str, path: str, was: Option<str>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     try {
         // Looked at once more in the last moment.
         if song_at(path)? != was { drop_file(beside); return false }
-        std.sys.Fs.rename(beside, path)?
+        renamed(beside, path)?
     } catch {
         std.sys.IoError { kind, .. } => { drop_file(beside); fail std.sys.IoError { kind, path: path.clone() } },
     }
@@ -156,8 +149,10 @@ fn song_at(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoErro
     .Some(try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() }, std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } })
 }
 
-// The song's rights, for its versions too: who may not read the song reads none of them. 0: not known.
+// The song's rights, for its versions too: who may not read the song reads none of them. 0: not known. Windows has other rights, and gives a file
+// those of the folder it is made in.
 priv fn rights_of(path: str) -> u32 needs { std.sys.Fs } {
+    if on_windows() { return 0u32 }
     try { (std.sys.Fs.stat(path)?.mode & 511u16).to_u32() } catch { std.sys.IoError { .. } => 0u32 }
 }
 
@@ -568,7 +563,7 @@ pub fn Versions.living(v: Versions) -> Vec<Version> {
 }
 
 // Whether the disk says that the song in its place is there for good.
-fn Versions.confirmed(v: Versions) -> bool needs { std.sys.Fs } { try { sync_folder(folder_of(v.path))?; true } catch { std.sys.IoError { .. } => false } }
+fn Versions.confirmed(v: Versions) -> bool needs { std.sys.Fs } { try { sync_name(v.path)?; true } catch { std.sys.IoError { .. } => false } }
 
 fn Versions.put(mut v: Versions, fd: std.os.Fd, now: Option<str>, next: str, made: str, edit: Edit, to: u64) -> Saved needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let beside = write_beside(v.path, next, now.is_some())?

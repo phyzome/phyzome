@@ -11,6 +11,7 @@ bool v_load(NSString *path);
 bool v_start(VHost *h, double rate, uint32_t slice);
 void v_stop(VHost *h);
 bool v_rate(VHost *h, double rate, uint32_t slice);
+extern void (*v_around)(bool begins); // called right before and after the plugin makes its slice; what this host does for itself stays outside
 void v_slice(VHost *h, uint32_t n, float *l, float *r);             // one call of process()
 void v_reset(VHost *h);
 void v_midi(VHost *h, int status, int a, int b, uint32_t at);       // for the next slice: keys as events, wheel and pedal through the plugin's own mapping

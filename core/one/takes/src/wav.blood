@@ -13,33 +13,38 @@ priv fn is_name(b: [u8], i: u64, name: str) -> bool { let n: [u8] = name; for k 
 priv fn no(why: str) -> Bad { Bad { why: why.clone() } }
 priv fn signed(x: u64, bits: u64) -> f32 { (if x >= (1u64 << (bits - 1)) { x.to_i64() - (1u64 << bits).to_i64() } else { x.to_i64() }).to_f32() }
 
+/// What the piece `fmt ` of a WAV says: how its samples are written. `point`: as numbers with a point.
+@derive(Copy)
+pub struct Form { pub rate: u64, pub channels: u64, pub bits: u64, pub point: bool }
+/// How many bytes a frame has.
+pub fn Form.each(f: Form) -> u64 { f.bits / 8 * f.channels }
+/// Of what stands in that piece; its first 26 bytes are enough.
+pub fn form_of(b: [u8]) -> Form fails { Bad } {
+    if b.len < 16 { fail no("has a head that is too short") }
+    let (kind, channels, rate, bits) = (u16_at(b, 0), u16_at(b, 2), u32_at(b, 4), u16_at(b, 14))
+    // The longer head names the kind further behind.
+    if kind == 65534 && b.len >= 26 { kind = u16_at(b, 24) }
+    if channels != 1 && channels != 2 { fail no("has $channels channels; one or two can be played") }
+    if rate < 1000 || rate > 768000 { fail no("has a rate of $rate; 1000 to 768000 can be played") }
+    if !((kind == 1 && (bits == 16 || bits == 24 || bits == 32)) || (kind == 3 && bits == 32)) { fail no("is of a kind (${kind}, $bits bits) that cannot be read; 16, 24 and 32 bits can, and 32 bits with a point") }
+    Form { rate, channels, bits, point: kind == 3 }
+}
+
 pub fn wav(b: [u8]) -> Sound fails { Bad } {
     if b.len < 12 || !is_name(b, 0, "RIFF") || !is_name(b, 8, "WAVE") { fail no("is no WAV file") }
-    let (kind, channels, rate, bits) = (0u64, 0u64, 0u64, 0u64)
+    let form: Option<Form> = .None
     let at = 12u64
     while at + 8 <= b.len {
         let size = u32_at(b, at + 4)
         let from = at + 8
         if is_name(b, at, "data") {
-            if channels == 0 { fail no("says what it holds only after its sound, or not at all") }
+            let .Some(f) = form else { fail no("says what it holds only after its sound, or not at all") }
             if from + size > b.len { fail no("ends before its sound does") }
-            let each = bits / 8 * channels
-            if size % each != 0 { fail no("ends in the middle of a frame") }
-            return samples(b[from..from + size], kind == 3, bits, channels, rate)?
+            if size % f.each() != 0 { fail no("ends in the middle of a frame") }
+            return samples(b[from..from + size], f.point, f.bits, f.channels, f.rate)?
         }
         if from + size > b.len { break }
-        if is_name(b, at, "fmt ") {
-            if size < 16 { fail no("has a head that is too short") }
-            kind = u16_at(b, from)
-            channels = u16_at(b, from + 2)
-            rate = u32_at(b, from + 4)
-            bits = u16_at(b, from + 14)
-            // The longer head names the kind further behind.
-            if kind == 65534 && size >= 26 { kind = u16_at(b, from + 24) }
-            if channels != 1 && channels != 2 { fail no("has $channels channels; one or two can be played") }
-            if rate < 1000 || rate > 768000 { fail no("has a rate of $rate; 1000 to 768000 can be played") }
-            if !((kind == 1 && (bits == 16 || bits == 24 || bits == 32)) || (kind == 3 && bits == 32)) { fail no("is of a kind (${kind}, $bits bits) that cannot be read; 16, 24 and 32 bits can, and 32 bits with a point") }
-        }
+        if is_name(b, at, "fmt ") { form = .Some(form_of(b[from..from + size])?) }
         at = from + size + size % 2
     }
     fail no("holds no sound")

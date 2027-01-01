@@ -13,7 +13,7 @@ You need
 - a Mac with an Apple chip and macOS 15 or newer;
 - Apple's Command Line Tools with clang 16 or newer: `xcode-select --install`;
 - python3 (it comes with the Command Line Tools);
-- the compiler Blood, **version 0.0.19 and no other**: [core](../core/README.md#build) has the line that fetches it. Newer versions refuse this source or may sound different.
+- the compiler Blood, **version 0.0.29 and no other**: [core](../core/README.md#build) has the line that fetches it. Newer versions refuse this source or may sound different.
 
 The first build fetches the language's package for windows, `ui`, from <https://github.com/anomalyco/blood>; `package.lock` says which files, by their sums. After that no network is needed.
 
@@ -38,7 +38,7 @@ studio/scripts/check.sh
 
 `BLOOD=/path/to/blood` names the compiler if it is not in your PATH. Everything that is made lies in `build/`, or in the folder `PHYZOME_BUILD` names. That folder has to lie on a Mac disk (APFS): on one formatted as exFAT the Mac puts files of its own beside the packages, and the compiler refuses them.
 
-The scripts set `BLOOD_QUERY_V2_COLD=1` for every build; set it too when you call `blood` yourself. Without it Blood 0.0.19 can put an older piece of the code into a new program and says nothing (its issue 2519, mended in 0.0.23).
+The scripts set `BLOOD_QUERY_V2_COLD=1` for every build; set it too when you call `blood` yourself. Without it Blood 0.0.19 could put an older piece of the code into a new program and said nothing (its issue 2519, mended in 0.0.23).
 
 An app you build yourself has another name for the Mac than a released one (`org.example.phyzome-studio`), so both have settings of their own. Songs begin in `Music/PHYZOME own build`.
 

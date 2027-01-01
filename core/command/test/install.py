@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Fetching, installing, bringing up to date and removing, with what command/pack.sh made. Everything happens in EMPTY_FOLDER; no setting of
-the Mac is touched, and nothing is fetched from anywhere but this Mac: a small server on 127.0.0.1
+the system is touched, and nothing is fetched from anywhere but this computer: a small server on 127.0.0.1
 stands in for the address on the web.
 
   python3 -I command/test/install.py PACKED_FOLDER EMPTY_FOLDER
 """
-import functools, glob, hashlib, http.server, os, re, shutil, subprocess, sys, threading
+import functools, glob, hashlib, http.server, os, platform, re, shutil, subprocess, sys, threading
 
 laid, room = (os.path.realpath(p) for p in sys.argv[1:3])
-packed = [p for p in glob.glob(laid + "/phyzome-*-macos-arm64") if os.path.isdir(p)][0]
+mac = sys.platform == "darwin"
+packed = [p for p in glob.glob(laid + "/phyzome-*-" + ("macos-arm64" if mac else "linux-" + {"x86_64": "x86_64", "aarch64": "arm64"}[platform.machine()])) if os.path.isdir(p)][0]
 os.makedirs(room, exist_ok=True)
 if os.listdir(room): sys.exit(f"{room} is not empty")
 wrong, tried = [], 0
@@ -110,7 +111,7 @@ ANSWER = '{"command":"version","ok":true,"version":"0.7.1"}'
 def built(name, words, first=""):
     source = f"{room}/{name}.c"
     open(source, "w").write('#include <stdio.h>\nconst char *volatile words = "%s";\nint main(void) { %s puts(%s); return 0; }\n' % (words, first, '"' + ANSWER.replace('"', '\\"') + '"'))
-    p = subprocess.run(["/usr/bin/cc", "-o", f"{room}/{name}", source], capture_output=True, text=True)
+    p = subprocess.run(["cc", "-o", f"{room}/{name}", source], capture_output=True, text=True)
     if p.returncode: sys.exit("the program that stands in for the old phyzome could not be built: " + p.stderr)
     return open(f"{room}/{name}", "rb").read()
 
@@ -186,7 +187,7 @@ with open(room + "/rel ative/share/phyzome/LICENCES.txt", "a") as f: f.write("x"
 code, said = sh(script, "--remove", "rel ative")
 need(set(files(room + "/rel ative")) == {"share/phyzome/LICENCES.txt", "share/phyzome/files.txt"} and "left alone" in said, "what was changed is left and told", said)
 
-# A Mac that knows nothing: no home folder, no PATH to speak of.
+# A system that knows nothing: no home folder, no PATH to speak of.
 code, said = sh(script, room + "/bare", HOME="", PATH="")
 need(code == 0, "with a blank home and no PATH", said)
 p = subprocess.run([room + "/bare/bin/phyzome", "new", "bare song"], cwd=room, capture_output=True, text=True, env={})
@@ -230,12 +231,43 @@ for stop in range(1, 40):
     need(sh(at + "/share/phyzome/remove.sh")[0] == 0 and not os.listdir(at), f"and it goes whole, step {stop}")
 need(steps >= 8, f"broken off at {steps} steps")
 
-# The mark of a browser: refused in words, before macOS stops it with a window.
-marked = room + "/marked"
-shutil.copytree(packed, marked)
-subprocess.run(["/usr/bin/xattr", "-w", "com.apple.quarantine", "0081;00000000;Test;", marked + "/phyzome"], check=True)
-code, said = sh(marked + "/install.sh", room + "/from a browser")
-need(code == 1 and "downloaded by a browser" in said and not os.path.exists(room + "/from a browser"), "with the mark of a browser", said)
+# The mark of a browser: refused in words, before macOS stops it with a window. Linux knows no such mark.
+if mac:
+    marked = room + "/marked"
+    shutil.copytree(packed, marked)
+    subprocess.run(["/usr/bin/xattr", "-w", "com.apple.quarantine", "0081;00000000;Test;", marked + "/phyzome"], check=True)
+    code, said = sh(marked + "/install.sh", room + "/from a browser")
+    need(code == 1 and "downloaded by a browser" in said and not os.path.exists(room + "/from a browser"), "with the mark of a browser", said)
+
+
+# Systems it is not for: small programs in front stand in for what the system says of itself. One sentence, and nothing is written.
+def pretend(name, **says):
+    at = f"{room}/pretend {name}"
+    os.makedirs(at)
+    for tool, words in says.items():
+        open(f"{at}/{tool}", "w").write(f"#!/bin/sh\n{words}\n")
+        os.chmod(f"{at}/{tool}", 0o755)
+    return f"{at}:/usr/bin:/bin"
+
+
+def uname(system, chip): return f'case "$1" in -m) echo {chip} ;; *) echo {system} ;; esac'
+
+
+others = [("another system", "not for this system", dict(uname=uname("FreeBSD", "amd64")))]
+if mac: others += [("Linux", "not for this system", dict(uname=uname("Linux", "aarch64")))]
+else:
+    chip = platform.machine()
+    others += [
+        ("a Mac", "not for this system", dict(uname=uname("Darwin", "arm64"))),
+        ("another chip", "this computer is", dict(uname=uname("Linux", "aarch64" if chip == "x86_64" else "x86_64"))),
+        ("32 bits", "64-bit Linux", dict(getconf='case "$1" in LONG_BIT) echo 32 ;; *) echo glibc 2.35 ;; esac')),
+        ("no GNU library", "has another, as Alpine", dict(getconf='case "$1" in LONG_BIT) echo 64 ;; *) exit 1 ;; esac')),
+        ("an old library", "this Linux has 2.27", dict(getconf='case "$1" in LONG_BIT) echo 64 ;; *) echo glibc 2.27 ;; esac')),
+    ]
+    if chip == "x86_64": others += [("an old chip", "with AVX2", dict(grep='case "$*" in *cpuinfo) exit 1 ;; *) exec /usr/bin/grep "$@" ;; esac'))]
+for name, words, says in others:
+    code, said = sh(script, room + "/not here", PATH=pretend(name, **says))
+    need(code == 1 and said.startswith("no: ") and words in said and "othing was written" in said and said.count("\n") == 1 and not os.path.exists(room + "/not here"), f"{name}: refused in one sentence", said)
 
 # Fetched by the install line. What lies in `web` is served as it will lie on the web; only the address in it is another.
 site = room + "/site"
@@ -243,7 +275,7 @@ shutil.copytree(laid + "/web", site)
 number = os.path.basename(packed).split("-")[1]
 need(set(files(site)) == {"install", f"releases/{number}/{os.path.basename(packed)}.tar.gz", f"releases/{number}/SHA256SUMS"}, "just these files for the web", str(set(files(site))))
 release = f"{site}/releases/{number}"
-sums = subprocess.run(["/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=release, capture_output=True, text=True)
+sums = subprocess.run([*(["shasum", "-a", "256"] if mac else ["sha256sum"]), "-c", "SHA256SUMS"], cwd=release, capture_output=True, text=True)
 need(sums.returncode == 0 and sums.stdout.count(": OK") == 1, "the sum is right", sums.stdout + sums.stderr)
 asked = []
 
@@ -256,7 +288,7 @@ server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Qui
 threading.Thread(target=server.serve_forever, daemon=True).start()
 here_ = f"http://127.0.0.1:{server.server_port}"
 text = open(site + "/install").read()
-address = re.search(r"^    from=(\S+)/releases/" + re.escape(number) + " ", text, re.M)[1]
+address = re.search(r"^    from=(\S+)/releases/" + re.escape(number) + "$", text, re.M)[1]
 need(address.startswith("https://") and "@" not in re.sub(r"\$@", "", text), "the address is written in, and nothing is left open", address)
 get = text.replace(address, here_)
 open(site + "/install", "w").write(get)
@@ -277,6 +309,8 @@ for cut in (len(get) // 3, len(get) - 12):
     before = files(room + "/home/.local")
     sh("-s", stdin=get[:cut])
     need(files(room + "/home/.local") == before, "a script that arrives in part does nothing")
+code, said = sh("-s", "--", room + "/never", stdin=get, PATH=f"{room}/pretend another system:/usr/bin:/bin")
+need(code == 1 and said.startswith("no: there is no phyzome for this system (FreeBSD, amd64)") and said.count("\n") == 1 and not os.path.exists(room + "/never"), "the install line on a system it is not for", said)
 archive = glob.glob(release + "/*.tar.gz")[0]
 data = open(archive, "rb").read()
 for name, bad in (("in part", data[:-1000]), ("changed", data[:5000] + bytes([data[5000] ^ 1]) + data[5001:])):

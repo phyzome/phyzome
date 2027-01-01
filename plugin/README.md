@@ -12,7 +12,7 @@ VST is a registered trademark of Steinberg Media Technologies GmbH.
 
 ## Build it and try it
 
-Both forms lie finished at <https://phyzome.com/plugin/>, with what to do when the Mac stops them the first time. To build them yourself you need a Mac with an Apple chip and macOS 15 or newer, Apple's Command Line Tools (`xcode-select --install`), and the compiler Blood, version 0.0.19 and no other, as [core](../core/README.md#build) says.
+Both forms lie finished at <https://phyzome.com/plugin/>, with what to do when the Mac stops them the first time. To build them yourself you need a Mac with an Apple chip and macOS 15 or newer, Apple's Command Line Tools (`xcode-select --install`), and the compiler Blood, version 0.0.29 and no other, as [core](../core/README.md#build) says.
 
 **The Audio Unit**, for GarageBand, Logic and others:
 
@@ -73,7 +73,7 @@ The engine works in rows of 16 frames at 48 kHz. What a key, a knob or the song 
 
 ## Known, and to be done
 
-- When the music program changes the tempo, the engine reads its sound anew on the sound thread and takes memory there: 0.2 to 0.5 ms, once 2.4. A song with one tempo never does it.
+- When the music program changes the tempo, the engine reads its sound anew on the sound thread and takes memory there: 0.2 to 0.5 ms, once 2.4. A sound is opened at 120 beats a minute, so a song at another tempo does it once, with its first slice; and it is done once more if the tempo changes while another sound is on its way. Nothing else on the sound thread takes memory: `test/unit/host_test.m` and `test/vst3/host_test.m` count it.
 - An automation point that falls on the very moment another sound is brought may be missed.
 
 ## What never changes

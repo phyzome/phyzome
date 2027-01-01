@@ -1,0 +1,102 @@
+# The command line on Linux: built from a fresh copy, all its tests, the same sound as on the Mac, and the package.
+# It costs minutes, so a push alone runs nothing. The message of the newest commit says what is wanted:
+#   [linux all]      everything, on x86_64 and arm64: once, when it is ready
+#   [linux tests], [linux program], [linux others]      on arm64 alone: the tests of all packages, those with the program, other Linux systems
+#   [linux cpu]      what it costs to build for older chips, on both
+name: linux
+on:
+  push:
+    branches: [port-linux, next, "release-*"]
+    paths: ["core/**", "sounds/**", ".github/workflows/linux.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    if: contains(github.event.head_commit.message, '[linux ')
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: ${{ fromJSON((contains(github.event.head_commit.message, '[linux all]') || contains(github.event.head_commit.message, '[linux cpu]')) && '["ubuntu-24.04-arm", "ubuntu-24.04"]' || '["ubuntu-24.04-arm"]') }}
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 30
+    env:
+      WANTED: ${{ github.event.head_commit.message }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - name: The machine
+        run: |
+          uname -a; ldd --version | head -1; clang --version | head -1; nproc; free -g | head -2
+          df -T . /tmp; lscpu | grep -iE 'model name|flags' | grep -oE 'Model name.*|avx2|avx512f|fma|asimddp|atomics' | sort -u
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: kept
+        with:
+          path: ${{ runner.temp }}/blood
+          key: blood-${{ runner.arch }}-${{ hashFiles('core/scripts/fetch-compiler.sh') }}
+      - name: The compiler
+        run: |
+          [ "${{ steps.kept.outputs.cache-hit }}" = true ] || core/scripts/fetch-compiler.sh "$RUNNER_TEMP/blood"
+          echo "BLOOD=$RUNNER_TEMP/blood/blood" >> "$GITHUB_ENV"
+      - name: Build, for every Linux with glibc 2.28 or later
+        id: build
+        run: time core/scripts/build-for-linux.sh
+      - name: The program
+        run: |
+          ls -l core/build/phyzome; file core/build/phyzome; ldd core/build/phyzome; core/build/phyzome version
+          newest=$(objdump -T core/build/phyzome | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+          file core/build/phyzome | grep -q 'pie executable'
+          echo "needs $newest"; [ "$(printf '%s\nGLIBC_2.28\n' "$newest" | sort -V | tail -1)" = GLIBC_2.28 ]
+      - name: Tests of all packages
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (contains(env.WANTED, '[linux all]') || contains(env.WANTED, '[linux tests]')) }}
+        run: time PHYZOME_BUILD=$RUNNER_TEMP/tests core/scripts/test.sh
+      - name: Tests with the program
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (contains(env.WANTED, '[linux all]') || contains(env.WANTED, '[linux program]')) }}
+        run: |
+          command -v strace > /dev/null || { sudo apt-get -qq update; sudo apt-get -qq install -y strace > /dev/null; }
+          # A small disk of its own, for what happens when it is full.
+          truncate -s 24M "$RUNNER_TEMP/disk"; mkfs.ext4 -q "$RUNNER_TEMP/disk"; mkdir "$RUNNER_TEMP/full"
+          sudo mount -o loop "$RUNNER_TEMP/disk" "$RUNNER_TEMP/full"; sudo chown "$USER" "$RUNNER_TEMP/full"
+          time FULL=$RUNNER_TEMP/full core/scripts/test.sh --program
+      - name: What it asks of the disk when it saves
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (contains(env.WANTED, '[linux all]') || contains(env.WANTED, '[linux program]')) }}
+        run: |
+          cd "$RUNNER_TEMP"; p=$GITHUB_WORKSPACE/core/build/phyzome; "$p" new s > /dev/null
+          strace -f -e trace=openat,rename,renameat,renameat2,linkat,link,fsync,fdatasync,flock,fchmod,unlink,unlinkat,pwrite64,write "$p" change s '{"set":"bpm","to":99}' 2>&1 | grep -v ENOENT | cut -c1-150
+      - name: Speed
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (contains(env.WANTED, '[linux all]') || contains(env.WANTED, '[linux program]')) }}
+        run: python3 -I core/command/test/speed.py core/build/phyzome "$RUNNER_TEMP/speed"
+      - name: Older chips, and what they cost
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && contains(env.WANTED, '[linux cpu]') }}
+        run: |
+          sudo apt-get -qq update; sudo apt-get -qq install -y qemu-user > /dev/null
+          other=$RUNNER_TEMP/other-cpu/phyzome; export PHYZOME_BUILD=$RUNNER_TEMP/other-cpu
+          if [ "$(uname -m)" = aarch64 ]; then
+            # What is given out has to run on a Raspberry Pi 4; the other one is what the compiler makes by itself, to see what that costs.
+            BLOOD_CPU=-march=armv8.2-a+dotprod+lse core/scripts/build.sh; old=core/build/phyzome run="qemu-aarch64 -cpu cortex-a72"
+          else BLOOD_CPU=generic core/scripts/build.sh; old=$other run="qemu-x86_64 -cpu Nehalem-v1"; fi
+          old=$(realpath "$old"); (cd "$RUNNER_TEMP"; $run "$old" new old --bars 2; $run "$old" add old wood_kick --notes '[[0,1,36,100]]'; $run "$old" render old old.wav; "$old" render old new.wav; cmp old.wav new.wav && echo "the same file on $run")
+          echo "given out:"; time python3 -I core/command/test/same_sound.py core/build/phyzome "$RUNNER_TEMP/same-1"
+          echo "for the other chips:"; time python3 -I core/command/test/same_sound.py "$other" "$RUNNER_TEMP/same-2"
+      - name: On the chip of a Raspberry Pi 4, emulated
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.arch == 'ARM64' && (contains(env.WANTED, '[linux all]') || contains(env.WANTED, '[linux others]')) }}
+        run: |
+          sudo apt-get -qq update; sudo apt-get -qq install -y qemu-user > /dev/null
+          p=$PWD/core/build/phyzome; cd "$RUNNER_TEMP"; on="qemu-aarch64 -cpu cortex-a72"
+          $on "$p" new pi --bars 2; $on "$p" add pi wood_kick --notes '[[0,1,36,100]]'; $on "$p" render pi pi.wav; "$p" render pi here.wav; cmp pi.wav here.wav && echo "the same file"
+      - name: Package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          core/command/pack.sh "$RUNNER_TEMP/packed"; cat "$RUNNER_TEMP"/packed/web/releases/*/SHA256SUMS; tar -tvzf "$RUNNER_TEMP"/packed/web/releases/*/*.tar.gz
+          core/command/pack.sh "$RUNNER_TEMP/again"; cmp "$RUNNER_TEMP"/packed/web/releases/*/*.gz "$RUNNER_TEMP"/again/web/releases/*/*.gz && echo "packed twice: the same bytes"
+      - name: Other Linux systems
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (contains(env.WANTED, '[linux all]') || contains(env.WANTED, '[linux others]')) }}
+        run: core/command/test/other_linux.sh "$RUNNER_TEMP/packed"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: phyzome-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/packed/web
+          retention-days: 14
+          if-no-files-found: error

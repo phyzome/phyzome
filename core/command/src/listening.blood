@@ -146,6 +146,8 @@ priv fn rendered(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.
     need_tracks(s)?
     let p = s.plan()?
     let bars = q.bars("bars", s.bars())?
+    let (from, to) = part_of(p, bars)
+    tells_long(to - std.num.min(from, to), 15, "; --bars 1-8 takes a part of it")
     let only = places(s, p, q.names("tracks"))?
     if q.has("each") && q.has("over-time") { fail no("--over-time", "goes with the whole song, not with --each", "", "leave one of the two out") }
     if q.has("each") { return each_alone(q, s, p, only, bars, out)? }
@@ -190,6 +192,8 @@ fn measure(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio 
     let bars = q.bars("bars", s.bars())?
     let names: Vec<str> = if q.word(1) == "" || q.word(1) == one.MASTER { [] } else { [q.word(1)] }
     let only = places(s, p, names)?
+    let (from, to) = part_of(p, bars)
+    tells_long(to - std.num.min(from, to), 9, "; --bars 1-8 takes a part of it")
     let h = hear(s, p, only, bars, true, true)?
     let a = answer("${if only.is_empty() { s.name.clone() } else { "${names[0]} by itself" }}${if bars is .Some((x, y)) { ", bars $x-$y" } else { "" }}, measured; nothing was written")
     a.numbers(s, p, h, only, bars, true, q.has("over-time"))?
@@ -350,7 +354,7 @@ priv fn side(q: Asked, word: str) -> Heard needs { std.sys.Fs, std.sys.Clock, st
     let p = s.plan()?
     hear(s, p, places(s, p, q.names("tracks"))?, q.bars("bars", s.bars())?, true, true)?
 }
-priv fn softer(mut h: Heard, by_db: f64) { if by_db > -0.001 { return }; let g = std.f64.exp(by_db * 0.11512925464970229).to_f32(); for i in 0..h.l.len() { h.l[i] = h.l[i] * g; h.r[i] = h.r[i] * g } }
+priv fn softer(mut h: Heard, by_db: f64) { if by_db > -0.001 { return }; let g = lanes.exp64(by_db * 0.11512925464970229).to_f32(); for i in 0..h.l.len() { h.l[i] = h.l[i] * g; h.r[i] = h.r[i] * g } }
 
 fn finish(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { No } {
     if q.has("off") { return unfinish(q)? }
@@ -366,6 +370,7 @@ fn finish(q: Asked) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     if s.is_sound { fail no(q.word(0), "is a saved sound, not a song", "", "render it instead") }
     need_tracks(s)?
     let p = s.plan()?
+    tells_long(p.frames, 31, "")
     let (warnings, notes): (Vec<str>, Vec<folder.Note>) = (s.warnings.clone(), [])
     let shelf = shelf_of(s, p, mut notes)?
     let lacks = ""

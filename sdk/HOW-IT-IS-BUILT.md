@@ -38,7 +38,7 @@ Time and flashing are measured from pictures: on a busy computer single values f
 
 ## Build the instrument
 
-A Mac with an Apple chip, the compiler Blood 0.0.19, as [core](../core/README.md#build) says, and a `wasm-ld` (Rust brings one).
+A Mac with an Apple chip, the compiler Blood 0.0.29, as [core](../core/README.md#build) says, and a `wasm-ld` (Rust brings one).
 
 ```sh
 scripts/build-wasm.sh

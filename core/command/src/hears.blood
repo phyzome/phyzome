@@ -5,12 +5,16 @@ namespace command
 struct Heard { l: Vec<f32>, r: Vec<f32>, tops: Vec<f32>, faded: bool, warnings: Vec<str> }
 
 /// `bars`: none for the whole song with what rings behind it.
+/// From which frame to which.
+fn part_of(p: one.Plan, bars: Option<(u64, u64)>) -> (u64, u64) {
+    if bars is .Some((a, b)) { (one.frame_of(((a - 1) * 4).to_f64(), p.bpm), std.num.min(p.frames, one.frame_of((b * 4).to_f64(), p.bpm))) } else { (0u64, p.frames) }
+}
 fn hear(s: Song, p: one.Plan, only: Vec<u64>, bars: Option<(u64, u64)>, ring: bool, without: bool) -> Heard needs { std.sys.Fs } fails { No } {
     let (w, notes): (takes.Watch, Vec<folder.Note>) = (takes.Watch.new(), [])
     let shelf = shelf_of(s, p, mut notes)?
     let lacks = ""
     for n in notes { if n.silent && lacks == "" { lacks = n.id.clone() } }
-    let (from, to) = if bars is .Some((a, b)) { (one.frame_of(((a - 1) * 4).to_f64(), p.bpm), std.num.min(p.frames, one.frame_of((b * 4).to_f64(), p.bpm))) } else { (0u64, p.frames) }
+    let (from, to) = part_of(p, bars)
     let done = if lacks != "" && !without { Option<one.Listened>.None } else { Option<one.Listened>.Some(one.listened(p, shelf, only, from, to, ring && bars.is_none())) }
     shelf.unmake(w)
     let told: Vec<str> = []
@@ -41,12 +45,17 @@ fn wav_bytes(l: Vec<f32>, r: Vec<f32>) -> std.bytes.Bytes {
 /// Refused before anything is worked out. Gives the whole path.
 fn may_write(out: str) -> str needs { std.sys.Fs } fails { No } {
     if !out.ends_with(".wav") || last_of(out).len() < 5 { fail no(out, "is no name for a sound file", "it ends in .wav", "write it like ${if out.contains(".") || out.ends_with("/") { "try.wav" } else { "$out.wav" }}; for a small file: phyzome help mp3") }
+    can_be_made(out)?
     let dir = folder_of(out)
     if !is_dir(dir) { fail no(dir, "is no folder that is there", "", "make the folder first, or write the file somewhere else") }
     let path = full(out)
     not_a_songs(out)?
-    if folder.is_there(path) { if !is_ours(path) { fail no(path, "is there already, and PHYZOME did not make it", "only a file of PHYZOME's own is written anew", "take another name, for example ${last_of(out)[0..last_of(out).len() - 4]}-2.wav") } }
+    if is_taken(path, path)? { if !is_ours(path) { fail no(path, "is there already, and PHYZOME did not make it", "only a file of PHYZOME's own is written anew", "take another name, for example ${last_of(out)[0..last_of(out).len() - 4]}-2.wav") } }
     path
+}
+/// Whether something has this name already. Where nobody can tell, nothing could be written either, and that is said of `called`.
+fn is_taken(path: str, called: str) -> bool needs { std.sys.Fs } fails { No } {
+    folder.is_taken(path) catch { std.sys.IoError { kind, .. } => fail no(called, why_not(kind), "", "take another name or another folder") }
 }
 /// Nothing of ours goes into the folders beside a song that hold its recordings and versions.
 pub fn not_a_songs(out: str) needs { std.sys.Fs } fails { No } {
