@@ -21,12 +21,12 @@ plugin/scripts/build.sh unit
 plugin/scripts/install.sh unit
 ```
 
-**The VST3**, for programs that load that form (GarageBand and Logic do not). It needs Steinberg's kit, VST 3 SDK 3.8.1, build 84, commit `3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96`. No script here fetches it: get it once, and say where it lies. Two folders above, beside this repository, is a good place:
+**The VST3**, for programs that load that form (GarageBand and Logic do not). It needs Steinberg's kit, VST 3 SDK 3.8.1, build 84, commit `3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96`. No script here fetches it: get it once, and say where it lies. Beside this repository is a good place. From the top of the repository:
 
 ```sh
-git clone --depth 1 --branch v3.8.1_build_84 --no-recurse-submodules https://github.com/steinbergmedia/vst3sdk.git vst3sdk
-git -C vst3sdk submodule update --init --depth 1 base pluginterfaces public.sdk
-export VST3_SDK="$PWD/vst3sdk"
+git clone --depth 1 --branch v3.8.1_build_84 --no-recurse-submodules https://github.com/steinbergmedia/vst3sdk.git ../vst3sdk
+git -C ../vst3sdk submodule update --init --depth 1 base pluginterfaces public.sdk
+export VST3_SDK="$PWD/../vst3sdk"
 ```
 
 ```sh
