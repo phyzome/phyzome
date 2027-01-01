@@ -13,9 +13,9 @@ You need
 - a Mac with an Apple chip and macOS 15 or newer;
 - Apple's Command Line Tools with clang 16 or newer: `xcode-select --install`;
 - python3 (it comes with the Command Line Tools);
-- the compiler Blood, **version 0.0.19 and no other**: <https://github.com/anomalyco/blood>, under Releases. Its installer takes the version: `sh install.sh --version 0.0.19`. Newer versions refuse this source or may sound different.
+- the compiler Blood, **version 0.0.19 and no other**: [core](../core/README.md#build) has the line that fetches it. Newer versions refuse this source or may sound different.
 
-The first build fetches the language's package for windows, `ui`, from the same address; `package.lock` says which files, by their sums. After that no network is needed.
+The first build fetches the language's package for windows, `ui`, from <https://github.com/anomalyco/blood>; `package.lock` says which files, by their sums. After that no network is needed.
 
 From the top of the repository. This makes the program, `build/studio`:
 
