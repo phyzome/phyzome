@@ -4,13 +4,15 @@ PHYZOME makes music from songs that are kept as text. The sound is calculated: t
 
 Studio is a beta: it works, and every version of your song is kept, but some things are still rough. Please tell us what is wrong. The plugin is a beta too, and fewer people have tried it. The command line is no beta: it is 1.0.
 
-On a Mac with an Apple chip and macOS 15 or newer, type this into Terminal:
+**Without any code:** the finished apps for the Mac are on the web, [Studio](https://phyzome.com/studio/) and the [plugin](https://phyzome.com/plugin/); each page says how to open it the first time.
+
+**The command line:** on a Mac with an Apple chip and macOS 15 or newer, type this into Terminal:
 
 ```sh
 curl -fsSL https://phyzome.com/install | sh
 ```
 
-**With an AI agent:** then say to it: "Run `phyzome guide song`, and make me a slow beat with a warm bass." **By hand:** copy the [first song](core/README.md#a-first-song) and hear it.
+**With an AI agent:** then say to it: "Run `~/.local/bin/phyzome guide song`, and make me a slow beat with a warm bass." **By hand:** copy the [first song](core/README.md#a-first-song) and hear it.
 
 | Part | State | What it is for | Where to begin |
 |---|---|---|---|
