@@ -44,8 +44,8 @@ A Mac with an Apple chip, the compiler Blood 0.0.19, as [core](../core/README.md
 scripts/build-wasm.sh
 ```
 
-With `--new` it takes a changed engine, if both songs sound the same. `scripts/licences.sh` writes `phyzome-licences.txt` anew, after a change to the texts it is made of.
-
 It says whether the result is `phyzome.wasm`, byte for byte. Another version of the compiler or the linker gives other bytes.
+
+With `--new` it takes a changed engine, if both songs sound the same. `scripts/licences.sh` writes `phyzome-licences.txt` anew, after a change to the texts it is made of.
 
 All commands here are typed in the folder `sdk`.
