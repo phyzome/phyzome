@@ -12,7 +12,7 @@ VST is a registered trademark of Steinberg Media Technologies GmbH.
 
 ## Build it and try it
 
-There is no finished download here yet. You need a Mac with an Apple chip and macOS 15 or newer, Apple's Command Line Tools (`xcode-select --install`), and the compiler Blood, version 0.0.19 and no other, as [core](../core/README.md#build) says.
+Both forms lie finished at <https://phyzome.com/plugin/>, with what to do when the Mac stops them the first time. To build them yourself you need a Mac with an Apple chip and macOS 15 or newer, Apple's Command Line Tools (`xcode-select --install`), and the compiler Blood, version 0.0.19 and no other, as [core](../core/README.md#build) says.
 
 **The Audio Unit**, for GarageBand, Logic and others:
 
