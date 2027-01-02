@@ -31,7 +31,7 @@ At a drop everything with `jump` leaps once, one after the other, and turns over
 
 Read this page only; you never need to open `phyzome.js`. (Working examples: `examples/`.) The page stands still until somebody presses a button. Then a song plays, the marked things move with its instruments, and when it stops everything is back exactly as it was.
 
-**Three files:** `phyzome.js`, `phyzome.wasm` (the instrument; must lie beside `phyzome.js`, is fetched by itself) and a song, a `.json` file that begins with `"one": 1` and may lie in any folder (`data-song="music/song.json"`, seen from the page). The page must come from a web server (`python3 -m http.server`), not from `file://`. On a public site put `phyzome-licences.txt` beside them.
+**Four files:** `phyzome.js`, `phyzome.wasm` (the instrument) and `phyzome-real.bin` (its real drums and guitars), which must lie beside `phyzome.js` and are fetched when needed, and a song, a `.json` file that begins with `"one": 1` and may lie in any folder (`data-song="music/song.json"`, seen from the page). The page must come from a web server (`python3 -m http.server`), not from `file://`. On a public site put `phyzome-licences.txt` beside them.
 
 **Songs:** two are in `songs/`, `floor-answers.json` and `corner-dust.json`; the examples here call theirs `song.json`. More come from the PHYZOME command line, if the person has it: `song.json` in the song's folder. Songs with recordings in them do not play here.
 
@@ -158,7 +158,7 @@ phyzome.on('frame', w => {})          // every picture; w.on runs down to 0 at t
 
 ## React and Next.js
 
-There is no package. Put `phyzome.js`, `phyzome.wasm` and the song into `public/`, write the words as attributes, and begin every address with `/`. Do not `import` phyzome.js. Attributes work in server components too, `data-dance-calm="sway"` as well; a song that is `import`ed gets another file name from the bundler, so keep songs in `public/`. Texts, lists, classes and styles may change while it plays; if the visitor goes to another page of the app, the song goes on there if that page has a `play` button and stops if not. So put the button into the layout, or on every page.
+There is no package. Put `phyzome.js`, `phyzome.wasm`, `phyzome-real.bin` and the song into `public/`, write the words as attributes, and begin every address with `/`. Do not `import` phyzome.js. Attributes work in server components too, `data-dance-calm="sway"` as well; a song that is `import`ed gets another file name from the bundler, so keep songs in `public/`. Texts, lists, classes and styles may change while it plays; if the visitor goes to another page of the app, the song goes on there if that page has a `play` button and stops if not. So put the button into the layout, or on every page.
 
 Vite: the script tag from above goes into the head of `index.html`, with `/` in front. Next.js:
 

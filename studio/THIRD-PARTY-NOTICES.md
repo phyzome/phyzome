@@ -9,6 +9,8 @@
 | Blood 0.0.29: its runtime, standard library, and the packages `ui`, `ui.tokens`, `image`, `motion`, `color`, `gpu`, `abi` and those under `ui`; copyright (c) 2026 Anomaly | MIT | `core/command/licences/language.txt` |
 | What Blood took from others, for `image` parts of image-rs among them | MIT, Apache-2.0, BSD and others, as named there | `core/command/licences/language-third-party.md` |
 | Unicode data, copyright (c) 1991-2026 Unicode, Inc. | Unicode License V3 | `core/command/licences/unicode.txt` |
+| The way the real drums are kept, learned from blood-sound, copyright (c) 2026 Anomaly; no code of it | MIT | `core/command/licences/drums.txt` |
+| How the guitars and the violin are kept and measured, learned from blood-sound, copyright (c) 2026 Anomaly; no code of it. Data sets they were measured from or compared with, each named there | MIT; CC BY 4.0, CC BY 3.0, CC0 1.0 | `core/command/licences/strings.txt` |
 
 The packages have no licence file of their own; the one of their repository covers them.
 

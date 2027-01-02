@@ -1,0 +1,340 @@
+namespace strings
+
+// A string that is plucked. Each stroke is told from two measured ones of about its strength: its overtones follow the levels
+// of the list, the noise of the finger and the knock of the body stand beside them. What it is at any frame of its age follows
+// from the stroke alone, so a song may jump into its middle and the rows may be cut as they like: everything that changes does
+// so every 64 frames of its own age.
+
+pub const RATE: f32 = 48000.0
+priv const STEP: u64 = 64
+priv const WHEN: [f32; 20] = [0.0, 0.01, 0.02, 0.035, 0.055, 0.08, 0.11, 0.15, 0.2, 0.26, 0.33, 0.42, 0.53, 0.67, 0.85, 1.1, 1.4, 1.8, 2.3, 3.0]
+/// Where along the string it was plucked when it was measured, as a part of it from the bridge.
+pub const MEASURED: f32 = 0.17
+/// Strengths between which the measured ones lie.
+priv const ANCHORS: [f32; 3] = [0.3, 0.65, 0.95]
+/// Seconds to -60 dB at 200 Hz for what rings on a string that is plucked anew.
+priv const UNDER: f32 = 0.045
+/// The levels of the moments before this one say how loud a stroke is: the first 80 ms.
+priv const SOON: u64 = 6
+/// How differently two strokes fall, dB for each overtone.
+priv const LOOSE: f32 = 0.9
+priv const SILENT: f32 = -104.0
+priv const USUAL: f32 = -26.0
+/// The filters of the noise forget what they heard within so many frames.
+priv const RUN_IN: u64 = 4096
+/// Never, as an age.
+pub const NEVER: u64 = 1000000000000000
+
+/// What a stroke is told. `place`: where it is plucked; `tone`: dB an octave above 500 Hz or the note itself, a softer or harder finger; `palm`:
+/// the side of the hand on the strings, 0 to 1; `ring`: 1 as measured, 2 twice as long; `snap`: how much of the knock and of
+/// the sudden beginning it has, 0 to 1; `reach`: dB from the softest to the loudest.
+@derive(Copy) pub struct Told { pub guitar: u64, pub key: f32, pub hz: f32, pub strength: f32, pub place: f32, pub tone: f32, pub palm: f32, pub ring: f32, pub snap: f32, pub reach: f32, pub chance: f32, pub seed: u32 }
+
+@derive(Copy) pub struct Pluck {
+    told: Told, age: u64, pub rings: bool, last: bool,
+    /// Which string it is on, and at which age that is plucked anew.
+    pub string: u64, pub again: u64,
+    n: u64, speed: f32, seed: u32,
+    hz: [f32; 48], side: [f32; 48], more: [f32; 48], high: [f32; 48], tail: [f32; 48], level: [f32; 960],
+    x: [simd<f32, 4>; 12], y: [simd<f32, 4>; 12], c: [simd<f32, 4>; 12], s: [simd<f32, 4>; 12],
+    l: [simd<f32, 4>; 12], r: [simd<f32, 4>; 12], dl: [simd<f32, 4>; 12], dr: [simd<f32, 4>; 12], quiet: [bool; 12],
+    hiss: [f32; 192], hissing: bool, h: [[simd<f32, 4>; 4]; 4], ha: [simd<f32, 4>; 4], hd: [simd<f32, 4>; 4],
+    kx: [f32; 6], ky: [f32; 6], kc: [f32; 6], ks: [f32; 6], knocking: bool,
+}
+/// The filters of the noise, half an octave each, and two measured notes while a stroke begins. Made once.
+pub struct Bench { b: [simd<f32, 4>; 4], a1: [simd<f32, 4>; 4], a2: [simd<f32, 4>; 4], even: [simd<f32, 4>; 4], one: Noted, other: Noted }
+
+priv fn clamp(x: f32, low: f32, high: f32) -> f32 { std.f32.max(low, std.f32.min(high, x)) }
+priv fn power(db: f32) -> f32 { lanes.exp2_64(db.to_f64() * 0.16609640474436813).to_f32() }
+@inline(always) @overflow(wrap)
+fn chance(mut s: u32) -> f32 {
+    s = s ^ (s << 13u32); s = s ^ (s >> 17u32); s = s ^ (s << 5u32)
+    (s >> 8u32).to_f32() * 0.00000011920929 - 1.0
+}
+
+pub fn bench_new() -> Bench {
+    let z = [lanes.k4(0.0); 4]
+    let w = Bench { b: z, a1: z, a2: z, even: z, one: noted_new(), other: noted_new() }
+    for q in 0..4u64 {
+        let (b, a1, a2, even): ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) = ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4])
+        for k in 0..4u64 {
+            let f = 70.0 * lanes.exp2_64(0.5 * (q * 4 + k).to_f64())
+            let o = 6.283185307179586 * f / 48000.0
+            let alpha = lanes.sin64(o) / 2.8
+            b[k] = (alpha / (1.0 + alpha)).to_f32()
+            a1[k] = (-2.0 * lanes.cos64(o) / (1.0 + alpha)).to_f32()
+            a2[k] = ((1.0 - alpha) / (1.0 + alpha)).to_f32()
+            // White noise of even spread has a third of its square as power; this is what comes through.
+            even[k] = (1.0 / std.f64.sqrt(0.33333 * 0.7853982 * f / 1.4 / 24000.0)).to_f32()
+        }
+        w.b[q] = std.simd.f32x4.from_array(b)
+        w.a1[q] = std.simd.f32x4.from_array(a1)
+        w.a2[q] = std.simd.f32x4.from_array(a2)
+        w.even[q] = std.simd.f32x4.from_array(even)
+    }
+    w
+}
+pub fn pluck_new() -> Pluck {
+    let z = [lanes.k4(0.0); 12]
+    Pluck { told: Told { guitar: 0, key: 0.0, hz: 1.0, strength: 0.0, place: MEASURED, tone: 0.0, palm: 0.0, ring: 1.0, snap: 1.0, reach: 24.0, chance: 0.0, seed: 0 }, age: 0, rings: false, last: false, string: 0, again: NEVER, n: 0, speed: 1.0, seed: 1u32,
+        hz: [0.0; 48], side: [0.0; 48], more: [0.0; 48], high: [0.0; 48], tail: [0.0; 48], level: [0.0; 960], x: z, y: z, c: z, s: z, l: z, r: z, dl: z, dr: z, quiet: [false; 12],
+        hiss: [0.0; 192], hissing: false, h: [[lanes.k4(0.0); 4]; 4], ha: [lanes.k4(0.0); 4], hd: [lanes.k4(0.0); 4], kx: [0.0; 6], ky: [0.0; 6], kc: [0.0; 6], ks: [0.0; 6], knocking: false }
+}
+/// Whether this is the stroke of the note with these two marks, at this age: then it goes on.
+@inline(always)
+pub fn is_same(v: Pluck, seed: u32, chance: f32, age: u64) -> bool { v.told.seed == seed && v.told.chance == chance && v.age == age && age > 0 }
+
+/// The string is plucked; or the song enters it at `age`. `release` is as in `plays`.
+@inline(never)
+pub fn pluck(mut v: Pluck, mut w: Bench, told: Told, age: u64, gate: f32, release: f32) {
+    let low = if told.strength < ANCHORS[1] { 0u64 } else { 1 }
+    let part = clamp((told.strength - ANCHORS[low]) / (ANCHORS[low + 1] - ANCHORS[low]), -0.35, 1.25)
+    // A single line on steel stays on its string.
+    let note = nearest(told.guitar, v.string, told.key, if told.guitar == 0 && told.snap > 0.5 { 1.01 } else { 0.6 }) + low
+    noted(told.guitar, note, mut w.one)
+    noted(told.guitar, note + 1, mut w.other)
+    let n = std.num.min(w.one.n, w.other.n)
+    let near = part < 0.5
+    let to = told.hz / (if near { w.one.hz } else { w.other.hz })
+    let loud = (told.strength - 1.0) * told.reach + USUAL
+    v.told = told
+    v.seed = told.seed | 1u32
+    v.age = age
+    v.n = n
+    v.rings = age < 60 * 48000
+    if !v.rings { return }
+    v.speed = to.sqrt() / std.f32.max(told.ring, 0.05)
+    let (x, y, c, s): ([f32; 48], [f32; 48], [f32; 48], [f32; 48]) = ([0.0; 48], [0.0; 48], [1.0; 48], [0.0; 48])
+    let (had, has) = (0.0f32, 0.0f32)
+    for p in 0..n {
+        let f = (if near { w.one.f[p] } else { w.other.f[p] }) * to
+        v.hz[p] = f
+        let o = 6.283185307179586 * std.f32.min(f, 23000.0).to_f64() / 48000.0
+        let at = (if near { w.one.turn[p] } else { w.other.turn[p] }).to_f64() + o * age.to_f64()
+        x[p] = lanes.cos64(at).to_f32(); y[p] = lanes.sin64(at).to_f32()
+        c[p] = lanes.cos64(o).to_f32(); s[p] = lanes.sin64(o).to_f32()
+        v.side[p] = (1.0 - part) * w.one.side[p] + part * w.other.side[p]
+        // Two strokes are never the same. Three throws together lie close to a bell curve.
+        let e = LOOSE * (chance(mut v.seed) + chance(mut v.seed) + chance(mut v.seed))
+        let other = told.tone * std.f64.log2((std.f32.max(f, 60.0) / std.f32.max(v.hz[0], 500.0)).to_f64()).to_f32()
+        if told.place != MEASURED {
+            let k = 3.141592653589793 * (p + 1).to_f64()
+            let (here, was) = (lanes.sin64(k * told.place.to_f64()).abs() + 0.06, lanes.sin64(k * MEASURED.to_f64()).abs() + 0.06)
+            other = other + clamp((6.0206 * std.f64.log2(here / was)).to_f32(), -18.0, 18.0)
+        }
+        v.more[p] = if f > 19000.0 { -200.0 } else { e + other + loud }
+        // The higher an overtone, the sooner it dies.
+        v.high[p] = lanes.exp2_64(0.35 * std.f64.log2((clamp(f, 50.0, 6000.0) * 0.005).to_f64())).to_f32()
+        for k in 0..MOMENTS { v.level[p * MOMENTS + k] = (1.0 - part) * w.one.level[p * MOMENTS + k] + part * w.other.level[p * MOMENTS + k] }
+        for k in 1..SOON { let soon = 2.0 * v.level[p * MOMENTS + k]; had = had + power(soon); has = has + power(soon + 2.0 * other) }
+        v.tail[p] = clamp((v.level[p * MOMENTS + 19] - v.level[p * MOMENTS + 14]) / 2.15, -60.0, -3.0)
+    }
+    // Another place or finger is another colour, not another loudness.
+    if told.place != MEASURED || told.tone != 0.0 {
+        let less = 10.0 * std.f64.log10((has / std.f32.max(had, 1.0e-30)).to_f64()).to_f32()
+        for p in 0..n { v.more[p] = v.more[p] - less }
+    }
+    for q in 0..12u64 {
+        v.x[q] = std.simd.f32x4.load_slice(x[..], q * 4)
+        v.y[q] = std.simd.f32x4.load_slice(y[..], q * 4)
+        v.c[q] = std.simd.f32x4.load_slice(c[..], q * 4)
+        v.s[q] = std.simd.f32x4.load_slice(s[..], q * 4)
+    }
+    for i in 0..HISSES * SPANS { v.hiss[i] = (1.0 - part) * w.one.hiss[i] + part * w.other.hiss[i] + loud }
+    v.knocking = told.snap > 0.0
+    if v.knocking {
+        // The low noise stood for the same knock, so it makes room.
+        let g = power(loud) * told.snap
+        for i in 0..6u64 {
+            let (a, b) = (w.one.knock[i], w.other.knock[i])
+            let o = 6.283185307179586 * a[0].to_f64() / 48000.0
+            let k = -1.0 / (a[1].to_f64() * 48000.0)
+            let shrink = lanes.exp64(k)
+            v.kc[i] = (lanes.cos64(o) * shrink).to_f32(); v.ks[i] = (lanes.sin64(o) * shrink).to_f32()
+            let (re, im) = ((g * ((1.0 - part) * a[2] + part * b[2])).to_f64(), (-g * ((1.0 - part) * a[3] + part * b[3])).to_f64())
+            let (gone, turn) = (lanes.exp64(k * age.to_f64()), o * age.to_f64())
+            let (tc, ts) = (gone * lanes.cos64(turn), gone * lanes.sin64(turn))
+            v.kx[i] = (re * tc - im * ts).to_f32(); v.ky[i] = (re * ts + im * tc).to_f32()
+        }
+        for i in 0..6 * SPANS { if i % SPANS < 6 { v.hiss[i] = v.hiss[i] - 6.0 * told.snap } }
+    }
+    let z = lanes.k4(0.0)
+    v.h = [[z; 4]; 4]
+    v.ha = [z; 4]
+    v.hd = [z; 4]
+    v.l = [z; 12]
+    v.r = [z; 12]
+    v.quiet = [false; 12]
+    v.hissing = true
+    v.last = false
+    if age == 0 { return }
+    if age < STEP {
+        // It has to begin as it does.
+        pluck(mut v, mut w, told, 0, gate, release)
+        let (l, r) = ([0.0f32; 16], [0.0f32; 16])
+        while v.age < age { let some = std.num.min(age - v.age, 16); plays(mut v, w, gate, release, mut l, mut r, some) }
+        return
+    }
+    // What was before: how loud all stands, and the noise, which needs to have run.
+    let step = age - age % STEP
+    let _ = aim(mut v, step, gate, release)
+    for q in 0..12u64 { v.l[q] = v.l[q] + v.dl[q] * lanes.k4(STEP.to_f32()); v.r[q] = v.r[q] + v.dr[q] * lanes.k4(STEP.to_f32()) }
+    v.hissing = step.to_f32() / RATE <= 0.65
+    if v.hissing {
+        let from = step - std.num.min(step, RUN_IN)
+        for _ in 0..from { let _ = chance(mut v.seed) }
+        v.ha = [z; 4]
+        v.hd = [z; 4]
+        let unheard = [z; 64]
+        while from < step { hiss(mut v, w, STEP, mut unheard); from = from + STEP }
+        for q in 0..4u64 { v.ha[q] = std.simd.f32x4.from_array(hiss_at(v, q, step, gate, release)) }
+    }
+    if age > step {
+        let _ = aim(mut v, step + STEP, gate, release)
+        let some = age - step
+        for q in 0..12u64 { v.l[q] = v.l[q] + v.dl[q] * lanes.k4(some.to_f32()); v.r[q] = v.r[q] + v.dr[q] * lanes.k4(some.to_f32()) }
+        let unheard = [z; 64]
+        if v.hissing { hiss(mut v, w, some, mut unheard) }
+    }
+}
+
+// How many dB a hand or a new stroke on the string has taken away by then, at 200 Hz; and of the noise.
+priv fn fallen(v: Pluck, age: u64, gate: f32, release: f32) -> (f32, f32) {
+    let now = age.to_f32()
+    let again = v.again.to_f32()
+    let first = std.f32.max(0.0, std.f32.min(now, again) - std.f32.min(gate, again)) / RATE
+    let then = std.f32.max(0.0, now - again) / RATE
+    let (slow, slow2) = (0.12 + 0.4 * release, 0.12 + 0.4 * UNDER)
+    if v.told.snap > 0.0 { slow = std.f32.min(slow, 2.0 * release); slow2 = std.f32.min(slow2, 2.0 * UNDER) };
+    (60.0 * (first / release + then / UNDER), 60.0 * (first / slow + then / slow2))
+}
+priv fn hiss_at(v: Pluck, q: u64, age: u64, gate: f32, release: f32) -> [f32; 4] {
+    let real = age.to_f32() / RATE
+    let (_, fell) = fallen(v, age, gate, release)
+    fell = fell + if real < 0.42 { 0.0 } else { (real - 0.42) * 400.0 }
+    let j = 0u64
+    while j < SPANS - 2 && real >= WHEN[j + 1] { j = j + 1 }
+    let u = std.f32.min((real - WHEN[j]) / (WHEN[j + 1] - WHEN[j]), 1.0)
+    let g: [f32; 4] = [0.0; 4]
+    for k in 0..4u64 { let i = (q * 4 + k) * SPANS + j; g[k] = power(v.hiss[i] + u * (v.hiss[i + 1] - v.hiss[i]) - fell) }
+    g
+}
+// Where all levels go until this age. Whether anything is still heard.
+priv fn aim(mut v: Pluck, age: u64, gate: f32, release: f32) -> bool {
+    let real = age.to_f32() / RATE
+    let t = real * v.speed
+    let (fell, hfell) = fallen(v, age, gate, release)
+    let k = 0u64
+    while k < 18 && t >= WHEN[k + 1] { k = k + 1 }
+    let u = (t - WHEN[k]) / (WHEN[k + 1] - WHEN[k])
+    let most = -200.0f32
+    // None rings for a minute, however it is set.
+    let late = 6.0 * std.f32.max(0.0, real - 20.0)
+    let scale = lanes.k4(1.0 / 64.0)
+    for q in 0..(v.n + 3) / 4 {
+        let (a, side) = ([-400.0f32; 4], [0.0f32; 4])
+        for j in 0..4u64 {
+            let p = q * 4 + j
+            if p >= v.n { continue }
+            let i = p * MOMENTS
+            let x = if t >= 3.0 { v.level[i + 19] + v.tail[p] * (t - 3.0) } else { v.level[i + k] + u * (v.level[i + k + 1] - v.level[i + k]) }
+            x = x + v.more[p] - fell * v.high[p] - v.told.palm * real * (18.0 + 0.16 * std.f32.min(v.hz[p], 3000.0)) - late
+            most = std.f32.max(most, x)
+            if x >= SILENT { a[j] = x; side[j] = 0.5 * v.side[p] }
+        }
+        let (level, lean) = (std.simd.f32x4.from_array(a), std.simd.f32x4.from_array(side))
+        let heard = std.simd.f32x4.select(level > lanes.k4(-300.0), lanes.k4(1.0), lanes.k4(0.0))
+        let nl = lanes.exp2_d4_4((std.simd.f32x4.max(level, lanes.k4(-300.0)) + lean) * lanes.k4(0.1660964)) * heard
+        let nr = lanes.exp2_d4_4((std.simd.f32x4.max(level, lanes.k4(-300.0)) - lean) * lanes.k4(0.1660964)) * heard
+        v.quiet[q] = std.simd.f32x4.reduce_add(nl + nr + v.l[q] + v.r[q]) < 0.000004
+        if v.quiet[q] { v.l[q] = nl; v.r[q] = nr }
+        v.dl[q] = (nl - v.l[q]) * scale; v.dr[q] = (nr - v.r[q]) * scale
+        // Turning in 32 bits drifts a little: back to length one.
+        let long = lanes.k4(1.5) - (v.x[q] * v.x[q] + v.y[q] * v.y[q]) * lanes.k4(0.5)
+        v.x[q] = v.x[q] * long; v.y[q] = v.y[q] * long
+    }
+    if v.hissing {
+        for q in 0..4u64 { v.hd[q] = (std.simd.f32x4.from_array(hiss_at(v, q, age, gate, release)) - v.ha[q]) * scale }
+        if real > 0.65 { v.hissing = false }
+    }
+    // The noise of the finger may outlast the tones: it is let fade, not cut.
+    most >= SILENT || real <= 0.05 || (v.told.snap > 0.0 && v.hissing && hfell <= 60.0)
+}
+
+@inline(always)
+priv fn hiss(mut v: Pluck, w: Bench, count: u64, mut out: [simd<f32, 4>; 64]) {
+    let white: [f32; 64] = [0.0; 64]
+    for i in 0..count { white[i] = chance(mut v.seed) }
+    for q in 0..4u64 {
+        let (h1, h2, h3, h4, a, by, b, a1, a2) = (v.h[q][0], v.h[q][1], v.h[q][2], v.h[q][3], v.ha[q], v.hd[q], w.b[q], w.a1[q], w.a2[q])
+        // Twice through the same band, so that low noise does not leak into the highs.
+        for i in 0..count {
+            let x = lanes.k4(white[i]) * b * w.even[q]
+            let o = x + h1
+            h1 = h2 - a1 * o
+            h2 = lanes.k4(0.0) - x - a2 * o
+            let x2 = o * b
+            let o2 = x2 + h3
+            h3 = h4 - a1 * o2
+            h4 = lanes.k4(0.0) - x2 - a2 * o2
+            a = a + by
+            out[i] = out[i] + o2 * a
+        }
+        v.h[q] = [h1, h2, h3, h4]
+        v.ha[q] = a
+    }
+}
+
+/// `count` frames, added to both sides. After `gate` frames a finger stops it: 60 dB at 200 Hz in `release` seconds.
+pub fn plays(mut v: Pluck, w: Bench, gate: f32, release: f32, mut left: [f32; 16], mut right: [f32; 16], count: u64) {
+    let done = 0u64
+    while done < count && v.rings {
+        let sudden = v.told.snap > 0.0 && v.age < STEP
+        if v.age % STEP == 0 {
+            v.last = !aim(mut v, v.age + STEP, gate, release)
+            if v.age == 0 && sudden { for q in 0..12u64 { v.l[q] = v.l[q] + v.dl[q] * lanes.k4(64.0); v.r[q] = v.r[q] + v.dr[q] * lanes.k4(64.0); v.dl[q] = lanes.k4(0.0); v.dr[q] = lanes.k4(0.0) } }
+        }
+        let some = std.num.min(count - done, STEP - v.age % STEP)
+        let (al, ar) = ([lanes.k4(0.0); 16], [lanes.k4(0.0); 16])
+        for q in 0..(v.n + 3) / 4 {
+            // Four overtones that have died away cost nothing.
+            if v.quiet[q] { continue }
+            let (x, y, c, s, l, r, dl, dr) = (v.x[q], v.y[q], v.c[q], v.s[q], v.l[q], v.r[q], v.dl[q], v.dr[q])
+            for i in 0..some {
+                l = l + dl; r = r + dr
+                al[i] = al[i] + x * l; ar[i] = ar[i] + x * r
+                let t = x * c - y * s
+                y = x * s + y * c
+                x = t
+            }
+            v.x[q] = x; v.y[q] = y; v.l[q] = l; v.r[q] = r
+        }
+        if sudden { for i in 0..some { if v.age + i < 16 { let g = lanes.k4((v.age + i).to_f32() * 0.0625); al[i] = al[i] * g; ar[i] = ar[i] * g } } }
+        let noise = [lanes.k4(0.0); 64]
+        if v.hissing { hiss(mut v, w, some, mut noise) }
+        if v.knocking {
+            for k in 0..6u64 {
+                let (x, y, c, s) = (v.kx[k], v.ky[k], v.kc[k], v.ks[k])
+                for i in 0..some {
+                    let o = if v.age + i < 24 { x * (v.age + i).to_f32() * 0.041666668 } else { x }
+                    noise[i] = noise[i] + lanes.k4(o * 0.25)
+                    let t = x * c - y * s
+                    y = x * s + y * c
+                    x = t
+                }
+                v.kx[k] = x; v.ky[k] = y
+            }
+        }
+        for i in 0..some {
+            left[done + i] = left[done + i] + std.simd.f32x4.reduce_add(al[i] + noise[i])
+            right[done + i] = right[done + i] + std.simd.f32x4.reduce_add(ar[i] + noise[i])
+        }
+        v.age = v.age + some
+        done = done + some
+        if v.age % STEP > 0 { continue }
+        if v.last { v.rings = false }
+        let left_over = 0.0f32
+        for k in 0..6u64 { left_over = left_over + v.kx[k].abs() + v.ky[k].abs() }
+        if left_over < 0.00001 { v.knocking = false }
+    }
+}

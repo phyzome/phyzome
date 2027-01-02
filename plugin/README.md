@@ -1,6 +1,6 @@
 # PHYZOME as a plugin (beta)
 
-PHYZOME's sounds inside other music programs, without Studio: as an Audio Unit, and as a VST® 3 plugin. Each track gets one sound. It plays the 29 ready sounds and any sound file made with PHYZOME; the project keeps the whole sound.
+PHYZOME's sounds inside other music programs, without Studio: as an Audio Unit, and as a VST® 3 plugin. Each track gets one sound. It plays the 41 ready sounds and any sound file made with PHYZOME; the project keeps the whole sound.
 
 <img src="pictures/vst-compatible.png" width="170" alt="VST Compatible, Steinberg's logo">
 
@@ -44,7 +44,9 @@ plugin/scripts/install.sh vst3
 - A knob: drag up or down anywhere in its field, with Shift for fine steps, double click for home.
 - Another sound has other knobs. The number by which a music program knows a knob is made from the knob's name, so automation of one never moves another.
 
-It takes one sound, not a song. The wheel goes two keys each way. There is no aftertouch and no modulation wheel yet.
+The guitars and the violin are played by hand here: a key does not say how long its note will be, so they do not do quite what they do for notes that are written in a song.
+
+It takes one sound, not a song. The wheel goes two keys each way; the real drums, the guitars and the violin do not follow it. There is no aftertouch and no modulation wheel yet.
 
 ## Test
 

@@ -2,7 +2,7 @@
 # What can be looked at without the compiler, in a few seconds: every link and heading inside the pages, every JSON file, the syntax of the
 # scripts, the tables made from the pages and sounds, the licences of the web SDK, and that nothing private came in.
 #   python3 -I .github/check.py [BASE]      with BASE also every file and message of the commits since then, those taken out again too
-import json, os, re, shutil, subprocess, sys
+import hashlib, json, os, re, shutil, subprocess, sys
 
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 bad = []
@@ -72,8 +72,15 @@ if shutil.which("node"):
 else: print("no node: the scripts for it and the made tables were not looked at")
 
 told = read("sdk/phyzome-licences.txt")
-for f in ["NOTICE", "LICENSE", "TRADEMARKS.md"] + ["core/command/licences/" + n for n in ("language.txt", "language-third-party.md", "unicode.txt")]:
+terms = [os.path.basename(f) for f in files if f.startswith("core/command/licences/")]
+for f in ["NOTICE", "LICENSE", "TRADEMARKS.md"] + ["core/command/licences/" + n for n in terms]:
     if read(f).strip() not in told: bad.append(f"sdk/phyzome-licences.txt has not {f} as it is now: sdk/scripts/licences.sh")
+# What is from others goes with every download. The command's own guide says the language's licence.
+for f in ("core/command/lay.sh", "core/command/windows/pack.ps1"):
+    for n in terms:
+        if n != "language.txt" and n not in read(f): bad.append(f"{f} does not pack core/command/licences/{n}")
+for f in ("studio/scripts/make-app.sh", "plugin/scripts/build.sh"):
+    if "core/command/licences/*" not in read(f): bad.append(f"{f} does not pack core/command/licences")
 
 ids = [s["id"] for s in json.loads(read("sounds/list.json"))]
 rows = re.findall(r"^\| `(\w+)` \|", read("sounds/README.md"), re.M)
@@ -82,6 +89,11 @@ if not sorted(ids) == sorted(rows) == sorted(lie): bad.append("sounds: the files
 for page in ("README.md", "core/README.md", "plugin/README.md"):
     for n in re.findall(r"(\d+) ready sounds", read(page)):
         if int(n) != len(ids): bad.append(f"{page}: {n} ready sounds, and there are {len(ids)}")
+
+# `phyzome version` says from which source it was built. This mark is written last, when all else is in its place.
+of = sorted(f.encode() for f in files if re.match(r"(core|sounds)/.*\.(blood|json)$", f) and not f.endswith(("_tests.blood", "/number.blood")))
+mark = hashlib.sha256(b"".join(hashlib.sha256(open(f, "rb").read()).hexdigest().encode() + b"  " + f + b"\n" for f in of)).hexdigest()[:12]
+if f'"source {mark}"' not in read("core/command/src/number.blood"): bad.append(f"core/command/src/number.blood: MADE_FROM has to be \"source {mark}\"")
 
 base = sys.argv[1] if len(sys.argv) > 1 else ""
 if base:

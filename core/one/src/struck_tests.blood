@@ -1,0 +1,228 @@
+namespace one
+
+// Real drums in songs: the block `drum`.
+
+priv fn s_drums() -> Vec<(u64, str)> { [(36, "kick"), (38, "snare"), (42, "shut_hat"), (46, "open_hat"), (51, "ride")] }
+priv const S_KNOBS: str = "\"rules\":2,\"knobs\":{\"size\":{\"name\":\"Size\",\"low\":0.5,\"high\":2,\"start\":1},\"ring\":{\"name\":\"Ring\",\"low\":0.25,\"high\":2,\"start\":1},\"stick\":{\"name\":\"Stick\",\"low\":-1,\"high\":1,\"start\":0}}"
+priv const S_NOTES: [(f64, u64, u64); 12] = [(0.0, 36, 120), (0.0, 42, 90), (0.25, 42, 60), (0.5, 46, 100), (1.0, 38, 105), (1.1, 51, 90), (1.25, 46, 60), (1.5, 36, 110), (2.0, 36, 127), (2.0, 51, 80), (2.9, 38, 30), (3.0, 38, 110)]
+priv fn s_voice(name: str) -> str { "\"voice\":[{\"as\":\"hit\",\"do\":\"drum\",\"drum\":\"$name\",\"size\":\"size\",\"ring\":\"ring\",\"stick\":\"stick\"}],\"out\":\"hit\",\"ends\":\"hit\"" }
+priv fn s_line(only_: u64, long: f64) -> str {
+    let t = ""
+    for (beat, key, vel) in S_NOTES { if only_ == 0 || key == only_ { t.push("${if t == "" { "" } else { "," }}[$beat,$long,$key,$vel]") } }
+    "[$t]"
+}
+priv fn s_kit(cuts: bool, long: f64) -> std.json.Value {
+    let t = ""
+    for (key, name) in s_drums() { t.push("${if t == "" { "" } else { "," }}\"$key\":{${s_voice(name)}${if cuts && key == 42 { ",\"cuts\":[42,46]" } else { "" }}}") }
+    change("{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":4,\"sounds\":{\"box\":{$S_KNOBS,\"kit\":{$t}}},\"lines\":{\"beat\":${s_line(0, long)}},\"parts\":{\"box\":{\"sound\":\"box\",\"line\":\"beat\"}}}")
+}
+priv fn s_parts() -> Plan fails { Wrong } {
+    let (sounds, lines, parts) = ("", "", "")
+    for (key, name) in s_drums() {
+        let c = if sounds == "" { "" } else { "," }
+        sounds.push("$c\"s$key\":{$S_KNOBS,${s_voice(name)}}")
+        lines.push("$c\"l$key\":${s_line(key, 0.1)}")
+        parts.push("$c\"box$key\":{\"sound\":\"s$key\",\"line\":\"l$key\"}")
+    }
+    plan(change("{\"one\":1,\"title\":\"t\",\"bpm\":120,\"beats\":4,\"sounds\":{$sounds},\"lines\":{$lines},\"parts\":{$parts}}"))?
+}
+
+test "a kit of real drums is its drums in parts of their own, in blocks of any size, however long its notes are written" {
+    let (p, q, r) = (plan(s_kit(false, 0.1))?, s_parts()?, plan(s_kit(false, 0.9))?)
+    let (a, b, c, d) = (player_new(p, false), player_new(q, false), player_new(p, false), player_new(r, false))
+    let x = play(mut a, p, 150000, 64)
+    assert loudest_of(x) > 0.05 && loudest_of(x) < 4.0
+    assert x == play(mut b, q, 150000, 512)
+    assert x == play(mut c, p, 150000, 7)
+    assert x == play(mut d, r, 150000, 128)
+}
+
+test "jumps, loops, stops, keys, pedal and knobs, by chance: real drums in a kit and apart say the same to the bit" {
+    let (p, q) = (plan(s_kit(false, 0.1))?, s_parts()?)
+    for seed in 1..7u64 {
+        let (a, b, x) = (player_ready(p, false), player_ready(q, false), seed * 7919)
+        let way = "$seed:"
+        for _ in 0..50u64 {
+            let what = r_next(mut x) % 9
+            let n = r_next(mut x)
+            let k = n % 5
+            let key = [36.0f32, 38.0, 42.0, 46.0, 51.0][k]
+            way = "$way $what/$n"
+            if what == 0 { seek(mut a, p, n * 7 % 96000); seek(mut b, q, n * 7 % 96000) }
+            else if what == 1 { let (f, t) = (n * 3 % 40000, 45000 + n % 50000); let _ = go_round(mut a, p, n % 3 > 0, f, t); let _ = go_round(mut b, q, n % 3 > 0, f, t) }
+            else if what == 2 { stand(mut a); stand(mut b) }
+            else if what == 3 || what == 8 { go(mut a, p); go(mut b, q) }
+            else if what == 4 { let one = press(mut a, p, 0, key, 100.0); assert one == press(mut b, q, k, key, 100.0) && holds(a, 0, key) }
+            else if what == 5 { release(mut a, 0, key); release(mut b, k, key) }
+            else if what == 6 { let down = n % 2 == 0; pedal(mut a, 0, down); for i in 0..5u64 { pedal(mut b, i, down) } }
+            else { let v = one_value(p.parts[0].knobs[n % 3], (n % 100).to_f32() / 100.0); turn(mut a, p, 0, n % 3, v)?; for i in 0..5u64 { turn(mut b, q, i, n % 3, v)? } }
+            let long = 16 * (1 + n % 400)
+            let (y, z) = (play(mut a, p, long, 64), play(mut b, q, long, 64))
+            if y != z { std.test.assert_eq("$way, apart ${most_apart(y, z)}, loud ${loudest_of(y)}", false, true) }
+        }
+    }
+}
+
+test "a song that is entered in its middle sounds there as it would have" {
+    let p = plan(s_kit(true, 0.1))?
+    for from in [23000u64, 50000, 75008] {
+        let (a, b) = (player_new(p, false), player_new(p, false))
+        let _ = play(mut a, p, from, 64)
+        seek(mut b, p, from)
+        // What fades in and out of the jump itself lasts 4 ms.
+        let _ = play(mut a, p, 400, 64)
+        let _ = play(mut b, p, 400, 64)
+        let (x, y) = (play(mut a, p, 20000, 64), play(mut b, p, 20000, 64))
+        std.test.assert_eq("$from: ${most_apart(x, y)}", most_apart(x, y) < 0.004 * loudest_of(x), true)
+    }
+}
+
+test "the same song again and again while real drums play: not one sample differs, and no memory is taken" {
+    let p = plan(s_kit(true, 0.1))?
+    let calm = player_ready(p, false)
+    let want = play(mut calm, p, 90000, 64)
+    for gap in [64u64, 5000] {
+        let (a, x, took): (Player, Vec<f32>, u64) = (player_ready(p, false), [], 0)
+        while x.len() < 180000 {
+            let fresh = player_ready(p, false)
+            let was = std.perf.heap_allocs()
+            take_over(mut fresh, p, mut a, p)
+            took = took + std.perf.heap_allocs() - was
+            a = move fresh
+            for y in play(mut a, p, std.num.min(gap, 90000 - x.len() / 2), 64) { x.push(y) }
+        }
+        std.test.assert_eq("$gap", x == want, true)
+        std.test.assert_eq("$gap: memory", took, 0u64)
+    }
+}
+
+test "a changed kit goes on ringing where it was, and a struck key that is let go rings on" {
+    let v = s_kit(true, 0.1)
+    let p = plan(v)?
+    let a = player_ready(p, false)
+    let x = play(mut a, p, 27000, 64)
+    let (_, _, q) = changed(v, change("{\"set\":\"lines.beat\",\"to\":${s_line(0, 0.2)}}"))?
+    let b = player_ready(q, false)
+    take_over(mut b, q, mut a, p)
+    for y in play(mut b, q, 27000, 64) { x.push(y) }
+    let c = player_ready(p, false)
+    assert most_apart(x, play(mut c, p, 54000, 64)) < 0.0001
+    let (d, e) = (player_ready(p, false), player_ready(p, false))
+    stand(mut d)
+    stand(mut e)
+    assert press(mut d, p, 0, 51.0, 100.0) && press(mut e, p, 0, 51.0, 100.0)
+    let _ = play(mut d, p, 640, 64)
+    let _ = play(mut e, p, 640, 64)
+    release(mut d, 0, 51.0)
+    assert play(mut d, p, 20000, 64) == play(mut e, p, 20000, 64)
+}
+
+priv fn s_heard(line: str) -> Vec<f32> fails { Wrong } {
+    let (_, _, p) = changed(s_kit(true, 0.1), change("{\"set\":\"lines.beat\",\"to\":$line}"))?
+    let a = player_new(p, false)
+    play(mut a, p, 72000, 64)
+}
+test "a shut hat ends the open one, and no blow is heard twice running" {
+    let (open, cut) = (s_heard("[[0,0.1,46,110]]")?, s_heard("[[0,0.1,46,110],[1,0.1,42,10]]")?)
+    assert loudest_of(cut[60000..64000]) < 0.1 * loudest_of(open[60000..64000])
+    let (_, _, p) = changed(s_kit(true, 0.1), change("{\"set\":\"lines.beat\",\"to\":[[0,0.1,36,90],[0.5,0.1,36,90],[1,0.1,36,95],[1.5,0.1,36,90],[2,0.1,36,90]]}"))?
+    let last = 2u64
+    for h in p.parts[0].drums[0].hits { let which = (h.chance * 8388608.0).to_u64() % 2; assert which != last; last = which }
+}
+
+test "a real drum written wrongly is refused with its place" {
+    let good = s_kit(true, 0.1)
+    for (text, says) in [("{\"set\":\"sounds.box.kit.36.voice.hit.drum\",\"to\":\"gong\"}", "sounds.box.kit.36.voice.hit.drum gong is no drum here"), ("{\"drop\":\"sounds.box.kit.36.voice.hit.drum\"}", "sounds.box.kit.36.voice.hit.drum is missing"),
+        ("{\"add\":\"sounds.box.kit.36.voice\",\"item\":{\"as\":\"b\",\"do\":\"drum\",\"drum\":\"ride\"}}", "sounds.box.kit.36.voice.b.do "), ("{\"set\":\"sounds.box.kit.36.voice.hit.ring\",\"to\":9}", "sounds.box.kit.36.voice.hit.ring is 9"),
+        ("{\"set\":\"sounds.lead\",\"to\":{$S_KNOBS,\"glide\":20,${s_voice("kick")}}}", "sounds.lead.voice.hit.do does not go with glide")] {
+        let why = try { let _ = changed(good, change(text))?; "taken" } catch { Wrong { at, why } => "$at $why" }
+        std.test.assert_eq("$text: $why", why.starts_with(says), true)
+    }
+    let parts = ""
+    for i in 0..13u64 { parts.push("${if i == 0 { "" } else { "," }}\"p$i\":{\"sound\":\"box\",\"line\":\"beat\"}") }
+    let why = try { let _ = changed(good, change("{\"set\":\"parts\",\"to\":{$parts}}"))?; "taken" } catch { Wrong { at, why } => "$at $why" }
+    std.test.assert_eq(why.clone(), why.starts_with("parts strike 65 real drums"), true)
+}
+
+test "hands play a kit a little late and uneven, never early, the same each time, and hats that are struck together stay together" {
+    let v = s_kit(true, 0.1)
+    let (_, _, q) = changed(v, change("{\"set\":\"sounds.box.hands\",\"to\":0.5}"))?
+    let (_, _, same) = changed(v, change("{\"set\":\"sounds.box.hands\",\"to\":0.5}"))?
+    let p = plan(v)?
+    let (sum, many, moved) = (0.0f64, 0.0f64, false)
+    for k in 0..p.parts[0].drums.len() {
+        let (a, b, c) = (p.parts[0].drums[k].hits.view_of(), q.parts[0].drums[k].hits.view_of(), same.parts[0].drums[k].hits.view_of())
+        assert a.len == b.len
+        for i in 0..a.len {
+            let late = (b[i].start - a[i].start).to_f64() / 48.0
+            assert late >= 0.0 && late < 40.0 && b[i].start == c[i].start && b[i].vel == c[i].vel && (b[i].vel - a[i].vel).abs() < 0.3
+            if b[i].vel != a[i].vel { moved = true }
+            sum = sum + late; many = many + 1.0
+        }
+    }
+    std.test.assert_eq("${sum / many} ms late", sum / many > 1.0 && sum / many < 20.0 && moved, true)
+    let (a, b) = (player_new(q, false), player_new(q, false))
+    assert play(mut a, q, 120000, 64) == play(mut b, q, 120000, 7)
+    let two = plan(after(v, ["{\"set\":\"lines.beat\",\"to\":[[1,0.1,42,90],[1,0.1,46,90],[1,0.1,51,90]]}", "{\"set\":\"sounds.box.hands\",\"to\":1}"])?)?
+    let d = two.parts[0].drums.view_of()
+    assert d[2].hits[0].start == d[3].hits[0].start && d[3].hits[0].start == d[4].hits[0].start
+    for bad in ["{\"set\":\"sounds.box.hands\",\"to\":1.5}", "{\"set\":\"sounds.lead\",\"to\":{$S_KNOBS,\"hands\":0.5,${s_voice("kick")}}}"] { let why = try { let _ = changed(v, change(bad))?; "taken" } catch { Wrong { at, why } => "$at $why" }; std.test.assert_eq("$bad: $why", why.contains(".hands is"), true) }
+}
+
+// The kit with a place for each drum and everything behind it, as the ready ones have it.
+priv fn s_placed() -> Plan fails { Wrong } {
+    let v = s_kit(true, 0.1)
+    for key in ["36", "38", "42", "46", "51"] { let (next, _, _) = changed(v, change("{\"set\":\"sounds.box.kit.$key.after\",\"to\":[{\"as\":\"stands\",\"do\":\"place\",\"across\":\"size - 1.2\",\"away\":0.3,\"above\":-4}]}"))?; v = move next }
+    let (_, _, p) = changed(v, change("{\"set\":\"sounds.box.after\",\"to\":[{\"as\":\"mic\",\"do\":\"microphone\",\"kind\":\"ribbon\",\"distance\":\"10 + ring * 20\"},{\"as\":\"shape\",\"do\":\"strike\",\"hit\":3,\"tail\":-6},{\"as\":\"bend\",\"do\":\"push\",\"amount\":0.1},{\"as\":\"back\",\"do\":\"blend\",\"hears\":\"mic\",\"db\":-6}]}"))?
+    p
+}
+test "places, microphones, the shape of a stroke and what comes back beside it: any block size, and the same song over itself changes nothing" {
+    let p = s_placed()?
+    let (a, b) = (player_ready(p, false), player_ready(p, false))
+    let want = play(mut a, p, 90000, 64)
+    assert loudest_of(want) > 0.02 && loudest_of(want) < 4.0
+    assert want == play(mut b, p, 90000, 7)
+    for gap in [64u64, 5000] {
+        let (a, x, took): (Player, Vec<f32>, u64) = (player_ready(p, false), [], 0)
+        while x.len() < 180000 {
+            let fresh = player_ready(p, false)
+            let was = std.perf.heap_allocs()
+            take_over(mut fresh, p, mut a, p)
+            took = took + std.perf.heap_allocs() - was
+            a = move fresh
+            for y in play(mut a, p, std.num.min(gap, 90000 - x.len() / 2), 64) { x.push(y) }
+        }
+        std.test.assert_eq("$gap apart ${most_apart(x, want)}", x == want, true)
+        std.test.assert_eq("$gap: memory", took, 0u64)
+    }
+    // A knob that moves the drums to another place makes no break.
+    let c = player_ready(p, false)
+    let y = play(mut c, p, 20000, 64)
+    turn(mut c, p, 0, 0, one_value(p.parts[0].knobs[0], 0.9))?
+    for z in play(mut c, p, 20000, 64) { y.push(z) }
+    assert step(y) < 1.5 * step(want)
+}
+test "a microphone of another name and a blend that hears nothing are refused" {
+    let good = s_kit(true, 0.1)
+    for (text, says) in [("{\"as\":\"m\",\"do\":\"microphone\",\"kind\":\"gold\"}", "kind "), ("{\"as\":\"m\",\"do\":\"microphone\",\"distance\":1}", "distance is 1"), ("{\"as\":\"m\",\"do\":\"place\",\"across\":9}", "across is 9"), ("{\"as\":\"m\",\"do\":\"blend\",\"hears\":\"gone\"}", "hears ")] {
+        let why = try { let _ = changed(good, change("{\"set\":\"sounds.box.after\",\"to\":[$text]}"))?; "taken" } catch { Wrong { at, why } => "$at $why" }
+        std.test.assert_eq("$text: $why", why.contains(says), true)
+    }
+}
+test "strokes by hand are the written ones, and after each comes the other of its two takes" {
+    let p = plan(s_kit(true, 0.1))?
+    let q = plan(after(s_kit(true, 0.1), ["{\"set\":\"lines.beat\",\"to\":[]}"])?)?
+    let (a, b) = (player_new(p, false), player_new(q, false))
+    let x = play(mut a, p, 24000, 16)
+    let y: Vec<f32> = []
+    let at = 0u64
+    let all: Vec<Hit> = []
+    for d in p.parts[0].drums { for h in d.hits { all.push(h) } }
+    while at < 24000 {
+        for h in all { if h.start >= at && h.start < at + 16 { assert press(mut b, q, 0, h.key, h.vel * 127.0) } }
+        for z in play(mut b, q, 16, 16) { y.push(z) }
+        at = at + 16
+    }
+    assert loudest_of(x) > 0.05
+    std.test.assert_eq("apart ${most_apart(x, y)}", most_apart(x, y) < 0.00001, true)
+}

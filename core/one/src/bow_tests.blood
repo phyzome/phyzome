@@ -1,0 +1,71 @@
+namespace one
+
+// A bow in songs: the block `bow`.
+
+priv const BO_VOICE: str = "\"rules\":2,\"knobs\":{\"vibrato\":{\"name\":\"Vibrato\",\"low\":0,\"high\":3,\"start\":1}},\"glide\":12,\"voice\":[{\"as\":\"string\",\"do\":\"bow\",\"string\":\"violin\",\"vibrato\":\"vibrato\"}],\"out\":\"string\",\"ends\":\"string\""
+priv const BO_NOTES: str = "[[0,1.02,69,90],[1,0.27,71,80],[1.25,0.27,72,90],[1.5,1.2,76,110],[3,0.4,67,70],[3.5,0.4,67,80]]"
+priv fn bo_song(notes: str) -> std.json.Value { change("{\"one\":1,\"title\":\"t\",\"bpm\":90,\"beats\":4,\"sounds\":{\"violin\":{$BO_VOICE}},\"lines\":{\"tune\":$notes},\"parts\":{\"violin\":{\"sound\":\"violin\",\"line\":\"tune\"}}}") }
+priv fn bo_power(x: Vec<f32>) -> f64 { let s = 0.0f64; for y in x { s = s + y.to_f64() * y.to_f64() }; 10.0 * std.f64.log10(s / x.len().to_f64() + 1.0e-20) }
+
+test "a bowed song is the same in blocks of any size, and its voice rests when it is over" {
+    let p = plan(bo_song(BO_NOTES))?
+    let (a, b, c) = (player_new(p, false), player_new(p, false), player_new(p, false))
+    let x = play(mut a, p, 240000, 64)
+    assert loudest_of(x) > 0.05 && loudest_of(x) < 2.0
+    assert x == play(mut b, p, 240000, 7)
+    assert x == play(mut c, p, 240000, 512)
+    for n in a.parts[0].notes { assert !n.on }
+}
+test "a jump into a bowed note makes no click and is about as loud as it would have been" {
+    let p = plan(bo_song("[[0,3.9,69,90]]"))?
+    let (a, b) = (player_new(p, false), player_new(p, false))
+    let _ = play(mut a, p, 70000, 64)
+    let _ = play(mut b, p, 30000, 64)
+    seek(mut b, p, 70000)
+    let (x, y) = (play(mut a, p, 9600, 64), play(mut b, p, 9600, 64))
+    // A long tone swells and sinks by itself, and one that is entered in its middle does so at other moments: most of a second is compared.
+    let (long_x, long_y) = (bo_power(play(mut a, p, 38400, 64)), bo_power(play(mut b, p, 38400, 64)))
+    std.test.assert_eq("$long_x $long_y", (long_x - long_y).abs() < 4.0, true)
+    let (step, usual) = (0.0f32, 0.0f32)
+    for n in 1..480u64 { step = std.f32.max(step, (y[2 * n] - y[2 * n - 2]).abs()); usual = std.f32.max(usual, (x[2 * n] - x[2 * n - 2]).abs()) }
+    std.test.assert_eq("$step beside $usual", step < 1.8 * usual, true)
+}
+test "the same bowed song again and again while it plays: not one sample differs, and no memory is taken" {
+    let p = plan(bo_song(BO_NOTES))?
+    let calm = player_ready(p, false)
+    let want = play(mut calm, p, 90000, 64)
+    let (a, x): (Player, Vec<f32>) = (player_ready(p, false), [])
+    while x.len() < 180000 {
+        let fresh = player_ready(p, false)
+        let was = std.perf.heap_allocs()
+        take_over(mut fresh, p, mut a, p)
+        assert std.perf.heap_allocs() == was
+        std.mem.swap(mut fresh, mut a)
+        for v in play(mut a, p, 5000, 64) { x.push(v) }
+    }
+    x.truncate(180000)
+    assert x == want
+}
+test "keys under a bow: held it sounds on, the next one joins, let go it ends, and it rests" {
+    let p = plan(bo_song("[]"))?
+    let a = player_ready(p, false)
+    assert press(mut a, p, 0, 69.0, 100.0)
+    let _ = play(mut a, p, 96000, 64)
+    let held = bo_power(play(mut a, p, 24000, 64))
+    assert press(mut a, p, 0, 72.0, 100.0)
+    release(mut a, 0, 69.0)
+    let _ = play(mut a, p, 9600, 64)
+    let then = bo_power(play(mut a, p, 24000, 64))
+    std.test.assert_eq("$held, then $then", (then - held).abs() < 9.0, true)
+    release(mut a, 0, 72.0)
+    let _ = play(mut a, p, 24000, 64)
+    assert bo_power(play(mut a, p, 4800, 64)) < held - 30.0
+    let _ = play(mut a, p, 192000, 64)
+    for n in a.parts[0].notes { assert !n.on }
+}
+test "a bow needs glide, and only the strings there are" {
+    for (text, want) in [("\"do\":\"bow\",\"string\":\"violin\"", "needs glide"), ("\"do\":\"pluck\",\"string\":\"banjo\"", "no string here")] {
+        let said = try { let _ = plan(change("{\"one\":1,\"title\":\"t\",\"bpm\":90,\"beats\":4,\"sounds\":{\"s\":{\"rules\":2,\"knobs\":{},\"voice\":[{\"as\":\"x\",$text}],\"out\":\"x\",\"ends\":\"x\"}},\"lines\":{\"l\":[[0,1,69,90]]},\"parts\":{\"p\":{\"sound\":\"s\",\"line\":\"l\"}}}"))?; "" } catch { Wrong { why, .. } => move why }
+        std.test.assert_eq(said, said.contains(want), true)
+    }
+}

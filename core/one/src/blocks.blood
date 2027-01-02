@@ -10,7 +10,7 @@ pub const ROW: u64 = 16
 pub const RATE: f32 = 48000.0
 
 @derive(Copy, Eq)
-pub enum Kind { Gate, Fall, Sine, Saw, Pulse, Swing, Noise, Low, Band, High, Drive, Warm, WornTape, Value, Mild, Room, Echo, Space, Center, Cut, BellEq, Press, Color, Crush, Fold, Clip, Ceiling, Chorus, Tamer, Opening, Doubles, Retune, Push, Tone, Lift, Touch, Tremble, Hush, WornEcho, Speaker, Highs, Lows, Squeeze }
+pub enum Kind { Gate, Fall, Sine, Saw, Pulse, Swing, Noise, Low, Band, High, Drive, Warm, WornTape, Value, Mild, Room, Echo, Space, Center, Cut, BellEq, Press, Color, Crush, Fold, Clip, Ceiling, Chorus, Tamer, Opening, Doubles, Retune, Push, Tone, Lift, Touch, Tremble, Hush, WornEcho, Speaker, Highs, Lows, Squeeze, Drum, Microphone, Place, Strike, Blend, Pluck, OpenStrings, Bow }
 
 /// These move slowly: one number at each end of a row.
 pub fn is_slow(kind: Kind) -> bool { kind == .Gate || kind == .Fall || kind == .Swing || kind == .Value }
@@ -18,7 +18,7 @@ pub fn is_slow(kind: Kind) -> bool { kind == .Gate || kind == .Fall || kind == .
 pub fn is_shape(kind: Kind) -> bool { kind == .Cut || kind == .Center || kind == .BellEq || kind == .Press || kind == .Color || kind == .Crush || kind == .Fold || kind == .Clip || kind == .Ceiling }
 /// The pedals of `amps/`: one state and one way in for all of them.
 pub fn pedal_of(kind: Kind) -> Option<amps.Pedal> {
-    match kind { .Tone => .Some(.Tone), .Lift => .Some(.Lift), .Touch => .Some(.Touch), .Tremble => .Some(.Tremble), .Hush => .Some(.Hush), .WornEcho => .Some(.WornEcho), .Speaker => .Some(.Speaker), .Highs => .Some(.Highs), .Lows => .Some(.Lows), .Squeeze => .Some(.Squeeze), _ => .None }
+    match kind { .Tone => .Some(.Tone), .Lift => .Some(.Lift), .Touch => .Some(.Touch), .Tremble => .Some(.Tremble), .Hush => .Some(.Hush), .WornEcho => .Some(.WornEcho), .Speaker => .Some(.Speaker), .Highs => .Some(.Highs), .Lows => .Some(.Lows), .Squeeze => .Some(.Squeeze), .Microphone => .Some(.Microphone), .Place => .Some(.Place), .Strike => .Some(.Strike), .Blend => .Some(.Blend), .OpenStrings => .Some(.OpenStrings), _ => .None }
 }
 /// Which list of a part an effect's memory stands in: kinds that share one count on together.
 pub fn same_list(a: Kind, b: Kind) -> bool { a == b || (is_shape(a) && is_shape(b)) || (pedal_of(a).is_some() && pedal_of(b).is_some()) }
@@ -27,9 +27,9 @@ pub fn is_added(kind: Kind) -> bool { kind == .Room || kind == .Echo || kind == 
 /// Effects that listen to another place of the chain, if `hears` says so.
 pub fn listens(kind: Kind) -> bool { is_added(kind) || only_listens(kind) }
 /// Of these, those whose sound itself comes from the block before: they take their decision from what they hear, or,
-/// as `lows`, bring back a part of it that was taken out in between.
+/// as `lows` and `blend`, bring back a part of it that was taken out in between.
 /// Where such a card is moved, it goes on hearing the same (chain.blood).
-fn only_listens(kind: Kind) -> bool { kind == .Opening || kind == .Hush || kind == .Lows }
+fn only_listens(kind: Kind) -> bool { kind == .Opening || kind == .Hush || kind == .Lows || kind == .Blend }
 /// Which inputs are sound, one number a frame. The others steer.
 pub fn is_sound(kind: Kind, input: u64) -> bool { ((kind == .Low || kind == .Band || kind == .High || kind == .Drive || kind == .Warm || kind == .Mild) && input == 0) || (kind == .Sine && input == 3) }
 
@@ -42,11 +42,14 @@ pub struct Block { pub name: str, kind: Kind, pub inputs: Vec<Input>, words: u64
     pub listens: bool, pub only_listens: bool,
     /// Only the Master may have it, once and as its last: a list for a part leaves it out.
     pub of_master: bool }
-pub struct Input { pub name: str, pub default: Option<f32>, pub low: f32, pub high: f32 }
+pub struct Input { pub name: str, pub default: Option<f32>, pub low: f32, pub high: f32,
+    /// Names that may be written for 0, 1, 2 and so on.
+    pub words: Vec<str> }
 
+priv fn words_of(input: str) -> Vec<str> { if input == "kind" { ["stage", "clear", "ribbon", "kick"] } else if input == "pattern" { ["usual", "front", "round", "both"] } else { [] } }
 priv fn block(name: str, kind: Kind, words: u64, state: u64, after: bool, inputs: [(str, Option<f32>, f32, f32)]) -> Block {
     let list: Vec<Input> = []
-    for i in inputs { list.push(Input { name: i.0.clone(), default: i.1, low: i.2, high: i.3 }) }
+    for i in inputs { list.push(Input { name: i.0.clone(), default: i.1, low: i.2, high: i.3, words: if kind == .Microphone { words_of(i.0) } else { [] } }) }
     Block { name: name.clone(), kind: kind, inputs: move list, words: words, state: state, after: after, listens: listens(kind), only_listens: only_listens(kind), of_master: kind == .Ceiling }
 }
 
@@ -69,6 +72,9 @@ pub fn blocks() -> Vec<Block> {
         block("pulse", .Pulse, 1, 0, false, [pitch.clone(), times.clone(), detune.clone(), ("width", .Some(0.5), 0.05, 0.95), ("second", .Some(1.0), 0.0, 1.0), start.clone()]),
         block("swing", .Swing, 0, 1, false, [("hz", .None, 0.0, 200.0), start.clone()]),
         block("noise", .Noise, 1, 0, false, []),
+        block("drum", .Drum, 1, 0, false, [("size", .Some(1.0), 0.5, 2.0), ("ring", .Some(1.0), 0.25, 2.0), ("stick", .Some(0.0), -1.0, 1.0), ("even", .Some(0.0), 0.0, 1.0), ("mute", .Some(70.0), 5.0, 5000.0)]),
+        block("pluck", .Pluck, 1, 0, false, [("place", .Some(strings.MEASURED), 0.04, 0.5), ("tone", .Some(0.0), -6.0, 6.0), ("palm", .Some(0.0), 0.0, 1.0), ("ring", .Some(1.0), 0.25, 2.0), ("snap", .Some(1.0), 0.0, 1.0), ("reach", .Some(24.0), 0.0, 36.0), ("release", .Some(200.0), 5.0, 5000.0)]),
+        block("bow", .Bow, 0, 0, false, [("loud", .Some(0.0), -0.6, 0.6), ("vibrato", .Some(1.0), 0.0, 3.0), ("pace", .Some(1.0), 0.5, 1.6), ("weight", .Some(0.5), 0.0, 1.0), ("place", .Some(0.5), 0.0, 1.0), ("dark", .Some(0.0), -0.2, 0.5), ("hair", .Some(1.0), 0.0, 3.0)]),
         block("low", .Low, 0, 2, false, [input.clone(), cutoff.clone(), resonance.clone()]),
         block("band", .Band, 0, 2, false, [input.clone(), cutoff.clone(), resonance.clone()]),
         block("high", .High, 0, 2, false, [input.clone(), cutoff.clone(), resonance.clone()]),
@@ -104,6 +110,11 @@ pub fn blocks() -> Vec<Block> {
         block("worn_echo", .WornEcho, 0, 0, true, [("add", .Some(0.3), 0.0, 1.0), ("seconds", .Some(0.35), 0.02, 2.5), ("again", .Some(0.35), 0.0, 0.95), ("dark", .Some(3500.0), 500.0, 12000.0), ("drive", .Some(0.3), 0.0, 1.0), ("wobble", .Some(0.3), 0.0, 1.0)]),
         block("speaker", .Speaker, 0, 0, true, [("from", .Some(80.0), 30.0, 400.0), ("to", .Some(5000.0), 1000.0, 16000.0), ("body", .Some(3.0), -12.0, 12.0), ("bite", .Some(4.0), -12.0, 12.0), ("middle", .Some(-3.0), -12.0, 12.0)]),
         block("room", .Room, 0, 0, true, [("add", .Some(0.2), 0.0, 1.0), ("time", .Some(1.5), 0.1, 12.0), ("damp", .Some(0.5), 0.0, 1.0), ("low", .Some(20.0), 20.0, 16000.0), ("high", .Some(20000.0), 20.0, 20000.0)]),
+        block("microphone", .Microphone, 0, 0, true, [("kind", .Some(1.0), 0.0, 3.0), ("distance", .Some(20.0), 3.0, 200.0), ("pattern", .Some(0.0), 0.0, 3.0), ("edge", .Some(0.0), 0.0, 1.0)]),
+        block("place", .Place, 0, 0, true, [("across", .Some(0.0), -2.5, 2.5), ("away", .Some(0.0), -1.0, 3.0), ("up", .Some(0.65), 0.0, 2.5), ("close", .Some(0.0), -60.0, 6.0), ("above", .Some(-4.0), -60.0, 6.0), ("walls", .Some(1.0), 0.0, 1.0)]),
+        block("strike", .Strike, 0, 0, true, [("hit", .Some(0.0), -12.0, 12.0), ("tail", .Some(0.0), -24.0, 12.0)]),
+        block("open_strings", .OpenStrings, 0, 0, true, [("add", .Some(1.0), 0.0, 4.0)]),
+        block("blend", .Blend, 0, 0, true, [("db", .Some(0.0), -60.0, 12.0)]),
     ]
     all
 }

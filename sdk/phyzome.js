@@ -5,6 +5,7 @@
  *   <button data-dance="play">Play</button>
  *   <h1 data-dance="jump">Hello</h1>
  *
+ * A song with a real drum or a guitar makes it fetch phyzome-real.bin too, from the same place.
  * Everything a person needs to know is in AGENT.md. This file runs twice: once in the page (page) and once
  * in a worker (instrument), where the song is worked out ahead of time, away from the page.
  */
@@ -18,9 +19,21 @@ page();
 /* ============================================================ in the worker: the instrument */
 function instrument() {
   const SIZE = 2048, EDGE = [60, 130, 240, 420, 700, 1150, 1900, 3200, 6500];
-  let program, e, song, at, l, r, asked, handle = 0, parts = [], pos = 0, total = 0, loop = false, tail = 0, done = false, run = 0, wanted = 0, tape = false, score = null;
+  let program, real, e, song, at, l, r, asked, handle = 0, parts = [], pos = 0, total = 0, loop = false, tail = 0, done = false, run = 0, wanted = 0, tape = false, score = null;
   const TEXT = 1 << 19, room = (x, n) => x.sound_alloc(n, 16) >>> 0;
-  const fresh = () => { const x = new WebAssembly.Instance(program, {}).exports; x.__wasm_call_ctors?.(); return x; };
+  const fresh = () => { const x = new WebAssembly.Instance(program, {}).exports; x.__wasm_call_ctors?.(); if (real) lay(x); return x; };
+  // The real drums and the guitars are a file of their own, fetched with the first song that has one. The section says where in the memory they belong.
+  const placed = () => new DataView(WebAssembly.Module.customSections(program, 'phyzome-real')[0]);
+  const lay = x => { const p = placed(); for (let i = 8, from = 8; i < p.byteLength; i += 8) { const n = p.getUint32(i + 4, true); new Uint8Array(x.memory.buffer, p.getUint32(i, true), n).set(real.subarray(from, from + n)); from += n; } };
+  const once = f => { let p; return url => p ??= f(url).catch(x => { p = null; throw x; }); };
+  const fetchProgram = once(async url => { const a = await fetch(url); if (!a.ok) throw Error(`${url} was not found (${a.status})`); program = await WebAssembly.compile(await a.arrayBuffer()); });
+  const fetchReal = once(async url => {
+    const why = w => Error(`${url} ${w}. This song needs it: it has a real drum or a guitar`), lost = x => { throw why(x.name === 'TimeoutError' ? 'did not come within 30 seconds' : 'could not be fetched'); };
+    if (!WebAssembly.Module.customSections(program, 'phyzome-real').length) throw Error('phyzome.wasm is older than phyzome.js and has no real drums or guitars: copy all the files from the same version');
+    const a = await fetch(url, { signal: AbortSignal.timeout(30000) }).catch(lost); if (!a.ok) throw why(`was not found (${a.status})`);
+    const b = new Uint8Array(await a.arrayBuffer().catch(lost)), p = placed(); let n = 8; for (let i = 12; i < p.byteLength; i += 8) n += p.getUint32(i, true);
+    if (b.length !== n || b.subarray(0, 8).some((v, i) => v !== p.getUint8(i))) throw why('does not belong to this phyzome.wasm: copy both from the same version'); real = b;
+  });
   const read = (x, p, n) => new TextDecoder().decode(new Uint8Array(x.memory.buffer, p, n));
   function open(x, text, out) {
     const b = new TextEncoder().encode(text), p = room(x, b.length); new Uint8Array(x.memory.buffer, p, b.length).set(b);
@@ -29,8 +42,9 @@ function instrument() {
     const why = read(x, out, 400).split('\0')[0]; let said = why; try { const w = JSON.parse(why); said = `"${w.at}" ${w.why}`; } catch {}
     throw Error('the instrument cannot play this song: ' + said);
   }
-  async function start(d) {
-    program ??= await (async () => { const a = await fetch(d.engine); if (!a.ok) throw Error(`${d.engine} was not found (${a.status})`); return WebAssembly.compile(await a.arrayBuffer()); })();
+  async function bring(d) { await fetchProgram(d.engine); if (/"do"\s*:\s*"(drum|pluck)"/.test(d.text)) await fetchReal(d.real); }
+  function start(d) {
+    score = null;
     e = fresh(); at = room(e, TEXT); l = room(e, 512); r = room(e, 512); asked = room(e, 1 << 16);
     song = JSON.parse(d.text); handle = open(e, d.text, at);
     const n = e.web_list(handle, at, TEXT); parts = JSON.parse(read(e, at, n)).parts.map(p => ({ id: p.id, at: p.at }));
@@ -115,13 +129,15 @@ function instrument() {
     const top = Math.max(...rings.map(q => Math.hypot(...q.h.map(z => z[0])))) || 1; for (const q of rings) for (const z of q.h) z[0] /= top;
     postMessage({ is: 'flower', song: d.song, part: d.part, rings, weight: Math.sqrt(low / every), arms: Math.max(3, Math.min(9, (sound.voice ?? []).filter(v => ['sine', 'saw', 'pulse', 'noise'].includes(v.do)).length)) });
   }
-  let queue = Promise.resolve();
-  const turn = new MessageChannel;
-  onmessage = ({ data: d }) => { if (d.do === 'go') wanted = d.run; if (d.do === 'song') score = null; queue = queue.then(async () => {
+  let queue = Promise.resolve(), newest = 0;
+  const turn = new MessageChannel, failed = (d, x) => postMessage({ is: 'error', of: d.do, id: d.id, song: d.song, part: d.part, run: d.run, text: String(x.message ?? x) });
+  const join = d => { queue = queue.then(async () => {
     await new Promise(r => { turn.port1.onmessage = r; turn.port2.postMessage(0); }); // lets a newer message in between two pieces: whoever stops or starts anew need not wait for what nobody wants any more
-    try { if (d.do === 'song') await start(d); else if (d.do === 'go') go(d); else if (d.do === 'piece') { if (d.run === run && run === wanted && !done) piece(d.n, d.pcm, d.more); } else if (d.do === 'flower') flower(d); }
-    catch (x) { postMessage({ is: 'error', of: d.do, id: d.id, song: d.song, part: d.part, run: d.run, text: String(x.message ?? x) }); }
+    try { if (d.do === 'song') { if (d.id === newest) start(d); } else if (d.do === 'go') go(d); else if (d.do === 'piece') { if (d.run === run && run === wanted && !done) piece(d.n, d.pcm, d.more); } else if (d.do === 'flower') flower(d); }
+    catch (x) { failed(d, x); }
   }); };
+  // What a song needs is fetched before it joins the queue: however long that takes, the song that plays plays on.
+  onmessage = ({ data: d }) => { if (d.do === 'go') wanted = d.run; if (d.do !== 'song') return join(d); newest = d.id; bring(d).then(() => join(d), x => failed(d, x)); };
 }
 
 /* ============================================================ in the page */
@@ -177,7 +193,7 @@ function load(from, playing = false) {
     let text; if (typeof url === 'string') { const a = await fetch(url).catch(() => { throw Error(`${url} could not be fetched` + (location.protocol === 'file:' ? '. Open the page through a web server (http://...), not as a file' : '')); }); if (!a.ok) throw Error(`the song ${url} was not found (${a.status})`); text = await a.text(); } else text = JSON.stringify(url);
     let s; try { s = JSON.parse(text); } catch { throw Error(`the song ${url} is not JSON`); } if (s.one !== 1) throw Error('this song is in an older form. A song for this file begins with "one": 1');
     if (id !== songId) throw Error('another song was chosen');
-    hire().postMessage({ do: 'song', id, text, engine: HOME + 'phyzome.wasm' }); const ids = await list; if (id !== songId) throw Error('another song was chosen');
+    hire().postMessage({ do: 'song', id, text, engine: HOME + 'phyzome.wasm', real: HOME + 'phyzome-real.bin' }); const ids = await list; if (id !== songId) throw Error('another song was chosen');
     sung.add(url); pending = { s, id, url, facts: learn(s, ids) }; if (!moving) { commit(); wind(); } return facts;
   })();
   mine.done.catch(() => { if (loading === mine) { loading = null; } });

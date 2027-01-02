@@ -1,0 +1,124 @@
+namespace app
+
+// The Master has a place in the file and none in the window. Wherever it stands, first, between the others or last, each track shows,
+// turns, saves and sounds as itself: as in the same song with the Master last, where the numbers of both are the same.
+
+priv fn mp_song(place: u64) -> str needs { std.sys.Fs } fails { one.Wrong, std.json.Bad, std.Malformed, std.sys.IoError, live.LiveError } {
+    let v = std.json.Value.parse(read_song_file("studio/tests/studio/new-song.json")?)?
+    let at = std.num.min(place, keys_at(v, "parts").len())
+    let (song, _) = one.changed_all(v, ["{\"set\":\"=parts.master\",\"to\":{\"sum\":true,\"mix\":{\"gain\":0.8}},\"at\":$at}"][..])?
+    song.encode()
+}
+priv const MP_LAST: u64 = 1000
+priv const MP_PLACES: [u64; 3] = [MP_LAST, 0, 4]
+
+/// What the window shows of every track: its knobs, and which of its effects are on.
+priv fn mp_shown(mut app: app_ui.StudioState) -> Vec<str> {
+    let (out, text, sh): (Vec<str>, ui.OutlineText, ui.Window) = ([], ui.OutlineText { advance: 7.5 }, ui.Window.headless(.Light))
+    let w = ui.Scene.open<app_ui.StudioMsg>(4096u64, app_ui.STUDIO_W, app_ui.STUDIO_H)
+    w.prefer(.Instant)
+    let cm = ui.Cmds.new<app_ui.StudioMsg>()
+    for i in 0..app.song.parts.len() {
+        ui.App.on(mut app, app_ui.StudioMsg.OpenInstrument { index: i }, mut cm)
+        let _ = w.step(app, mut sh, text)
+        for l in app_ui.control_lines(app, w) { out.push("$i ${l.text}") }
+        for l in app_ui.chain_lines(app, w) { out.push("$i $l") }
+        out.push("$i ${app.song.parts[i].id} gain ${app.part_gain[i]} pan ${app.part_pan[i]} mute ${app.part_mute[i]} solo ${app.part_solo[i]}")
+    }
+    out
+}
+
+/// One thing a hand does to track `i`.
+priv const MP_DEEDS: [str; 6] = ["knob", "volume", "pan", "effect", "mute", "solo"]
+priv fn NewDesk.mp_does(mut d: NewDesk, deed: str, i: u64) {
+    match deed {
+        "knob" => {
+            d.does(app_ui.StudioMsg.OpenInstrument { index: i })
+            for (phase, y) in [(0u8, 300.0f32), (1, 260.0), (2, 260.0)] { d.does(app_ui.StudioMsg.InstKnobDrag { slot: 0, phase, x: 100.0, y, fine: false }) }
+        },
+        "volume" => d.does(app_ui.StudioMsg.SetGainCommit { index: i, gain: 0.05 }),
+        "pan" => d.does(app_ui.StudioMsg.SetPanCommit { index: i, pan: -0.9 }),
+        "effect" => { d.does(app_ui.StudioMsg.SelectPart { index: i }); d.does(app_ui.StudioMsg.Panel { step: .Switch { k: 0 } }) },
+        "mute" => d.does(app_ui.StudioMsg.ToggleMute { index: i }),
+        _ => d.does(app_ui.StudioMsg.ToggleSolo { index: i }),
+    }
+}
+
+test "wherever the Master stands in the file, every track shows its own knobs and effects" {
+    provide { std.sys.Host } {
+        let wanted: Vec<str> = []
+        for place in MP_PLACES {
+            let app = app_ui.StudioState.new(read_song(mp_song(place)?)?, .Light, false)
+            // Every third effect is off, so that not all tracks are alike.
+            for i in 0..app.song.parts.len() { app.part_off[i] = 1u32 << (i % 3).to_u32() }
+            let seen = mp_shown(mut app)
+            if place == MP_LAST { assert seen.len() > 100; wanted = move seen; continue }
+            assert seen.len() == wanted.len()
+            for k in 0..seen.len() { std.test.assert_eq("Master at $place: ${seen[k]}", seen[k], wanted[k]) }
+        }
+    }
+}
+
+test "wherever the Master stands in the file, a turn, volume, pan, an effect, mute and solo go to the track they were meant for, and are saved there" {
+    provide { std.sys.Host } {
+        for deed in MP_DEEDS { for id in ["beast", "snare", "hat", "bell", "crash"] {
+            let (wanted, was): (Vec<str>, str) = ([], "")
+            for place in MP_PLACES {
+                let text = mp_song(place)?
+                let path = saved_as("master-place", text)?
+                defer away(path)
+                let sess = SongSession.open(path, .None)?
+                let d = new_desk(sess.current_info)
+                let i = 0u64
+                while d.app.song.parts[i].id != id { i = i + 1 }
+                d.mp_does(deed, i)
+                for e in d.app.pending_commits { std.test.assert_eq("$deed $id, Master at $place", e.part_id, id) }
+                assert (deed == "solo") == d.app.pending_commits.is_empty()
+                assert drain_pending_commits(mut sess, mut d.app).failed_parts.is_empty()
+                let now = std.json.Value.parse(read_song_file(path)?)?
+                let parts: Vec<str> = []
+                for p in keys_at(now, "parts") { if p != id { assert word_at(now, ["parts", p.clone()]) == word_at(std.json.Value.parse(text)?, ["parts", p.clone()]) } else { parts.push(word_at(now, ["parts", p.clone()])) } }
+                assert (deed == "solo") == (parts[0] == word_at(std.json.Value.parse(text)?, ["parts", id.clone()]))
+                for l in mp_shown(mut d.app) { parts.push(l.clone()) }
+                if place == MP_LAST { wanted = move parts } else {
+                    assert parts.len() == wanted.len()
+                    for k in 0..parts.len() { std.test.assert_eq("$deed $id, Master at $place", parts[k], wanted[k]) }
+                }
+            }
+        } }
+    }
+}
+
+test "wherever the Master stands in the file, what a hand does is heard on that track, from the opening on" {
+    provide { std.sys.Host, player.Desk } {
+        for id in ["kick", "snare", "hat"] {
+            let plain: Vec<f32> = []
+            for deed in ["nothing", "knob", "volume", "pan", "mute", "solo"] {
+                let (wanted, level): (Vec<f32>, f32) = ([], 0.0)
+                for place in MP_PLACES {
+                    let text = mp_song(place)?
+                    let info = read_song(text)?
+                    let d = new_desk(info)
+                    let i = 0u64
+                    while info.parts[i].id != id { i = i + 1 }
+                    let p = player.Player.open(text, info)?
+                    defer p.close()
+                    assert p.has_parts(info)
+                    p.seek((240.0 * 60.0 / info.bpm * 48000.0).to_u64())
+                    if deed != "nothing" { d.mp_does(deed, i) }
+                    d.app.flush_settings(d.bus, d.mixer)
+                    p.follow(d.bus, d.mixer)
+                    p.play(true)
+                    let heard: Vec<f32> = []
+                    for _ in 0..200u64 { p.pull(256); for x in p.out { heard.push(x) } }
+                    let _ = p.look()
+                    if place != MP_LAST { std.test.assert_eq("$deed $id, Master at $place", heard == wanted && p.level(i) == level, true); continue }
+                    // And it is something that one hears.
+                    if deed == "nothing" { plain = heard.clone() } else { std.test.assert_eq("$deed $id", heard == plain, false) }
+                    wanted = move heard
+                    level = p.level(i)
+                }
+            }
+        }
+    }
+}

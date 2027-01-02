@@ -1,0 +1,401 @@
+namespace drums
+
+// A drum that is struck. Each stroke rings by itself: its tones turn and die away, its hiss follows the moments of the list.
+// What it is at any frame of its age follows from the stroke alone, so a song may jump into its middle, and the rows may be
+// cut as they like: everything that changes does so every 16 frames of its own age.
+
+pub const RATE: f32 = 48000.0
+/// The strength that strokes come nearer to when they are evened.
+pub const USUAL: f32 = 0.7
+priv const ROW: u64 = 16
+priv const QUADS: u64 = 64
+/// From so far back the hiss runs in for a stroke that is entered in its middle; then it is as if it had always run.
+priv const RUN_IN: u64 = 4096
+/// Under this nothing is heard any more, dB.
+priv const SILENT: f32 = -96.0
+/// How loud a band stands that is not heard, as a power of 2. One less, and its numbers are so small that many processors, Intel's above all, need
+/// a hundred times as long for each: most bands of a stroke are silent most of the time.
+priv const NOTHING: f32 = -125.0
+
+/// What a stroke is told. `size`: how large the drum is, 1 as it was measured, 2 sounds an octave lower and rings twice as long; `ring`: how long it rings, 1 as measured;
+/// `stick`: -1 soft to 1 hard.
+@derive(Copy, Eq) pub struct Told { pub piece: u64, pub strength: f32, pub size: f32, pub ring: f32, pub stick: f32, pub chance: f32, pub seed: u32 }
+
+/// The filters of the hiss, a third of an octave each. Made once.
+@derive(Copy) pub struct Bands { c: [simd<f32, 4>; 6], s: [simd<f32, 4>; 6],
+    /// What a filter has to be multiplied by for the power 1, dB; and how wide its two rounds stand when they have run for long.
+    unit: [f32; 24], first: [f32; 24], joint: [f32; 24], second: [f32; 24] }
+
+@derive(Copy) pub struct Stroke {
+    told: Told, seed: u32, age: u64, pub rings: bool,
+    re: [simd<f32, 4>; 64], im: [simd<f32, 4>; 64], rc: [simd<f32, 4>; 64], rs: [simd<f32, 4>; 64], xr: [simd<f32, 4>; 64], xi: [simd<f32, 4>; 64],
+    /// How many fours of tones still ring, and until when each does.
+    quads: u64, until: [f32; 64],
+    blow: u64, comes: u64, apart: bool,
+    /// What each band has more than its list, dB, the sides of it, where it stands and how it goes.
+    more: [f32; 24], same: [simd<f32, 4>; 6], own: [simd<f32, 4>; 6], gain: [simd<f32, 4>; 6], next: [simd<f32, 4>; 6], step: [simd<f32, 4>; 6],
+    ar: [simd<f32, 4>; 6], ai: [simd<f32, 4>; 6], br: [simd<f32, 4>; 6], bi: [simd<f32, 4>; 6], cr: [simd<f32, 4>; 6], ci: [simd<f32, 4>; 6], er: [simd<f32, 4>; 6], ei: [simd<f32, 4>; 6],
+    noise: simd<u32, 4>, noise2: simd<u32, 4>,
+    hold: f32, hold_by: f32,
+}
+
+priv fn clamp(x: f32, low: f32, high: f32) -> f32 { std.f32.max(low, std.f32.min(high, x)) }
+priv fn power(db: f32) -> f32 { lanes.exp2_64(db.to_f64() * 0.16609640474436813).to_f32() }
+
+pub fn bands_new() -> Bands {
+    let none = [lanes.k4(0.0); 6]
+    let b = Bands { c: none, s: none, unit: [0.0; 24], first: [0.0; 24], joint: [0.0; 24], second: [0.0; 24] }
+    for g in 0..6u64 {
+        let (c, s): ([f32; 4], [f32; 4]) = ([0.0; 4], [0.0; 4])
+        for l in 0..4u64 {
+            let i = g * 4 + l
+            let hz = std.f64.min(100.0 * lanes.exp2_64(i.to_f64() / 3.0), 20500.0)
+            let r = lanes.exp64(-3.141592653589793 * hz * 0.36 / 48000.0)
+            let w = 6.283185307179586 * hz / 48000.0
+            c[l] = (r * lanes.cos64(w)).to_f32()
+            s[l] = (r * lanes.sin64(w)).to_f32()
+            let q = r * r
+            // Noise between -1 and 1 has the power 1/3. What one tick gives after two rounds is n r^n.
+            let sum = (1.0 + q) / ((1.0 - q) * (1.0 - q) * (1.0 - q))
+            b.unit[i] = (10.0 * std.f64.log10(6.0 / sum)).to_f32()
+            let one = 1.0 / 3.0 / (1.0 - q)
+            let both = q * one / (1.0 - q)
+            let two = q * (one + 2.0 * both) / (1.0 - q)
+            b.first[i] = std.f64.sqrt(one / 2.0).to_f32()
+            b.joint[i] = (both / one).to_f32()
+            b.second[i] = std.f64.sqrt((two - both * both / one) / 2.0).to_f32()
+        }
+        b.c[g] = std.simd.f32x4.from_array(c)
+        b.s[g] = std.simd.f32x4.from_array(s)
+    }
+    b
+}
+// A band of 0 dB in the lists is one of a hiss that fills everything up to 24 kHz. So much of it lies in the band, dB.
+priv const SHARE: [f32; 24] = [-29.744, -28.735, -27.725, -26.714, -25.699, -24.683, -23.663, -22.638, -21.608, -20.571, -19.525, -18.470, -17.400, -16.314, -15.208, -14.076, -12.912, -11.707, -10.455, -9.142, -7.755, -6.274, -4.678, -2.937]
+
+// ---- chance, the same for the same stroke
+@derive(Copy) priv struct Dice { s: u64 }
+@overflow(wrap)
+priv fn Dice.bits(mut d: Dice) -> u64 {
+    d.s = d.s + 0x9E3779B97F4A7C15u64
+    let z = d.s
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+priv fn Dice.next(mut d: Dice) -> f32 { (d.bits() >> 41u64).to_f32() * 1.1920929e-7 }
+/// About a bell curve, spread 1.
+priv fn Dice.bell(mut d: Dice) -> f32 { (d.next() + d.next() + d.next() + d.next() - 2.0) * 1.7320508 }
+priv fn Dice.four(mut d: Dice) -> simd<u32, 4> {
+    let (a, b) = (d.bits(), d.bits())
+    std.simd.u32x4.from_array([a.to_u32() | 1u32, (a >> 32u64).to_u32() | 1u32, b.to_u32() | 1u32, (b >> 32u64).to_u32() | 1u32])
+}
+/// A wavy line over pitch, another one for each stroke: no two have the same balance. `octaves` over 20 Hz.
+priv fn wavy(at: [f32; 16], octaves: f32, hz: f32) -> f32 {
+    let x = clamp((octaves - 1.0) * 1.4556091, 0.0, 14.9)
+    let i = x.to_u64();
+    (at[i] + (at[i + 1] - at[i]) * (x - i.to_f32())) * clamp(0.35 + hz / 900.0, 0.35, 1.0)
+}
+/// How much louder a harder stick makes what lies so many octaves over the middle of the drum, dB: a soft one takes the top
+/// away, a hard one brings it out. The drum as a whole stays about as loud.
+priv fn tip(stick: f32, over: f32) -> f32 { stick * 3.0 * clamp(over, -1.5, if stick < 0.0 { 5.0 } else { 2.0 }) }
+
+// How fast the tones round each octave die, a second. Tones that lie close together are slowed or hurried alike: in a kick they
+// nearly cancel each other, and would not any more if each went by itself.
+priv fn paces(p: u64, blow: u64) -> [f32; 12] {
+    let (sum, much): ([f32; 12], [f32; 12]) = ([0.0; 12], [0.0; 12])
+    for i in 0..tones_of(p) {
+        let t = tone_of(p, blow, i)
+        // What still sounds a quarter of a second later is what one hears ring.
+        let w = power(2.0 * t.size - 30.0 / t.seconds) + 1.0e-30
+        let at = std.num.min(t.pitch.to_u64(), 10)
+        let part = std.f32.min(1.0, t.pitch - at.to_f32())
+        sum[at] = sum[at] + w * (1.0 - part) / t.seconds
+        much[at] = much[at] + w * (1.0 - part)
+        sum[at + 1] = sum[at + 1] + w * part / t.seconds
+        much[at + 1] = much[at + 1] + w * part
+    }
+    let last = 1.0f32
+    for i in 0..12u64 { if much[i] > 0.0 { last = sum[i] / much[i] }; sum[i] = last }
+    sum
+}
+/// The seconds of a tone when the drum rings longer or shorter.
+priv fn rung(seconds: f32, pitch: f32, ring: f32, paces: [f32; 12]) -> f32 {
+    if ring == 1.0 { return seconds }
+    let at = std.num.min(pitch.to_u64(), 10)
+    let pace = paces[at] + (paces[at + 1] - paces[at]) * std.f32.min(1.0, pitch - at.to_f32())
+    1.0 / std.f32.max(1.0 / (seconds * std.f32.max(1.0, ring)), 1.0 / seconds + (1.0 / ring - 1.0) * pace)
+}
+
+pub fn stroke_new() -> Stroke {
+    let (z, y) = ([lanes.k4(0.0); 64], [lanes.k4(0.0); 6])
+    let none = std.simd.u32x4.splat(1u32)
+    Stroke { told: Told { piece: 0, strength: 0.0, size: 1.0, ring: 1.0, stick: 0.0, chance: 0.0, seed: 0 }, seed: 0, age: 0, rings: false, re: z, im: z, rc: z, rs: z, xr: z, xi: z, quads: 0, until: [0.0; 64], blow: 0, comes: 0, apart: false,
+        more: [0.0; 24], same: y, own: y, gain: y, next: y, step: y, ar: y, ai: y, br: y, bi: y, cr: y, ci: y, er: y, ei: y, noise: none, noise2: none, hold: 1.0, hold_by: 0.0 }
+}
+
+/// Whether this is the stroke of the note with these two marks, at this age: then it goes on.
+@inline(always)
+pub fn is_it(x: Stroke, seed: u32, chance: f32, age: u64) -> bool { x.seed == seed && x.told.chance == chance && x.age == age && age > 0 }
+
+/// The stroke falls; or the song enters it at `age`.
+@inline(never)
+pub fn strike(mut x: Stroke, b: Bands, told: Told, age: u64) {
+    let dice = Dice { s: told.seed.to_u64() * 4294967296u64 + told.chance.to_bits().to_u64() }
+    let p = told.piece
+    let strength = clamp(told.strength, 0.02, 1.0)
+    let (blow, up) = chosen(p, strength, 2.0 * dice.next() - 1.0, told.chance)
+    let waves: [f32; 16] = [0.0; 16]
+    for i in 0..16u64 { waves[i] = dice.bell() }
+    x.told = told
+    x.seed = told.seed
+    x.age = age
+    // None rings for so long.
+    x.rings = age < 60 * 48000
+    if !x.rings { return }
+    x.blow = blow
+    x.comes = comes_of(p)
+    x.apart = apart(p)
+    x.quads = tones_of(p) / 4
+    let bigger = std.f64.log2(told.size.to_f64()).to_f32()
+    let pace = if told.ring == 1.0 { [0.0f32; 12] } else { paces(p, blow) }
+    for q in 0..x.quads {
+        let (re, im, rc, rs, xr, xi): ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]) = ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4])
+        let last = 0.0f32
+        for l in 0..4u64 {
+            let t = tone_of(p, blow, q * 4 + l)
+            let was = 20.0 * lanes.exp2_64(t.pitch.to_f64())
+            let hz = was / told.size.to_f64()
+            if hz > 21000.0 || hz < 8.0 { continue }
+            let level = t.size + up + tip(told.stick, t.pitch - middle(p))
+            let seconds = std.f32.max(0.002, rung(t.seconds, t.pitch, told.ring, pace) * told.size)
+            last = std.f32.max(last, seconds * (level + std.f32.max(0.0, t.heard) - SILENT) / 60.0)
+            let size = (power(level) * (1.0 + clamp(was.to_f32() / 2500.0, 0.05, 0.4) * 0.55 * wavy(waves, t.pitch, was.to_f32()))).to_f64()
+            let (w, k) = (6.283185307179586 * hz / 48000.0, -6.907755278982137 / (48000.0 * seconds.to_f64()))
+            let now = 6.283185307179586 * t.turn.to_f64() + w * age.to_f64()
+            size = size * lanes.exp64(k * age.to_f64())
+            re[l] = (size * lanes.cos64(now)).to_f32()
+            im[l] = (size * lanes.sin64(now)).to_f32()
+            let r = lanes.exp64(k)
+            rc[l] = (r * lanes.cos64(w)).to_f32()
+            rs[l] = (r * lanes.sin64(w)).to_f32()
+            let (ear, side) = (power(t.heard), 6.283185307179586 * t.side.to_f64())
+            xr[l] = (ear.to_f64() * lanes.cos64(side)).to_f32()
+            xi[l] = (ear.to_f64() * lanes.sin64(side)).to_f32()
+        }
+        x.re[q] = std.simd.f32x4.from_array(re)
+        x.im[q] = std.simd.f32x4.from_array(im)
+        x.rc[q] = std.simd.f32x4.from_array(rc)
+        x.rs[q] = std.simd.f32x4.from_array(rs)
+        x.xr[q] = std.simd.f32x4.from_array(xr)
+        x.xi[q] = std.simd.f32x4.from_array(xi)
+        x.until[q] = last * RATE
+    }
+    // A four may only be left off when those behind it are.
+    let most = 0.0f32
+    for n in 0..x.quads { let q = x.quads - 1 - n; most = std.f32.max(most, x.until[q]); x.until[q] = most }
+    for g in 0..6u64 {
+        let (same, own): ([f32; 4], [f32; 4]) = ([0.0; 4], [0.0; 4])
+        for l in 0..4u64 {
+            let i = g * 4 + l
+            let (a, o) = sides(p, i)
+            same[l] = a
+            own[l] = o
+            let octaves = 2.3219281 + i.to_f32() / 3.0
+            x.more[i] = SHARE[i] + up + tip(told.stick, octaves + bigger - middle(p)) + 0.55 * wavy(waves, octaves + 0.04264434, 20.0 * lanes.exp2_64(octaves.to_f64()).to_f32())
+        }
+        x.same[g] = std.simd.f32x4.from_array(same)
+        x.own[g] = std.simd.f32x4.from_array(own)
+    }
+    // The hiss as if it had always been there.
+    runs(b, mut dice, mut x.ar, mut x.ai, mut x.br, mut x.bi)
+    runs(b, mut dice, mut x.cr, mut x.ci, mut x.er, mut x.ei)
+    let row = age - age % ROW
+    let from = row - std.num.min(row, RUN_IN)
+    let (unheard, unheard2) = ([lanes.k4(0.0); 16], [lanes.k4(0.0); 16])
+    while from < row {
+        noise_row(mut x, from)
+        hiss(mut x, b, ROW, mut unheard, mut unheard2)
+        from = from + ROW
+    }
+    let _ = aim(mut x, b, row)
+    if age > row {
+        row_begins(mut x, b, row)
+        hiss(mut x, b, age - row, mut unheard, mut unheard2)
+    }
+}
+// Two rounds of each band, as far out as they would be.
+priv fn runs(b: Bands, mut dice: Dice, mut ar: [simd<f32, 4>; 6], mut ai: [simd<f32, 4>; 6], mut br: [simd<f32, 4>; 6], mut bi: [simd<f32, 4>; 6]) {
+    for g in 0..6u64 {
+        let (p, q, u, v): ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) = ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4])
+        for l in 0..4u64 {
+            let i = g * 4 + l
+            p[l] = b.first[i] * dice.bell()
+            q[l] = b.first[i] * dice.bell()
+            u[l] = b.joint[i] * p[l] + b.second[i] * dice.bell()
+            v[l] = b.joint[i] * q[l] + b.second[i] * dice.bell()
+        }
+        ar[g] = std.simd.f32x4.from_array(p)
+        ai[g] = std.simd.f32x4.from_array(q)
+        br[g] = std.simd.f32x4.from_array(u)
+        bi[g] = std.simd.f32x4.from_array(v)
+    }
+}
+@overflow(wrap)
+priv fn noise_row(mut x: Stroke, row: u64) {
+    let dice = Dice { s: (x.seed.to_u64() * 4294967296u64 + x.told.chance.to_bits().to_u64()) ^ ((row + 16) * 0xD1342543DE82EF95u64) }
+    x.noise = dice.four()
+    x.noise2 = dice.four()
+}
+@inline(always) @overflow(wrap)
+priv fn noise4(mut s: simd<u32, 4>) -> simd<f32, 4> {
+    s = s ^ (s << std.simd.u32x4.splat(13u32))
+    s = s ^ (s >> std.simd.u32x4.splat(17u32))
+    s = s ^ (s << std.simd.u32x4.splat(5u32))
+    std.simd.f32x4.from_bits((s >> std.simd.u32x4.splat(9u32)) | std.simd.u32x4.splat(0x40000000u32)) - lanes.k4(3.0)
+}
+/// So many frames of hiss, added to both sides, as loud as the bands stand.
+@inline(always)
+priv fn hiss(mut x: Stroke, b: Bands, count: u64, mut left: [simd<f32, 4>; 16], mut right: [simd<f32, 4>; 16]) {
+    let tiny = lanes.k4(1.0e-18)
+    let (w, w2) = ([[lanes.k4(0.0); 16]; 3], [[lanes.k4(0.0); 16]; 3])
+    for n in 0..count { for h in 0..3u64 { w[h][n] = noise4(mut x.noise); if x.apart { w2[h][n] = noise4(mut x.noise2) } } }
+    for g in 0..6u64 {
+        let (c, s, step, same, own) = (b.c[g], b.s[g], x.step[g], x.same[g], x.own[g])
+        let (ar, ai, br, bi, cr, ci, er, ei, gain) = (x.ar[g], x.ai[g], x.br[g], x.bi[g], x.cr[g], x.ci[g], x.er[g], x.ei[g], x.gain[g])
+        for n in 0..count {
+            let (u, other) = (br, if x.apart { er } else { bi })
+            round(mut ar, mut ai, mut br, mut bi, c, s, w[g % 3][n], tiny)
+            if x.apart { round(mut cr, mut ci, mut er, mut ei, c, s, w2[g % 3][n], tiny) }
+            left[n] = lanes.fma4(u, gain, left[n])
+            right[n] = lanes.fma4(lanes.fma4(u, same, other * own), gain, right[n])
+            gain = gain + step
+        }
+        x.ar[g] = ar
+        x.ai[g] = ai
+        x.br[g] = br
+        x.bi[g] = bi
+        x.cr[g] = cr
+        x.ci[g] = ci
+        x.er[g] = er
+        x.ei[g] = ei
+        x.gain[g] = gain
+    }
+}
+/// So many frames of the tones, both sides. Four fours go together: as much as a processor holds without putting it away.
+@inline(always)
+priv fn tones(mut x: Stroke, count: u64, mut left: [simd<f32, 4>; 16], mut right: [simd<f32, 4>; 16]) {
+    let tiny = lanes.k4(1.0e-18)
+    let q = 0u64
+    while q < x.quads {
+        let (re0, re1, re2, re3) = (x.re[q], x.re[q + 1], x.re[q + 2], x.re[q + 3])
+        let (im0, im1, im2, im3) = (x.im[q], x.im[q + 1], x.im[q + 2], x.im[q + 3])
+        let (rc0, rc1, rc2, rc3) = (x.rc[q], x.rc[q + 1], x.rc[q + 2], x.rc[q + 3])
+        let (rs0, rs1, rs2, rs3) = (x.rs[q], x.rs[q + 1], x.rs[q + 2], x.rs[q + 3])
+        let (xr0, xr1, xr2, xr3) = (x.xr[q], x.xr[q + 1], x.xr[q + 2], x.xr[q + 3])
+        let (xi0, xi1, xi2, xi3) = (x.xi[q], x.xi[q + 1], x.xi[q + 2], x.xi[q + 3])
+        for n in 0..count {
+            left[n] = left[n] + ((re0 + re1) + (re2 + re3))
+            right[n] = right[n] + ((ear(re0, im0, xr0, xi0) + ear(re1, im1, xr1, xi1)) + (ear(re2, im2, xr2, xi2) + ear(re3, im3, xr3, xi3)))
+            turn(mut re0, mut im0, rc0, rs0, tiny)
+            turn(mut re1, mut im1, rc1, rs1, tiny)
+            turn(mut re2, mut im2, rc2, rs2, tiny)
+            turn(mut re3, mut im3, rc3, rs3, tiny)
+        }
+        x.re[q] = re0
+        x.re[q + 1] = re1
+        x.re[q + 2] = re2
+        x.re[q + 3] = re3
+        x.im[q] = im0
+        x.im[q + 1] = im1
+        x.im[q + 2] = im2
+        x.im[q + 3] = im3
+        q = q + 4
+    }
+}
+@inline(always)
+priv fn ear(re: simd<f32, 4>, im: simd<f32, 4>, xr: simd<f32, 4>, xi: simd<f32, 4>) -> simd<f32, 4> { lanes.fma4(re, xr, lanes.k4(0.0) - im * xi) }
+@inline(always)
+priv fn turn(mut re: simd<f32, 4>, mut im: simd<f32, 4>, rc: simd<f32, 4>, rs: simd<f32, 4>, tiny: simd<f32, 4>) {
+    let (a, b) = (re, im)
+    re = lanes.fma4(a, rc, tiny - b * rs)
+    im = lanes.fma4(a, rs, b * rc)
+}
+@inline(always)
+priv fn round(mut ar: simd<f32, 4>, mut ai: simd<f32, 4>, mut br: simd<f32, 4>, mut bi: simd<f32, 4>, c: simd<f32, 4>, s: simd<f32, 4>, w: simd<f32, 4>, tiny: simd<f32, 4>) {
+    let (p, q) = (br + ar, bi + ai)
+    br = lanes.fma4(p, c, tiny - q * s)
+    bi = lanes.fma4(p, s, q * c)
+    let (a, b) = (ar, ai)
+    ar = lanes.fma4(a, c, w - b * s)
+    ai = lanes.fma4(a, s, b * c)
+}
+// How loud each band is to be at this age. Whether any is heard.
+priv fn aim(mut x: Stroke, b: Bands, age: u64) -> bool {
+    let p = x.told.piece
+    // A larger drum is slower in all it does. The blow itself keeps its time when the drum rings longer.
+    let s = age.to_f32() / RATE / x.told.size
+    if s > 0.01 { s = 0.01 + (s - 0.01) / x.told.ring }
+    let k = 0u64
+    while k + 2 < MOMENTS && s > moment(p, k + 1) { k = k + 1 }
+    let u = (s - moment(p, k)) / (moment(p, k + 1) - moment(p, k))
+    let shift = std.f64.log2(x.told.size.to_f64()).to_f32() * 3.0
+    let heard = false
+    for g in 0..6u64 {
+        let to: [f32; 4] = [0.0; 4]
+        for l in 0..4u64 {
+            let i = g * 4 + l
+            let at = clamp(i.to_f32() + shift, 0.0, 22.999)
+            let low = at.to_u64()
+            let (a, z) = (hiss_of(p, x.blow, low, k), hiss_of(p, x.blow, low, k + 1))
+            let part = at - low.to_f32()
+            if part > 0.0 { a = a + part * (hiss_of(p, x.blow, low + 1, k) - a); z = z + part * (hiss_of(p, x.blow, low + 1, k + 1) - z) }
+            let db = (if u > 1.0 { z + (u - 1.0) * std.f32.min(-3.0, z - a) } else { a + u * (z - a) }) + x.more[i]
+            if db > SILENT { heard = true; to[l] = (db + b.unit[i]) * 0.1660964 } else { to[l] = NOTHING }
+        }
+        x.next[g] = lanes.exp2_d4_4(std.simd.f32x4.from_array(to))
+    }
+    heard
+}
+priv fn row_begins(mut x: Stroke, b: Bands, row: u64) {
+    noise_row(mut x, row)
+    x.gain = x.next
+    let heard = aim(mut x, b, row + ROW)
+    for g in 0..6u64 { x.step[g] = (x.next[g] - x.gain[g]) * lanes.k4(1.0 / 16.0) }
+    while x.quads > 0 && row.to_f32() >= x.until[x.quads - 4] { x.quads = x.quads - 4 }
+    if x.quads == 0 && !heard { x.rings = false }
+}
+
+/// `count` frames, added to both sides. After `gate` frames a hand lies on it: 60 dB in `mute` frames.
+pub fn plays(mut x: Stroke, b: Bands, gate: f32, mute: f32, mut left: [f32; 16], mut right: [f32; 16], count: u64) {
+    let n = 0u64
+    while n < count && x.rings {
+        if x.age % ROW == 0 {
+            row_begins(mut x, b, x.age)
+            if x.age.to_f32() + 16.0 > gate {
+                let now = -60.0 * std.f32.max(0.0, x.age.to_f32() - gate) / mute
+                let then = -60.0 * (x.age.to_f32() + 16.0 - gate) / mute
+                if now < SILENT { x.rings = false; break }
+                x.hold = power(now)
+                x.hold_by = (power(then) - x.hold) / 16.0
+            } else { x.hold = 1.0; x.hold_by = 0.0 }
+        }
+        let to = std.num.min(count, n + ROW - x.age % ROW)
+        let (l, r) = ([lanes.k4(0.0); 16], [lanes.k4(0.0); 16])
+        tones(mut x, to - n, mut l, mut r)
+        if x.age < x.comes { for i in 0..to - n {
+            let u = std.f32.min(1.0, ((x.age + i).to_f32() + 0.5) / x.comes.to_f32())
+            let g = lanes.k4(u * u * (3.0 - 2.0 * u))
+            l[i] = l[i] * g
+            r[i] = r[i] * g
+        } }
+        hiss(mut x, b, to - n, mut l, mut r)
+        for i in 0..to - n {
+            let hold = x.hold + x.hold_by * (x.age % ROW + i).to_f32()
+            left[n + i] = left[n + i] + std.simd.f32x4.reduce_add(l[i]) * hold
+            right[n + i] = right[n + i] + std.simd.f32x4.reduce_add(r[i]) * hold
+        }
+        x.age = x.age + to - n
+        n = to
+    }
+}

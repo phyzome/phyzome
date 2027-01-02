@@ -1,0 +1,130 @@
+namespace strings
+
+// What was measured of two guitars: for each of six strings five to ten keys, each at three strengths. Of a note: how loud each
+// overtone is at twenty moments, how it lies between left and right, the noise beside it in sixteen bands, and the knock of the
+// body. The overtones of a guitar share five shapes of fading, its noises twelve. The way of keeping a plucked note as levels
+// over time is learned from blood-sound, Copyright (c) 2026 Anomaly, MIT licence, see THIRD-PARTY-NOTICES.md; the numbers
+// are our own, measured from recordings given to everybody under CC0 1.0.
+//
+// The bytes: 0 'P' 'T', shapes, shapes of the noise | notes (2) overtones (2) | then, one after the other:
+// shape sizes f32, noise shape sizes f32, mean fading 20 x i16, shapes x 20 x i16 (1/4096),
+// mean noise 192 x i16, noise shapes x 192 x i8 (1/127 of its size), one size f32 for each noise shape,
+// notes x 24: cents f32, stretch f32, loudness f32, key Hz f32, first overtone u32, how many u8, string u8, strength u8, 0
+// notes x noise shapes i8 | overtones x (loudness u8, cents i8, phase and side u8, shapes i8)
+// the knock: 6 x (Hz, seconds, size) f32 | notes x 12 x i8 (1/127 of its size)
+
+pub const STRINGS: u64 = 6
+/// The open strings, in keys.
+pub const OPEN: [f32; 6] = [40.0, 45.0, 50.0, 55.0, 59.0, 64.0]
+const MOMENTS: u64 = 20
+const HISSES: u64 = 16
+const SPANS: u64 = 12
+
+/// Which guitar has this name.
+pub fn guitar_of(name: str) -> Option<u64> {
+    for i in 0..GUITARS.len { if GUITARS[i] == name { return .Some(i) } }
+    .None
+}
+
+/// Whether the list of a guitar is here: on a page it comes in a file of its own.
+pub fn is_here(guitar: u64) -> bool {
+    for k in 0..64u64 { if byte(BEGINS[guitar], k) != 0 { return true } }
+    false
+}
+// `t` is where the list of a guitar begins.
+@inline
+priv fn byte(t: u64, k: u64) -> u8 { LISTS[t + k] }
+@inline
+priv fn four(t: u64, k: u64) -> u32 { byte(t, k).to_u32() | (byte(t, k + 1).to_u32() << 8u32) | (byte(t, k + 2).to_u32() << 16u32) | (byte(t, k + 3).to_u32() << 24u32) }
+@inline
+priv fn real(t: u64, k: u64) -> f32 { std.f32.from_bits(four(t, k)) }
+@inline
+priv fn signed(b: u8) -> f32 { let x = b.to_f32(); if x > 127.0 { x - 256.0 } else { x } }
+@inline
+priv fn two(t: u64, k: u64) -> f32 { let x = (byte(t, k).to_u32() | (byte(t, k + 1).to_u32() << 8u32)).to_f32(); if x > 32767.0 { x - 65536.0 } else { x } }
+priv fn many(t: u64) -> u64 { byte(t, 4).to_u64() + 256 * byte(t, 5).to_u64() }
+priv fn note_at(t: u64, i: u64) -> u64 { let (s, h) = (byte(t, 2).to_u64(), byte(t, 3).to_u64()); 8 + 4 * s + 4 * h + 40 + 40 * s + 384 + 192 * h + 4 * h + 24 * i }
+/// The key a note was measured at.
+priv fn key_at(t: u64, q: u64) -> f32 { (69.0 + 12.0 * std.f64.log2(real(t, q + 12).to_f64() / 440.0)).to_f32().round() }
+
+/// The keys that were measured on each string, and how many.
+pub struct Frets { keys: [[f32; 12]; 6], many: [u64; 6] }
+pub fn frets(guitar: u64) -> Frets {
+    let (t, f) = (BEGINS[guitar], Frets { keys: [[0.0; 12]; 6], many: [0; 6] })
+    for i in 0..many(t) {
+        let q = note_at(t, i)
+        let s = byte(t, q + 21).to_u64()
+        if byte(t, q + 22) == 0 && f.many[s] < 12 { f.keys[s][f.many[s]] = key_at(t, q); f.many[s] = f.many[s] + 1 }
+    }
+    f
+}
+/// How far from a measured key a string is when it has to play `key`, in keys. 100 where it cannot go so low.
+pub fn string_far(f: Frets, string: u64, key: f32) -> f32 {
+    let best = 100.0f32
+    if key < OPEN[string] - 1.01 { return best }
+    for i in 0..f.many[string] { best = std.f32.min(best, (f.keys[string][i] - key).abs()) }
+    best
+}
+/// The measured note that is nearest to a key, at its softest; the two harder ones follow it. One of another string counts as `other`
+/// keys further off.
+fn nearest(guitar: u64, string: u64, key: f32, other: f32) -> u64 {
+    let (t, best, far) = (BEGINS[guitar], 0u64, 1000.0f32)
+    for i in 0..many(t) {
+        let q = note_at(t, i)
+        if byte(t, q + 22) != 0 { continue }
+        // Of two that are as near it is the lower one.
+        let d = (key_at(t, q) - key).abs() + (if byte(t, q + 21).to_u64() == string { 0.0f32 } else { other }) + 0.00001 * key_at(t, q)
+        if d < far { far = d; best = i }
+    }
+    best
+}
+
+/// One measured note, as a stroke wants it.
+pub struct Noted { n: u64, hz: f32, loud: f32, f: [f32; 48], turn: [f32; 48], side: [f32; 48], level: [f32; 960], hiss: [f32; 192], knock: [[f32; 4]; 6] }
+fn noted_new() -> Noted { Noted { n: 0, hz: 1.0, loud: 0.0, f: [0.0; 48], turn: [0.0; 48], side: [0.0; 48], level: [0.0; 960], hiss: [0.0; 192], knock: [[0.0; 4]; 6] } }
+@inline(never)
+fn noted(guitar: u64, i: u64, mut to: Noted) {
+    let t = BEGINS[guitar]
+    let (s, h, notes) = (byte(t, 2).to_u64(), byte(t, 3).to_u64(), many(t))
+    let hbig = 8 + 4 * s
+    let mean = hbig + 4 * h
+    let shape = mean + 40
+    let hmean = shape + 40 * s
+    let hshape = hmean + 384
+    let hsize = hshape + 192 * h
+    let hpart = note_at(t, notes)
+    let tone = hpart + notes * h
+    let q = note_at(t, i)
+    let (c0, c1) = (real(t, q), real(t, q + 4))
+    to.loud = real(t, q + 8)
+    to.hz = real(t, q + 12)
+    let (first, n) = (four(t, q + 16).to_u64(), byte(t, q + 20).to_u64())
+    to.n = n
+    for p in 0..n {
+        let b = tone + (first + p) * (3 + s)
+        let m = (p + 1).to_f32()
+        to.f[p] = m * to.hz * lanes.exp2_64(((c0 + c1 * m * m + signed(byte(t, b + 1)) * 0.5) / 1200.0).to_f64()).to_f32()
+        let u = byte(t, b + 2).to_u32()
+        to.turn[p] = (u >> 4u32).to_f32() * 0.39269908
+        let side = (u & 15u32).to_f32()
+        to.side[p] = (if side > 7.0 { side - 16.0 } else { side }) * 1.8
+        let top = byte(t, b).to_f32() * 0.5 - 90.0
+        let part: [f32; 16] = [0.0; 16]
+        for j in 0..s { part[j] = signed(byte(t, b + 3 + j)) * real(t, 8 + 4 * j) * 0.00024414062 }
+        for k in 0..MOMENTS {
+            let x = top + two(t, mean + 2 * k) * 0.01
+            for j in 0..s { x = x + part[j] * two(t, shape + 40 * j + 2 * k) }
+            to.level[p * MOMENTS + k] = std.f32.max(x, -110.0 - to.loud)
+        }
+    }
+    for k in 0..HISSES * SPANS { to.hiss[k] = two(t, hmean + 2 * k) * 0.01 }
+    for j in 0..h {
+        let g = signed(byte(t, hpart + i * h + j)) * real(t, hbig + 4 * j) * real(t, hsize + 4 * j) * 0.007874016
+        for k in 0..HISSES * SPANS { to.hiss[k] = to.hiss[k] + g * signed(byte(t, hshape + 192 * j + k)) }
+    }
+    let k0 = tone + (byte(t, 6).to_u64() + 256 * byte(t, 7).to_u64()) * (3 + s)
+    for j in 0..6u64 {
+        let g = real(t, k0 + 12 * j + 8) * 0.007874016
+        to.knock[j] = [real(t, k0 + 12 * j), real(t, k0 + 12 * j + 4), g * signed(byte(t, k0 + 72 + 12 * i + 2 * j)), g * signed(byte(t, k0 + 72 + 12 * i + 2 * j + 1))]
+    }
+}

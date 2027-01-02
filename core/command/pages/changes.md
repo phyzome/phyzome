@@ -48,7 +48,7 @@ phyzome change night '{"set":"voice@at_1.at","to":4}' '{"set":"voice@at_1.from",
 - Notes stand in the order of their beats; `add` finds the place by itself.
 - Two tracks may have one sound or play the same notes. Then a change of an effect or of a note is heard in both, and the answer says so.
 - A new name is up to 24 small letters, digits and `_`, a letter first.
-- A track plays at most 16 notes at once.
+- A track plays at most 16 notes at once; a guitar 10, and of each real drum 8.
 - The names of all effects and their numbers: `phyzome guide effects`.
 
 ```sh

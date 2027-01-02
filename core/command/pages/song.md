@@ -80,6 +80,7 @@ Only when somebody wants the tracks apart, for another music program: `phyzome r
 - A bar has 4 beats, always; for three-four time see `phyzome help waltz`. The tempo is one for the whole song. Beats count from 0, bars from 1: bar 5 begins on beat 16. Seconds are beats times 60, divided by the tempo; 32 bars at 128 are 60 seconds.
 - Key 60 is middle C, 12 keys are an octave. Bass lies around 28 to 48, chords around 48 to 72, melodies around 60 to 84. A drum sound plays its natural pitch in the middle of its keys, see `phyzome sounds`.
 - A drum kit (`deep_kit`, `punch_kit`, `dusty_kit`) is a whole set of drums in one track, one on each key: kick 36, snare 38, clap 39, closed hat 42, open hat 46. `phyzome sounds drum kit` lists them all. For a kick that the bass gives way to, take a kick of its own.
+- **Real drums:** `live_room_kit`, `dry_kit` and `old_soul_kit`, one real kit in three rooms, toms 41, 45 and 48, crash 49, ride 51. What the strength of a note does there and who plays: `phyzome guide kit`.
 - Strengths go from 1 to 127. Not all the same: strong on the beat, softer between.
 - A knob drawn over the song makes a build-up: `{"set":"bass.drawn.tone","to":[[0,300],[32,2000]]}`.
 - The low sounds must not fight: let the bass give way to the kick with `{"set":"bass.duck","to":{"by":"kick","down":6}}`.

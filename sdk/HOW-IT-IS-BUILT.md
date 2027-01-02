@@ -6,6 +6,7 @@
 |---|---|
 | `phyzome.js` | everything on the page. The file runs twice: in the page, and in a worker that works the song out ahead |
 | `phyzome.wasm` | the instrument, built from the engine in [core](../core/README.md) and the web calls in `engine/`; `engine/SOURCE` says from which state of it |
+| `phyzome-real.bin` | the numbers of the real drums and the guitars, cut out of the instrument by `scripts/split-real.mjs`, for songs that have one |
 | `AGENT.md` | the guide. `check/guide.mjs` runs every example in it |
 | `check/` | the checks |
 
@@ -44,7 +45,7 @@ A Mac with an Apple chip, the compiler Blood 0.0.29, as [core](../core/README.md
 scripts/build-wasm.sh
 ```
 
-It says whether the result is `phyzome.wasm`, byte for byte. Another version of the compiler or the linker gives other bytes.
+It says whether the result is `phyzome.wasm` and `phyzome-real.bin`, byte for byte. Another version of the compiler or the linker gives other bytes.
 
 With `--new` it takes a changed engine, if both songs sound the same. `scripts/licences.sh` writes `phyzome-licences.txt` anew, after a change to the texts it is made of.
 

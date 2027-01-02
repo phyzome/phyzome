@@ -101,7 +101,7 @@ priv fn note_row(s: Sound, mut v: Pair, row: Row, mut d: Desk) -> simd<f32, 4> {
         let step = s.steps[i]
         let shaken = is_shaken(step)
         // Both ends of what steers; when shaken, one number a frame in `ins`.
-        let e: [(simd<f32, 4>, simd<f32, 4>); 6] = [(part, part); 6]
+        let e: [(simd<f32, 4>, simd<f32, 4>); 7] = [(part, part); 7]
         for k in 0..step.inputs.len() {
             if is_sound(step.kind, k) || shaken {
                 sum_row(step.inputs[k], v, row, v.age, mut d, k)
@@ -155,6 +155,42 @@ priv fn note_row(s: Sound, mut v: Pair, row: Row, mut d: Desk) -> simd<f32, 4> {
                 v.words[step.word] = p
             },
             .Noise => { for n in 0..count { out[n] = noise_on(mut v.words[step.word]) } },
+            .Drum => {
+                for w in 0..2u64 {
+                    let l = 2 * w
+                    if v.on.lane(l) == 0.0 { continue }
+                    let at = d.place + w
+                    let (seed, age) = (v.words[step.word].lane(l), v.age.lane(l).to_u64())
+                    if !drums.is_it(d.strokes[at], seed, v.chance.lane(l), age) { drums.strike(mut d.strokes[at], d.bands, drums.Told { piece: step.what, strength: v.vel.lane(l) + e[3].0.lane(l) * (drums.USUAL - v.vel.lane(l)), size: e[0].0.lane(l), ring: e[1].0.lane(l), stick: e[2].0.lane(l), chance: v.chance.lane(l), seed: seed }, age) }
+                    let (left, right): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+                    drums.plays(mut d.strokes[at], d.bands, v.gate.lane(l), e[4].0.lane(l) * 48.0, mut left, mut right, count)
+                    for n in 0..count { out[n] = out[n] + std.simd.f32x4.from_array(if w == 0 { [left[n], right[n], 0.0, 0.0] } else { [0.0, 0.0, left[n], right[n]] }) }
+                    if i == s.ends && !d.strokes[at].rings { lasts = two_lanes(lasts, w, 0.0) }
+                }
+            },
+            .Pluck => {
+                for w in 0..2u64 {
+                    let l = 2 * w
+                    if v.on.lane(l) == 0.0 { continue }
+                    let at = d.place + w
+                    let (seed, chance, age, release) = (v.words[step.word].lane(l), v.chance.lane(l), v.age.lane(l).to_u64(), e[6].0.lane(l) * 0.001)
+                    if !strings.is_same(d.plucks[at], seed, chance, age) { strings.pluck(mut d.plucks[at], mut d.bench, strings.Told { guitar: step.what, key: v.key.lane(l), hz: v.hz.lane(l), strength: v.vel.lane(l), place: e[0].0.lane(l), tone: e[1].0.lane(l), palm: e[2].0.lane(l), ring: e[3].0.lane(l), snap: e[4].0.lane(l), reach: e[5].0.lane(l), chance: chance, seed: seed }, age, v.gate.lane(l), release) }
+                    let (left, right): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+                    strings.plays(mut d.plucks[at], d.bench, v.gate.lane(l), release, mut left, mut right, count)
+                    for n in 0..count { out[n] = out[n] + std.simd.f32x4.from_array(if w == 0 { [left[n], right[n], 0.0, 0.0] } else { [0.0, 0.0, left[n], right[n]] }) }
+                    if i == s.ends && !d.plucks[at].rings { lasts = two_lanes(lasts, w, 0.0) }
+                }
+            },
+            .Bow => {
+                let (from, to) = (bow_knobs(s, e, row, 0, d), bow_knobs(s, e, row, 1, d))
+                for w in 0..2u64 {
+                    if v.on.lane(2 * w) == 0.0 { continue }
+                    let x = [0.0f32; 16]
+                    if d.leaves[w] { strings.bowed_tail(mut d.bowed[0], count, mut x) } else if d.place + w == d.lead { strings.bowed_row(mut d.bowed[0], d.score, from, to, count, mut x) }
+                    for n in 0..count { out[n] = out[n] + std.simd.f32x4.from_array(if w == 0 { [x[n], x[n], 0.0, 0.0] } else { [0.0, 0.0, x[n], x[n]] }) }
+                    if i == s.ends && !d.leaves[w] && (d.place + w != d.lead || d.bowed[0].rests) { lasts = two_lanes(lasts, w, 0.0) }
+                }
+            },
             .Mild => {
                 let low = v.state[step.state]
                 let pace = pace_of(e[1].0)
@@ -196,7 +232,7 @@ priv fn note_row(s: Sound, mut v: Pair, row: Row, mut d: Desk) -> simd<f32, 4> {
                     out[n] = warm_at(c, lanes.k4(n.to_f32()), d.ins[0][n])
                 }
             },
-            .WornTape | .Room | .Echo | .Space | .Center | .Cut | .BellEq | .Press | .Color | .Crush | .Fold | .Clip | .Ceiling | .Chorus | .Tamer | .Opening | .Doubles | .Retune | .Push | .Tone | .Lift | .Touch | .Tremble | .Hush | .WornEcho | .Speaker | .Highs | .Lows | .Squeeze => {},
+            .WornTape | .Room | .Echo | .Space | .Center | .Cut | .BellEq | .Press | .Color | .Crush | .Fold | .Clip | .Ceiling | .Chorus | .Tamer | .Opening | .Doubles | .Retune | .Push | .Tone | .Lift | .Touch | .Tremble | .Hush | .WornEcho | .Speaker | .Highs | .Lows | .Squeeze | .Microphone | .Place | .Strike | .Blend | .OpenStrings => {},
         }
         d.wires[i] = out
     }

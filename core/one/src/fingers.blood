@@ -1,0 +1,60 @@
+namespace one
+
+// Which of its six strings a guitar plays a note on: the thinnest that is free and lies within reach. A note on a string that
+// still sounds ends what sounds there, as on a guitar.
+
+/// Notes that begin within so much of each other are one grip, whose highest note takes the thinnest string.
+priv const GRIP: u64 = 1700
+/// A note may hold on so long into the next one on its string without keeping it from it.
+priv const TOUCH: u64 = 2400
+
+// `until`: until when each string is held, 0 where it is free; `since`: when it was plucked. Free before held, near before far,
+// thin before thick, and of those that are held the one that has been the longest.
+priv fn string_for(f: strings.Frets, key: f32, until: [u64; 6], since: [u64; 6], at: u64) -> u64 {
+    let (best, least) = (0u64, 1000000.0f32)
+    for i in 0..strings.STRINGS {
+        let n = strings.STRINGS - 1 - i
+        let far = std.f32.max(strings.string_far(f, n, key) - 1.0, 0.0)
+        let held = if until[n] > at + TOUCH { 50.0 + 10.0 / (1.0 + (at - std.num.min(since[n], at)).to_f32() / RATE) } else { 0.0 }
+        if far + held < least { best = n; least = far + held }
+    }
+    best
+}
+/// The notes of a part are given their strings, and when each of these is plucked anew.
+fn fingers(mut hits: Vec<Hit>, guitar: u64) {
+    let (until, since) = ([0u64; 6], [0u64; 6])
+    let f = strings.frets(guitar)
+    let i = 0u64
+    while i < hits.len() {
+        let end = i + 1
+        while end < hits.len() && end - i < strings.STRINGS && hits[end].start < hits[end - 1].start + GRIP { end = end + 1 }
+        let done = [false; 6]
+        for _ in i..end {
+            let top = end
+            for n in i..end { if !done[n - i] && (top == end || hits[n].key > hits[top].key) { top = n } }
+            done[top - i] = true
+            let string = string_for(f, hits[top].key, until, since, hits[i].start)
+            hits[top].string = string
+            // Within a grip no string is used twice while there is another.
+            until[string] = HELD_ON
+            since[string] = hits[top].start
+        }
+        for n in i..end { until[hits[n].string] = hits[n].stop }
+        i = end
+    }
+    let (next, after) = ([HELD_ON; 6], [HELD_ON; 6])
+    let n = hits.len()
+    while n > 0 {
+        n = n - 1
+        let (s, start) = (hits[n].string, hits[n].start)
+        hits[n].cut = if next[s] > start { next[s] } else { after[s] }
+        if next[s] != start { after[s] = next[s]; next[s] = start }
+    }
+}
+/// The string for a key that goes down now.
+fn finger(q: Part, guitar: u64, key: f32) -> u64 {
+    let (until, since) = ([0u64; 6], [0u64; 6])
+    let now = 60 * 48000u64
+    for n in q.notes { if n.on && n.gate > n.age && n.again > n.age { until[n.string] = HELD_ON; since[n.string] = now - std.num.min(n.age, now) } }
+    string_for(strings.frets(guitar), key, until, since, now)
+}

@@ -8,7 +8,7 @@ phyzome measure night beep
 phyzome save-sound night beep beep.json
 ```
 
-More: `phyzome guide blocks` (what makes and shapes a tone, and movements), `phyzome guide kit` (drums), `phyzome guide effects`. After a recording: `phyzome guide imitate`.
+More: `phyzome guide blocks` (what makes and shapes a tone, and movements), `phyzome guide kit` (drums), `phyzome guide strings` (guitars, a violin), `phyzome guide effects`, `phyzome guide microphones`. After a recording: `phyzome guide imitate`.
 
 `measure` tells you whether it is what you meant: the right key (only if the notes come one at a time; of a chord or a recording it names none), the right place, how loud, how bright, how fast it begins.
 
@@ -46,7 +46,7 @@ More: `phyzome guide blocks` (what makes and shapes a tone, and movements), `phy
 **Limits and taken names**
 
 - **`"rules": 2`** belongs into every new sound.
-- At most 24 blocks in `voice` and 32 in `after`; 16 notes of a track at once.
+- At most 24 blocks in `voice` and 32 in `after`; 16 notes of a track at once; with `pluck` 10, with `drum` 8.
 - At most 40 knobs, and 48 with the movements.
 - Names are up to 24 small letters, digits and `_`, a letter first.
 - The blocks of a voice may remember 40 numbers together (last column of the list; with `glide` each `gate` counts 2). More is refused: "remembers too much; use fewer blocks".

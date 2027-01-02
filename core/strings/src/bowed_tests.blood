@@ -1,0 +1,96 @@
+namespace strings
+
+priv fn bit(n: u64, i: u64, low: f32, high: f32) -> f32 { if (n >> i) & 1 == 1 { high } else { low } }
+priv fn v_knobs() -> BowKnobs { BowKnobs { loud: 0.0, vibrato: 1.0, pace: 1.0, weight: 0.5, place: 0.5, dark: 0.0, hair: 1.0, slide: 12.0 } }
+priv fn v_start(notes: [BowNote], i: u64) -> u64 { (notes[i].at * 48000.0).round().to_u64() }
+priv fn v_score(notes: [BowNote], plans: Vec<BowPlan>, i: u64, at: u64) -> BowScore {
+    BowScore { plan: plans[i], id: i, age: at - v_start(notes, i), open: true, next: i + 1, comes: if i + 1 < notes.len { v_start(notes, i + 1) - at } else { 0 }, turn: if i + 1 < notes.len { plans[i + 1].turn } else { -1.0 } }
+}
+// A line from `from` on, in rows of at most so many frames, cut where its notes begin as the engine cuts them.
+priv fn v_line(which: u64, who: u32, notes: [BowNote], k: BowKnobs, from: u64, frames: u64, rows: u64) -> Vec<f32> {
+    let plans = bow_plans(which, who, notes)
+    let (v, out, at, i) = (bowed_new(which, who), Vec.with_capacity<f32>(frames), from, 0u64)
+    while i + 1 < notes.len && v_start(notes, i + 1) <= at { i = i + 1 }
+    if from > 0 { bowed_enters(mut v, v_score(notes, plans, i, at), k) }
+    while out.len() < frames {
+        while i + 1 < notes.len && v_start(notes, i + 1) <= at { i = i + 1 }
+        let count = std.num.min(rows, frames - out.len())
+        if i + 1 < notes.len { count = std.num.min(count, v_start(notes, i + 1) - at) }
+        let x = [0.0f32; 16]
+        bowed_row(mut v, v_score(notes, plans, i, at), k, k, count, mut x)
+        for n in 0..count { out.push(x[n]) }
+        at = at + count
+    }
+    out
+}
+priv fn v_notes() -> Vec<BowNote> {
+    let out: Vec<BowNote> = []
+    let at = 0.0f64
+    for (key, long, joined) in [(69.0f32, 0.8f64, true), (71.0, 0.25, true), (72.0, 0.25, true), (76.0, 1.5, true), (67.0, 0.5, false), (67.0, 0.2, true), (69.0, 0.2, false)] {
+        out.push(BowNote { at: at, long: (if joined { long + 0.02 } else { long - 0.1 }).to_f32(), key: key, loud: 0.7 })
+        at = at + long
+    }
+    out
+}
+priv fn v_power(x: [f32]) -> f64 { let s = 0.0f64; for y in x { s = s + y.to_f64() * y.to_f64() }; 10.0 * std.f64.log10(s / x.len.to_f64()) }
+priv fn v_most(x: [f32]) -> f32 { let m = 0.0f32; for y in x { m = std.f32.max(m, y.abs()) }; m }
+
+test "a bowed line is the same in rows of any length, and comes to rest" {
+    for which in 0..BOWED.len {
+    let notes = v_notes()
+    let a = v_line(which, 0u32, notes[..], v_knobs(), 0, 48000 * 6, 16)
+    std.test.assert_eq("${v_most(a[..])} ${v_most(a[48000 * 6 - 100..])}", v_most(a[..]) > 0.05 && v_most(a[48000 * 6 - 100..]) < 0.0001, true)
+    for rows in [1u64, 7] {
+        let b = v_line(which, 0u32, notes[..], v_knobs(), 0, 48000 * 6, rows)
+        for n in 0..a.len() { if a[n] != b[n] { std.test.assert_eq("rows of $rows, frame $n: ${a[n]} ${b[n]}", false, true) } }
+    }
+    }
+}
+// The bow was chosen by ear. A written line is played as it was played then, to the last bit: the mark is that of the program
+// it was chosen in, with our own sin, cos and exp. It changes only after a new listening.
+test "a violin plays a written line as the one that was chosen" {
+    let notes = v_notes()
+    let mark = 2166136261u32
+    for y in v_line(0, 0u32, notes[..], v_knobs(), 0, 192000, 16) { mark = v_stir(mark, y.to_bits()) }
+    std.test.assert_eq("$mark", mark == 665694552u32, true)
+}
+@overflow(wrap)
+priv fn v_stir(mark: u32, x: u32) -> u32 { (mark ^ x) * 16777619u32 }
+// Where a finger lands is a little different each time, and on average a little high, so several are asked for.
+test "bowed notes have their pitch" {
+    for (which, key) in [(0u64, 20.0f32), (0, 31.0), (0, 43.0), (0, 55.0), (0, 69.0), (0, 84.0), (0, 98.0)] {
+        let k = v_knobs()
+        k.vibrato = 0.0
+        let (want, sum) = (48000.0 / (440.0 * std.f64.exp2(((if key < 31.0 { key + 12.0 } else { key }).to_f64() - 69.0) / 12.0)), 0.0f64)
+        for who in 0..6u32 {
+            let x = v_line(which, who, [BowNote { at: 0.0, long: 3.0, key: key, loud: 0.7 }], k, 0, 96000, 16)
+            // The frames between two of itself that fit best.
+            let turns = (4000.0 / want).to_u64().to_f64()
+            let (best, far) = (0.0f64, 0u64)
+            for lag in (want * turns * 0.98).to_u64()..(want * turns * 1.02).to_u64() + 2 {
+                let fit = 0.0f64
+                for n in 48000..88000u64 { fit = fit + x[n].to_f64() * x[n + lag].to_f64() }
+                if fit > best { best = fit; far = lag }
+            }
+            sum = sum + 1200.0 * std.f64.log2(want * turns / far.to_f64()) / 6.0
+        }
+        std.test.assert_eq("$which $key: $sum cents", sum.abs() < 30.0, true)
+    }
+}
+test "a bow entered in the middle of a note plays it about as loud as it would have been" {
+    let notes = [BowNote { at: 0.0, long: 4.0, key: 69.0, loud: 0.7 }]
+    for which in 0..BOWED.len {
+        let a = v_line(which, 0u32, notes[..], v_knobs(), 0, 144000, 16)
+        let b = v_line(which, 0u32, notes[..], v_knobs(), 96000, 48000, 16)
+        let (x, y) = (v_power(a[96000..110000]), v_power(b[0..14000]))
+        std.test.assert_eq("$x dB, $y dB", (x - y).abs() < 2.5, true)
+    }
+}
+test "a bow stays within bounds wherever its knobs are, from the lowest key to the highest" {
+    for which in 0..BOWED.len { for key in [0.0f32, 1.0, 2.0, 3.0, 40.0, 55.0, 80.0, 103.0, 127.0] { for n in 0..32u64 {
+        let k = BowKnobs { loud: bit(n, 0, -0.6, 0.6), vibrato: bit(n, 1, 0.0, 4.0), pace: bit(n, 2, 0.5, 1.6), weight: bit(n, 3, 0.0, 1.0), place: bit(n, 4, 1.0, 0.0), dark: bit(n, 1, -0.2, 0.5), hair: bit(n, 2, 0.0, 4.0), slide: bit(n, 3, 0.0, 2000.0) }
+        let x = v_line(which, 0u32, [BowNote { at: 0.0, long: 1.0, key: key, loud: 1.0 }, BowNote { at: 0.9, long: 0.5, key: 127.0 - key, loud: 0.1 }], k, 0, 96000, 16)
+        for y in x { assert y - y == 0.0 }
+        std.test.assert_eq("$which $key $n: ${v_most(x[..])}", v_most(x[..]) < 2.5, true)
+    } } }
+}

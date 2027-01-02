@@ -37,7 +37,7 @@ cp "$root/command/install.sh" "$in/install.sh"; chmod 755 "$in/install.sh"
 line='----------------------------------------------------------------'
 { "$in/phyzome" guide licences
   for f in $texts; do printf '\n\n%s\n\n' "$line"; cat "$texts_in/$f"; done
-  for f in language-third-party.md unicode.txt; do printf '\n\n%s\n\n' "$line"; cat "$root/command/licences/$f"; done; } > "$in/LICENCES.txt"
+  for f in language-third-party.md unicode.txt drums.txt strings.txt; do printf '\n\n%s\n\n' "$line"; cat "$root/command/licences/$f"; done; } > "$in/LICENCES.txt"
 inside=
 for t in $texts; do cat "$texts_in/$t" > "$in/$t"; chmod 644 "$in/$t"; inside="$inside $name/$t"; done
 chmod 644 "$in/SKILL.md" "$in/LICENCES.txt"

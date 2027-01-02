@@ -1,0 +1,63 @@
+namespace strings
+
+// What the strings shake: resonances side by side, four at a time, one wood for the whole part. A player is never
+// still, and each resonance leaves the wood its own way; so each grows and fades a little by itself.
+@derive(Copy)
+priv struct Four { re: simd<f32, 4>, im: simd<f32, 4>, c: simd<f32, 4>, s: simd<f32, 4>, much: simd<f32, 4>,
+    // How strong each is heard: where that goes, on the way, and now; and how far it may go.
+    goal: simd<f32, 4>, mid: simd<f32, 4>, now: simd<f32, 4>, far: simd<f32, 4> }
+@derive(Copy)
+struct Wood { fours: [Four; 6], count: u64, seed: u32, steps: u64 }
+
+fn wood_new(which: u64) -> Wood {
+    let z = lanes.k4(0.0)
+    let none = Four { re: z, im: z, c: z, s: z, much: z, goal: z, mid: z, now: z, far: z }
+    let w = Wood { fours: [none; 6], count: MAKES[which].modes / 4, seed: 9176u32, steps: 0 }
+    for q in 0..w.count {
+        let (c, s, much, far) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4])
+        for j in 0..4u64 {
+            let m = VIOLIN_WOOD[q * 4 + j]
+            let o = 6.283185307179586 * m[0].to_f64() / 48000.0
+            let half = o / (2.0 * m[1].to_f64())
+            let keep = lanes.exp64(-half)
+            c[j] = (keep * lanes.cos64(o)).to_f32(); s[j] = (keep * lanes.sin64(o)).to_f32()
+            much[j] = (m[2].to_f64() * 2.0 * half).to_f32()
+            far[j] = MAKES[which].sway * 0.115 * std.f32.min(0.6 + m[0] / 1000.0, 3.0)
+        }
+        w.fours[q].c = std.simd.f32x4.from_array(c); w.fours[q].s = std.simd.f32x4.from_array(s)
+        w.fours[q].much = std.simd.f32x4.from_array(much); w.fours[q].far = std.simd.f32x4.from_array(far)
+    }
+    w
+}
+/// What the wood makes of the force on the bridge, in its place.
+fn wood_row(mut b: Wood, mut x: [f32; 16]) {
+    let input = x
+    x = [0.0; 16]
+    let turn = b.steps % 400 == 0
+    b.steps = b.steps + 1
+    for q in 0..b.count {
+        let f = b.fours[q]
+        // A new goal seven times a second, and a soft way there.
+        if turn {
+            let g = [0.0f32; 4]
+            for j in 0..4u64 { g[j] = chance(mut b.seed) + chance(mut b.seed) + chance(mut b.seed) }
+            f.goal = std.simd.f32x4.from_array(g)
+        }
+        f.mid = f.mid + (f.goal - f.mid) * lanes.k4(0.0035)
+        f.now = f.now + (f.mid - f.now) * lanes.k4(0.0035)
+        let much = f.much * (lanes.k4(1.0) + f.now * f.far)
+        for i in 0..STROKE {
+            let a = f.c * f.re - f.s * f.im + lanes.k4(input[i])
+            f.im = f.s * f.re + f.c * f.im
+            f.re = a
+            x[i] = x[i] + std.simd.f32x4.reduce_add(a * much)
+        }
+        b.fours[q] = f
+    }
+}
+/// Whether nothing is left in it.
+fn wood_rests(b: Wood) -> bool {
+    let most = lanes.k4(0.0)
+    for f in b.fours { most = std.simd.f32x4.max(most, (std.simd.f32x4.abs(f.re) + std.simd.f32x4.abs(f.im)) * f.much) }
+    std.simd.f32x4.reduce_max(most) < 0.0000002
+}

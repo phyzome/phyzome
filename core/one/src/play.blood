@@ -224,7 +224,7 @@ fn part_fill(mut q: Part, part: PartPlan, s: Sound, shelf: takes.Shelf, start: u
         let (joined, kit) = (q.joined, !q.drums.is_empty())
         if joined && moves { line_until(mut q, part, s, frame) }
         while !joined && !kit && moves && q.next < part.hits.len() && part.hits[q.next].start <= frame {
-            note_on(mut q, s, part.hits[q.next], part.seed, 0, 0, NOTES)
+            note_on(mut q, s, part.hits[q.next], part.seed, 0, 0, most_of(s))
             q.next = q.next + 1
         }
         let count = std.num.min(if moves { ROW - frame % ROW } else { ROW }, left.len - done)
@@ -330,16 +330,28 @@ priv fn gives_unheard(mut down: Down, done: u64, count: u64, d: Desk) {
     gives_way(mut down, d.key[done..ROW], d.over, mut l[0..count], mut r[0..count])
 }
 
+// The strokes and strings of a part go to the desk for a pair of notes, and back.
+@inline(always)
+priv fn on_desk(mut q: Part, v: u64, mut d: Desk) {
+    std.mem.swap(mut q.strokes, mut d.strokes)
+    std.mem.swap(mut q.plucks, mut d.plucks)
+    std.mem.swap(mut q.bowed, mut d.bowed)
+    d.place = 2 * v
+    if !d.bowed.is_empty() { d.lead = q.lead; d.leaves = [q.notes[2 * v].leaves, q.notes[2 * v + 1].leaves] }
+    if !d.plucks.is_empty() { for w in 0..2u64 { d.plucks[2 * v + w].string = q.notes[2 * v + w].string; d.plucks[2 * v + w].again = q.notes[2 * v + w].again } }
+}
+
 // One row of all notes of a part, both sides into `d`.
 @inline(always)
 priv fn voices_row(mut q: Part, part: PartPlan, s: Sound, frame: u64, count: u64, moves: bool, mut d: Desk) {
     for n in 0..count { d.mix[n] = lanes.k4(0.0) }
+    if s.bowed is .Some(which) { d.score = bow_told(which, mut q, part, frame, count) }
     for v in 0..(q.top + 1) / 2 {
         if !q.notes[2 * v].on && !q.notes[2 * v + 1].on { continue }
         let ramps = is_soft(q.notes[2 * v]) || is_soft(q.notes[2 * v + 1])
         let kept = d.mix
         if ramps { d.mix = [lanes.k4(0.0); 16] }
-        let lasts = if q.made != 0 { made_row(q.made, mut q.pairs[v], q.row, mut d.mix[..], d.saws[..]) } else { note_row(s, mut q.pairs[v], q.row, mut d) }
+        let lasts = if q.made != 0 { made_row(q.made, mut q.pairs[v], q.row, mut d.mix[..], d.saws[..]) } else { on_desk(mut q, v, mut d); let lasts = note_row(s, mut q.pairs[v], q.row, mut d); on_desk(mut q, v, mut d); lasts }
         over(mut q, v, count, lasts, s.ends == s.steps.len())
         if ramps { soft_row(mut q, v, count, kept, mut d) }
     }
@@ -348,14 +360,14 @@ priv fn voices_row(mut q: Part, part: PartPlan, s: Sound, frame: u64, count: u64
         let off = part.hits[q.next].start - frame
         let from = q.next
         while q.next < part.hits.len() && part.hits[q.next].start == frame + off {
-            note_on(mut q, s, part.hits[q.next], part.seed, 1, 0, NOTES)
+            note_on(mut q, s, part.hits[q.next], part.seed, 1, 0, most_of(s))
             q.next = q.next + 1
         }
         if q.next == from { break }
         short_row(q.row, mut d.short, s.knobs.len(), off)
         for v in 0..(q.top + 1) / 2 {
             if !(q.notes[2 * v].on && q.notes[2 * v].age == 0) && !(q.notes[2 * v + 1].on && q.notes[2 * v + 1].age == 0) { continue }
-            let lasts = if q.made != 0 { made_row(q.made, mut q.pairs[v], d.short, mut d.mix[off..ROW], d.saws[..]) } else { short_pair(s, mut q.pairs[v], off, mut d) }
+            let lasts = if q.made != 0 { made_row(q.made, mut q.pairs[v], d.short, mut d.mix[off..ROW], d.saws[..]) } else { on_desk(mut q, v, mut d); let lasts = short_pair(s, mut q.pairs[v], off, mut d); on_desk(mut q, v, mut d); lasts }
             over(mut q, v, count - off, lasts, s.ends == s.steps.len())
         }
     }

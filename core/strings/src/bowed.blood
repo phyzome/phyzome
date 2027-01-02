@@ -1,0 +1,111 @@
+namespace strings
+
+// A violin that is played: two strings, so that the bow can roll from one to the other, one hand, one player, one wood. It
+// plays one line. Worked out 16 frames at a time from the frame on which it wakes, so the rows may be cut as they like.
+
+/// How long what it was doing fades when the song jumps, in frames.
+priv const TAIL: u64 = 192
+/// How much of a note is played unheard when the song comes into its middle, in steps of 16 frames.
+priv const BEFORE: u64 = 900
+
+@derive(Copy)
+pub struct Bowed {
+    /// Which of `BOWED`.
+    pub which: u64,
+    bows: [Bow; 2], hand: Hand, player: Player, wood: Wood,
+    /// What the bow did last, and where it was when it left the other string.
+    last: Touch, left: Touch, was: u64,
+    now: [f32; 16], at: u64, quiet: u64, pub rests: bool, seed: u32,
+    tail: [f32; 192], tail_at: u64,
+}
+@overflow(wrap)
+pub fn bowed_new(which: u64, seed: u32) -> Bowed {
+    let calm = BowKnobs { loud: 0.0, vibrato: 1.0, pace: 1.0, weight: 0.5, place: 0.5, dark: 0.0, hair: 1.0, slide: 12.0 }
+    let still = Touch { hz: 220.0, speed: 0.0, weight: 0.0, place: 0.1, ring: 1.0, dull: 0.4, bright: 0.9, rub: 0.0 }
+    let v = Bowed { which: which, bows: [bow_new(seed * 6007u32 + 12345u32), bow_new(seed * 6007u32 + 54321u32)], hand: hand_new(seed * 7907u32 + 77u32), player: player_new(seed * 7331u32 + 7336u32), wood: wood_new(which),
+        last: still, left: still, was: 0, now: [0.0; 16], at: 16, quiet: 0, rests: true, seed: seed, tail: [0.0; 192], tail_at: TAIL }
+    // The player has sat there for a moment.
+    for _ in 0..300 { step(mut v, nobody(), calm) }
+    v.at = STROKE; v.quiet = 0; v.rests = true
+    v
+}
+
+priv fn step(mut v: Bowed, score: BowScore, k: BowKnobs) {
+    let m = MAKES[v.which]
+    let wish = player_row(mut v.player, score, k, m)
+    let touch = hand_row(mut v.hand, wish, m)
+    let s = v.player.string
+    if s != v.was { v.was = s; v.left = v.last }
+    v.last = touch
+    let sum = [0.0f32; 16]
+    let one = [0.0f32; 16]
+    if v.player.since < 0.6 {
+        // The bow rolls from one string to the next: its weight goes over, its speed stays.
+        let u = std.f32.min(v.player.since / v.player.roll, 1.0)
+        let old = v.left
+        old.speed = touch.speed; old.weight = old.weight * (1.0 - u) * (1.0 - u); old.ring = 0.3; old.rub = 0.0
+        bow_row(mut v.bows[1 - s], old, mut sum)
+        touch.weight = touch.weight * u * (2.0 - u)
+    }
+    bow_row(mut v.bows[s], touch, mut one)
+    let most = 0.0f32
+    for i in 0..STROKE { sum[i] = sum[i] + one[i]; most = std.f32.max(most, sum[i].abs()) }
+    wood_row(mut v.wood, mut sum)
+    v.now = sum
+    // Let go and died away: then it rests.
+    v.quiet = if !wish.held && most < 0.00001 && wood_rests(v.wood) { v.quiet + 1 } else { 0 }
+    v.rests = v.quiet >= 64
+}
+/// `count` frames, added. `from` and `to`: where the knobs are at both ends.
+pub fn bowed_row(mut v: Bowed, score: BowScore, from: BowKnobs, to: BowKnobs, count: u64, mut out: [f32; 16]) {
+    for n in 0..count {
+        if v.at == STROKE {
+            if v.rests { if !score.open { return }; v.quiet = 0; v.rests = false }
+            let now = score
+            now.age = now.age + n
+            now.comes = now.comes - std.num.min(n, now.comes)
+            step(mut v, now, between(from, to, n.to_f32() / count.to_f32()))
+            v.at = 0
+        }
+        out[n] = out[n] + MAKES[v.which].loud * v.now[v.at]
+        v.at = v.at + 1
+    }
+}
+priv fn between(a: BowKnobs, b: BowKnobs, u: f32) -> BowKnobs {
+    if u == 0.0 { return a }
+    BowKnobs { loud: a.loud + u * (b.loud - a.loud), vibrato: a.vibrato + u * (b.vibrato - a.vibrato), pace: a.pace + u * (b.pace - a.pace), weight: a.weight + u * (b.weight - a.weight), place: a.place + u * (b.place - a.place), dark: a.dark + u * (b.dark - a.dark), hair: a.hair + u * (b.hair - a.hair), slide: a.slide + u * (b.slide - a.slide) }
+}
+/// The song jumps: what it was doing is put aside to fade (`bowed_tail`), and it is as new.
+@inline(never)
+pub fn bowed_leaves(mut v: Bowed, k: BowKnobs) {
+    let tail = [0.0f32; 192]
+    if !v.rests {
+        let n = 0u64
+        let still = nobody()
+        while n < TAIL {
+            if v.at == STROKE { step(mut v, still, k); v.at = 0 }
+            tail[n] = MAKES[v.which].loud * v.now[v.at]
+            v.at = v.at + 1; n = n + 1
+        }
+    }
+    v = bowed_new(v.which, v.seed)
+    v.tail = tail
+    v.tail_at = 0
+}
+/// What it was doing before the jump, added. It does not fade by itself.
+pub fn bowed_tail(mut v: Bowed, count: u64, mut out: [f32; 16]) { for n in 0..count { if v.tail_at < TAIL { out[n] = out[n] + v.tail[v.tail_at]; v.tail_at = v.tail_at + 1 } } }
+/// The song comes into the middle of a note: the last of it until now is played unheard.
+@inline(never)
+pub fn bowed_enters(mut v: Bowed, score: BowScore, k: BowKnobs) {
+    let steps = std.num.min(score.age / STROKE, BEFORE)
+    let now = score
+    now.turn = -1.0
+    v.at = STROKE; v.quiet = 0; v.rests = false
+    for i in 0..steps {
+        now.age = score.age - (steps - i) * STROKE
+        step(mut v, now, k)
+        if i == 0 { let age = now.age.to_f32() / RATE; v.hand.age = age; v.hand.since = age; v.hand.calm = within(age / 0.3, v.hand.calm, 1.0) }
+    }
+}
+/// Nobody plays.
+pub fn nobody() -> BowScore { BowScore { plan: bow_plan_now(0, 0u32, 0u32, 60.0, 0.5, .None), id: NOBODY, age: 0, open: false, next: NOBODY, comes: 0, turn: -1.0 } }

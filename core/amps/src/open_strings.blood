@@ -1,0 +1,78 @@
+namespace amps
+
+// The six open strings of a guitar, which nobody plucks: they hang on the same bridge as the one that is played, and what fits
+// them rings on in them, softly, after it has gone. Ten overtones of each, four at a time.
+
+priv const QUADS: u64 = 15
+priv const KEYS: [f64; 6] = [40.0, 45.0, 50.0, 55.0, 59.0, 64.0]
+/// How much of what the bridge does gets into a string.
+priv const TAKES: f64 = 0.003
+
+@derive(Copy)
+pub struct OpenStrings { x: [simd<f32, 4>; 15], y: [simd<f32, 4>; 15], c: [simd<f32, 4>; 15], s: [simd<f32, 4>; 15], l: [simd<f32, 4>; 15], r: [simd<f32, 4>; 15], turn: u64, quiet: u64, rests: bool, knobs: Glides }
+pub fn open_strings_new() -> OpenStrings {
+    let z = [k4(0.0); 15]
+    let q = OpenStrings { x: z, y: z, c: z, s: z, l: z, r: z, turn: 0, quiet: 0, rests: true, knobs: glides_new() }
+    for g in 0..QUADS {
+        let (c, s, l, r) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4])
+        for j in 0..4u64 {
+            let i = g * 4 + j
+            let m = (i % 10 + 1).to_f64()
+            let hz = m * 440.0 * lanes.exp2_64((KEYS[i / 10] - 69.0) / 12.0) * (1.0 + 0.00004 * m * m)
+            // The higher, the sooner it dies: 4.4 s for the lowest, 1.3 s at 3 kHz.
+            let keep = lanes.exp64(-1.5 * (0.9 + 0.0009 * hz) / 48000.0)
+            let w = 6.283185307179586 * hz / 48000.0
+            c[j] = (keep * lanes.cos64(w)).to_f32()
+            s[j] = (keep * lanes.sin64(w)).to_f32()
+            // Each is heard a little more on one side.
+            let side = 0.35 * lanes.sin64(2.4 * (i + 1).to_f64() * m)
+            let much = TAKES * 0.0052359877 / std.f64.sqrt(m)
+            l[j] = (much * (1.0 + side)).to_f32()
+            r[j] = (much * (1.0 - side)).to_f32()
+        }
+        q.c[g] = std.simd.f32x4.from_array(c); q.s[g] = std.simd.f32x4.from_array(s)
+        q.l[g] = std.simd.f32x4.from_array(l); q.r[g] = std.simd.f32x4.from_array(r)
+    }
+    q
+}
+pub fn open_strings_rests(q: OpenStrings) -> bool { q.rests }
+pub fn open_strings_fresh(mut q: OpenStrings) { q.x = [k4(0.0); 15]; q.y = [k4(0.0); 15]; q.turn = 0; q.quiet = 0; q.rests = true; q.knobs = glides_new() }
+/// `add` 0 to 4: 1 as on a guitar.
+@inline(never)
+pub fn open_strings_row(mut q: OpenStrings, k: [[f32; 16]], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    let (push, add) = ([0.0f32; 16], [0.0f32; 16])
+    for n in 0..count {
+        push[n] = 0.5 * (fine(left[n]) + fine(right[n]))
+        add[n] = glide(mut q.knobs, 0, k[0][n], SOON)
+        q.knobs.fresh = false
+    }
+    let done = 0u64
+    while done < count {
+        if q.rests { if push[done] == 0.0 { done = done + 1; continue }; q.rests = false }
+        let many = std.num.min(count - done, 64 - q.turn)
+        let (al, ar) = ([k4(0.0); 16], [k4(0.0); 16])
+        for g in 0..QUADS {
+            let (x, y, c, s, l, r) = (q.x[g], q.y[g], q.c[g], q.s[g], q.l[g], q.r[g])
+            for n in 0..many {
+                let t = x * c - y * s + k4(push[done + n])
+                y = x * s + y * c
+                x = t
+                al[n] = al[n] + x * l
+                ar[n] = ar[n] + x * r
+            }
+            q.x[g] = x; q.y[g] = y
+        }
+        for n in 0..many {
+            left[done + n] = left[done + n] + add[done + n] * std.simd.f32x4.reduce_add(al[n])
+            right[done + n] = right[done + n] + add[done + n] * std.simd.f32x4.reduce_add(ar[n])
+            if push[done + n] == 0.0 { q.quiet = q.quiet + 1 } else { q.quiet = 0 }
+        }
+        done = done + many
+        q.turn = (q.turn + many) % 64
+        if q.turn > 0 || q.quiet < 64 { continue }
+        // Far below anything heard it is nothing, so that it can rest.
+        let most = k4(0.0)
+        for g in 0..QUADS { most = most + std.simd.f32x4.abs(q.x[g]) + std.simd.f32x4.abs(q.y[g]) }
+        if std.simd.f32x4.reduce_add(most) < 0.0005 { q.x = [k4(0.0); 15]; q.y = [k4(0.0); 15]; q.rests = true }
+    }
+}

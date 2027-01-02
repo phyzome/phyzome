@@ -7,7 +7,7 @@ phyzome change night '{"add":"bass.after","item":{"as":"warmth","do":"color","am
 phyzome change night '{"set":"bass.after.warmth.amount","to":0.2}'
 ```
 
-In `after`, all notes of the track together. `room`, `echo`, `space`, `chorus`, `opening`, `hush` and `lows` also take `hears`: `dry` or the name of an earlier effect.
+In `after`, all notes of the track together. `room`, `echo`, `space`, `chorus`, `opening`, `hush`, `lows` and `blend` also take `hears`: `dry` or the name of an earlier effect.
 
 | Effect | Every input: its ends (and default) |
 |---|---|
@@ -39,6 +39,10 @@ In `after`, all notes of the track together. `room`, `echo`, `space`, `chorus`, 
 | `hush` | `below` -90 to -10 (has to be given), `by` 0 to 90 (90), `release` 5 to 2000 (120) |
 | `worn_echo` | `add` 0 to 1 (0.3), `seconds` 0.02 to 2.5 (0.35), `again` 0 to 0.95 (0.35), `dark` 500 to 12000 (3500), `drive` 0 to 1 (0.3), `wobble` 0 to 1 (0.3) |
 | `speaker` | `from` 30 to 400 (80), `to` 1000 to 16000 (5000), `body` -12 to 12 (3), `bite` -12 to 12 (4), `middle` -12 to 12 (-3) |
+| `microphone` | `kind` `stage`, `clear`, `ribbon` or `kick` (`clear`), `distance` 3 to 200 (20), `pattern` `usual`, `front`, `round` or `both` (`usual`), `edge` 0 to 1 (0) |
+| `place` | `across` -2.5 to 2.5 (0), `away` -1 to 3 (0), `up` 0 to 2.5 (0.65), `close` -60 to 6 (0), `above` -60 to 6 (-4), `walls` 0 to 1 (1) |
+| `strike` | `hit` -12 to 12 (0), `tail` -24 to 12 (0) |
+| `blend` | `db` -60 to 12 (0) |
 | `room` | `add` 0 to 1 (0.2), `time` 0.1 to 12 (1.5), `damp` 0 to 1 (0.5), `low` 20 to 16000 (20), `high` 20 to 20000 (20000) |
 
 ## A chain of cards
@@ -54,4 +58,4 @@ An amp, a pedal, a voice chain or an effect of one's own is a **piece**: some bl
 - **The order of the blocks is the order of the cards.** A block without `piece` is a card of its own, so an old sound is a row of cards too.
 - **In a piece `dry` is what comes into the piece,** and its blocks hear only each other. So it may stand anywhere. A single block may name a piece in `hears`: what comes out of it.
 - `off` of a track may name a piece: all its blocks.
-- **When a single block is moved,** `room`, `echo`, `space` and `chorus` hear what stands before them. `opening`, `hush` and `lows` go on hearing the same: a gate that heard the drive before it would not close on noise. Where nothing was said, `hears` is written in as they move. Whoever names a card that is then behind it hears what stands before it; whoever names one that is taken away hears what stood before that one.
+- **When a single block is moved,** `room`, `echo`, `space` and `chorus` hear what stands before them. `opening`, `hush`, `lows` and `blend` go on hearing the same: a gate that heard the drive before it would not close on noise. Where nothing was said, `hears` is written in as they move. Whoever names a card that is then behind it hears what stands before it; whoever names one that is taken away hears what stood before that one.

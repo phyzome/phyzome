@@ -52,7 +52,9 @@ pub struct Step { id: str, kind: Kind, inputs: Vec<Sum>, word: u64, state: u64, 
     /// The how manyth of its sort it is among the effects before it.
     which: u64,
     /// How much of a note it remembers.
-    words: u64, states: u64 }
+    words: u64, states: u64,
+    /// For a block that names what it is, as `drum` does: which one.
+    what: u64 }
 
 /// A sound as its description says it, checked and ready to play.
 pub struct Sound {
@@ -69,6 +71,14 @@ pub struct Sound {
     /// Whether a later effect listens to the notes themselves, to what the first
     /// effect gave, and so on.
     pub heard: Vec<bool>,
+    /// A real drum is in its voice: a stroke rings as long as it rings, however long the note is written.
+    pub struck: bool,
+    /// Which guitar its notes are plucked on, if they are.
+    pub plucked: Option<u64>,
+    /// Which instrument, when it is a bow that plays them, see `strings.BOWED`.
+    pub bowed: Option<u64> = .None,
+    /// A kit whose strokes fall as two hands and two feet let them: how loosely, 0 to 1.
+    pub hands: f32 = 0.0,
 }
 priv fn heard_later(after: [Step]) -> Vec<bool> {
     let x: Vec<bool> = Vec.filled(after.len + 1, false)
@@ -387,6 +397,30 @@ priv fn steps_of(v: std.json.Value, at: str, knobs: [Knob], after: bool, joined:
                 if hears > items.len() { fail Wrong { at: "$here.hears", why: "$name is no earlier block ${if piece == "" { "of after" } else { "of $piece" }}; it may also be dry" } }
             }
         }
+        let named_one = 0u64
+        if table[which].kind == .Drum {
+            allowed.push("drum")
+            let name = text_of(items[i], here, "drum")?
+            let .Some(piece) = drums.piece_of(name) else { fail Wrong { at: "$here.drum", why: "$name is no drum here; there are ${listed(drums.NAMES[..])}" } }
+            named_one = piece
+            for s in steps { if s.kind == .Drum { fail Wrong { at: "$here.do", why: "is the second drum of this voice; a voice strikes one" } } }
+            if joined { fail Wrong { at: "$here.do", why: "does not go with glide: a drum is struck anew for each note" } }
+        }
+        if table[which].kind == .Pluck {
+            allowed.push("string")
+            let name = text_of(items[i], here, "string")?
+            let .Some(guitar) = strings.guitar_of(name) else { fail Wrong { at: "$here.string", why: "$name is no string here; there are ${listed(strings.GUITARS[..])}" } }
+            named_one = guitar
+            for s in steps { if s.kind == .Pluck { fail Wrong { at: "$here.do", why: "is the second plucked string of this voice; a note plucks one" } } }
+            if joined { fail Wrong { at: "$here.do", why: "does not go with glide: a string is plucked anew for each note" } }
+        }
+        if table[which].kind == .Bow {
+            allowed.push("string")
+            let name = text_of(items[i], here, "string")?
+            if strings.bowed_of(name) is .Some(which) { named_one = which } else { fail Wrong { at: "$here.string", why: "$name is not under a bow here; there is violin" } }
+            for s in steps { if s.kind == .Bow { fail Wrong { at: "$here.do", why: "is the second bow of this voice; it has one" } } }
+            if !joined { fail Wrong { at: "$here.do", why: "needs glide in the sound, such as 12: a bow plays one joined line" } }
+        }
         only(items[i], here, allowed)?
         if joined && table[which].kind == .Gate { for x in ["hold", "decay", "sustain"] {
             if items[i].get_view(x).is_some() { fail Wrong { at: "$here.$x", why: "does not go with glide: a joined line has one gate for many keys" } }
@@ -395,7 +429,11 @@ priv fn steps_of(v: std.json.Value, at: str, knobs: [Knob], after: bool, joined:
         let held: Vec<Option<(f32, f32)>> = []
         for x in table[which].inputs {
             if items[i].get_view(x.name) is .Some(given) {
-                let sum = sum_of(given, "$here.${x.name}", knobs, steps[0..if after { 0 } else { steps.len() }], !after)?
+                // A name that stands for a number.
+                let said = given.as_str() ?? ""
+                let meant = given.to_owned()
+                for w in 0..x.words.len() { if x.words[w] == said { meant = std.json.Value.parse("$w") catch { _ => .Null } } }
+                let sum = sum_of(meant, "$here.${x.name}", knobs, steps[0..if after { 0 } else { steps.len() }], !after)?
                 // One number within the ends needs no holding. A knob does: its
                 // range may change while a program made before still plays it.
                 let safe = false
@@ -419,8 +457,8 @@ priv fn steps_of(v: std.json.Value, at: str, knobs: [Knob], after: bool, joined:
                 inputs.push(split([if number == NOTE { Op { code: .Key, n: 0, x: 0.0 } } else { Op { code: .Number, n: 0, x: number } }], []))
             }
         }
-        if is_slow(table[which].kind) {
-            for k in 0..inputs.len() { if !inputs[k].fast.is_empty() { fail Wrong { at: "$here.${table[which].inputs[k].name}", why: "moves too fast here: a gate, fall or swing takes knobs, the note and other slow blocks, no wave, noise or filter" } } }
+        if is_slow(table[which].kind) || table[which].kind == .Drum || table[which].kind == .Pluck || table[which].kind == .Bow {
+            for k in 0..inputs.len() { if !inputs[k].fast.is_empty() { fail Wrong { at: "$here.${table[which].inputs[k].name}", why: "moves too fast here: a gate, fall, swing, drum, string or bow takes knobs, the note and other slow blocks, no wave, noise or filter" } } }
         }
         let (rows, turns): (Vec<[f32; 16]>, Vec<u64>) = ([], [])
         if after { for k in 0..inputs.len() {
@@ -440,9 +478,9 @@ priv fn steps_of(v: std.json.Value, at: str, knobs: [Knob], after: bool, joined:
         for s in steps { if same_list(s.kind, table[which].kind) { same = same + 1 } }
         let late = 0u64
         if after { for k in hears..steps.len() { late = late + late_of(steps[k].kind) } }
-        if table[which].kind == .Lows && late >= amps.LATEST { fail Wrong { at: "$here.hears", why: "lies too far back: what stands between makes the sound more than 10 ms later" } }
+        if (table[which].kind == .Lows || table[which].kind == .Blend) && late >= amps.LATEST { fail Wrong { at: "$here.hears", why: "lies too far back: what stands between makes the sound more than 10 ms later" } }
         if table[which].kind == .Opening && late >= opening.LATEST { fail Wrong { at: "$here.hears", why: "lies too far back: what stands between makes the sound more than 85 ms later" } }
-        steps.push(Step { id: move id, kind: table[which].kind, inputs: move inputs, word: word, state: state, ends: move held, hears: hears, late: late, rows: move rows, turns: move turns, which: same, words: table[which].words, states: table[which].state })
+        steps.push(Step { id: move id, kind: table[which].kind, inputs: move inputs, word: word, state: state, ends: move held, hears: hears, late: late, rows: move rows, turns: move turns, which: same, words: table[which].words, states: table[which].state, what: named_one })
         word = word + table[which].words
         state = state + table[which].state + if joined && table[which].kind == .Gate { 2 } else { 0 }
     }
@@ -461,7 +499,7 @@ pub fn sound_of(v: std.json.Value, at: str) -> Sound fails { Wrong } { sound_wit
 
 /// The same with these effects of `after` switched off.
 pub fn sound_without(v: std.json.Value, at: str, off: [str]) -> Sound fails { Wrong } {
-    only(v, at, ["title", "rules", "made_for", "pieces", "knobs", "main", "voice", "kit", "out", "ends", "after", "words", "glide", "look"])?
+    only(v, at, ["title", "rules", "made_for", "pieces", "knobs", "main", "voice", "kit", "hands", "out", "ends", "after", "words", "glide", "look"])?
     look_is_right(v, at)?
     let made_for = made_level(v, at)?
     let rules = rules_of(v, at)?
@@ -504,18 +542,22 @@ pub fn sound_without(v: std.json.Value, at: str, off: [str]) -> Sound fails { Wr
     if v.get_view("kit") is .Some(given) {
         for name in ["voice", "out", "ends", "words", "glide"] { if v.get_view(name).is_some() { fail Wrong { at: under(at, name), why: "is not for a kit; each drum has its own" } } }
         let kit = drums_of(given, under(at, "kit"), knobs, made_for)?
+        let hands = if v.get_view("hands").is_some() { number_of(v, at, "hands")? } else { 0.0 }
+        if hands < 0.0 || hands > 1.0 { fail Wrong { at: under(at, "hands"), why: "is $hands, outside 0 to 1" } }
         stir(mut mark, "kit"); stir(mut mark, given.encode())
+        if hands > 0.0 { stir(mut mark, "hands $hands") }
         let after: Vec<Step> = []
         if v.get_view("after") is .Some(list) { let (none, no) = (0u64, 0u64); after = steps_of(list, under(at, "after"), knobs, true, false, mut none, mut no, off, named[..])? }
-        return Sound { title: text_or(v, at, "title", "")?, knobs: move knobs, mains: move mains, steps: [], out: Sum { ops: [], slows: [], fast: [] }, ends: 0, heard: heard_later(after), after: move after, moves: [], noises: [], mark: mark, glide: .None, group: false, kit: move kit, made_for: made_for }
+        return Sound { title: text_or(v, at, "title", "")?, knobs: move knobs, mains: move mains, steps: [], out: Sum { ops: [], slows: [], fast: [] }, ends: 0, heard: heard_later(after), after: move after, moves: [], noises: [], mark: mark, glide: .None, group: false, kit: move kit, made_for: made_for, struck: false, plucked: .None, hands: hands.to_f32() }
     }
+    if v.get_view("hands").is_some() { fail Wrong { at: under(at, "hands"), why: "is for a kit" } }
     if v.get_view("voice").is_none() {
         // What groups are made of: no notes, only effects.
         for name in ["out", "ends", "words", "glide"] { if v.get_view(name).is_some() { fail Wrong { at: under(at, name), why: "needs a voice; a sound for a group has only knobs, main and after" } } }
         stir(mut mark, "group")
         let after: Vec<Step> = []
         if v.get_view("after") is .Some(list) { let (none, no) = (0u64, 0u64); after = steps_of(list, under(at, "after"), knobs, true, false, mut none, mut no, off, named[..])? }
-        return Sound { title: text_or(v, at, "title", "")?, knobs: move knobs, mains: move mains, steps: [], out: Sum { ops: [], slows: [], fast: [] }, ends: 0, heard: heard_later(after), after: move after, moves: [], noises: [], mark: mark, glide: .None, group: true, kit: [], made_for: made_for }
+        return Sound { title: text_or(v, at, "title", "")?, knobs: move knobs, mains: move mains, steps: [], out: Sum { ops: [], slows: [], fast: [] }, ends: 0, heard: heard_later(after), after: move after, moves: [], noises: [], mark: mark, glide: .None, group: true, kit: [], made_for: made_for, struck: false, plucked: .None }
     }
     voiced(v, at, move knobs, move mains, move moves, move glide, mark, off, named[..], made_for)?
 }
@@ -532,8 +574,8 @@ fn voiced(v: std.json.Value, at: str, move knobs: Vec<Knob>, move mains: Vec<u64
     // Without it a note lasts as long as it is written: for a part that is there always.
     let last = if v.get_view("ends").is_some() { text_of(v, at, "ends")? } else { "" }
     let ends = if gone == "" { steps.len() } else { 0 }
-    for i in 0..steps.len() { if steps[i].id == last && (steps[i].kind == .Gate || steps[i].kind == .Fall) { ends = i } }
-    if ends == steps.len() && (last.len > 0 || glide.is_some()) { fail Wrong { at: under(at, "ends"), why: "must name a gate or a fall of the voice" } }
+    for i in 0..steps.len() { if steps[i].id == last && (steps[i].kind == .Gate || steps[i].kind == .Fall || steps[i].kind == .Drum || steps[i].kind == .Pluck || steps[i].kind == .Bow) { ends = i } }
+    if ends == steps.len() && (last.len > 0 || glide.is_some()) { fail Wrong { at: under(at, "ends"), why: "must name a gate, a fall, a drum, a string or a bow of the voice" } }
     let after: Vec<Step> = []
     if v.get_view("after") is .Some(list) { let (none, no) = (0u64, 0u64); after = steps_of(list, under(at, "after"), knobs, true, false, mut none, mut no, off, named)? }
     if word > WORDS || state > STATES { fail Wrong { at: under(at, "voice"), why: "remembers too much; use fewer blocks" } }
@@ -546,9 +588,10 @@ fn voiced(v: std.json.Value, at: str, move knobs: Vec<Knob>, move mains: Vec<u64
         key_moves(mut out)
     }
     let noises: Vec<u64> = []
-    for step in steps { if step.kind == .Noise { noises.push(step.word) } }
+    let (struck, plucked, bowed) = (false, Option<u64>.None, Option<u64>.None)
+    for step in steps { if step.kind == .Noise || step.kind == .Drum || step.kind == .Pluck { noises.push(step.word) }; if step.kind == .Drum { struck = true }; if step.kind == .Pluck { plucked = .Some(step.what) }; if step.kind == .Bow { bowed = .Some(step.what) } }
     Sound { title: text_or(v, at, "title", "")?, knobs: move knobs, mains: move mains, steps: move steps, out: move out, ends: ends,
-        heard: heard_later(after), after: move after, moves: move moves, noises: move noises, mark: mark, glide: move glide, group: false, kit: [], made_for: made_for }
+        heard: heard_later(after), after: move after, moves: move moves, noises: move noises, mark: mark, glide: move glide, group: false, kit: [], made_for: made_for, struck: struck, plucked: plucked, bowed: bowed }
 }
 priv fn key_moves(mut s: Sum) { for j in 0..s.slows.len() { for n in 0..s.slows[j].ops.len() { if s.slows[j].ops[n].code == .Key || s.slows[j].ops[n].code == .Hz || s.slows[j].ops[n].code == .Vel { s.slows[j].still = false } } } }
 
