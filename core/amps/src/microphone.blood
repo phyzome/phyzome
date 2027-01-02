@@ -1,0 +1,42 @@
+namespace amps
+
+// A microphone: what its kind does to the tone, and how near it stands. No product's curve: each kind is the middle of several
+// published ones, drawn with a few plain filters.
+
+priv const SOUND: f64 = 343.0
+// How far behind its grille the sound meets it, and no source is a point; what near is compared with.
+priv const BEHIND: f64 = 0.045
+priv const USUAL: f64 = 0.6
+
+// The five filters of a kind, and how much of it hears pressure alone: 1 all round, a half to the front, 0 front and back.
+priv fn kind_of(kind: u64) -> ([Way; 5], f64) {
+    let plain = way(.Bell, 1000.0, 0.7, 0.0)
+    if kind == 0 { return ([way(.Below, 75.0, 0.6, 0.0), way(.Bell, 400.0, 0.7, -1.0), way(.Bell, 5600.0, 0.9, 4.5), way(.Bell, 10000.0, 1.5, 2.0), way(.Above, 15000.0, 0.8, 0.0)], 0.5) }
+    if kind == 2 { return ([way(.Below, 25.0, 0.7, 0.0), way(.Deep, 180.0, 0.6, 3.0), way(.Bell, 3500.0, 0.8, 1.0), way(.High, 8500.0, 0.8, -4.0), way(.Above, 17000.0, 0.7, 0.0)], 0.0) }
+    if kind == 3 { return ([way(.Below, 35.0, 0.7, 0.0), way(.Bell, 85.0, 0.7, 2.5), way(.Bell, 350.0, 0.8, -4.0), way(.Bell, 4000.0, 1.6, 7.5), way(.Above, 11000.0, 0.8, 0.0)], 0.42) };
+    ([way(.Below, 28.0, 0.7, 0.0), plain, way(.Bell, 9500.0, 1.0, 2.0), plain, plain], 0.5)
+}
+// The nearer, the more bass, for all but the one that hears all round: (s + a) / (s + b).
+priv fn nearness(share: f64, metres: f64) -> Way {
+    let (a, b) = ((1.0 - share) * SOUND / (metres + BEHIND), (1.0 - share) * SOUND / (USUAL + BEHIND))
+    let w = way(.Above, b / 6.283185307179586, 0.5, 0.0)
+    let more = if b > 0.0 { k4((a / b - 1.0).to_f32()) } else { k4(0.0) }
+    Way { a: w.a, b: w.b, c: w.c, x: k4(1.0), m: more, n: more }
+}
+/// `kind` 0 stage, 1 clear, 2 ribbon, 3 kick; `distance` in cm, 3 to 200; `pattern` 0 what is usual for the kind, 1 front, 2 all
+/// round, 3 front and back; `edge` 0 to 1: from the middle of a guitar speaker to its edge, where the top goes.
+@inline(never)
+pub fn microphone_row(mut q: Bank, k: [[f32; 16]], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    for n in 0..count {
+        if q.turn == 0 && asked_of(mut q, [k[0][n].round(), octaves(k[1][n]), k[2][n].round(), k[3][n], 0.0], [3.0, 0.15, 3.0, 0.1, 0.0]) {
+            let s = q.at
+            let (f, usual) = kind_of(s[0].round().to_u64())
+            let pattern = s[2].round().to_u64()
+            let share = if pattern == 1 { 0.5f64 } else if pattern == 2 { 1.0 } else if pattern == 3 { 0.0 } else { usual }
+            set(mut q, [f[0], f[1], f[2], f[3], f[4], nearness(share, hz_of(s[1]) / 100.0), way(.High, 2500.0, 0.7, -10.0 * s[3].to_f64())])
+        }
+        let (l, r) = frame(mut q, left[n], right[n])
+        left[n] = l
+        right[n] = r
+    }
+}

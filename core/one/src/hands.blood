@@ -28,13 +28,16 @@ priv fn pressed(mut q: Part, s: Sound, part: PartPlan, bpm: f64, key: f32, stren
     q.wakes = 0
     q.look = true
     let hit = Hit { start: 0, stop: HELD_ON, key: key, vel: (strength.to_f64() / 127.0).to_f32(), beat: frame.to_f64() * bpm / 2880000.0, chance: chance_of(at, key.to_f64()) }
+    if s.struck { hit.chance = other_take(hit, q.struck) }
+    if s.plucked is .Some(guitar) { hit.string = finger(q, guitar, key) }
     if s.glide.is_some() { return line_down(mut q, s, key_id(key), hit, part.seed, 0) }
     // The same key again: the one let go does not count, but only once.
-    let most = NOTES
-    for n in q.notes { if n.on && n.held && !n.leaves && n.told.key == key { most = NOTES + 1 } }
+    let most = most_of(s)
+    for n in q.notes { if n.on && n.held && !n.leaves && n.told.key == key { most = most_of(s) + 1 } }
     if busy(q) >= most && goer(q) == PLACES { q.missed = q.missed + 1; return false }
     end_key(mut q, key)
     if !note_on(mut q, s, hit, part.seed, 0, 0, most) { return false }
+    if s.plucked.is_some() { for v in 0..PLACES { let n = q.notes[v]; if n.on && n.string == hit.string && n.age > 0 && n.again > n.age { q.notes[v].again = n.age } } }
     for v in 0..PLACES {
         let n = q.notes[v]
         if n.on && n.age == 0 && n.gate == HELD_ON && !n.hand { q.notes[v].hand = true; q.notes[v].held = true }
@@ -108,7 +111,9 @@ priv fn end_key(mut q: Part, key: f32) { for v in 0..PLACES { if q.notes[v].on &
     // Not heard yet: the new one stands for both.
     if q.notes[v].age == 0 { q.notes[v].on = false; tell(mut q.pairs[v / 2], q.notes[v], v % 2) } else { end_note(mut q, v) }
 } } }
-priv fn end_note(mut q: Part, v: u64) {
+// A real drum does not hear that its key is let go.
+priv fn end_note(mut q: Part, v: u64) { if q.strokes.is_empty() { shut_note(mut q, v) } else { q.notes[v].held = false; q.notes[v].lifted = false } }
+fn shut_note(mut q: Part, v: u64) {
     q.notes[v].held = false
     q.notes[v].lifted = false
     if q.notes[v].gate > q.notes[v].age { q.notes[v].gate = ends_now(q.notes[v]) }
@@ -324,22 +329,23 @@ priv const PHRASES: u64 = 4
 // still written there first, then those that ring.
 fn hits_in(mut q: Part, part: PartPlan, s: Sound, many: u64, frame: u64, mut d: Desk) {
     // More than there are places: the last ones, as when it was played up to here.
-    let (held, free) = (0u64, NOTES - std.num.min(NOTES, busy(q)))
+    let most = most_of(s)
+    let (held, free) = (0u64, most - std.num.min(most, busy(q)))
     // Of a chord of more than 16 only the first 16 ever begin.
     let run = 0u64
-    for n in 0..many { run = if n > 0 && part.hits[n].start == part.hits[n - 1].start { run + 1 } else { 0 }; if run < NOTES && part.hits[n].stop > frame { held = held + 1 } }
+    for n in 0..many { run = if n > 0 && part.hits[n].start == part.hits[n - 1].start { run + 1 } else { 0 }; if run < most && part.hits[n].stop > frame { held = held + 1 } }
     run = 0
     let over = held - std.num.min(held, free)
-    for n in 0..many { run = if n > 0 && part.hits[n].start == part.hits[n - 1].start { run + 1 } else { 0 }; if run < NOTES && part.hits[n].stop > frame {
+    for n in 0..many { run = if n > 0 && part.hits[n].start == part.hits[n - 1].start { run + 1 } else { 0 }; if run < most && part.hits[n].stop > frame {
         if over > 0 { over = over - 1; continue }
-        if note_on(mut q, s, part.hits[n], part.seed, 0, frame - part.hits[n].start, NOTES) { let v = q.lead; comes_held(mut q, s, v, mut d) }
+        if note_on(mut q, s, part.hits[n], part.seed, 0, frame - part.hits[n].start, most) { let v = q.lead; comes_held(mut q, s, v, mut d) }
     } }
     let (n, asked) = (many, 0u64)
-    while n > 0 && asked < RINGS && busy(q) < NOTES {
+    while n > 0 && asked < RINGS && busy(q) < most {
         n = n - 1
         if part.hits[n].stop > frame { continue }
         asked = asked + 1
-        if note_on(mut q, s, part.hits[n], part.seed, 0, frame - part.hits[n].start, NOTES) { let v = q.lead; let _ = comes_in(mut q, s, v, mut d) }
+        if note_on(mut q, s, part.hits[n], part.seed, 0, frame - part.hits[n].start, most) { let v = q.lead; let _ = comes_in(mut q, s, v, mut d) }
     }
 }
 
@@ -387,7 +393,12 @@ fn part_begins(mut q: Part, part: PartPlan, s: Sound, frame: u64, stands: bool, 
         return
     }
     if !stands { pieces_from(mut q.reader, part.pieces[..], frame, true) }
-    if q.joined { line_here(mut q, part, s, frame, stands, mut d); return }
+    if q.joined {
+        let keys = joins(q)
+        line_here(mut q, part, s, frame, stands, mut d)
+        if s.bowed.is_some() && !keys { bow_here(mut q, part, s, frame, mut d) }
+        return
+    }
     if stands { return }
     // With many jumps within 4 ms those that go away may fill the places.
     let free = 0u64

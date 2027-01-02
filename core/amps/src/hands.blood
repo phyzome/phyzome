@@ -138,6 +138,38 @@ pub fn squeeze_row(mut q: Squeeze, k: [[f32; 16]], count: u64, mut left: [f32; 1
 priv fn slow_of(ms: f32) -> f32 { (1.0 - lanes.exp64(-1.0 / (48.0 * std.f32.max(ms, 0.05).to_f64()))).to_f32() }
 priv fn octaves_small(x: f32) -> f32 { std.f64.log2(std.f32.max(x, 0.000001).to_f64()).to_f32() }
 
+/// Makes the beginning of a stroke louder or softer, and what rings after it. It goes by how the loudness moves, not by how
+/// high it is, so soft strokes are shaped like loud ones.
+@derive(Copy)
+pub struct Strike { quick: f32, slow: f32, long: f32, dry: bool, knobs: Glides }
+pub fn strike_new() -> Strike { Strike { quick: 0.0, slow: 0.0, long: 0.0, dry: true, knobs: glides_new() } }
+pub fn strike_rests(q: Strike) -> bool { q.long == 0.0 && q.dry }
+pub fn strike_fresh(mut q: Strike) { q = strike_new() }
+/// `hit` -12 to 12 dB, `tail` -24 to 12 dB.
+@inline(never)
+pub fn strike_row(mut q: Strike, k: [[f32; 16]], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    for n in 0..count {
+        let (l, r) = (fine(left[n]), fine(right[n]))
+        q.dry = l == 0.0 && r == 0.0
+        let x = std.f32.max(l.abs(), r.abs())
+        // Up within 0.3 ms, 12 ms and 0.3 ms; down within 25, 25 and 350 ms.
+        q.quick = q.quick + (if x > q.quick { 0.067 } else { 0.00083 }) * (x - q.quick)
+        q.slow = q.slow + (if x > q.slow { 0.00174 } else { 0.00083 }) * (x - q.slow)
+        q.long = q.long + (if x > q.long { 0.067 } else { 0.0000595 }) * (x - q.long)
+        if x < 0.000001 && q.quick < 0.000001 { q.quick = 0.0; q.slow = 0.0; q.long = 0.0 }
+        if q.long == 0.0 { q.knobs.fresh = true }
+        let now = octaves_small(q.quick)
+        // All of `hit` where it has just become four times as loud, all of `tail` where it has fallen to a quarter.
+        let hit = std.f32.min(std.f32.max(0.5 * (now - octaves_small(q.slow)), 0.0), 1.0)
+        let tail = std.f32.min(std.f32.max(0.5 * (octaves_small(q.long) - now), 0.0), 1.0)
+        let db = hit * glide(mut q.knobs, 0, k[0][n], SOON) + tail * glide(mut q.knobs, 1, k[1][n], SOON)
+        q.knobs.fresh = false
+        let much = lanes.exp2_64(db.to_f64() * 0.16609640474436813).to_f32()
+        left[n] = l * much
+        right[n] = r * much
+    }
+}
+
 /// Louder or softer, in dB, -60 to 24. It remembers how much, for a knob that
 /// jumps; after silence it is at once where the knob stands.
 @derive(Copy)

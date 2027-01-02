@@ -1,0 +1,134 @@
+namespace amps
+
+// A drum, or whatever else, at its place in a room: what a microphone close to it hears, and what a pair above hears, 1.95 m up
+// and a metre apart. The pair hears it later and softer the farther it stands, on each side by itself, and the first
+// reflections of a room of 6.4 by 5.2 by 3 m: of each wall, and of two one after the other.
+//
+// Places are in metres from the snare drum of a kit, as its player sees them. Close microphones hear nothing of other drums.
+
+priv const LINE: u64 = 4096
+priv const PATHS: u64 = 19
+priv const ROOM: [f32; 3] = [6.4, 5.2, 3.0]
+priv const SNARE: [f32; 3] = [2.9, 1.7, 0.0]
+priv const PAIR: [f32; 3] = [0.5, 0.296, 1.95]
+/// Frames in which it goes over to a new place.
+priv const MOVES: u64 = 256
+
+// The ways from one place to the pair: first the straight one, then six over one wall, then twelve over two.
+@derive(Copy)
+priv struct Ways { close: [f32; 2], much: [[f32; 19]; 2], back: [[u64; 19]; 2] }
+priv fn ways_none() -> Ways { Ways { close: [0.0; 2], much: [[0.0; 19]; 2], back: [[0; 19]; 2] } }
+pub struct Place { line_l: Vec<f32>, line_r: Vec<f32>, at: u64, quiet: u64, turn: u64, asked: [f32; 6], now: Ways, old: Ways, goes: u64, soft: [[f32; 2]; 2] }
+pub fn place_new() -> Place {
+    Place { line_l: lanes.zeros(LINE), line_r: lanes.zeros(LINE), at: 0, quiet: LINE, turn: 0, asked: [1000.0; 6], now: ways_none(), old: ways_none(), goes: 0, soft: [[0.0; 2]; 2] }
+}
+pub fn place_rests(q: Place) -> bool { q.quiet >= LINE }
+pub fn place_fresh(mut q: Place) {
+    if !place_rests(q) { for n in 0..LINE { q.line_l[n] = 0.0; q.line_r[n] = 0.0 } }
+    q.at = 0; q.quiet = LINE; q.turn = 0; q.goes = 0; q.asked = [1000.0; 6]; q.soft = [[0.0; 2]; 2]
+}
+/// `to` becomes what `from` is, in the memory it has.
+pub fn place_over(mut to: Place, from: Place) {
+    to.at = from.at; to.quiet = from.quiet; to.turn = from.turn; to.asked = from.asked; to.now = from.now; to.old = from.old; to.goes = from.goes; to.soft = from.soft
+    for n in 0..LINE { to.line_l[n] = from.line_l[n]; to.line_r[n] = from.line_r[n] }
+}
+priv fn times(db: f32) -> f32 { lanes.exp2_64(db.to_f64() * 0.16609640474436813).to_f32() }
+
+// `k`: across, away, up in metres, close and above in dB, walls 0 to 1.
+priv fn ways_of(k: [f32; 6]) -> Ways {
+    let w = ways_none()
+    let (close, above) = (times(k[3]) * 1.4142135, times(k[4]))
+    let turn = (k[0] / (k[0].abs() + 0.45) + 1.0).to_f64() * 0.7853981633974483
+    w.close = [close * lanes.cos64(turn).to_f32(), close * lanes.sin64(turn).to_f32()]
+    let p = [k[0] + SNARE[0], k[1] + SNARE[1], k[2] + SNARE[2]]
+    let ears = [[SNARE[0] - PAIR[0], SNARE[1] + PAIR[1], PAIR[2]], [SNARE[0] + PAIR[0], SNARE[1] + PAIR[1], PAIR[2]]]
+    let far = apart(p, ears[0])
+    let first = std.f32.min(far, apart(p, ears[1]))
+    // As far as the snare is from either of them: there it is as loud as it came in.
+    let usual = (PAIR[0] * PAIR[0] + PAIR[1] * PAIR[1] + (PAIR[2] - 0.65) * (PAIR[2] - 0.65)).sqrt()
+    for e in 0..2u64 {
+        let (one, two) = (1u64, 7u64)
+        for i in 0..27u64 {
+            let side = [i % 3, i / 3 % 3, i / 9]
+            let (from, walls, lost) = (p, 0u64, 1.0f32)
+            for h in 0..3u64 {
+                if side[h] == 1 { continue }
+                walls = walls + 1
+                lost = lost * 0.62 * k[5] * (if h == 2 { 0.7 } else { 1.0 })
+                from[h] = if side[h] == 0 { -p[h] } else { 2.0 * ROOM[h] - p[h] }
+            }
+            if walls > 2 { continue }
+            let at = if walls == 0 { 0u64 } else if walls == 1 { one } else { two }
+            if walls == 1 { one = one + 1 }
+            if walls == 2 { two = two + 1 }
+            let r = std.f32.max(apart(from, ears[e]), 0.3)
+            w.much[e][at] = above * lost * usual / r
+            w.back[e][at] = (std.f32.max(r - first, 0.0) / 343.0 * 48000.0).round().to_u64()
+        }
+    }
+    w
+}
+priv fn apart(a: [f32; 3], b: [f32; 3]) -> f32 { ((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2])).sqrt() }
+
+// Adds what paths `from` to `to` bring, for the frames from `at` on.
+@inline(always)
+priv fn paths(line: Vec<f32>, much: [f32; 19], back: [u64; 19], from: u64, to: u64, at: u64, count: u64) -> [f32; 16] {
+    let sum = [0.0f32; 16]
+    for i in from..to {
+        let (g, start) = (much[i], (at + LINE - back[i]) % LINE)
+        if g == 0.0 { continue }
+        if start + 16 <= LINE { for n in 0..16u64 { sum[n] = sum[n] + g * line[start + n] } }
+        else { for n in 0..count { sum[n] = sum[n] + g * line[(start + n) % LINE] } }
+    }
+    sum
+}
+/// The sound itself becomes what the two kinds of microphones hear of it. The close one is one microphone, and hears the left side.
+@inline(never)
+pub fn place_row(mut q: Place, k: [[f32; 16]], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    let done = 0u64
+    while done < count {
+        // What steers it is read every 16 frames, in rows of any length.
+        if q.turn == 0 && q.goes == 0 {
+            let asked = [k[0][done], k[1][done], k[2][done], k[3][done], k[4][done], k[5][done]]
+            if asked != q.asked { q.asked = asked; q.old = q.now; q.now = ways_of(asked); q.goes = if q.quiet >= LINE { 0 } else { MOVES } }
+        }
+        let many = std.num.min(count - done, 16 - q.turn)
+        let (x, y) = ([0.0f32; 16], [0.0f32; 16])
+        for n in 0..many {
+            let (l, r) = (fine(left[done + n]), fine(right[done + n]))
+            x[n] = l
+            if l != 0.0 || r != 0.0 { q.quiet = 0 } else if q.quiet < LINE { q.quiet = q.quiet + 1 }
+            // Each of the pair hears its own side of the drum most.
+            q.line_l[(q.at + n) % LINE] = 0.8 * l + 0.34 * r
+            q.line_r[(q.at + n) % LINE] = 0.8 * r + 0.34 * l
+        }
+        for e in 0..2u64 {
+            let (a, b, c) = if e == 0 { heard(q.line_l, q.now, 0, q.at, many) } else { heard(q.line_r, q.now, 1, q.at, many) }
+            let close = [q.now.close[e]; 16]
+            if q.goes > 0 {
+                let (d, f, g) = if e == 0 { heard(q.line_l, q.old, 0, q.at, many) } else { heard(q.line_r, q.old, 1, q.at, many) }
+                for n in 0..many {
+                    let u = (q.goes - std.num.min(n, q.goes)).to_f32() / MOVES.to_f32()
+                    a[n] = a[n] + u * (d[n] - a[n]); b[n] = b[n] + u * (f[n] - b[n]); c[n] = c[n] + u * (g[n] - c[n])
+                    close[n] = close[n] + u * (q.old.close[e] - close[n])
+                }
+            }
+            for n in 0..many {
+                // Every wall takes some of the top: a half at 4.5 kHz.
+                q.soft[e][0] = q.soft[e][0] + 0.4451 * (c[n] - q.soft[e][0])
+                q.soft[e][1] = q.soft[e][1] + 0.4451 * (b[n] + q.soft[e][0] - q.soft[e][1])
+                y[n] = close[n] * x[n] + a[n] + q.soft[e][1]
+            }
+            if e == 0 { for n in 0..many { left[done + n] = y[n] } } else { for n in 0..many { right[done + n] = y[n] } }
+        }
+        if q.quiet >= LINE { q.soft = [[0.0; 2]; 2] }
+        q.goes = q.goes - std.num.min(q.goes, many)
+        q.at = (q.at + many) % LINE
+        q.turn = (q.turn + many) % 16
+        done = done + many
+    }
+}
+@inline(always)
+priv fn heard(line: Vec<f32>, w: Ways, e: u64, at: u64, count: u64) -> ([f32; 16], [f32; 16], [f32; 16]) {
+    (paths(line, w.much[e], w.back[e], 0, 1, at, count), paths(line, w.much[e], w.back[e], 1, 7, at, count), paths(line, w.much[e], w.back[e], 7, PATHS, at, count))
+}

@@ -30,7 +30,7 @@ class Unit;
 
 // THE id. Projects find the plugin by it: it never changes, in no later version.   5D77A088-392A-42FF-B37B-4747958BCF91
 static const TUID ID = INLINE_UID(0x5D77A088, 0x392A42FF, 0xB37B4747, 0x958BCF91);
-#define VERSION "0.2.0"
+#define VERSION "0.3.0"
 #define WIDE 780   // as in window.m
 #define HIGH 440
 #define MOST_TURNS 3000 // of the 4,096 things that fit into one slice; the rest is for keys

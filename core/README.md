@@ -52,7 +52,7 @@ Keep the single quotation marks around notes and changes. A note is `[beat, leng
 
 ## What is in it
 
-- 29 ready sounds, among them three drum kits. All are calculated; there is no recording in the program.
+- 41 ready sounds, among them six drum kits, three of them real drums with microphones in a room, two guitars and a violin. All are calculated; there is no recording in the program.
 - Sounds of your own, described in text: waves, filters, envelopes, knobs, and sums between them.
 - Effects: rooms, echoes, drives, a speaker, a touch filter, tremolo, a compressor, and blocks for a voice.
 - Your own WAV recordings as tracks.

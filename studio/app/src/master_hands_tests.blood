@@ -1,0 +1,181 @@
+namespace app
+
+// Random hands on one song, with the Master in different places: all have to show, save and sound alike.
+
+priv struct AtRun { m: NotesProgram, path: str, late: Option<player.Job> }
+
+priv fn at_order(text: str, rot: u64, place: u64) -> str fails { std.Malformed, std.json.Bad } {
+    let v = std.json.Value.parse(text)?
+    let plain: Vec<str> = []
+    for k in keys_at(v, "parts") { if k != "master" { plain.push(k.clone()) } }
+    let ids: Vec<str> = []
+    for i in 0..plain.len() { ids.push(plain[(i + rot) % plain.len()].clone()) }
+    let has = word_at(v, ["parts", "master"])
+    let order: Vec<str> = []
+    for i in 0..ids.len() { if i == place && has != "" { order.push("master") }; order.push(ids[i].clone()) }
+    if place >= ids.len() && has != "" { order.push("master") }
+    let parts = ""
+    for k in order { parts = "$parts${if parts == "" { "" } else { "," }}\"$k\":${word_at(v, ["parts", k.clone()])}" }
+    let out = ""
+    if v is .Object { keys, values: _ } { for i in 0..keys.len() {
+        out = "$out${if out == "" { "" } else { "," }}\"${keys[i]}\":${if keys[i] == "parts" { "{$parts}" } else { word_at(v, [keys[i].clone()]) }}"
+    } }
+    "{$out}"
+}
+
+// The song without regard to where the Master is.
+priv fn at_plain(text: str) -> str fails { std.Malformed, std.json.Bad } {
+    let t = at_order(text, 0, 1000)?
+    let m = word_at(std.json.Value.parse(t)?, ["parts", "master"])
+    if m == "{\"sum\":true}" { t.replace(",\"master\":$m", "") } else { t }
+}
+
+priv fn at_round(mut r: AtRun, hold: bool) -> Vec<f32> needs { player.Desk, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    apply_commands(mut r.m.app, mut r.m.p, r.m.settings, r.m.mixer, mut r.m.spec, mut r.m.side)
+    let before = r.m.sess.history.current_revision()
+    let dc = drain_pending_commits(mut r.m.sess, mut r.m.app)
+    for f in dc.failed_parts { revert_part_on_failed_commit(r.m.sess, mut r.m.app, r.m.settings, f) }
+    if dc.needs_engine_rebuild && dc.failed_parts.is_empty() { fresh_bus(mut r.m.settings, mut r.m.p) }
+    at_heard(mut r, before)
+    if !hold {
+        if move r.late is .Some(j) { r.late = .None; take_song(mut r.m.app, mut r.m.p, player.make(j)) } else { r.late = .None }
+    }
+    if r.late.is_none() { if r.m.p.job() is .Some(j) { if hold { r.late = .Some(move j) } else { take_song(mut r.m.app, mut r.m.p, player.make(j)) } } }
+    r.m.p.pull(256)
+    let out: Vec<f32> = []
+    for x in r.m.p.out { out.push(x) }
+    hear(mut r.m.app, mut r.m.p, mut r.m.spec, mut r.m.side)
+    sync_sound(mut r.m.app, mut r.m.p, r.m.spec)
+    out
+}
+priv fn at_heard(mut r: AtRun, before: str) needs { player.Desk } {
+    if !r.m.p.has_parts(r.m.sess.current_info) { } else { r.m.p.follow(r.m.settings, r.m.mixer) }
+    if r.m.sess.history.current_revision() != before { r.m.p.song(r.m.sess.history.current_json(), r.m.sess.current_info) }
+}
+
+priv fn at_do(mut r: AtRun, op: u64, id: str, n: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, player.Desk } fails { std.sys.IoError, std.Malformed, std.json.Bad, live.LiveError } {
+    let i = 0u64
+    for k in 0..r.m.app.song.parts.len() { if r.m.app.song.parts[k].id == id { i = k } }
+    match op {
+        0 | 1 => {
+            ps_say(mut r.m, .OpenInstrument { index: i })
+            let y = 300.0f32
+            for (phase, by) in [(0u8, 0.0f32), (1, 10.0 + (n % 50).to_f32()), (2, 10.0 + (n % 50).to_f32())] { ps_say(mut r.m, .InstKnobDrag { slot: n % 3, phase, x: 100.0, y: y - by, fine: false }) }
+        },
+        2 => ps_say(mut r.m, .SetGainCommit { index: i, gain: 0.02 + (n % 30).to_f32() * 0.01 }),
+        3 => ps_say(mut r.m, .SetPanCommit { index: i, pan: (n % 19).to_f32() * 0.1 - 0.9 }),
+        4 => ps_say(mut r.m, .ToggleMute { index: i }),
+        5 => ps_say(mut r.m, .ToggleSolo { index: i }),
+        6 => { ps_say(mut r.m, .SelectPart { index: i }); ps_say(mut r.m, .PartCopy) },
+        7 => { ps_say(mut r.m, .SelectPart { index: i }); ps_say(mut r.m, .PartDelete) },
+        8 => {
+            ps_say(mut r.m, .SelectPart { index: i })
+            ps_say(mut r.m, .PartName)
+            for c in [113u32, 97 + (n % 26).to_u32(), 97 + (n / 26 % 26).to_u32()] { ps_key(mut r.m, .Char { ch: c }, ui.Mods {}) }
+            ps_key(mut r.m, .Enter, ui.Mods {})
+        },
+        9 => ps_say(mut r.m, .PartNew { sound: n % 6 }),
+        10 | 11 => {
+            let came = if op == 10 { r.m.sess.undo() } else { r.m.sess.redo() }
+            if came is .Some(o) {
+                bus_after(mut r.m.settings, mut r.m.p)
+                let back = follow_parts(mut r.m.app, o.info)
+                apply_session_reload_to_app(mut r.m.app, r.m.sess, move o.info, [false; 32], Vec.new(), Vec.new(), "", "")
+                if back != "" { r.m.app.show_part(back) }
+                r.m.p.song(r.m.sess.history.current_json(), r.m.sess.current_info)
+            }
+        },
+        12 => { ps_say(mut r.m, .SelectPart { index: i }); ps_say(mut r.m, .Panel { step: .Switch { k: n % 3 } }) },
+        _ => {},
+    }
+}
+
+// Another program puts the tracks in another order, and the Master in another place.
+priv fn at_outside(mut r: AtRun, rot: u64, place: u64, clock: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, player.Desk } fails { std.sys.IoError, std.Malformed, std.json.Bad, live.LiveError } {
+    atomic_write_text(r.path, at_order(read_song_file(r.path)?, rot, place)?)?
+    let .Some(e) = r.m.sess.poll_external(clock * 1_000_000_000u64, true) else { return }
+    bus_after(mut r.m.settings, mut r.m.p)
+    apply_session_reload_to_app(mut r.m.app, r.m.sess, move e.info, [false; 32], Vec.new(), Vec.new(), "", "")
+    r.m.p.song(r.m.sess.history.current_json(), r.m.sess.current_info)
+}
+
+priv fn at_shown(r: AtRun) -> str {
+    let out = "sel ${r.m.app.selected_part} ${r.m.app.notice_text}"
+    for i in 0..r.m.app.song.parts.len() {
+        let q = r.m.app.song.parts[i]
+        out = "$out | ${q.id} g${r.m.app.part_gain[i]} p${r.m.app.part_pan[i]} ${r.m.app.part_mute[i]} ${r.m.app.part_solo[i]} off${r.m.app.part_off[i]} lv${r.m.p.level(i)}"
+        for k in q.knobs { if r.m.p.value(i, k.id) is .Some(x) { out = "$out ${k.id}=$x" } else { out = "$out ${k.id}=-" } }
+    }
+    out
+}
+
+const AT_PLACES: [u64; 4] = [1000, 0, 4, 11]
+priv fn at_goes(name: str, seed: u64, steps: u64, song: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, player.Desk } fails { std.sys.IoError, std.Malformed, std.json.Bad, live.LiveError } {
+    let runs: Vec<AtRun> = []
+    for place in AT_PLACES {
+        let path = bed("hands-$name-$seed-$place")?
+        let m = notes_program(path, if name == "none" && place == 1000 { at_plain(song)? } else { at_order(song, 0, place)? })?
+        ps_say(mut m, .ToggleNotes)
+        m.p.seek(3000000)
+        m.p.play(true)
+        m.app.playing = true
+        m.side.playing = true
+        runs.push(AtRun { m: move m, path: path.clone(), late: .None })
+    }
+    let (x, bad, trail) = (seed, 0u64, "")
+    for s in 0..steps {
+        let d: [u64; 4] = [0; 4]
+        for k in 0..4u64 { x = (x * 1103515245 + 12345) % 2147483648; d[k] = x / 65536 }
+        let many = runs[0].m.app.song.parts.len()
+        if many == 0 { break }
+        let id = runs[0].m.app.song.parts[d[0] % many].id.clone()
+        let op = d[1] % 14
+        if many > 30 && (op == 6 || op == 9) { op = 7 }
+        trail = "$trail $op:$id"
+        let hold = d[3] % 2 == 0
+        let (shown, file, heard): (str, str, Vec<f32>) = ("", "", [])
+        for v in 0..runs.len() {
+            let was = at_plain(read_song_file(runs[v].path)?)?
+            if op == 13 { at_outside(mut runs[v], 1 + d[2] % 5, if v == 0 { 1000u64 } else { (d[2] + v) % many }, 10 + s * 10)? } else { at_do(mut runs[v], op, id, d[2])? }
+            let out: Vec<f32> = []
+            for n in 0..6u64 { for y in at_round(mut runs[v], hold && n < 5) { out.push(y) } }
+            if !hold || s % 3 == 0 { for n in 0..30u64 { for y in at_round(mut runs[v], false) { out.push(y) } } }
+            let now = at_plain(read_song_file(runs[v].path)?)?
+            let see = at_shown(runs[v])
+            // A hand on one track writes only this one.
+            if op < 5 || op == 12 {
+                let (a, b) = (std.json.Value.parse(was)?, std.json.Value.parse(now)?)
+                let snd = name_at(a, ["parts", id.clone(), "sound"])
+                for k in keys_at(a, "parts") { if k != id && word_at(a, ["parts", k.clone()]) != word_at(b, ["parts", k.clone()]) { bad = bad + 1; std.sys.Stdio.eprintln("WRITTEN ELSEWHERE $seed step $s v$v op $op on $id: $k") } }
+                for k in keys_at(a, "sounds") { if k != snd && word_at(a, ["sounds", k.clone()]) != word_at(b, ["sounds", k.clone()]) { bad = bad + 1; std.sys.Stdio.eprintln("SOUND WRITTEN ELSEWHERE $seed step $s v$v op $op on $id: $k") } }
+            }
+            if v == 0 { shown = see; file = now; heard = move out; continue }
+            if now != file { bad = bad + 1; std.sys.Stdio.eprintln("FILE $seed step $s v$v op $op on $id, trail$trail") }
+            if see != shown { bad = bad + 1; std.sys.Stdio.eprintln("SHOWN $seed step $s v$v op $op on $id, trail$trail\n$shown\n$see") }
+            if out != heard { bad = bad + 1; std.sys.Stdio.eprintln("HEARD $seed step $s v$v op $op on $id, trail$trail") }
+        }
+        if bad > 0 { break }
+    }
+    for v in 0..runs.len() { runs[v].m.p.close(); away(runs[v].path) }
+    bad
+}
+
+test "random hands do, show and sound the same wherever the Master stands" {
+    provide { std.sys.Host, player.Desk, ui.WindowHost } {
+        let song = mp_song(MP_LAST)?
+        let bad = 0u64
+        for seed in 1..5u64 { bad = bad + at_goes("one", seed * 7919, 24, song)? }
+        assert bad == 0
+    }
+}
+
+test "and as in a song without a Master, when it does nothing" {
+    provide { std.sys.Host, player.Desk, ui.WindowHost } {
+        let (v, _) = one.changed_all(std.json.Value.parse(mp_song(MP_LAST)?)?, ["{\"set\":\"=parts.master\",\"to\":{\"sum\":true}}"][..])?
+        let song = v.encode()
+        assert at_plain(song)? != song && !at_plain(song)?.contains("\"sum\":true")
+        let bad = 0u64
+        for seed in 1..3u64 { bad = bad + at_goes("none", seed * 104729, 24, song)? }
+        assert bad == 0
+    }
+}

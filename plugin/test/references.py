@@ -22,6 +22,8 @@ for s in ready:
     soft = 0.6 if s["id"] in ("wood_kick", "wood_snare") else 1  # struck hard, or three at once, these go over the top: there a file is cut off and the plugin turns down
     notes = [[i * 0.5 + (0.04 if i % 2 else 0), [0.4, 0.9, 0.2, 1.4][i % 4], k, round([100, 40, 127, 75][i % 4] * soft)] for i, k in enumerate(keys)] + ([[4, 2, keys[0], round(110 * soft)]] if s.get("alone") or s["kind"] == "Drums" else [[4, 2, keys[0], round(110 * soft)], [4, 2, keys[1], 90], [4, 2, keys[2], 60]])
     run("change", str(song), json.dumps({"set": f"=lines.{body['line']}", "to": notes}), json.dumps({"set": "beats", "to": 16}))
+    # A player's timing is for notes that are written down; who plays the plugin has it already.
+    if "hands" in sound: run("change", str(song), json.dumps({"set": f"sounds.{body['sound']}.hands", "to": 0}))
     run("render", str(song), str(out / f"{s['id']}.wav"))
     (out / f"{s['id']}.notes").write_text("".join(f"{n[2]} {n[3]} {round(n[0] * FRAMES)} {round((n[0] + n[1]) * FRAMES)}\n" for n in notes))
     if "tempo" in s["preset"] or s["id"] in ("outer_hatch", "deep_kit"):  # once more at another tempo, 28,800 frames a beat

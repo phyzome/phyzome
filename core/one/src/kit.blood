@@ -47,7 +47,8 @@ fn drums_of(v: std.json.Value, at: str, knobs: Vec<Knob>, made_for: Option<f64>)
             let which = all.len()
             for k in 0..all.len() { if all[k].key.to_f64() == key { which = k } }
             if which == all.len() { fail Wrong { at: "$here.$n", why: "is $key, and there is no drum on that key" } }
-            if which == i { fail Wrong { at: "$here.$n", why: "is the drum itself" } }
+            // A hat that is struck again is shut for what it still rings; a made sound begins anew by itself.
+            if which == i && !all[i].sound.struck { fail Wrong { at: "$here.$n", why: "is the drum itself" } }
             if !all[i].cuts.contains(which) { all[i].cuts.push(which) }
         }
     } }
@@ -62,6 +63,8 @@ priv fn drum_key(name: str, at: str) -> u64 fails { Wrong } {
     if !good || key > 127 { fail Wrong { at: at.clone(), why: "must be a key, 0 to 127" } }
     key
 }
+/// Which real drum is in a voice; empty if none is.
+fn piece_struck(s: Sound) -> str { for x in s.steps { if x.kind == .Drum { return drums.NAMES[x.what].clone() } }; "" }
 /// Which drum a key strikes.
 fn drum_at(s: Sound, key: f32) -> Option<u64> {
     for k in 0..s.kit.len() { if s.kit[k].key.to_f32() == key.round() { return .Some(k) } }
@@ -86,16 +89,20 @@ fn drum_plans(s: Sound, id: str, seed: u64, hits: Vec<Hit>, places: Vec<f32>, kn
             let hit = hits[n]
             let .Some(which) = drum_at(s, hit.key) else { continue }
             if which == k {
-                hit.stop = std.num.min(hit.stop, if first > hit.start { first } else { second })
+                hit.cut = if first > hit.start { first } else { second }
+                hit.stop = std.num.min(hit.stop, hit.cut)
                 mine.push(hit)
-            } else if s.kit[which].cuts.contains(k) && hit.start != first { second = first; first = hit.start }
+            }
+            if s.kit[which].cuts.contains(k) && hit.start != first { second = first; first = hit.start }
         }
         mine.reverse()
+        if drum.sound.struck { takes_turns(mut mine) }
+        if drum.sound.plucked is .Some(guitar) { fingers(mut mine, guitar) }
         let (at, moves): (Vec<f32>, Vec<Lane>) = (places.clone(), [])
         for m in own..knobs.len() { at[m] = knob_place(knobs[m], knobs[m].start) }
         for l in all_lanes { if l.knob < own { moves.push(l.clone()) } }
         out.push(PartPlan { id: "$id.${drum.key}", sound: 0, places: move at, hits: move mine, stops: [], lanes: move moves, print: 0, seed: drum_seed(seed, drum.key), knobs: knobs.clone(),
-            group: false, into: .None, duck: .None, is_key: false, mute: false, always: false, early: 0, holds: 0, lead: 0, reach: 0, asks: 0, recorded: false, pieces: [], even: 1.0, drums: [] })
+            group: false, into: .None, duck: .None, is_key: false, mute: false, always: false, early: 0, holds: 0, lead: 0, reach: 0, asks: 0, recorded: false, pieces: [], even: 1.0, drums: [], player: 0u32, bows: [] })
     }
     out
 }
@@ -141,7 +148,7 @@ fn kit_row(mut q: Part, part: PartPlan, s: Sound, shelf: takes.Shelf, frame: u64
 priv fn drum_shuts(mut q: Part, hands: bool) {
     q.wakes = 0
     q.look = true
-    for v in 0..PLACES { let n = q.notes[v]; if n.on && !n.leaves && n.gate > n.age && (n.hand || !hands) { end_note(mut q, v) } }
+    for v in 0..PLACES { let n = q.notes[v]; if n.on && !n.leaves && n.gate > n.age && (n.hand || !hands) { shut_note(mut q, v) } }
 }
 fn drum_down(mut q: Part, s: Sound, part: PartPlan, bpm: f64, key: f32, strength: f32, at: u64, frame: u64) -> bool {
     let .Some(k) = drum_at(s, key) else { return false }
@@ -198,13 +205,14 @@ priv fn drum_over(mut q: Part, part: PartPlan, s: Sound, bpm: f64, here: u64, pl
         q.slides = EASE
         q.joins = true
         for n in 0..s.knobs.len() { q.place[n] = place[n] }
+        let _ = std.slice.copy_from(mut q.strokes[..], old.strokes[..])
+        let _ = std.slice.copy_from(mut q.plucks[..], old.plucks[..])
         for v in 0..PLACES / 2 {
             q.pairs[v] = old.pairs[v]
             q.pairs[v].goes = false
         }
         for v in 0..PLACES {
-            q.notes[v] = old.notes[v]
-            q.notes[v].gate = gate_over(old.notes[v], was_bpm, bpm)
+            q.notes[v] = at_tempo(old.notes[v], was_bpm, bpm)
             tell(mut q.pairs[v / 2], q.notes[v], v % 2)
         }
         q.top = PLACES
@@ -213,7 +221,7 @@ priv fn drum_over(mut q: Part, part: PartPlan, s: Sound, bpm: f64, here: u64, pl
         for v in 0..PLACES {
             let n = old.notes[v]
             if !n.on || n.leaves { continue }
-            n.gate = gate_over(n, was_bpm, bpm)
+            n = at_tempo(n, was_bpm, bpm)
             note_at(mut q, s, v, n, part.seed)
             comes_held(mut q, s, v, mut d)
             voice_over(mut q, s, v, old, was)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Whether this phyzome makes the same files, to the byte, as phyzome 1.0.0 on a Mac: the first song of README.md, every ready sound, every block
+"""Whether this phyzome makes the same files, to the byte, as phyzome 1.0.0 on a Mac, and what is newer as 1.2.0: the first song of README.md, every ready sound, every block
 of a voice, every effect, recordings at two rates, a finished file, and whole songs whose parts stand between left and right.
 
   python3 -I command/test/same_sound.py PHYZOME EMPTY_FOLDER            compares with same_sound.txt beside this file
@@ -71,11 +71,19 @@ VOICE = {
     "sine": ({"shift": "wave * 2", "detune": 7}, "it"), "saw": ({"times": 2, "detune": -9, "start": 0.3}, "it"), "pulse": ({"width": "0.3 + open * 0.2", "second": 0.8}, "it"),
     "swing": ({"hz": 6.5}, "wave * (1 + it * 0.5)"), "noise": ({}, "it"),
     "low": ({"in": "wave", "cutoff": "300 + open * 4000", "resonance": 0.7}, "it"), "band": ({"in": "wave", "cutoff": 900, "resonance": 0.5}, "it"), "high": ({"in": "wave", "cutoff": 1500, "resonance": 0.3}, "it"),
+    "drum": ({"drum": "snare", "size": 1.1, "ring": 0.8, "stick": "vel - 0.5"}, "it * 8"),
+    "pluck": ({"string": "nylon", "place": 0.3, "palm": 0.4, "tone": 2, "snap": 0.5}, "it * 8"),
     "mild": ({"in": "wave", "cutoff": 700}, "it"), "drive": ({"in": "wave", "amount": 0.7}, "it"), "warm": ({"in": "wave", "amount": 0.7}, "it"),
 }
 for block, (inputs, out) in VOICE.items():
     of_sound("v_" + block, [OPEN, WAVE, {"as": "it", "do": block, **inputs}], f"({out}) * open * 0.15")
     run("render", "v_" + block, f"block_{block}.wav")
+
+# A bow plays one joined line, so its sound has glide.
+run("new", "v_bow", "--bars", "2")
+change("v_bow", {"set": "sounds.it", "to": {"title": "It", "rules": 2, "knobs": {}, "glide": 12, "voice": [{"as": "it", "do": "bow", "string": "violin", "weight": 0.6, "hair": 2}], "out": "it", "ends": "it"}},
+       {"set": "lines.it_notes", "to": [[0, 1.05, 62, 110], [1, 0.3, 64, 70], [1.25, 0.3, 69, 90], [1.5, 1.2, 81, 127], [3, 0.5, 57, 40]]}, {"set": "parts.it", "to": {"sound": "it", "line": "it_notes"}})
+run("render", "v_bow", "block_bow.wav")
 
 EFFECTS = {
     "worn_tape": {}, "echo": {"add": 0.6, "cross": 1}, "space": {"add": 0.5}, "chorus": {"add": 0.6}, "cut": {"from": 200, "to": 3000}, "center": {"below": 300},
@@ -83,6 +91,8 @@ EFFECTS = {
     "tamer": {"over": -50}, "push": {"amount": 0.7, "give": 0.4}, "opening": {"usual": -24}, "doubles": {"add": 0.7}, "retune": {"to": 55}, "tone": {"low": 6, "middle": -4, "high": 5},
     "highs": {"hz": 400}, "lows": {"hz": 300, "add": 1.5}, "squeeze": {"over": -35, "up": 5}, "lift": {"db": -7}, "touch": {}, "tremble": {"hz": "tempo / 0.5", "depth": 0.8, "square": 0.4},
     "hush": {"below": -30, "by": 40}, "worn_echo": {"add": 0.6}, "speaker": {}, "room": {"add": 0.6, "time": 2.5},
+    "microphone": {"kind": "ribbon", "distance": 8}, "place": {"across": -0.6, "away": 0.4, "up": 1}, "strike": {"hit": 6, "tail": -12}, "blend": {"db": -6},
+    "open_strings": {"add": 2},
 }
 recording("tone48.wav", 48000, 3)
 recording("tone44.wav", 44100, 3)
@@ -135,7 +145,7 @@ for i, (tempo, rate, finished, parts) in enumerate(WHERE, 1):
 
 # Every block the program has is among them.
 blocks = open(os.path.join(here, "../../one/src/blocks.blood"), encoding="utf-8").read()
-left = set(re.findall(r'^        block\("(\w+)"', blocks, re.M)) ^ {*VOICE, *EFFECTS, "ceiling"}
+left = set(re.findall(r'^        block\("(\w+)"', blocks, re.M)) ^ {*VOICE, *EFFECTS, "bow", "ceiling"}
 if left: bad.append(f"no song here, or no block there: {sorted(left)}")
 
 

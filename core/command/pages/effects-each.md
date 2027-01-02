@@ -1,6 +1,6 @@
 # What each effect does
 
-Their numbers in short, and how to add one: `phyzome guide effects`.
+Their numbers in short, and how to add one: `phyzome guide effects`. `microphone`, `place`, `strike` and `blend`: `phyzome guide microphones`.
 
 | Effect | What it does and what its inputs mean |
 |---|---|

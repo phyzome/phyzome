@@ -25,6 +25,15 @@ fn desk_new(tempo: f32) -> Desk {
         stack: Vec.filled(9, zero),
         ins: Vec.filled(10, zero),
         saws: saws_new(),
+        strokes: [],
+        plucks: [],
+        bowed: [],
+        score: strings.nobody(),
+        lead: PLACES,
+        leaves: [false; 2],
+        bench: strings.bench_new(),
+        bands: drums.bands_new(),
+        place: 0,
         mix: zero,
         left: [0.0; 16],
         right: [0.0; 16],
@@ -71,6 +80,8 @@ priv fn no_note() -> Playing {
         age: 0,
         gate: 0,
         told: Told { key: 0.0, hz: 0.0, vel: 0.0, beat: 0.0, chance: 0.0 },
+        string: 0,
+        again: HELD_ON,
         hand: false,
         held: false,
         lifted: false,
@@ -281,6 +292,9 @@ priv fn parts_new(p: Plan, use_made: bool) -> Vec<Part> {
 }
 priv fn part_bare(p: Plan, i: u64, use_made: bool) -> Part { part_made(p.parts[i], p.sounds[p.parts[i].sound], p.bpm, use_made) }
 priv fn part_made(part: PartPlan, s: Sound, bpm: f64, use_made: bool) -> Part {
+    let bowed = Vec.filled(if s.bowed.is_some() { 1 } else { 0 }, strings.bowed_new(s.bowed ?? 0, part.player))
+    let plucks = if s.plucked.is_some() { Vec.filled(PLACES, strings.pluck_new()) } else { [] }
+    let strokes = if s.struck { Vec.filled(PLACES, drums.stroke_new()) } else { [] }
     let drums: Vec<Part> = []
     for k in 0..part.drums.len() { drums.push(part_made(part.drums[k], s.kit[k].sound, bpm, use_made)) }
     let notes: Vec<Playing> = []
@@ -292,6 +306,10 @@ priv fn part_made(part: PartPlan, s: Sound, bpm: f64, use_made: bool) -> Part {
         top: 0,
         notes: move notes,
         pairs: Vec.filled(PLACES / 2, pair_new()),
+        strokes: move strokes,
+        plucks: move plucks,
+        bowed: move bowed,
+        pressed: pressed_new(),
         now: part.places.clone(),
         goal: part.places.clone(),
         from: part.places.clone(),
@@ -319,6 +337,7 @@ priv fn part_made(part: PartPlan, s: Sound, bpm: f64, use_made: bool) -> Part {
         loud: 0.0,
         hits: 0,
         missed: 0,
+        struck: NO_STROKE,
         cut: 0,
         winds: 0,
         stood: 0,

@@ -6,7 +6,7 @@ namespace amps
 // they make of the filters goes straight on in between.
 
 /// So many filters at most stand in one row.
-priv const MOST: u64 = 6
+priv const MOST: u64 = 7
 
 /// A filter as three numbers that move its two memories, and three that say
 /// how much of the sound and of each memory comes out.
@@ -16,15 +16,15 @@ priv struct Way { a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, x: simd<f32
 /// What a row of filters remembers.
 pub struct Bank {
     used: u64, turn: u64, fresh: bool, moves: bool, quiet: u64,
-    now: [Way; 6], by: [Way; 6], goal: [Way; 6],
+    now: [Way; 7], by: [Way; 7], goal: [Way; 7],
     // The memories: left and right.
-    one: [simd<f32, 4>; 6], two: [simd<f32, 4>; 6],
+    one: [simd<f32, 4>; 7], two: [simd<f32, 4>; 7],
     // Where the knobs are on their way, Hz as octaves.
     at: [f32; 5],
 }
 priv fn same(x: f32) -> Way { let z = k4(0.0); Way { a: z, b: z, c: z, x: k4(x), m: z, n: z } }
 pub fn bank_new() -> Bank {
-    Bank { used: 0, turn: 0, fresh: true, moves: false, quiet: 64, now: [same(1.0); 6], by: [same(0.0); 6], goal: [same(1.0); 6], one: [k4(0.0); 6], two: [k4(0.0); 6], at: [0.0; 5] }
+    Bank { used: 0, turn: 0, fresh: true, moves: false, quiet: 64, now: [same(1.0); 7], by: [same(0.0); 7], goal: [same(1.0); 7], one: [k4(0.0); 7], two: [k4(0.0); 7], at: [0.0; 5] }
 }
 /// Whether nothing is left in it.
 pub fn bank_rests(q: Bank) -> bool { q.quiet >= 64 }
@@ -96,7 +96,7 @@ priv fn frame(mut q: Bank, l: f32, r: f32) -> (f32, f32) {
     // Far below anything heard it is nothing, so that it can rest.
     if l == 0.0 && r == 0.0 {
         if left.lane(0) + left.lane(1) < 0.00000001 { q.quiet = q.quiet + 1 } else { q.quiet = 0 }
-        if q.quiet >= 64 { q.one = [k4(0.0); 6]; q.two = [k4(0.0); 6] }
+        if q.quiet >= 64 { q.one = [k4(0.0); 7]; q.two = [k4(0.0); 7] }
     }
     (v.lane(0), v.lane(1))
 }
@@ -195,6 +195,27 @@ pub fn lows_row(mut q: Lows, k: [[f32; 16]], late: u64, l: [f32; 16], r: [f32; 1
         q.knobs.fresh = false
         left[n] = left[n] + add * x
         right[n] = right[n] + add * y
+        q.at = (q.at + 1) % LATEST
+    }
+}
+
+/// Adds what was heard earlier, all of it, `db` louder or softer and `late` frames later: what stood between goes beside it.
+/// The memory of `Lows`; its filters are not used.
+@inline(never)
+pub fn blend_row(mut q: Lows, k: [[f32; 16]], late: u64, l: [f32; 16], r: [f32; 16], count: u64, mut left: [f32; 16], mut right: [f32; 16]) {
+    let back = LATEST - std.num.min(late, LATEST - 1)
+    for n in 0..count {
+        let (x, y) = (fine(l[n]), fine(r[n]))
+        if x != 0.0 || y != 0.0 { if q.quiet >= LATEST { q.knobs.fresh = true }; q.quiet = 0 } else if q.quiet < LATEST { q.quiet = q.quiet + 1 }
+        q.line_l[q.at] = x
+        q.line_r[q.at] = y
+        let from = (q.at + back) % LATEST
+        if q.knobs.fresh || q.knobs.now[1] != k[0][n] { q.knobs.now[1] = k[0][n]; q.knobs.now[2] = lanes.exp2_64(k[0][n].to_f64() * 0.16609640474436813).to_f32() }
+        let goal = q.knobs.now[2]
+        let add = glide(mut q.knobs, 0, goal, SOON)
+        q.knobs.fresh = false
+        left[n] = left[n] + add * q.line_l[from]
+        right[n] = right[n] + add * q.line_r[from]
         q.at = (q.at + 1) % LATEST
     }
 }

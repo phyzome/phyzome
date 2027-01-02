@@ -6,6 +6,8 @@ Each is a description in text: blocks, numbers and knobs. None holds a recording
 
 To play one, take it by its name: `phyzome add night thin_hat`. To change one, copy its file, change the numbers in the copy, and take that: `phyzome add night my_hat.json --track my_hat`. Or turn its knobs in a song and keep what came out: `phyzome save-sound night thin_hat my_hat.json`.
 
+The eight with real drums are made by `core/drums/tools/make-kits.py`, the guitars and the violin by `core/strings/tools/make-sounds.py`: change them there.
+
 **A new one** is a file here in the same form, with `by` and `licence` where a saved sound has `preset`, an entry in `list.json` (what kind of sound it is comes first among its `words`), and a row below. The number of ready sounds stands in the README of the command line too. Then make the tables and run the tests, as [CONTRIBUTING.md](../CONTRIBUTING.md) says. In the menu of Studio it does not appear by itself.
 
 | Sound | Title | Made by | Licence |
@@ -20,6 +22,18 @@ To play one, take it by its name: `phyzome add night thin_hat`. To change one, c
 | `deep_kit` | Deep Kit | PHYZOME | CC0-1.0 |
 | `punch_kit` | Punch Kit | PHYZOME | CC0-1.0 |
 | `dusty_kit` | Dusty Kit | PHYZOME | CC0-1.0 |
+| `live_room_kit` | Live Room Kit | PHYZOME | CC0-1.0 |
+| `dry_kit` | Dry Kit | PHYZOME | CC0-1.0 |
+| `old_soul_kit` | Old Soul Kit | PHYZOME | CC0-1.0 |
+| `real_kick` | Real kick | PHYZOME | CC0-1.0 |
+| `real_snare` | Real snare | PHYZOME | CC0-1.0 |
+| `real_toms` | Real toms | PHYZOME | CC0-1.0 |
+| `real_hats` | Real hats | PHYZOME | CC0-1.0 |
+| `real_cymbals` | Real cymbals | PHYZOME | CC0-1.0 |
+| `steel_guitar` | Steel Guitar | PHYZOME | CC0-1.0 |
+| `steel_strum` | Steel Strum | PHYZOME | CC0-1.0 |
+| `nylon_guitar` | Nylon Guitar | PHYZOME | CC0-1.0 |
+| `violin` | Violin | PHYZOME | CC0-1.0 |
 | `thin_hat` | Thin hat | PHYZOME | CC0-1.0 |
 | `wood_kick` | Wooden kick | PHYZOME | CC0-1.0 |
 | `wood_snare` | Wooden snare | PHYZOME | CC0-1.0 |

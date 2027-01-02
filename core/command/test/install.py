@@ -44,7 +44,7 @@ need(p.returncode == 0 and os.path.exists(room + "/night/song.json"), "it runs f
 song = files(room + "/night")
 need(not os.listdir(room + "/home"), "nothing is in the home folder")
 text = open(to + "/share/phyzome/LICENCES.txt").read()
-need(all(w in text for w in ("CC0 1.0", "MIT License", "Apache License", "UNICODE LICENSE")), "the licence texts are whole")
+need(all(w in text for w in ("CC0 1.0", "MIT License", "blood-sound", "Copyright (c) 2026 Anomaly", "TinySOL", "Apache License", "UNICODE LICENSE")), "the licence texts are whole")
 if os.path.exists(packed + "/LICENSE"):
     need(all(open(f"{packed}/{t}").read() in text for t in ("LICENSE", "NOTICE", "TRADEMARKS.md")), "with ours, the notice and what is said of the name")
 

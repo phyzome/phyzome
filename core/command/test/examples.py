@@ -118,6 +118,8 @@ for page in pages:
         if change:
             fresh = new_folder(f"{page}_{ran}")
             song(fresh)
+            if "live_room_kit" in change:
+                run(fresh, ["add", "night", "live_room_kit", "--notes", "[[0,1,36,100]]"])
             if '"voice' in change:
                 run(fresh, ["add", "night", "voice.wav", "--track", "voice"])
             # What takes something away again needs it first.
@@ -141,7 +143,7 @@ def in_a_song(name, sound, more=(), notes="[[0,1,60,100],[2,1,64,90]]"):
 
 
 plain = {"voice": [{"as": "open", "do": "gate"}, {"as": "wave", "do": "saw"}], "out": "wave * open * 0.1", "ends": "open"}
-page_sound, page_effects = ("\n".join(run(folder, ["guide", p])["page"] for p in some) for some in (("sound", "blocks", "kit"), ("effects", "effects-each")))
+page_sound, page_effects = ("\n".join(run(folder, ["guide", p])["page"] for p in some) for some in (("sound", "blocks", "kit", "strings"), ("effects", "effects-each", "microphones")))
 
 
 def fragment(text, begins, ends):
@@ -164,6 +166,12 @@ if kit:
         if "after" in drum:
             drum["after"] = [{"as": "warmth", "do": "color", "amount": 0.2}]
     in_a_song("kit", kit, notes="[[0,1,36,100],[1,1,46,90],[2,1,42,90]]")
+own = fragment(page_sound, '"hands": 0.5, "kit"', '"low": 130}]')
+if own:
+    in_a_song("real_kit", own, notes="[[0,0.1,36,100],[1,0.1,42,70]]")
+live = fragment(page_effects, '"after": [\n  {"as": "glue"', '"hears": "glue"}]')
+if live:
+    in_a_song("live_room", {**plain, **live})
 in_time = re.search(r'`("hz": "tempo \* 2", "start": "beat \* 2")`', page_sound)[1]
 in_a_song("in_time", {**plain, "voice": [*plain["voice"], {"as": "slow", "do": "swing", **json.loads("{" + in_time + "}")}], "out": "wave * open * (1 + slow * 0.5) * 0.1"})
 words = fragment(page_sound, '"words": {"growl"', "0.01}}")
@@ -317,6 +325,33 @@ for where, inside, files in os.walk(top):
                         bad.append(f"{os.path.relpath(os.path.join(where, file), top)}: a comment where a command is copied: {line}")
 if not pages_seen:
     bad.append("no page was looked at for comments behind commands")
+
+# A crash dies away in every kit as it does by itself: a press that lifts what is soft would leave its high tones ringing on.
+def falls(path):
+    """How many dB there are less between 2.5 and 5 kHz, 1.7 seconds on."""
+    with wave.open(path) as w:
+        wide, sides = w.getsampwidth(), w.getnchannels()
+        raw = w.readframes(96000)
+    turn = 2 * math.pi * 3500 / 48000
+    side = math.sin(turn) * 2500 / 3500 / 2
+    b, a1, a2 = side / (1 + side), -2 * math.cos(turn) / (1 + side), (1 - side) / (1 + side)
+    power, x1, x2, y1, y2 = [1e-12, 1e-12], 0, 0, 0, 0
+    for i in range(len(raw) // wide // sides):
+        x = int.from_bytes(raw[i * wide * sides:][:wide], "little", signed=True) / 256 ** wide
+        y = b * (x - x2) - a1 * y1 - a2 * y2
+        x1, x2, y1, y2 = x, x1, y, y1
+        if 2400 <= i < 12000: power[0] += y * y
+        if 84000 <= i < 93600: power[1] += y * y
+    return 10 * math.log10(power[0] / power[1])
+
+
+for kit in ("real_cymbals", "live_room_kit", "dry_kit", "old_soul_kit"):
+    folder = new_folder("crash_" + kit)
+    run(folder, ["new", "s", "--tempo", "60", "--bars", "1"])
+    run(folder, ["add", "s", kit])
+    run(folder, ["change", "s", json.dumps({"set": "lines.crash", "to": [[0, 0.5, 49, 110]]}), json.dumps({"set": f"parts.{kit}", "to": {"sound": kit, "line": "crash"}})])
+    run(folder, ["render", "s", "s.wav"])
+    if os.path.exists(folder + "/s.wav") and (less := falls(folder + "/s.wav")) < 16: bad.append(f"{kit}: a crash rings on, only {less:.1f} dB less after 1.7 seconds")
 
 # Where the page of the source stands beside the program: does it say how many ready sounds there are?
 beside = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../README.md")

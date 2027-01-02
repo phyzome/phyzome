@@ -12,6 +12,9 @@ In `voice`, one note:
 | `pulse` | `pitch` -300 to 300 (the note's), `times` 0 to 64 (1), `detune` -2400 to 2400 (0), `width` 0.05 to 0.95 (0.5), `second` 0 to 1 (1), `start` -100000 to 100000 (0) | 0 |
 | `swing` | `hz` 0 to 200 (has to be given), `start` -100000 to 100000 (0) | 1 |
 | `noise` | none | 0 |
+| `drum` | `size` 0.5 to 2 (1), `ring` 0.25 to 2 (1), `stick` -1 to 1 (0), `even` 0 to 1 (0), `mute` 5 to 5000 (70) | 0 |
+| `pluck` | `place` 0.04 to 0.5 (0.17), `tone` -6 to 6 (0), `palm` 0 to 1 (0), `ring` 0.25 to 2 (1), `snap` 0 to 1 (1), `reach` 0 to 36 (24), `release` 5 to 5000 (200) | 0 |
+| `bow` | `loud` -0.6 to 0.6 (0), `vibrato` 0 to 3 (1), `pace` 0.5 to 1.6 (1), `weight` 0 to 1 (0.5), `place` 0 to 1 (0.5), `dark` -0.2 to 0.5 (0), `hair` 0 to 3 (1) | 0 |
 | `low` | `in` -100 to 100 (has to be given), `cutoff` 20 to 16000 (has to be given), `resonance` 0 to 1 (0) | 2 |
 | `band` | `in` -100 to 100 (has to be given), `cutoff` 20 to 16000 (has to be given), `resonance` 0 to 1 (0) | 2 |
 | `high` | `in` -100 to 100 (has to be given), `cutoff` 20 to 16000 (has to be given), `resonance` 0 to 1 (0) | 2 |
@@ -30,6 +33,9 @@ In `voice`, one note:
 | `saw`, `pulse` | the same without `shift`; `pulse` has `width` 0.05 to 0.95 (0.5) and `second` 0 to 1 (1): how loud its second edge is. A pulse is a saw less the same saw a `width` later; at 0 only the saw is left |
 | `swing` | a slow sine: `hz` 0 to 200 (faster is a `sine`), `start` (0). In time with the song: `"hz": "tempo * 2", "start": "beat * 2"` |
 | `noise` | none; every noise of every note and track is another one. **It is the same on the left and on the right,** so it stands in the middle; for a wide one, `chorus`, `room` or `bigger` behind it |
+| `drum` | a real drum, struck once for each note, see `phyzome guide kit`. `drum` names it: `kick`, `snare`, `high_tom`, `mid_tom`, `low_tom`, `shut_hat`, `half_hat`, `open_hat`, `foot_hat`, `ride`, `crash`, `bell`. `size`: 2 is an octave lower and rings twice as long; `ring`: how long it rings at its size; `stick`: soft to hard; `even`: 1 makes every stroke equally loud, its tone still follows the strength; `mute`: how many ms it takes to be still when another stroke ends it |
+| `pluck` | one string of a guitar, plucked once for each note, see `phyzome guide strings`. `string`: `steel` or `nylon`. `place`: where, from the bridge (0.04, thin) to the middle (0.5, round); `tone`: dB an octave, soft or hard finger (both change the colour, not the loudness); `palm`: damped by the hand; `ring`: how long it rings; `snap`: how sudden it begins, 0 for strums; `reach`: dB from the softest to the loudest; `release`: ms to silence once let go |
+| `bow` | one joined line under a bow, needs `glide`, see `phyzome guide strings`. `string`: `violin`. `loud`: added to the strength, for swells; `vibrato`: 1 as played; `pace`: how fast it turns, 1 as played; `weight`: whispers or digs in; `place`: 0 over the neck, 1 at the bridge; `dark`: a duller string than its own; `hair`: how much the hair scrapes |
 | `mild` | `in`, `cutoff` 5 to 16000 Hz: takes 6 dB an octave from above. `in` less `mild` takes it from below |
 | `low`, `band`, `high` | `in`, `cutoff` 20 to 16000 Hz, `resonance` 0 to 1 (0): 0 is round, 1 whistles |
 | `drive` | `in`, `amount` 0 to 1, a warm curve |

@@ -118,12 +118,14 @@ pub fn take_over_with(mut fresh: Player, new: Plan, shelf: takes.Shelf, mut old:
             fresh.parts[i].loud = old.parts[j].loud
             fresh.parts[i].hits = old.parts[j].hits
             fresh.parts[i].missed = old.parts[j].missed
+            fresh.parts[i].struck = old.parts[j].struck
             fresh.parts[i].cut = old.parts[j].cut
             fresh.parts[i].pedal = old.parts[j].pedal
             way_out_over(mut fresh.parts[i], new, i, old.parts[j], before, j)
             even_over(mut fresh.parts[i], new.parts[i].even, old.parts[j], before.parts[j].even)
             fresh.parts[i].late = std.num.min(old.parts[j].late, fresh.parts[i].next)
             line_over(mut fresh.parts[i], new.parts[i], s, here, old.parts[j], was)
+            bow_over(mut fresh.parts[i], old.parts[j])
             let (knobs, had) = (new.parts[i].knobs.view_of(), before.parts[j].knobs.view_of())
             for k in 0..knobs.len { for m in 0..had.len {
                 if knobs[k].id == had[m].id { knob_over(mut fresh.parts[i], new.parts[i], knobs[k], k, old.parts[j], before.parts[j], had[m], m) }
@@ -137,6 +139,10 @@ pub fn take_over_with(mut fresh: Player, new: Plan, shelf: takes.Shelf, mut old:
                 std.mem.swap(mut fresh.parts[i].notes, mut old.parts[j].notes)
                 fresh.parts[i].top = PLACES
                 std.mem.swap(mut fresh.parts[i].pairs, mut old.parts[j].pairs)
+                std.mem.swap(mut fresh.parts[i].strokes, mut old.parts[j].strokes)
+                std.mem.swap(mut fresh.parts[i].plucks, mut old.parts[j].plucks)
+                std.mem.swap(mut fresh.parts[i].bowed, mut old.parts[j].bowed)
+                fresh.parts[i].pressed = old.parts[j].pressed
                 std.mem.swap(mut fresh.parts[i].drums, mut old.parts[j].drums)
                 drums_turn(mut fresh.parts[i], s)
                 std.mem.swap(mut fresh.parts[i].tapes, mut old.parts[j].tapes)
@@ -193,7 +199,7 @@ pub fn take_over_with(mut fresh: Player, new: Plan, shelf: takes.Shelf, mut old:
                 for v in 0..PLACES {
                     let n = old.parts[j].notes[v]
                     if !n.on || n.leaves || !s.kit.is_empty() { continue }
-                    n.gate = gate_over(n, before.bpm, new.bpm)
+                    n = at_tempo(n, before.bpm, new.bpm)
                     // With glide switched on or off, nobody would end it later.
                     if turns_ {
                         n.gate = std.num.min(n.gate, n.age)
@@ -226,9 +232,10 @@ pub fn take_over_with(mut fresh: Player, new: Plan, shelf: takes.Shelf, mut old:
             fresh.parts[i].top = PLACES
             drums_over(mut fresh.parts[i], new.parts[i], s, new.bpm, here, old.parts[j], was, before.bpm, mut fresh.desk)
             for v in 0..PLACES {
-                fresh.parts[i].notes[v] = old.parts[j].notes[v]
-                fresh.parts[i].notes[v].gate = gate_over(old.parts[j].notes[v], before.bpm, new.bpm)
+                fresh.parts[i].notes[v] = at_tempo(old.parts[j].notes[v], before.bpm, new.bpm)
             }
+            let _ = std.slice.copy_from(mut fresh.parts[i].strokes[..], old.parts[j].strokes[..])
+            let _ = std.slice.copy_from(mut fresh.parts[i].plucks[..], old.parts[j].plucks[..])
             for v in 0..PLACES / 2 {
                 fresh.parts[i].pairs[v] = old.parts[j].pairs[v]
                 for w in 0..2u64 { tell(mut fresh.parts[i].pairs[v], fresh.parts[i].notes[2 * v + w], w) }

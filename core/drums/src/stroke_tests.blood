@@ -1,0 +1,82 @@
+namespace drums
+
+priv fn told(piece: u64, strength: f32) -> Told { Told { piece: piece, strength: strength, size: 1.0, ring: 1.0, stick: 0.0, chance: 0.5, seed: 77 } }
+// All of one stroke, in rows of so many frames, entered at `from`.
+priv fn heard(t: Told, from: u64, frames: u64, rows: u64, gate: f32, mute: f32) -> (Vec<f32>, Vec<f32>) {
+    let (b, x) = (bands_new(), stroke_new())
+    strike(mut x, b, t, from)
+    let (left, right): (Vec<f32>, Vec<f32>) = ([], [])
+    while left.len() < frames {
+        let (l, r): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+        let n = std.num.min(rows, frames - left.len())
+        plays(mut x, b, gate, mute, mut l, mut r, n)
+        for i in 0..n { left.push(l[i]); right.push(r[i]) }
+    };
+    (left, right)
+}
+priv fn most(x: [f32], from: u64, to: u64) -> f32 { let m = 0.0f32; for i in from..to { m = std.f32.max(m, x[i].abs()) }; m }
+
+test "a stroke is the same in rows of any length" {
+    for p in 0..NAMES.len {
+        let (a, b) = heard(told(p, 0.8), 0, 4000, 16, 1.0e15, 1.0)
+        let (c, d) = heard(told(p, 0.8), 0, 4000, 7, 1.0e15, 1.0)
+        for i in 0..4000u64 { assert a[i].to_bits() == c[i].to_bits() && b[i].to_bits() == d[i].to_bits() }
+    }
+}
+test "a stroke entered in its middle is where it would be" {
+    for p in 0..NAMES.len {
+        let (a, b) = heard(told(p, 0.8), 0, 12000, 16, 1.0e15, 1.0)
+        for from in [100u64, 4803, 9000] {
+            let (c, d) = heard(told(p, 0.8), from, 12000 - from, 16, 1.0e15, 1.0)
+            let (off, loud) = (0.0f32, std.f32.max(most(a[..], from, 12000), most(b[..], from, 12000)))
+            for i in from..12000u64 { off = std.f32.max(off, std.f32.max((a[i] - c[i - from]).abs(), (b[i] - d[i - from]).abs())) }
+            assert off < 0.001 * loud + 0.000001
+        }
+    }
+}
+test "every drum is heard, stays within bounds and comes to an end" {
+    for p in 0..NAMES.len { for s in [0.0f32, 0.5, 1.0] { for (size, ring, stick) in [(1.0f32, 1.0f32, 0.0f32), (0.5, 0.25, 1.0), (2.0, 2.0, -1.0), (2.0, 2.0, 1.0)] {
+        let (b, x) = (bands_new(), stroke_new())
+        strike(mut x, b, Told { piece: p, strength: s, size: size, ring: ring, stick: stick, chance: 0.25, seed: 5 }, 0)
+        let (top, frames) = (0.0f32, 0u64)
+        while x.rings {
+            let (l, r): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+            plays(mut x, b, 1.0e15, 1.0, mut l, mut r, 16)
+            for i in 0..16u64 { assert l[i] - l[i] == 0.0 && r[i] - r[i] == 0.0; top = std.f32.max(top, std.f32.max(l[i].abs(), r[i].abs())) }
+            frames = frames + 16
+            assert frames < 48000 * 90
+        }
+        assert top > 0.00001 && top < 4.0
+    } } }
+}
+test "no two strokes are alike, and each is the same every time" {
+    for p in 0..NAMES.len {
+        let (a, _) = heard(told(p, 0.8), 0, 2400, 16, 1.0e15, 1.0)
+        let (b, _) = heard(told(p, 0.8), 0, 2400, 16, 1.0e15, 1.0)
+        let t = told(p, 0.8)
+        t.seed = 78
+        let (c, _) = heard(t, 0, 2400, 16, 1.0e15, 1.0)
+        let other = 0u64
+        for i in 0..2400u64 { assert a[i].to_bits() == b[i].to_bits(); if a[i] != c[i] { other = other + 1 } }
+        assert other > 2000
+    }
+}
+test "a hand on it ends it in the time it says" {
+    let (a, _) = heard(told(7, 0.9), 0, 12000, 16, 4800.0, 3360.0)
+    let (b, _) = heard(told(7, 0.9), 0, 12000, 16, 1.0e15, 1.0)
+    for i in 0..4784u64 { assert a[i].to_bits() == b[i].to_bits() }
+    assert most(a[..], 8200, 9600) < 0.002 * most(b[..], 8200, 9600)
+}
+
+test "no band stands at a number so small that a processor takes long for it" {
+    let b = bands_new()
+    for piece in 0..12u64 {
+        let x = stroke_new()
+        strike(mut x, b, Told { piece, strength: 0.5, size: 1.0, ring: 1.0, stick: 0.0, chance: 0.3, seed: 7u32 }, 0)
+        while x.rings {
+            let (l, r): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+            plays(mut x, b, 1.0e9, 1000.0, mut l, mut r, 16)
+            for g in x.next { for v in std.simd.f32x4.to_array(g) { assert v >= 1.1754944e-38 } }
+        }
+    }
+}

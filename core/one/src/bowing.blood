@@ -1,0 +1,73 @@
+namespace one
+
+// A bow in a part: what the song or a hand asks of it. One player for the whole line, from note to note.
+
+/// The last key that went down for a bow. `age` and `shut`: frames since then, and since no key is held.
+@derive(Copy)
+priv struct Pressed { hand: bool, id: u64, key: f32, age: u64, shut: u64, many: u64, plan: strings.BowPlan }
+fn pressed_new() -> Pressed { Pressed { hand: false, id: 0, key: 0.0, age: 0, shut: 0, many: 0, plan: strings.nobody().plan } }
+
+// From the softest to the loudest stroke a player would choose.
+priv fn bow_loud(vel: f32) -> f32 { 0.34 + 0.56 * vel }
+/// What is known of each note of a line before it sounds. What is random in it hangs on the player and on how many notes came before; how loud the whole line is on average counts too, so a changed note is heard a little in the others.
+fn bows_of(which: u64, hits: Vec<Hit>, player: u32) -> Vec<strings.BowPlan> {
+    let notes: Vec<strings.BowNote> = Vec.with_capacity(hits.len())
+    for i in 0..hits.len() {
+        let h = hits[i]
+        let long = (std.num.max(h.stop, h.start + 1) - h.start).to_f32() / RATE
+        // No gap opens where two notes are joined.
+        if i + 1 < hits.len() && hits[i + 1].start <= h.stop { long = (hits[i + 1].start - h.start).to_f32() / RATE + 0.02 }
+        notes.push(strings.BowNote { at: h.start.to_f64() / 48000.0, long: long, key: h.key, loud: bow_loud(h.vel) })
+    }
+    strings.bow_plans(which, player, notes[..])
+}
+/// What is asked in the row from `frame` on.
+@overflow(wrap)
+fn bow_told(which: u64, mut q: Part, part: PartPlan, frame: u64, count: u64) -> strings.BowScore {
+    let (open, p) = (space.line_open(q.line), q.pressed)
+    if space.line_leads(q.line) is .Some((id, key, vel)) {
+        let by_hand = id < SONGS
+        if by_hand && (!p.hand || p.id != id || p.shut > 0) {
+            let before: Option<strings.BowNote> = .None
+            if p.many > 0 { let age = p.age.to_f32() / RATE; before = .Some(strings.BowNote { at: -age.to_f64(), long: if p.shut > 0 { age - p.shut.to_f32() / RATE } else { age + 0.02 }, key: p.key, loud: 0.5 }) }
+            p.many = p.many + 1
+            p.plan = strings.bow_plan_now(which, part.player, p.many.to_u32(), key, bow_loud(vel), before)
+            p.id = id; p.key = key; p.age = 0
+        }
+        p.hand = by_hand
+    }
+    p.shut = if open { 0 } else { p.shut + count }
+    let score = strings.nobody()
+    if p.hand { score = strings.BowScore { plan: p.plan, id: SONGS + p.many, age: p.age, open: open, next: strings.NOBODY, comes: 0, turn: -1.0 } }
+    else if q.next > 0 && q.next <= part.bows.len() && part.hits[q.next - 1].start <= frame {
+        let start = part.hits[q.next - 1].start
+        score = strings.BowScore { plan: part.bows[q.next - 1], id: start, age: frame - start, open: open, next: strings.NOBODY, comes: 0, turn: -1.0 }
+        if q.next < part.bows.len() { score.next = part.hits[q.next].start; score.comes = part.hits[q.next].start - std.num.min(frame, part.hits[q.next].start); score.turn = part.bows[q.next].turn }
+    }
+    p.age = p.age + count
+    q.pressed = p
+    score
+}
+/// Where the knobs of the bow are at one end of a row.
+fn bow_knobs(s: Sound, e: [(simd<f32, 4>, simd<f32, 4>); 7], row: Row, end: u64, d: Desk) -> strings.BowKnobs {
+    let x = [0.0f32; 7]
+    for k in 0..7u64 { x[k] = (if end == 0 { e[k].0 } else { e[k].1 }).lane(0) }
+    let slide = if s.glide is .Some(glide) { bounded(slow_at(glide.slows[0].ops, d.none, row.tempo, lanes.k4(0.0), [], if end == 0 { row.k0[..] } else { row.k1[..] }, true).lane(0), 0.0, 2000.0) } else { 0.0 }
+    strings.BowKnobs { loud: x[0], vibrato: x[1], pace: x[2], weight: x[3], place: x[4], dark: x[5], hair: x[6], slide: slide }
+}
+/// The song has jumped: what the bow was doing fades, and it comes into the note that sounds here. `row_here` comes first.
+fn bow_here(mut q: Part, part: PartPlan, s: Sound, frame: u64, mut d: Desk) {
+    let e: [(simd<f32, 4>, simd<f32, 4>); 7] = [(lanes.k4(0.0), lanes.k4(0.0)); 7]
+    let pair = q.pairs[std.num.min(q.lead, PLACES - 1) / 2]
+    for step in s.steps { if step.kind == .Bow { for k in 0..step.inputs.len() { e[k] = steer(step, k, pair, q.row, d) } } }
+    let knobs = bow_knobs(s, e, q.row, 0, d)
+    strings.bowed_leaves(mut q.bowed[0], knobs)
+    if !leads(q) || !space.line_open(q.line) { return }
+    strings.bowed_enters(mut q.bowed[0], bow_told(s.bowed ?? 0, mut q, part, frame, 0), knobs)
+}
+/// A changed part: the same player goes on.
+fn bow_over(mut q: Part, old: Part) {
+    if q.bowed.is_empty() || old.bowed.is_empty() || q.bowed[0].which != old.bowed[0].which { return }
+    q.bowed[0] = old.bowed[0]
+    q.pressed = old.pressed
+}

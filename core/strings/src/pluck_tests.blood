@@ -1,0 +1,107 @@
+namespace strings
+
+priv fn p_told(guitar: u64, key: f32, strength: f32) -> Told { Told { guitar: guitar, key: key, hz: 440.0 * std.f32.exp2((key - 69.0) / 12.0), strength: strength, place: MEASURED, tone: 0.0, palm: 0.0, ring: 1.0, snap: 1.0, reach: 24.0, chance: 0.5, seed: 77 } }
+// All of one stroke on a string, in rows of so many frames, entered at `from`.
+priv fn p_heard(t: Told, string: u64, from: u64, frames: u64, rows: u64, gate: f32, again: u64) -> Vec<f32> {
+    let (w, v) = (bench_new(), pluck_new())
+    v.string = string
+    v.again = again
+    pluck(mut v, mut w, t, from, gate, 0.2)
+    let out: Vec<f32> = []
+    while out.len() < 2 * frames {
+        let (l, r): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+        let n = std.num.min(rows, frames - out.len() / 2)
+        plays(mut v, w, gate, 0.2, mut l, mut r, n)
+        for i in 0..n { out.push(l[i]); out.push(r[i]) }
+    }
+    out
+}
+priv fn p_most(x: [f32]) -> f32 { let m = 0.0f32; for y in x { m = std.f32.max(m, y.abs()) }; m }
+
+test "a plucked note is the same in rows of any length" {
+    for g in 0..GUITARS.len { for snap in [0.0f32, 1.0] {
+        let t = p_told(g, 52.0, 0.8)
+        t.snap = snap
+        let a = p_heard(t, 2, 0, 40000, 16, 24000.0, 30000)
+        assert p_most(a[..]) > 0.005 && a == p_heard(t, 2, 0, 40000, 7, 24000.0, 30000) && a == p_heard(t, 2, 0, 40000, 1, 24000.0, 30000)
+    } }
+}
+test "a plucked note entered in its middle is where it would be" {
+    for g in 0..GUITARS.len { for (key, string) in [(40.0f32, 0u64), (57.0, 2), (76.0, 5)] {
+        let t = p_told(g, key, 0.7)
+        let a = p_heard(t, string, 0, 60000, 16, 48000.0, 52000)
+        for from in [10u64, 64, 100, 4803, 30000, 47990, 50001, 53000] {
+            let b = p_heard(t, string, from, 60000 - from, 16, 48000.0, 52000)
+            let off = 0.0f32
+            for i in 0..b.len() { off = std.f32.max(off, (b[i] - a[i + 2 * from]).abs()) }
+            std.test.assert_eq("$g $key $from: $off of ${p_most(a[..])}", off < 0.002 * p_most(a[..]), true)
+        }
+    } }
+}
+test "every string plays every key at every strength within bounds, and comes to an end" {
+    let w = bench_new()
+    for g in 0..GUITARS.len { for string in 0..STRINGS { for key in [0.0f32, 40.0, 63.5, 90.0, 127.0] { for (s, place, tone, palm, ring, snap, reach) in [(0.0f32, 0.17f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 36.0f32), (1.0, 0.04, 6.0, 0.0, 2.0, 1.0, 0.0), (1.0, 0.5, -6.0, 1.0, 0.25, 0.0, 24.0)] {
+        let t = p_told(g, key, s)
+        t.place = place; t.tone = tone; t.palm = palm; t.ring = ring; t.snap = snap; t.reach = reach
+        let v = pluck_new()
+        v.string = string
+        pluck(mut v, mut w, t, 0, 1.0e15, 0.2)
+        let (top, frames) = (0.0f32, 0u64)
+        while v.rings {
+            let (l, r): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+            plays(mut v, w, 1.0e15, 0.2, mut l, mut r, 16)
+            for i in 0..16u64 { assert l[i] - l[i] == 0.0 && r[i] - r[i] == 0.0; top = std.f32.max(top, std.f32.max(l[i].abs(), r[i].abs())) }
+            frames = frames + 16
+            assert frames < 48000 * 70
+        }
+        std.test.assert_eq("$g $string $key $s: $top", top < 6.0, true)
+    } } } }
+}
+test "two strokes are not alike, each is the same every time; a let go string dies, a palm shortens it, harder is brighter" {
+    let t = p_told(0, 45.0, 0.6)
+    let a = p_heard(t, 1, 0, 48000, 16, 1.0e15, NEVER)
+    assert a == p_heard(t, 1, 0, 48000, 16, 1.0e15, NEVER)
+    let other = t
+    other.seed = 78
+    assert a != p_heard(other, 1, 0, 48000, 16, 1.0e15, NEVER)
+    let cut = p_heard(t, 1, 0, 48000, 16, 24000.0, NEVER)
+    assert cut[0..48000] == a[0..48000] && p_most(cut[80000..96000]) < 0.01 * p_most(a[80000..96000])
+    let held = t
+    held.palm = 1.0
+    assert p_most(p_heard(held, 1, 0, 48000, 16, 1.0e15, NEVER)[48000..96000]) < 0.2 * p_most(a[48000..96000])
+    // How much of the sound lies between one frame and the next: more of it where it is brighter.
+    let bright = [0.0f64; 2]
+    for (k, strength) in [(0u64, 0.35f32), (1, 0.95)] {
+        let x = p_heard(p_told(0, 45.0, strength), 1, 0, 24000, 16, 1.0e15, NEVER)
+        let (all, steps) = (0.0f64, 0.0f64)
+        for i in 1..24000u64 { let (y, z) = (x[2 * i].to_f64(), x[2 * i - 2].to_f64()); all = all + y * y; steps = steps + (y - z) * (y - z) }
+        bright[k] = steps / all
+    }
+    assert bright[1] > 1.5 * bright[0]
+}
+test "a string plays what lies near one of its keys" {
+    let (steel, nylon) = (frets(0), frets(1))
+    assert string_far(steel, 5, 60.0) == 100.0 && string_far(steel, 5, 64.0) == 0.0 && string_far(steel, 0, 47.0) == 2.0 && string_far(nylon, 4, 60.0) == 1.0
+    assert guitar_of("nylon") == .Some(1) && guitar_of("banjo").is_none()
+}
+test "another place or a harder finger is another colour, and about as loud" {
+    for g in 0..GUITARS.len { for (key, string) in [(45.0f32, 1u64), (64.0, 5)] {
+        let home = 0.0f32
+        for (place, tone) in [(MEASURED, 0.0f32), (0.06, 0.0), (0.12, 0.0), (0.22, 0.0), (0.45, 0.0), (MEASURED, -4.0), (MEASURED, 4.0), (0.06, 4.0)] {
+            let (w, v) = (bench_new(), pluck_new())
+            v.string = string
+            let t = p_told(g, key, 0.9)
+            t.place = place; t.tone = tone
+            pluck(mut v, mut w, t, 0, 1.0e15, 1.0)
+            let sum = 0.0f32
+            for _ in 0..900u64 {
+                let (l, r): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+                plays(mut v, w, 1.0e15, 1.0, mut l, mut r, 16)
+                for i in 0..16u64 { sum = sum + l[i] * l[i] + r[i] * r[i] }
+            }
+            if home == 0.0 { home = sum }
+            let by = 10.0 * std.f32.log10(sum / home)
+            assert by.abs() < 2.5
+        }
+    } }
+}

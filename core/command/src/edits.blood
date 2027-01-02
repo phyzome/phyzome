@@ -165,7 +165,7 @@ fn crowded(song: std.json.Value, track: str) -> Option<str> {
     let kit = sound.get_view("kit").is_some()
     // The ends of those that still sound, with their keys. The notes of a line stand in order.
     let on: Vec<(f64, f64)> = []
-    let (most, at): (u64, f64) = (0, 0.0)
+    let (most, at, room): (u64, f64, u64) = (0, 0.0, 0)
     for x in items_of(under(song, ["lines", line_name(song, track)]) ?? .Null) {
         let .Some(beat) = number_at_item(x, 0) else { return .None }
         let key = if kit { number_at_item(x, 2) ?? 0.0 } else { 0.0 }
@@ -174,11 +174,18 @@ fn crowded(song: std.json.Value, track: str) -> Option<str> {
         for (end, k) in on { if end > beat + 0.0001 { still.push((end, k)); if k == key { n = n + 1 } } }
         still.push((beat + (number_at_item(x, 1) ?? 0.0), key))
         on = move still
-        if n > most { most = n; at = beat }
+        let holds = voice_holds(if kit { under(sound, ["kit", "${std.f64.max(key, 0.0).to_u64()}"]) ?? .Null } else { sound })
+        if n > holds && n > most { most = n; at = beat; room = holds }
         if on.len() > 4096 { break }
     }
-    if most <= one.NOTES { return .None }
-    .Some("$track has $most notes at once at beat ${two(at)}, and a track plays ${one.NOTES}: the oldest of them are let go; give some to a second track")
+    if most == 0 { return .None }
+    .Some("$track has $most notes ${if kit { "of one drum " } else { "" }}at once at beat ${two(at)}, and a track plays $room: the oldest of them are let go; give some to a second track")
+}
+// How many notes a voice plays at once.
+priv fn voice_holds(sound: std.json.Value) -> u64 {
+    let most = one.NOTES
+    for x in items_of(sound.get_view("voice") ?? .Null) { if x.get_view("do") is .Some(does) { if does is .Str { value } { most = std.num.min(most, one.at_once(value)) } } }
+    most
 }
 fn number_at_item(v: std.json.Value, i: u64) -> Option<f64> { if v is .List { items } { if i < items.len() { return items[i].as_f64() } }; .None }
 priv fn past_end(s: Song, notes: std.json.Value, mut warnings: Vec<str>) {

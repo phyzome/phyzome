@@ -1,0 +1,120 @@
+namespace strings
+
+// The player's hand: from a few plain wishes it makes what the bow does, one
+// step for each row. What is random here is what no player can hold still, and
+// what makes a held note live: speed, weight, place and pitch wander a little,
+// each on its own. Vibrato comes late and its turns are never quite alike.
+
+@derive(Copy)
+struct Wish {
+    held: bool, key: f32,
+    /// 0 to 1 each. `loud`: how far the bow travels. `weight`: whisper, tone, scratch. `place`: over the fingerboard to at the bridge.
+    loud: f32, weight: f32, place: f32,
+    /// Cents, and turns a second.
+    vibrato: f32, pace: f32,
+    /// ms until the bow is at speed; 0 to 1 how hard it takes hold of the string first.
+    attack: f32, bite: f32,
+    /// ms from one key of a joined line to the next.
+    slide: f32,
+    /// 1 or -1: which way the bow goes. Turned over while a note is held, it changes bow.
+    way: f32,
+    /// How dark the string is, and how much the hair is heard.
+    dark: f32, hair: f32,
+}
+
+@derive(Copy)
+priv struct Drift { a: f32, b: f32 }
+@derive(Copy)
+struct Hand {
+    seed: u32, age: f32, since: f32, held: bool,
+    key: f32, from: f32, to: f32, way: f32, speed: f32, lift: f32,
+    turn: f32, pace: f32, deep: f32, pace_to: f32, deep_to: f32, calm: f32, scoop: f32, stroke: f32, side: f32, grip: f32,
+    d: [Drift; 6],
+}
+fn hand_new(seed: u32) -> Hand {
+    let h = Hand { seed: seed | 1u32, age: 0.0, since: 9.0, held: false, key: 60.0, from: 60.0, to: 60.0, way: 1.0, speed: 0.0, lift: 0.0,
+        turn: 0.0, pace: 1.0, deep: 1.0, pace_to: 1.0, deep_to: 1.0, calm: 0.0, scoop: 0.0, stroke: 9.0, side: 1.0, grip: 0.0, d: [Drift { a: 0.0, b: 0.0 }; 6] }
+    for _ in 0..9 { let _ = chance(mut h.seed) }
+    h
+}
+
+priv const DT: f32 = 0.00033333333
+@inline(always)
+priv fn e_to(x: f32) -> f32 { lanes.exp64(x.to_f64()).to_f32() }
+@inline(always)
+priv fn smooth(x: f32) -> f32 { let u = std.f32.min(std.f32.max(x, 0.0), 1.0); u * u * (3.0 - 2.0 * u) }
+// Wanders about 0, as far as 1 on average, at about `hz`.
+@inline(always)
+priv fn wander(mut d: Drift, mut seed: u32, hz: f32) -> f32 {
+    let a = hz * 6.2831853 * DT
+    d.a = d.a + a * (chance(mut seed) * (7.0 / a).sqrt() - d.a)
+    d.b = d.b + a * (d.a - d.b)
+    d.b
+}
+
+fn hand_row(mut h: Hand, w: Wish, m: Make) -> Touch {
+    let on = w.held
+    if on && !h.held {
+        // A note anew: the finger is there already, on its key.
+        h.from = w.key; h.to = w.key; h.way = 1.0; h.age = 0.0; h.since = 0.0; h.calm = 1.0
+        h.scoop = -18.0 * (0.6 + 0.4 * chance(mut h.seed)) * m.scoop
+    } else if on && w.key != h.to {
+        h.from = h.key; h.to = w.key; h.way = 0.0; h.since = 0.0; h.calm = 0.8
+        h.scoop = -6.0 * (1.0 + chance(mut h.seed)) * m.scoop
+    }
+    // A stroke begins with a note out of silence, or where the bow turns; a new finger alone makes less.
+    if (on && !h.held) || w.way != h.side { h.stroke = 0.0; h.grip = 1.0 } else if on && h.since == 0.0 { h.stroke = 0.0; h.grip = 0.5 }
+    h.side = w.way
+    h.stroke = h.stroke + DT
+    h.held = on
+    h.age = h.age + DT; h.since = h.since + DT
+    if h.way < 1.0 { h.way = std.f32.min(h.way + DT * 1000.0 / std.f32.max(w.slide, 1.0), 1.0) }
+    h.key = h.from + (h.to - h.from) * smooth(h.way)
+    h.scoop = h.scoop - h.scoop * DT / 0.055
+    h.calm = h.calm + (1.0 - h.calm) * DT / 0.16
+
+    let n0 = wander(mut h.d[0], mut h.seed, 1.3)
+    let n1 = wander(mut h.d[1], mut h.seed, 1.6)
+    let n2 = wander(mut h.d[2], mut h.seed, 2.1)
+    let n3 = wander(mut h.d[3], mut h.seed, 0.9)
+    let n4 = wander(mut h.d[4], mut h.seed, 11.0)
+    let n5 = wander(mut h.d[5], mut h.seed, 9.0)
+
+    // Vibrato: none at first, then wider.
+    h.pace = h.pace + (h.pace_to - h.pace) * DT / 0.06
+    h.deep = h.deep + (h.deep_to - h.deep) * DT / 0.06
+    h.turn = h.turn + w.pace * h.pace * DT
+    if h.turn >= 1.0 { h.turn = h.turn - 1.0; h.pace_to = 1.0 + 0.09 * chance(mut h.seed); h.deep_to = 1.0 + m.uneven * chance(mut h.seed) }
+    let late = smooth((h.age - 0.22) / 0.55) * h.calm
+    let wave = lanes.sin32(6.2831853 * h.turn) + 0.06 * lanes.sin32(12.566371 * h.turn + 1.1)
+    let cents = w.vibrato * late * h.deep * wave + h.scoop + (2.6 * n0 + 0.5 * n5)
+
+    // Loud notes are begun harder: 184, 139 and 19 ms were measured soft, medium and loud.
+    let attack = w.attack * (1.6 - 1.45 * w.loud * w.loud)
+    // The bow. It goes faster to be louder, and a little nearer to the bridge.
+    let full = two_to(-3.3 * (1.0 - w.loud)) * 0.5
+    let goal = if on { w.way * full * (1.0 + (0.055 * n1 + 0.02 * n4)) } else { 0.0 }
+    let step = full * DT * 1000.0 / std.f32.max(attack, 2.0) * (if on && h.age > attack * 0.0012 { 2.0 } else { 1.0 })
+    let fall = if on { step } else { h.speed.abs() * DT / 0.030 + 0.000001 }
+    let off = goal - h.speed
+    h.speed = h.speed + std.f32.min(std.f32.max(off, -fall), fall)
+    h.lift = h.lift + ((if on { 1.0f32 } else { 0.0 }) - h.lift) * DT / (if on { 0.004 } else { 0.022 })
+    let place = std.f32.min(std.f32.max(0.17 - 0.09 * w.place - 0.025 * w.loud + 0.006 * n2, 0.035), 0.3)
+    // From a whisper over the tone to the scratch; most of the way is tone.
+    let part = two_to(-2.7 + 4.1 * w.weight - 0.4 * w.weight * w.weight + (0.16 * n3 + 0.07 * n5))
+    // A heavy bow holds the string a little too long and the note goes flat; a
+    // player hears it and puts the finger higher. Measured on this string.
+    let near = 440.0 * two_to((h.key - 69.0) * 0.083333333)
+    let firm = std.f32.min(part, 1.3) / 0.65
+    let flat = (3.0 + 11.0 * firm * std.f32.sqrt(firm) * std.f32.sqrt(std.f32.sqrt(firm))) * (1.0 + near / 550.0) * std.f32.sqrt(place / 0.11)
+    // So near to the end of what the sum can hold the string goes flat by itself.
+    let high = std.f32.max(near - 1500.0, 0.0) * 0.00088
+    let hz = near * two_to((cents + flat + 34.0 * high * high) * 0.00083333333)
+    let moves = h.speed.abs()
+    let takes = moves + w.bite * std.f32.max(full - moves, 0.0)
+    let weight = h.lift * part * takes / place
+    let scrape = if on { m.hair * w.hair * (full * h.grip * e_to(-h.stroke / 0.045) * (1.0 - e_to(-h.stroke / 0.003)) + m.rubs * h.speed.abs()) } else { 0.0 }
+    Touch { hz: hz, speed: h.speed, weight: weight, place: place,
+        ring: std.f32.min(1.6 * std.f32.sqrt(110.0 / hz), 2.5), dull: std.f32.min(std.f32.max(w.dark + 0.16 * (0.8 - w.loud), 0.0), 0.85),
+        bright: 1.0 - two_to(-0.34 * two_to(4.2 * (w.loud + std.f32.max(0.4 * e_to(-h.age / 0.07), m.bright * e_to(-h.since / 0.06))) - 1.05)), rub: scrape }
+}

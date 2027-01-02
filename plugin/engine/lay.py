@@ -7,7 +7,7 @@ here = pathlib.Path(__file__).resolve().parent; top = here.parent.parent
 out = pathlib.Path(sys.argv[1])
 if out.exists(): sys.exit(f"{out} is there already")
 out.mkdir(parents=True)
-for d in ["one", "amps", "voice", "lanes", "space"]: shutil.copytree(top / "core" / d, out / d, ignore=shutil.ignore_patterns("build", ".blood", "._*", ".DS_Store", "*_tests.blood"))
+for d in ["one", "amps", "voice", "lanes", "drums", "strings", "space"]: shutil.copytree(top / "core" / d, out / d, ignore=shutil.ignore_patterns("build", ".blood", "._*", ".DS_Store", "*_tests.blood"))
 one = out / "one"
 def edit(path, *pairs):
     t = path.read_text()
@@ -69,11 +69,11 @@ shutil.copy(here / "plug.blood", out / "plug/src")
     ffi: Ffi { symbols: ["plug_*"] },
 }
 """)
-(out / "workspace.blood").write_text('Workspace { members: ["plug", "one", "one/tape", "one/takes", "amps", "amps/push", "voice/tamer", "voice/opening", "voice/sung", "voice/doubles", "voice/retune", "space", "lanes"] }\n')
+(out / "workspace.blood").write_text('Workspace { members: ["plug", "one", "one/tape", "one/takes", "amps", "amps/push", "voice/tamer", "voice/opening", "voice/sung", "voice/doubles", "voice/retune", "space", "lanes", "drums", "strings"] }\n')
 
 # The ready sounds as the command line takes them, by kind.
 KINDS = {"Keys": ["evening_keys", "soaked_reel", "last_row", "sunday_organ"], "Mallets": ["blushing_bells", "bronze_bell"], "Plucked": ["paper_harp", "thaw_box", "glass_steps"], "Bass": ["round_bass", "warm_lap", "long_boom", "prowler", "sour_line"],
-         "Pads": ["sunrise_pad", "small_choir", "hall_stab"], "Leads": ["silver_voice", "brass_section"], "Drums": ["wood_kick", "wood_snare", "thin_hat", "dusty_clap"], "Drum machines": ["deep_kit", "punch_kit", "dusty_kit"], "Effects": ["swarm", "outer_hatch", "lift_off"]}
+         "Pads": ["sunrise_pad", "small_choir", "hall_stab"], "Leads": ["silver_voice", "brass_section"], "Strings": ["steel_guitar", "steel_strum", "nylon_guitar", "violin"], "Drums": ["wood_kick", "wood_snare", "thin_hat", "dusty_clap", "real_kick", "real_snare", "real_toms", "real_hats", "real_cymbals"], "Drum machines": ["deep_kit", "punch_kit", "dusty_kit"], "Drum kits": ["live_room_kit", "dry_kit", "old_soul_kit"], "Effects": ["swarm", "outer_hatch", "lift_off"]}
 rules = int(re.search(r"const RULES: u64 = (\d+)", (one / "src/rules.blood").read_text())[1])
 listed = {s["id"]: s for s in json.loads((top / "sounds/list.json").read_text())}; ready = []
 missing = set(listed) ^ {i for ids in KINDS.values() for i in ids}

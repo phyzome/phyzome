@@ -34,7 +34,7 @@ ${list.map((s) => {
 ]
 `;
 
-const ids = ['song', 'changes', 'sound', 'imitate', 'blocks', 'kit', 'effects', 'effects-each', 'skill', 'licences'];
+const ids = ['song', 'changes', 'sound', 'imitate', 'blocks', 'kit', 'effects', 'effects-each', 'microphones', 'strings', 'skill', 'licences'];
 // How the program is called: package brand. The page of the licences says whose it is, and keeps the name it came with.
 const NAME = /^pub const NAME: str = "(.*)"$/m.exec(read('brand/src/brand.blood'))[1];
 const called = (id, s) => id === 'licences' ? s : s.replace(/\bPHYZOME\b/g, () => NAME);

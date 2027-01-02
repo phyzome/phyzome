@@ -36,14 +36,14 @@ priv fn new_song_info(v: std.json.Value, all: bool) -> live.SongInfo fails { one
     let beats = one.number_of(v, "", "beats")?
     let parts: Vec<live.PartInfo> = Vec.with_capacity(plan.parts.len())
     // The silent part that an empty song has to have is no part for the window.
-    // Nor is the Master: it has a row of its own, and its volume stands below.
-    if all || empty_part(v) is .None { for i in 0..plan.parts.len() { if i == plan.sum { continue }; parts.push(new_part_info(v, plan, i)) } }
+    // Nor is the Master: it has a row of its own, and its volume stands below. Wherever it lies in the file, the others are counted without it.
+    if all || empty_part(v) is .None { for i in 0..plan.parts.len() { if i == plan.sum { continue }; parts.push(new_part_info(v, plan, i, parts.len())) } }
     let sections: Vec<live.SectionInfo> = []
     for q in one.sections_of(v, beats)? {
         sections.push(live.SectionInfo { id: q.id.clone(), start_beat: ((q.first - 1) * one.BAR).to_f64(), end_beat: std.f64.min((q.last * one.BAR).to_f64(), beats) })
     }
     let master: Option<live.PartInfo> = .None
-    if plan.parts[plan.sum].id == one.MASTER { master = .Some(new_part_info(v, plan, plan.sum)) }
+    if plan.parts[plan.sum].id == one.MASTER { master = .Some(new_part_info(v, plan, plan.sum, parts.len())) }
     live.SongInfo { title: move title, bpm: plan.bpm, beats, score_frames: plan.frames, sections: move sections, parts: move parts,
         master_gain: if plan.parts[plan.sum].id == one.MASTER { .Some(start_of(plan.parts[plan.sum], "mix.gain")) } else { .None }, master_written: plan.sum_written, master_loud: loud_gain_of(v), fades: fades_out(v, beats), master: move master }
 }
@@ -60,8 +60,9 @@ priv fn stands_at(q: one.PartPlan, k: u64) -> f64 {
     x[0].to_f64()
 }
 
-priv fn new_part_info(v: std.json.Value, plan: one.Plan, index: u64) -> live.PartInfo {
-    let q = plan.parts[index]
+/// `at`: its place in the plan; `index`: its place in the window.
+priv fn new_part_info(v: std.json.Value, plan: one.Plan, at: u64, index: u64) -> live.PartInfo {
+    let q = plan.parts[at]
     let sound = plan.sounds[q.sound]
     let tabs: Vec<str> = []
     if v.get_view("sounds") is .Some(all) && all.get_view(plan.names[q.sound]) is .Some(text) { tabs = knob_tabs(text, sound.knobs) }
@@ -151,7 +152,7 @@ priv fn tab_of(kind: str, input: str) -> Option<u64> {
         "value" => .None,
         // A sine that is shaken by another.
         "sine" => .Some(if input == "shift" { 1u64 } else { TAB_TONE }),
-        "saw" | "pulse" => .Some(TAB_TONE),
+        "saw" | "pulse" | "drum" | "pluck" | "bow" => .Some(TAB_TONE),
         "noise" => .Some(2u64),
         // What goes in as sound is how much of each wave there is.
         "low" | "band" | "high" => .Some(if sound { TAB_TONE } else { TAB_FILTER }),
@@ -160,9 +161,9 @@ priv fn tab_of(kind: str, input: str) -> Option<u64> {
         "worn_tape" | "push" | "color" | "crush" | "fold" | "clip" => .Some(TAB_DRIVE),
         "gate" | "fall" => .Some(5u64),
         "swing" | "tremble" => .Some(TAB_MOVEMENT),
-        "cut" | "bell_eq" | "tone" | "touch" | "center" => .Some(7u64),
-        "press" | "tamer" | "hush" | "opening" => .Some(8u64),
-        "room" | "echo" | "worn_echo" | "space" | "chorus" | "doubles" => .Some(9u64),
+        "cut" | "bell_eq" | "tone" | "touch" | "center" | "microphone" => .Some(7u64),
+        "press" | "tamer" | "hush" | "opening" | "strike" => .Some(8u64),
+        "room" | "echo" | "worn_echo" | "space" | "chorus" | "doubles" | "place" => .Some(9u64),
         _ => .Some(TAB_LEVEL),
     }
 }

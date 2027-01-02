@@ -15,6 +15,17 @@ priv fn give(text: str, mut out: [u8]) -> u32 {
     b.len.to_u32()
 }
 
+// The real drums and guitars lie in a file of their own, phyzome-real.bin, and the page puts them in place for a song that has
+// one. A song that came without them is refused: it must not be silent.
+priv fn has_all(plan: Plan) fails { Wrong } {
+    for s in plan.sounds { all_here(s)?; for d in s.kit { all_here(d.sound)? } }
+}
+priv fn all_here(s: Sound) fails { Wrong } {
+    for step in s.steps {
+        if step.kind == .Drum && !drums.is_here(step.what) || step.kind == .Pluck && !strings.is_here(step.what) { fail Wrong { at: "sounds", why: "have a real drum or a guitar, and phyzome-real.bin is not loaded" } }
+    }
+}
+
 /// A song ready to play, or 0 and the reason in `out`, up to a zero byte.
 @export("web_open")
 pub fn web_open(text: [u8], mut out: [u8]) -> u64 { opened(text, [], mut out) }
@@ -25,6 +36,7 @@ priv fn opened(text: [u8], tape: [f32], mut out: [u8]) -> u64 {
     try {
         let song = read(text)?
         let plan = plan_of(song)?
+        has_all(plan)?
         if plan.recordings.len() > 1 { fail Wrong { at: "recordings", why: "can be only one here" } }
         if plan.recordings.len() == 1 && plan.recordings[0].frames_48k() != tape.len { fail Wrong { at: "recordings", why: "is not as long as the samples that came with it" } }
         let l: Vec<f32> = Vec.with_capacity(tape.len)
@@ -105,6 +117,7 @@ pub fn web_change(handle: u64, text: [u8], mut out: [u8]) -> u32 {
     defer { std.hot.box_put<Web>(handle, move w) }
     try {
         let (song, undo, plan) = changed(w.song, read(text)?)?
+        has_all(plan)?
         let fresh = player_bare(plan, true)
         take_over(mut fresh, plan, mut w.player, w.plan)
         w.song = move song
@@ -187,6 +200,7 @@ pub fn web_many(handle: u64, text: [u8], mut out: [u8]) -> u32 {
             undo = if undo.is_empty() { back.encode() } else { "${back.encode()},$undo" }
         }
         let plan = plan_of(song)?
+        has_all(plan)?
         let fresh = player_bare(plan, true)
         take_over(mut fresh, plan, mut w.player, w.plan)
         w.song = move song

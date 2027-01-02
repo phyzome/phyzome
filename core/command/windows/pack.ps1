@@ -22,7 +22,7 @@ Copy-Item -LiteralPath $Program "$in\phyzome.exe"
 [IO.File]::WriteAllText("$in\install.ps1", (& $lf "$PSScriptRoot\install.ps1"), $utf8)
 [IO.File]::WriteAllText("$in\SKILL.md", (Page 'guide', 'skill'), $utf8)
 $line = "`n`n$('-' * 64)`n`n"
-foreach ($f in "$top\LICENSE", "$top\NOTICE", "$top\TRADEMARKS.md", "$here\licences\language-third-party.md", "$here\licences\unicode.txt") { $licences += $line + (& $lf $f) }
+foreach ($f in "$top\LICENSE", "$top\NOTICE", "$top\TRADEMARKS.md", "$here\licences\language-third-party.md", "$here\licences\unicode.txt", "$here\licences\drums.txt", "$here\licences\strings.txt") { $licences += $line + (& $lf $f) }
 [IO.File]::WriteAllText("$in\LICENCES.txt", $licences, $utf8)
 foreach ($f in 'LICENSE', 'NOTICE', 'TRADEMARKS.md') { [IO.File]::WriteAllText("$in\$f", (& $lf "$top\$f"), $utf8) }
 Add-Type -AssemblyName System.IO.Compression

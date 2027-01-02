@@ -125,7 +125,10 @@ for what, path, said in [("a file in the place of a folder", "r.wav\\x", "no fol
     for words in (["new", path], ["save-sound", "kit", "round_bass", path + ".json"], ["render", "kit", path + ".wav"], ["show", path]):
         began = time.monotonic(); a = run(*words, at=inner, seconds=60); took = time.monotonic() - began
         print(f"      {words[0]}, {what}, {took:.1f} s: {a.get('why')} | {a.get('limit')} | {a.get('do')}")
-        judge(f"{what}: refused, with a reason and what helps", not a["ok"] and a["why"] and a["do"] and "could not be read or written" not in a["why"], (words[0], a))
+        # For a computer that nobody finds Windows has several numbers, and not the same one each time. Those the compiler's library does not know become
+        # one for "something went wrong", which a broken disk has too: then the general words are all that can be said truly.
+        general = "could not be read or written" in a["why"] and what != "a computer that is not there"
+        judge(f"{what}: refused, with a reason and what helps", not a["ok"] and a["why"] and a["do"] and not general, (words[0], a))
         judge(f"{what}: the reason", said in a["why"] + a.get("limit", "") or words[0] in ("render", "show"), (words[0], a))
         judge(f"{what}: soon", took < 45, (words[0], took))
 subprocess.run(["icacls", shut, "/remove:d", "*S-1-1-0"], check=True, capture_output=True)

@@ -1,0 +1,73 @@
+namespace one
+
+// Strings that are plucked, in songs: the block `pluck`.
+
+priv const PL_VOICE: str = "\"rules\":2,\"knobs\":{\"place\":{\"name\":\"Place\",\"low\":0.05,\"high\":0.5,\"start\":0.17},\"palm\":{\"name\":\"Palm\",\"low\":0,\"high\":1,\"start\":0}},\"voice\":[{\"as\":\"string\",\"do\":\"pluck\",\"string\":\"steel\",\"place\":\"place\",\"palm\":\"palm\"}],\"out\":\"string\",\"ends\":\"string\""
+priv const PL_NOTES: str = "[[0,1.5,40,100],[0.02,1.5,47,90],[0.04,1.4,52,90],[0.06,1.4,56,80],[0.5,0.3,59,110],[1.5,0.5,59,70],[1.51,0.2,64,127],[2,0.25,67,90],[2.25,0.25,69,60],[2.5,0.25,71,100],[2.75,1,72,120],[3,0.5,40,30]]"
+priv fn pl_song(notes: str, bpm: u64) -> std.json.Value { change("{\"one\":1,\"title\":\"t\",\"bpm\":$bpm,\"beats\":4,\"sounds\":{\"guitar\":{$PL_VOICE}},\"lines\":{\"tune\":$notes},\"parts\":{\"guitar\":{\"sound\":\"guitar\",\"line\":\"tune\"}}}") }
+priv fn pl_strings(notes: str) -> Vec<u64> fails { Wrong } { let out: Vec<u64> = []; for h in plan(pl_song(notes, 120))?.parts[0].hits { out.push(h.string) }; out }
+
+test "a grip lies on six strings, a tune on the thinnest in reach, and a string that is held is left alone" {
+    assert pl_strings("[[0,1,40,90],[0,1,47,90],[0,1,52,90],[0,1,56,90],[0,1,59,90],[0,1,64,90]]")? == [0u64, 1, 2, 3, 4, 5]
+    // A barre, struck from below within 50 ms.
+    assert pl_strings("[[0,1,41,90],[0.02,1,48,90],[0.04,1,53,90],[0.06,1,57,90],[0.08,1,60,90],[0.1,1,65,90]]")? == [0u64, 1, 2, 3, 4, 5]
+    assert pl_strings("[[0,0.5,64,90],[0.5,0.5,67,90],[1,0.5,62,90],[1.5,0.5,64,90]]")? == [5u64, 5, 4, 5]
+    assert pl_strings("[[0,2,69,90],[0.5,0.5,67,90]]")? == [5u64, 4]
+    // When the string is plucked anew, whatever its note's length.
+    let hits = plan(pl_song("[[0,2,64,90],[0.5,0.5,65,90],[0.5,0.5,66,90],[1,2,69,90],[1,2,69,90]]", 120))?.parts[0].hits
+    for h in hits { for other in hits { if other.string == h.string && other.start > h.start { assert h.cut <= other.start } } }
+}
+test "a plucked song is the same in blocks of any size, and entered in its middle what it would have been" {
+    let p = plan(pl_song(PL_NOTES, 120))?
+    let (a, b, c) = (player_new(p, false), player_new(p, false), player_new(p, false))
+    let x = play(mut a, p, 150000, 64)
+    assert loudest_of(x) > 0.05 && loudest_of(x) < 2.0
+    assert x == play(mut b, p, 150000, 7)
+    assert x == play(mut c, p, 150000, 512)
+    for from in [11000u64, 23000, 50000, 75008] {
+        let (a, b) = (player_new(p, false), player_new(p, false))
+        let _ = play(mut a, p, from, 64)
+        seek(mut b, p, from)
+        let _ = play(mut a, p, 400, 64)
+        let _ = play(mut b, p, 400, 64)
+        let (x, y) = (play(mut a, p, 20000, 64), play(mut b, p, 20000, 64))
+        std.test.assert_eq("$from: ${most_apart(x, y)} of ${loudest_of(x)}", most_apart(x, y) < 0.004 * loudest_of(x), true)
+    }
+}
+test "the same plucked song again and again while it plays: not one sample differs, and no memory is taken" {
+    let p = plan(pl_song(PL_NOTES, 120))?
+    let calm = player_ready(p, false)
+    let want = play(mut calm, p, 90000, 64)
+    let (a, x): (Player, Vec<f32>) = (player_ready(p, false), [])
+    while x.len() < 180000 {
+        let fresh = player_ready(p, false)
+        let was = std.perf.heap_allocs()
+        take_over(mut fresh, p, mut a, p)
+        assert std.perf.heap_allocs() == was
+        std.mem.swap(mut fresh, mut a)
+        for v in play(mut a, p, 5000, 64) { x.push(v) }
+    }
+    x.truncate(180000)
+    assert x == want
+}
+test "keys on a guitar: a let go string is damped, the pedal holds it, one that is plucked again begins anew" {
+    let p = plan(pl_song("[]", 120))?
+    let a = player_ready(p, false)
+    go(mut a, p)
+    for key in [40.0f32, 47.0, 52.0] { assert press(mut a, p, 0, key, 100.0) }
+    let _ = play(mut a, p, 9600, 64)
+    for n in a.parts[0].notes { if n.on { assert n.again == HELD_ON } }
+    // The sixth string again, two keys higher: what rang on it ends.
+    assert press(mut a, p, 0, 42.0, 100.0)
+    let cut = 0u64
+    for n in a.parts[0].notes { if n.on && n.again != HELD_ON { cut = cut + 1 } }
+    std.test.assert_eq("cut", cut, 1)
+    let loud = loudest_of(play(mut a, p, 9600, 64))
+    pedal(mut a, 0, true)
+    for key in [42.0f32, 47.0, 52.0] { release(mut a, 0, key) }
+    let _ = play(mut a, p, 24000, 64)
+    assert loudest_of(play(mut a, p, 4800, 64)) > 0.15 * loud
+    pedal(mut a, 0, false)
+    let _ = play(mut a, p, 24000, 64)
+    assert loudest_of(play(mut a, p, 4800, 64)) < 0.02 * loud
+}

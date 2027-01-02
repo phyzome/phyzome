@@ -5,7 +5,7 @@
 
 The large files hold nothing: they have a length and take no room, where the disk can do that.
 """
-import hashlib, json, math, os, shutil, struct, subprocess, sys, time
+import hashlib, json, math, os, random, shutil, struct, subprocess, sys, time
 
 program, room = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 os.makedirs(room, exist_ok=True)
@@ -197,6 +197,120 @@ with open(log, "a") as f:
         f.write(f'{body},"check":"{len(body)} {crc32c(body.encode())}"}}\n')
 a = run("versions", "mine", "--last", "3000")
 judge(f"three thousand versions that name one copy ({a['took']:.1f} s)", a["ok"] and a["took"] < 2 and "readable" not in json.dumps(a["versions"]), str(a)[:300])
+
+# ---- real drums: as many as a song may hold, struck all the time and turned up as far as it goes; and more than that
+
+NAMES = "kick snare high_tom mid_tom low_tom shut_hat half_hat open_hat foot_hat ride crash bell".split()
+
+
+def drums(name, after, tracks, steps, kit=21):
+    run("new", name, "--tempo", "120", "--bars", "4")
+    s = song(name)
+    one = lambda k: {"voice": [{"as": "hit", "do": "drum", "drum": NAMES[k % 12], "size": 2, "ring": 2, "stick": 1}], "out": "hit", "ends": "hit", "after": after}
+    s["sounds"]["k"] = {"title": "K", "knobs": {}, "kit": {str(30 + k): one(k) for k in range(kit)}}
+    s["lines"]["l"] = [[i * steps, 0.05, 30 + k, 127] for i in range(int(16 / steps)) for k in range(kit)]
+    for n in range(tracks): s["parts"][f"t{n}"] = {"sound": "k", "line": "l"}
+    with open(name + "/song.json", "w") as f: json.dump(s, f)
+    # As much as a song may hold, far more than one would: a fast Mac needs 50 s for it, a rented machine with a slower chip 90 and more.
+    return run("render", name, name + ".wav", seconds=300, most=400)
+
+
+near = [{"as": "stands", "do": "place", "across": -2.5, "away": 3, "up": 2.5, "close": 6, "above": 6, "walls": 1}]
+a = drums("many_drums", near, 3, 0.5)
+judge(f"sixty-three real drums at once ({a['took']:.1f} s)", a["ok"] and a["peak_db"] < 30, a)
+a = drums("too_many_drums", near, 4, 0.5)
+judge("and one kit more is refused", not a["ok"] and "may have 64" in a["why"], a)
+a = drums("loud_drums", [{"as": f"m{n}", "do": "microphone", "kind": "kick", "distance": 3, "pattern": "both"} for n in range(4)] + [{"as": f"s{n}", "do": "strike", "hit": 12, "tail": 12} for n in range(4)], 1, 0.5, 2)
+judge("microphones and strikes turned up as far as they go stay within bounds", a["ok"] and a["peak_db"] < 24 and a["cut_off"] > 0 and "too loud" in json.dumps(a["warnings"]), a)
+a = drums("a_roll", [], 1, 0.001, 1)
+judge(f"two thousand strokes a second ({a['took']:.1f} s)", a["ok"] and a["took"] < 20, a)
+
+def strings(name, voice, notes, tracks, glide=None, after=(), knob=None):
+    run("new", name, "--tempo", "120", "--bars", "4")
+    s = song(name)
+    knobs = {"x": {"name": "X", "low": -1, "high": 1, "start": knob}} if knob is not None else {}
+    s["sounds"]["k"] = {"title": "K", "rules": 2, "knobs": knobs, **({"glide": glide} if glide else {}), "voice": [{"as": "it", **voice}], "out": "it", "ends": "it", "after": list(after)}
+    s["lines"]["l"] = notes
+    for n in range(tracks): s["parts"][f"t{n}"] = {"sound": "k", "line": "l"}
+    with open(name + "/song.json", "w") as f: json.dump(s, f)
+    return run("render", name, name + ".wav", seconds=150, most=400)
+
+
+def plucked_kits(name, kit, tracks):
+    run("new", name, "--tempo", "120", "--bars", "1")
+    s = song(name)
+    s["sounds"]["k"] = {"title": "K", "rules": 2, "knobs": {}, "kit": kit}
+    s["lines"]["l"] = [[0, 3, int(k), 100] for k in kit]
+    for n in range(tracks): s["parts"][f"t{n}"] = {"sound": "k", "line": "l"}
+    with open(name + "/song.json", "w") as f: json.dump(s, f)
+    return run("render", name, name + ".wav", seconds=150, most=400)
+
+HARD = {"do": "pluck", "string": "steel", "place": 0.04, "tone": 6, "ring": 2, "release": 5000, "reach": 0}
+a = strings("a_grip_of_forty", HARD, [[i / 16, 4, 20 + (i * 7 + k * 5) % 90, 127] for i in range(256) for k in range(4)], 8, after=[{"as": "o", "do": "open_strings", "add": 4}])
+judge(f"a guitar with a thousand notes on six strings, eight times ({a['took']:.1f} s)", a["ok"] and a["took"] < 60 and a["peak_db"] < 40, a)
+BOW = {"do": "bow", "string": "violin", "loud": 0.6, "vibrato": 3, "pace": 1.6, "weight": 1, "place": 1, "hair": 3}
+a = strings("a_bow_gone_mad", BOW, [[i / 64, 0.02, (i * 37) % 128, 127] for i in range(1024)], 8, glide=2000)
+judge(f"a bow with a hundred and twenty-eight notes a second, eight times ({a['took']:.1f} s)", a["ok"] and a["took"] < 60 and a["peak_db"] < 40, a)
+for low in (0, 1, 2, 3, 40, 127):
+    for who in ("violin",):
+        a = strings(f"at_the_bridge_{who}_{low}", {"do": "bow", "string": who, "loud": "x", "place": "x + 0.6", "weight": 0.15}, [[i, 0.9, low, 1 + 42 * i] for i in range(4)], 1, glide=12, knob=-0.6)
+        judge(f"a {who} on key {low} at the end of its string", a["ok"] and a["peak_db"] < 24, a)
+kit_of = lambda keys: {str(k): {"voice": [{"as": "it", "do": "pluck", "string": "steel"}], "out": "it", "ends": "it"} for k in range(40, 40 + keys)}
+a = plucked_kits("sixty_four_guitars", kit_of(16), 4)
+judge(f"sixty-four guitars ({a['took']:.1f} s)", a["ok"] and a["took"] < 60, a)
+a = plucked_kits("too_many_guitars", kit_of(16), 5)
+judge("and one kit of them more is refused", not a["ok"] and "may have 64" in a["why"], a)
+a = strings("two_bows", BOW, [[0, 1, 69, 90]], 1)
+judge("a bow without glide is refused", not a["ok"] and "glide" in a["limit"], a)
+
+# Songs by lot, the same ones every time: each input at one of its ends or somewhere, divisions by nothing, keys and strengths of all kinds.
+DRUMS = "kick snare high_tom mid_tom low_tom shut_hat half_hat open_hat foot_hat ride crash bell".split()
+VOICES = {"drum": dict(size=(0.5, 2), ring=(0.25, 2), stick=(-1, 1), even=(0, 1), mute=(5, 5000)),
+          "pluck": dict(place=(0.04, 0.5), tone=(-6, 6), palm=(0, 1), ring=(0.25, 2), snap=(0, 1), reach=(0, 36), release=(5, 5000)),
+          "bow": dict(loud=(-0.6, 0.6), vibrato=(0, 3), pace=(0.5, 1.6), weight=(0, 1), place=(0, 1), dark=(-0.2, 0.5), hair=(0, 3))}
+EFFECTS = {"microphone": dict(kind=(0, 3), distance=(3, 200), pattern=(0, 3), edge=(0, 1)), "place": dict(across=(-2.5, 2.5), away=(-1, 3), up=(0, 2.5), close=(-60, 6), above=(-60, 6), walls=(0, 1)),
+           "strike": dict(hit=(-12, 12), tail=(-24, 12)), "blend": dict(db=(-60, 12)), "open_strings": dict(add=(0, 4))}
+
+
+def by_lot(r, inputs, words):
+    out = {}
+    for name, (low, high) in inputs.items():
+        if r.random() < 0.75: out[name] = r.choice([low, low, high, high, round(low + (high - low) * r.random(), 3), r.choice(words)])
+    return out
+
+
+def block_by_lot(r, kind):
+    what = {"drum": {"drum": r.choice(DRUMS)}, "pluck": {"string": r.choice(["steel", "nylon"])}, "bow": {"string": "violin"}}[kind]
+    return {"as": "it", "do": kind, **by_lot(r, VOICES[kind], ["(vel-vel)/(vel-vel)", "1/(vel-vel)", "x", "vel*1000-500", "0-x*9999"]), **what}
+
+
+def effects_by_lot(r):
+    kinds = [r.choice(list(EFFECTS)) for _ in range(r.randint(0, 3))]
+    return [{"as": f"a{j}", "do": k, **by_lot(r, EFFECTS[k], ["1/(x-x)", "x", "0-x*9999"])} for j, k in enumerate(kinds)]
+
+
+answers = {"ok": 0, "refused": 0}
+for n in range(160):
+    r = random.Random(n)
+    name, kind, bare = f"lot{n}", r.choice(list(VOICES)), {"title": "K", "rules": 2, "knobs": {"x": {"name": "X", "low": -100, "high": 100, "start": r.choice([-100, 0, 100])}}}
+    sound = {**bare, "voice": [block_by_lot(r, kind)], "out": "it", "ends": "it", "after": effects_by_lot(r), **({"glide": r.choice([0, 12, 2000])} if kind == "bow" else {})}
+    if kind != "bow" and r.random() < 0.4:
+        sound = {**bare, "hands": r.choice([0, 1]), "after": effects_by_lot(r), "kit": {str(k): {"voice": [block_by_lot(r, r.choice(["drum", "pluck"]))], "out": "it", "ends": "it", "after": effects_by_lot(r)} for k in (0, 36, 127)}}
+    beats = sorted({round(7.9 * r.random(), 3) for _ in range(r.choice([1, 6, 40]))})
+    notes = [[b, min(r.choice([0.001, 0.1, 1, 8]), 8 - b), r.choice([0, 1, 2, 3, 36, 127, r.randint(0, 127)]) if "kit" not in sound else r.choice([0, 36, 127]), r.choice([1, 127, r.randint(1, 127)])] for b in beats]
+    run("new", name, "--tempo", str(r.choice([20, 60, 300])), "--bars", "2")
+    s = song(name)
+    s["sounds"]["k"], s["lines"]["l"] = sound, notes
+    s["parts"]["t"] = {"sound": "k", "line": "l", **({"drawn": {"x": [[0, -100], [1, 100, "hold"], [2, -100, "smooth"], [7, 100]]}} if r.random() < 0.5 else {})}
+    with open(name + "/song.json", "w") as f: json.dump(s, f)
+    a = run("render", name, name + ".wav", seconds=60, most=400)
+    # An answer of its own, and a sound: whatever else is a fault, and named.
+    said = a["ok"] or "at" in a
+    answers["ok" if a["ok"] else "refused"] += 1
+    if not said or a["ok"] and not a["peak_db"] < 60: judge(f"song {n} by lot", False, a)
+    for left in (name + ".wav",):
+        if os.path.exists(left): os.remove(left)
+judge(f"songs by lot: {answers['ok']} sound, {answers['refused']} are refused", answers["ok"] > 100, answers)
 
 print(f"{len(wrong)} wrong")
 sys.exit(1 if wrong else 0)

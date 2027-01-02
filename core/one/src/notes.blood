@@ -204,6 +204,10 @@ priv fn late_in(mut q: Part, part: PartPlan, s: Sound, frame: u64, mut d: Desk) 
     hits_in(mut q, part, s, q.late, frame, mut d)
     q.late = 0
 }
+/// How many notes a part plays at once whose voice has this block. A stroke rings for seconds and is large: of one drum eight
+/// are enough, and of six strings ten, with what still fades on those that are plucked anew.
+pub fn at_once(does: str) -> u64 { if does == "drum" { 8 } else if does == "pluck" { 10 } else { NOTES } }
+fn most_of(s: Sound) -> u64 { at_once(if s.struck { "drum" } else if s.plucked.is_some() { "pluck" } else { "" }) }
 fn busy(q: Part) -> u64 {
     let many = 0u64
     for n in q.notes { if n.on && !n.leaves { many = many + 1 } }
@@ -357,11 +361,14 @@ priv fn note_on(mut q: Part, s: Sound, hit: Hit, seed: u64, inside: u64, age: u6
     let n = no_note()
     n.on = true
     n.age = age
-    n.gate = hit.stop - hit.start
+    n.gate = if !s.struck { hit.stop - hit.start } else if hit.cut == HELD_ON { HELD_ON } else { hit.cut - hit.start }
     n.told = Told { key: hit.key, hz: hz_of(hit.key), vel: hit.vel, beat: hit.beat.to_f32(), chance: hit.chance }
+    n.string = hit.string
+    if s.plucked.is_some() && hit.cut != HELD_ON { n.again = hit.cut - hit.start }
     if age > 0 { n.soft = 0 } else { q.hits = q.hits + 1 }
     note_at(mut q, s, place, n, seed)
     q.lead = place
+    q.struck = (hit.vel, hit.chance)
     true
 }
 /// Which note goes when one more begins than a part can hold: the oldest that has been let go, or if there is none the
@@ -406,6 +413,8 @@ priv fn moves_up(mut q: Part) -> u64 {
             to[2 * x + 1] = from[2 * w + 1]
             q.pairs[b].words[i] = std.simd.u32x4.from_array(to)
         }
+        if !q.strokes.is_empty() { q.strokes[one] = q.strokes[v] }
+        if !q.plucks.is_empty() { q.plucks[one] = q.plucks[v] }
         q.pairs[b].goes = q.pairs[a].goes && q.pairs[b].goes
         q.notes[one] = q.notes[v]
         q.notes[v] = no_note()
